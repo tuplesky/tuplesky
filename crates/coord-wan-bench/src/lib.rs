@@ -37,7 +37,7 @@ pub mod workload;
 
 pub use caller::{Answer, Caller, CallerError};
 pub use report::{Absent, Measured, WanRunV1};
-pub use run::{RunError, RunSpec, run};
+pub use run::{MeasuredWindow, RunError, RunSpec, run};
 pub use workload::{Kind, Mix, Workload};
 
 /// Crate role marker used by the dependency-policy check.

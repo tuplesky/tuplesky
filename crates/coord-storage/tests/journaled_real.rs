@@ -17,7 +17,8 @@ use coord_journal_api::stream::ShardId;
 use coord_journal_raft_engine::{JournalIdentity, JournalOptions, RaftEngineJournal};
 use coord_redb_faultkit::{FaultBackend, FaultPlan, Tail};
 use coord_storage::journaled::{
-    DomainStatus, DurableCadence, JournalLimits, JournaledStore, Submission, TransitionKind,
+    DomainStatus, DurableCadence, JournalLimits, JournaledError, JournaledStore, RecoveryImage,
+    Submission, TransitionKind,
 };
 use coord_storage_redb::RedbEngine;
 use coord_store_api::engine::{OrderedRead, ScanRequest};
@@ -116,11 +117,19 @@ fn executed(tag: u8, position: u64) -> [StoreUpdate; 2] {
 type Rows = Vec<(u16, Vec<u8>, Vec<u8>)>;
 
 /// Every row of every registered collection, in collection and key order.
+///
+/// Each key's tails (task-d116) are left out: a store that has lowered a
+/// record they can't follow holds them stale until its next attach
+/// rebuilds them, and one that attached since holds them rebuilt, so the
+/// two differ while both are right. An attached store's are checked
+/// against its own decided records instead ([`attached_rows`]).
 fn rows<E: coord_store_api::engine::LocalEngine>(
     store: &JournaledStore<RaftEngineJournal, E>,
     domain: DomainId,
 ) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
-    let gated = store.reader(domain).unwrap().snapshot().unwrap();
+    // The protocol rows and pending payloads from the recovery map
+    // (task-d117, step 2).
+    let gated = store.reader(domain).unwrap().recovery_snapshot().unwrap();
     let mut out = Vec::new();
     for collection in Collection::ALL {
         let mut resume = None;
@@ -136,6 +145,10 @@ fn rows<E: coord_store_api::engine::LocalEngine>(
                 )
                 .unwrap();
             for row in &page.rows {
+                if collection == Collection::ProtocolV1 && coord_storage::tails::in_region(&row.key)
+                {
+                    continue;
+                }
                 out.push((collection.id().0, row.key.clone(), row.value.clone()));
             }
             match page.rows.last() {
@@ -145,6 +158,30 @@ fn rows<E: coord_store_api::engine::LocalEngine>(
         }
     }
     out
+}
+
+/// [`rows`] of a store that has just attached: its tails are kept, and
+/// they are the fold of its decided records (task-d116).
+fn attached_rows<E: coord_store_api::engine::LocalEngine>(
+    store: &JournaledStore<RaftEngineJournal, E>,
+    domain: DomainId,
+) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
+    let gated = store.reader(domain).unwrap().recovery_snapshot().unwrap();
+    let (projection, map) = (gated.view().view(), gated.view().map());
+    assert!(
+        coord_storage::tails::kept(map, projection).unwrap(),
+        "an attach leaves each key's tails kept"
+    );
+    let fold = coord_storage::tails::Fold::of_view(projection).unwrap();
+    let held: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = coord_storage::tails::kept_rows(map)
+        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+        .collect();
+    assert_eq!(
+        &held,
+        fold.rows(),
+        "the tails are the fold of the decided records"
+    );
+    rows(store, domain)
 }
 
 /// Journal a fixed workload of protocol transitions and application
@@ -247,7 +284,125 @@ fn run(dir: &Path, materialize_inline: bool) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
     let recovered = next.frontiers(A).unwrap();
     assert_eq!(recovered.materialized(), recovered.durable());
     assert_eq!(next.status(A), Some(DomainStatus::Ready));
-    rows(&next, A)
+    attached_rows(&next, A)
+}
+
+/// One history of `steps` steps, written by a store over a real journal in
+/// `dir` and a redb projection, with the projection's durable bytes
+/// returned. Steps up to `materialized` are flushed into the projection;
+/// the rest are only journaled. `tag` sets what each step writes, so two
+/// tags make two histories of the same shape and sequences.
+fn history(dir: &Path, tag: u8, steps: u64, materialized: u64) -> Vec<u8> {
+    let journal = RaftEngineJournal::create(dir, identity(), &JournalOptions::default()).unwrap();
+    let (backend, shared) = FaultBackend::new(Vec::new(), FaultPlan::default());
+    let engine = RedbEngine::create_on_backend(backend, CACHE).unwrap();
+    let mut store = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        FIRST_BOOT,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    store.attach(A, shard(), engine).unwrap();
+    let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
+    for step in 1..=steps {
+        let base = store.application_base(A).unwrap();
+        store
+            .submit(Submission {
+                domain: A,
+                ballot: Ballot {
+                    epoch: base.configuration,
+                    number: step,
+                    leader: REPLICA,
+                },
+                kind: TransitionKind::Application {
+                    position: ExecutionPosition::new(step).unwrap(),
+                    revision: Some(KvRevision::new(step).unwrap()),
+                    result_digest: Digest32([tag; 32]),
+                },
+                batch: PersistBatch {
+                    barrier: barriers.allocate(),
+                    base: Some(base),
+                    updates: [
+                        vec![kv(format!("key-{step}").as_bytes(), &[tag]), event(step)],
+                        executed(step as u8, step).to_vec(),
+                    ]
+                    .concat(),
+                },
+            })
+            .unwrap();
+        if step <= materialized {
+            store.flush().unwrap();
+        } else {
+            store.append_pending().unwrap();
+        }
+    }
+    let (journal, engines) = store.into_parts();
+    drop(journal);
+    drop(engines);
+    shared.crash_image(Tail::None)
+}
+
+/// task-j05 step 7's projection-cut error on the real engines: a store over
+/// this journal and, beside it, the projection of another history -- the
+/// same shape, at a sequence the journal holds -- that it must refuse.
+fn ours_beside_theirs() -> (
+    tempfile::TempDir,
+    JournaledStore<RaftEngineJournal, RedbEngine>,
+    RedbEngine,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let ours = dir.path().join("ours");
+    let theirs = dir.path().join("theirs");
+    history(&ours, 0x0a, 5, 0);
+    let image = history(&theirs, 0x0b, 5, 3);
+    let journal =
+        RaftEngineJournal::open_existing(&ours, identity(), &JournalOptions::default()).unwrap();
+    let (backend, _) = FaultBackend::new(image, FaultPlan::default());
+    let engine = RedbEngine::from_backend(backend, CACHE).unwrap();
+    let store = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        NEXT_BOOT,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    (dir, store, engine)
+}
+
+/// [`ours_beside_theirs`]: `validate_projection` refuses it. The negative
+/// control `negative-control-skip-replay-validation` accepts it.
+#[test]
+fn a_projection_of_another_history_is_refused_by_validation_over_the_real_journal() {
+    let (_dir, store, engine) = ours_beside_theirs();
+    let validated = store.validate_projection(A, &engine, LocalJournalSeq::ZERO);
+    assert!(
+        validated
+            .as_ref()
+            .is_err_and(JournaledError::names_a_record_the_journal_lacks),
+        "validation refuses another history's projection: {validated:?}"
+    );
+}
+
+/// [`ours_beside_theirs`]: attach refuses it rather than replay onto it.
+/// The negative control `negative-control-skip-replay-validation`
+/// replays onto it.
+#[test]
+fn a_projection_of_another_history_is_refused_at_attach_over_the_real_journal() {
+    let (_dir, mut store, engine) = ours_beside_theirs();
+    let attached = store.attach(A, shard(), engine);
+    // The same classification as validation's, though attach finds the
+    // mismatch on another path (#376 review).
+    assert!(
+        attached
+            .as_ref()
+            .is_err_and(JournaledError::names_a_record_the_journal_lacks),
+        "attach replays nothing onto another history's projection: {attached:?}"
+    );
 }
 
 #[test]
@@ -385,12 +540,18 @@ fn command(step: u64) -> coord_types::CommandId {
     coord_types::CommandId(Digest32([step as u8; 32]))
 }
 
-fn dependency(phase: coord_consensus::Phase) -> coord_consensus::CommandRecord {
+/// Step `step`'s record: a member of one key, depending on the step
+/// before, so each key's tails (task-d116) follow the chain.
+fn dependency(phase: coord_consensus::Phase, step: u64) -> coord_consensus::CommandRecord {
     coord_consensus::CommandRecord {
         phase,
-        deps: Vec::new(),
+        deps: if step > 1 {
+            vec![command(step - 1)]
+        } else {
+            Vec::new()
+        },
         keys: vec![b"k".to_vec()],
-        payload: None,
+        payload: Some(Digest32([0x5; 32])),
         paths: Vec::new(),
         path: Digest32([0x6; 32]),
         synced_seq: None,
@@ -412,7 +573,7 @@ fn protocol_updates(step: u64) -> Vec<StoreUpdate> {
             key: step.to_be_bytes().to_vec(),
             value: Some(vec![step as u8; 24]),
         },
-        dependency_update(epoch, &command(step), &dependency(Phase::PreAccept)).unwrap(),
+        dependency_update(epoch, &command(step), &dependency(Phase::PreAccept, step)).unwrap(),
         proposal_update(
             epoch,
             &command(step),
@@ -427,7 +588,12 @@ fn protocol_updates(step: u64) -> Vec<StoreUpdate> {
     ];
     if step > 1 {
         updates.push(
-            dependency_update(epoch, &command(step - 1), &dependency(Phase::Accept)).unwrap(),
+            dependency_update(
+                epoch,
+                &command(step - 1),
+                &dependency(Phase::Accept, step - 1),
+            )
+            .unwrap(),
         );
     }
     if step > 2 && step % 2 == 1 {
@@ -621,7 +787,7 @@ fn crash_matrix(replay: Option<DurableCadence>) {
         let recovered = next.frontiers(A).unwrap();
         assert_eq!(recovered.materialized(), recovered.durable());
         assert_eq!(next.status(A), Some(DomainStatus::Ready));
-        rows(&next, A)
+        attached_rows(&next, A)
     };
 
     // Under the replay profile the workload ends on working commits that
@@ -773,14 +939,16 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
     let unstamped = |mut rows: Rows| {
         rows.retain(|(c, key, _)| {
             !(*c == Collection::MetaV1.id().0
-                && key.as_slice() == coord_store_api::registry::meta_fields::APPLIED_STAMP)
+                && (key.as_slice() == coord_store_api::registry::meta_fields::APPLIED_STAMP
+                    || key.as_slice() == coord_store_api::registry::meta_fields::TAILS_THROUGH))
         });
         rows
     };
     // The workload, and what the projection held at each journal head it
     // passed through.
     let workload = |store: &mut JournaledStore<RaftEngineJournal, RedbEngine>,
-                    seen: &mut BTreeMap<u64, Rows>| {
+                    seen: &mut BTreeMap<u64, Rows>,
+                    images: &mut BTreeMap<u64, RecoveryImage>| {
         let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
         let mut note = |store: &JournaledStore<RaftEngineJournal, RedbEngine>| {
             let materialized = store.frontiers(A).unwrap().materialized().get();
@@ -799,6 +967,11 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
             manifest_digest: Digest32([0x5a; 32]),
             checkpoint_id: Digest32([0x5b; 32]),
         };
+        // The image the pointer names: what the recovery map is rebuilt
+        // from (task-d117, step 2). The workload is the same on every run,
+        // so the probe's is every run's.
+        let image = store.recovery_image(A).expect("nothing lent");
+        images.insert(pointer.represented.get(), image);
         if store.publish_checkpoint(A, &pointer).is_err() {
             return;
         }
@@ -835,12 +1008,13 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
             });
         }
         let mut seen = BTreeMap::new();
-        workload(&mut store, &mut seen);
+        let mut images = BTreeMap::new();
+        workload(&mut store, &mut seen, &mut images);
         drop(store);
-        (setup, shared, seen)
+        (setup, shared, seen, images)
     };
     let probe_dir = tempfile::tempdir().unwrap();
-    let (setup, probe, reference) = measure(&probe_dir.path().join("journal"), None);
+    let (setup, probe, reference, images) = measure(&probe_dir.path().join("journal"), None);
     let workload_ops = probe.ops() - setup;
     assert_eq!(reference.len(), 5, "four steps and a publication");
 
@@ -849,7 +1023,7 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
         for tail in [Tail::None, Tail::All, Tail::Seeded(k)] {
             let dir = tempfile::tempdir().unwrap();
             let journal_dir = dir.path().join("journal");
-            let (_, shared, crashed_seen) = measure(&journal_dir, Some((k, tail)));
+            let (_, shared, crashed_seen, _) = measure(&journal_dir, Some((k, tail)));
             assert!(shared.is_frozen(), "k={k}: the crash happened");
             let image = shared.crash_image(tail);
             let journal = RaftEngineJournal::open_existing(
@@ -886,7 +1060,12 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
                 .unwrap_or_else(|e| {
                     panic!("k={k} tail={tail:?}: the projection does not continue the journal from {baseline:?}: {e}")
                 });
-            next.attach_with_baseline(A, shard(), engine, baseline)
+            let image = if baseline > LocalJournalSeq::ZERO {
+                images[&baseline.get()].clone()
+            } else {
+                RecoveryImage::initial()
+            };
+            next.attach_with_image(A, shard(), engine, image)
                 .unwrap_or_else(|e| panic!("k={k} tail={tail:?}: {e:?}"));
             let recovered = next.frontiers(A).unwrap();
             assert_eq!(recovered.materialized(), recovered.durable());
@@ -899,7 +1078,7 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
                 "k={k} tail={tail:?}: the journal lost a record the crashed run materialized"
             );
             assert_eq!(
-                Some(&unstamped(rows(&next, A))),
+                Some(&unstamped(attached_rows(&next, A))),
                 reference.get(&head),
                 "k={k} tail={tail:?}: the recovered projection is the journal's state at {head}"
             );
@@ -909,4 +1088,102 @@ fn a_crash_anywhere_around_a_publication_under_the_replay_profile_continues_the_
         published > 0,
         "some crashes came after the pointer was durable"
     );
+}
+
+/// task-d141: retired journal files get deleted. Each publication retires
+/// the prefix its pointer represents, and the journal then deletes the
+/// files that held only retired records, so over many publications its
+/// files stay as few as the purge threshold and the unretired tail need,
+/// on both paths a publication takes: on the calling thread, and queued
+/// for the next group the store writes (task-d66), which is `coordd`'s.
+#[test]
+fn retired_journal_files_get_deleted_and_the_journal_stays_bounded() {
+    use coord_journal_api::CheckpointPointerV1;
+    const STEPS: u64 = 20;
+    const CYCLES: u64 = 8;
+    let options = JournalOptions {
+        target_file_size_bytes: 4 * 1024,
+        purge_threshold_bytes: 16 * 1024,
+        ..JournalOptions::default()
+    };
+    let log_files = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                let name = name.to_string_lossy();
+                name.ends_with(".raftlog") || name.ends_with(".rewrite")
+            })
+            .count()
+    };
+    for queued in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_dir = dir.path().join("journal");
+        let journal = RaftEngineJournal::create(&journal_dir, identity(), &options).unwrap();
+        let (backend, _) = FaultBackend::new(Vec::new(), FaultPlan::default());
+        let engine = RedbEngine::create_on_backend(backend, CACHE).unwrap();
+        let mut store = JournaledStore::open(
+            journal,
+            CLUSTER,
+            REPLICA,
+            inc(),
+            FIRST_BOOT,
+            JournalLimits::default(),
+        )
+        .unwrap();
+        store.attach(A, shard(), engine).unwrap();
+        let mut barriers = BarrierAllocator::new(inc(), FIRST_BOOT);
+        let mut files = Vec::new();
+        for cycle in 0..CYCLES {
+            assert!(materialize_range(
+                &mut store,
+                &mut barriers,
+                cycle * STEPS + 1..=(cycle + 1) * STEPS
+            ));
+            let pointer = CheckpointPointerV1 {
+                origin: store.origin(A).unwrap(),
+                represented: store.frontiers(A).unwrap().materialized(),
+                format: coord_journal_api::frontier::LOCAL_CHECKPOINT_FORMAT_V1,
+                manifest_digest: Digest32([0x5a; 32]),
+                checkpoint_id: Digest32([cycle as u8; 32]),
+            };
+            let published = if queued {
+                store.queue_checkpoint(A, &pointer).unwrap();
+                store.flush().unwrap();
+                store
+                    .take_published(A)
+                    .expect("the group carried it")
+                    .unwrap()
+            } else {
+                store.publish_checkpoint(A, &pointer).unwrap()
+            };
+            assert!(published.retired, "queued {queued}, cycle {cycle}");
+            files.push(log_files(&journal_dir));
+        }
+        let purged = store.journal().stats().unwrap().purged_files;
+        // Each cycle writes about four of these files' worth of records:
+        // without the purge the journal would hold some thirty-four.
+        assert!(
+            purged >= 3 * CYCLES,
+            "queued {queued}: {purged} files purged; files after each cycle {files:?}"
+        );
+        assert!(
+            files.iter().all(|&n| n <= 6),
+            "queued {queued}: files after each cycle {files:?}"
+        );
+        // The journal keeps every record the last pointer did not retire,
+        // and reopens.
+        let head = store.frontiers(A).unwrap().durable();
+        drop(store);
+        let reopened =
+            RaftEngineJournal::open_existing(&journal_dir, identity(), &options).unwrap();
+        let stream = coord_journal_api::engine::JournalEngine::mappings(&reopened)
+            .unwrap()
+            .1[0]
+            .stream;
+        assert_eq!(
+            coord_journal_api::engine::JournalEngine::durable_head(&reopened, stream).unwrap(),
+            head
+        );
+    }
 }

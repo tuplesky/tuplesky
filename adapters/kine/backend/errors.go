@@ -62,6 +62,9 @@ func mapClientError(err error) error {
 		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, client.ErrBindRejected):
 		return status.Error(codes.Unauthenticated, err.Error())
+	case errors.Is(err, client.ErrBindUnavailable):
+		// Not the credential: this frontend can't bind now. Retried.
+		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, client.ErrProtocol):
 		return status.Error(codes.Internal, err.Error())
 	default:
@@ -121,6 +124,13 @@ func mapRejection(reason wire.RejectionReason) error {
 		return status.Error(codes.Unauthenticated, msg)
 	case wire.RejectedRetryUnauthorized, wire.RejectedAdmissionMismatch:
 		return status.Error(codes.PermissionDenied, msg)
+	case wire.RejectedDecidedNothing:
+		// Definite: the command's slot was decided with no write, so it
+		// changed nothing and never will. A caller that issues the
+		// operation again as a new command is safe, which is what Aborted
+		// tells a client to do. Its result carries revision zero, which
+		// no caller reads: the status replaces the result.
+		return status.Error(codes.Aborted, msg)
 	default:
 		return status.Errorf(codes.Internal, "command rejected: reason %d", uint8(reason))
 	}

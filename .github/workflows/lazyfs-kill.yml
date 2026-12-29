@@ -1,0 +1,59 @@
+# task-j05 step 6, the power-loss variant (scripts/ci/lazyfs_kill.sh):
+# coordd's voters killed mid-write, each on its own LazyFS mount, whose
+# unsynced writes are dropped after every kill and when the cluster
+# stops. Under the strict and the replay-backed profiles.
+#
+# A qualification run, like jepsen.yml, and not part of `CI`: dispatched,
+# weekly, or once for a pull request that changes this workflow or its
+# script. It is part of task-j06's gate for making `replay` the default.
+name: lazyfs kill
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "KILL_SEED (empty: the test's default)"
+        required: false
+        default: ""
+      rounds:
+        description: "KILL_ROUNDS (empty: the test's default)"
+        required: false
+        default: ""
+  schedule:
+    # Weekly, Tuesdays 04:41 UTC.
+    - cron: "41 4 * * 2"
+  pull_request:
+    paths:
+      - .github/workflows/lazyfs-kill.yml
+      - scripts/ci/lazyfs_kill.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lazyfs-kill-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lazyfs-kill:
+    name: voters killed on LazyFS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version && rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: lazyfs-kill
+      - name: Build the cli tests
+        run: cargo test --locked -p coordd --test cli --no-run
+      - name: Kill rounds on LazyFS, under both profiles
+        env:
+          KILL_SEED: ${{ inputs.seed }}
+          KILL_ROUNDS: ${{ inputs.rounds }}
+        run: scripts/ci/lazyfs_kill.sh

@@ -8,16 +8,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+mod witness;
+
+use coord_consensus::recovery::premises::{Asked, Order};
 use coord_consensus::{
     BallotConfiguration, CommandRecord, ExecutedFacts, FastAck, GuardViolation, Learned,
-    MissedFast, Phase, RecoveryError, RecoveryReport, ReportEntry, SlowAck, Vote, VoteError,
-    VoteSet, guard_accept, guard_commit, select,
+    MissedFast, Phase, RecoveryError, RecoveryReport, ReportEntry, SelectionRules, SlowAck, Vote,
+    VoteError, VoteSet, guard_accept, guard_commit,
 };
 use coord_types::identity::Digest32;
 use coord_types::ids::*;
 use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
 use coord_types::{CommandId, RetryKey};
 use serde::Serialize;
+use witness::{Decision, ExecutedAs, Recorded, recorded};
 
 fn r(i: u8) -> ReplicaId {
     ReplicaId([i; 16])
@@ -759,9 +763,11 @@ fn possible_fast_decisions_are_recovered_from_the_fixed_fast_set() {
         &summarize(&decision)
     );
 
-    // An adopted command the member ordered after a candidate, or reached
-    // through a different path, proves the member's order is not the
-    // leader's: no fast decision was possible, both are re-proposed.
+    // What the member's own record of an adopted command names behind it
+    // is not what the leader ordered before the candidate after it: c3,
+    // which c1, adopted and conflicting, does not follow, is re-proposed,
+    // and c2, which may have been decided fast after c1, is kept
+    // (task-d148).
     let inconsistent = vec![
         report_for(
             1,
@@ -780,10 +786,11 @@ fn possible_fast_decisions_are_recovered_from_the_fixed_fast_set() {
     let decision = select(&cfg, &inconsistent).unwrap();
     assert_eq!(
         decision.entries.keys().copied().collect::<Vec<_>>(),
-        vec![c1]
+        vec![c1, c2]
     );
     assert_eq!(decision.entries[&c1].deps, vec![]);
-    assert_eq!(decision.reproposed, BTreeSet::from([c2, c3]));
+    assert_eq!(decision.entries[&c2].deps, vec![c1]);
+    assert_eq!(decision.reproposed, BTreeSet::from([c3]));
     assert_eq!(
         inconsistent_scenario.outcome.as_ref().unwrap(),
         &summarize(&decision)
@@ -1252,6 +1259,9 @@ fn every_learned_decision_is_selected_by_every_recovering_majority() {
                              members={members:?}: {e:?}"
                         )
                     });
+                    if matches!(learned, Learned::Fast { .. }) {
+                        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
+                    }
                     let kept = decision.entries.get(&x);
                     assert!(
                         kept.is_some_and(|e| e.deps == learned.deps()),
@@ -1369,6 +1379,7 @@ fn a_fast_decision_survives_a_leader_that_crashed_before_its_accept_row() {
         report_for(1, ballot(1, 1), 0, vec![pre_accept_with(x, &[], 7)]),
     ];
     let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
         Some((Phase::Accept, vec![])),
@@ -1468,6 +1479,7 @@ fn a_candidate_whose_member_forgot_an_at_source_command_it_ordered_first_is_kept
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![f]),
@@ -1616,6 +1628,7 @@ fn a_candidate_whose_member_forgot_an_earlier_ballots_decision_is_kept() {
         report_for(2, ballot(2, 2), 0, vec![entry(b, Phase::Commit, &[])]),
     ];
     let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![a]),
@@ -1747,6 +1760,7 @@ fn a_candidate_is_kept_when_its_member_pre_accepted_an_ancestor_on_its_own_path(
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![a]),
@@ -1800,6 +1814,7 @@ fn a_candidate_is_kept_when_a_held_command_precedes_one_its_member_retired() {
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![f]),
@@ -1823,6 +1838,9 @@ fn a_candidate_is_kept_when_a_held_command_precedes_one_its_member_retired() {
     ];
     let decision = select(&cfg, &reports).unwrap();
     assert!(decision.reproposed.contains(&x));
+    // So x can't have been decided fast: `never_drops` is false of it.
+    let order = order_of(&cfg, &reports, &Executed(Vec::new()), &[x]).unwrap();
+    assert_eq!(order.never_drops, Some(false));
 }
 
 /// task-d33 (protocol_sim row 4, three voters, seed 85): the source
@@ -1850,6 +1868,7 @@ fn a_candidate_is_kept_over_a_dependency_a_sync_demoted() {
         report_for(2, ballot(2, 2), 0, vec![]),
     ];
     let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![f]),
@@ -1912,6 +1931,7 @@ fn a_candidate_after_an_undecided_command_is_kept_over_the_members_stale_record(
             report_for(2, ballot(2, 2), 0, vec![entry(a, Phase::Commit, &[])]),
         ];
         let decision = select(&cfg, &reports).unwrap();
+        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
         assert_eq!(
             decision.entries.get(&x).map(|e| e.deps.clone()),
             Some(vec![d]),
@@ -2021,6 +2041,7 @@ fn a_candidate_is_kept_beside_an_adopted_command_that_waits_on_another_reproposa
             report_for(2, ballot(2, 2), 0, vec![]),
         ];
         let decision = select(&cfg, &reports).unwrap();
+        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
         assert!(decision.entries.contains_key(&a));
         assert_eq!(
             decision.entries.get(&x).map(|e| e.deps.clone()),
@@ -2070,6 +2091,46 @@ fn a_candidate_after_a_command_the_candidate_decided_is_not_ordered_by_its_repro
     );
 }
 
+/// [`coord_consensus::select`], with what its order check read held to the
+/// premise of `theorem_a_selection_has_no_cycle`.
+fn select(
+    config: &BallotConfiguration,
+    reports: &[RecoveryReport],
+) -> Result<coord_consensus::SyncDecision, RecoveryError> {
+    let decision = coord_consensus::select(config, reports)?;
+    order_of(config, reports, &Executed(Vec::new()), &[]);
+    Ok(decision)
+}
+
+/// What the order check reads in a selection from `reports`, where `decided`
+/// was decided fast at the source ballot and `who` is what the candidate
+/// knows.
+fn order_of(
+    config: &BallotConfiguration,
+    reports: &[RecoveryReport],
+    who: &impl coord_consensus::CandidateDecisions,
+    decided: &[CommandId],
+) -> Option<Order> {
+    let asked = Asked::new(config, &[], SelectionRules::default(), reports);
+    let order = asked.order(who, &decided.iter().copied().collect(), 10)?;
+    assert!(order.entries_have_one, "{reports:?}");
+    Some(order)
+}
+
+/// Asserts the premise `in_order` of `theorem_a_fast_decision_survives`: no
+/// pass of the order check would drop one of `decided`.
+fn assert_never_dropped(
+    config: &BallotConfiguration,
+    reports: &[RecoveryReport],
+    who: &impl coord_consensus::CandidateDecisions,
+    decided: &[CommandId],
+) {
+    // Without a check nothing is dropped.
+    if let Some(order) = order_of(config, reports, who, decided) {
+        assert_eq!(order.never_drops, Some(true), "{decided:?} of {reports:?}");
+    }
+}
+
 /// The candidate's own decisions, with the order it executed them in.
 struct Executed(Vec<CommandId>);
 
@@ -2081,19 +2142,6 @@ impl coord_consensus::CandidateDecisions for Executed {
     fn executed_before(&self, first: &CommandId, then: &CommandId) -> bool {
         let at = |c: &CommandId| self.0.iter().position(|e| e == c);
         matches!((at(first), at(then)), (Some(a), Some(b)) if a < b)
-    }
-}
-
-/// What the candidate executed, and what it holds of each (task-d77).
-struct ExecutedAs(BTreeMap<CommandId, ExecutedFacts>);
-
-impl coord_consensus::CandidateDecisions for ExecutedAs {
-    fn decided(&self, command: &CommandId) -> bool {
-        self.0.contains_key(command)
-    }
-
-    fn executed(&self, command: &CommandId) -> ExecutedFacts {
-        self.0.get(command).cloned().unwrap_or(ExecutedFacts::No)
     }
 }
 
@@ -2167,6 +2215,44 @@ fn a_command_the_candidate_executed_and_forgot_is_carried_at_commit_not_re_propo
             "neither re-proposed nor kept as reported: {:?}",
             decision.entries.get(&x)
         );
+    }
+}
+
+/// task-d151: a report has x as accepted at the source ballot, and the
+/// candidate executed x and forgot how. It commits the entry only if it ran
+/// x just so, so the selection waits until the row that says how is read.
+#[test]
+fn an_acceptance_of_what_the_candidate_forgot_waits_for_the_row_that_it_is_compared_with() {
+    let cfg = config(3, 2, &[2, 0], 2);
+    let (a, x) = (cmd(1), cmd(2));
+    let reports = vec![
+        report_for(1, ballot(2, 2), 1, vec![entry(x, Phase::Accept, &[a])]),
+        report_for(2, ballot(2, 2), 1, vec![entry(a, Phase::Commit, &[])]),
+    ];
+    let select_knowing = |x_facts: ExecutedFacts| {
+        coord_consensus::select_decided(
+            &cfg,
+            &reports,
+            |_, _| false,
+            |_| None,
+            &ExecutedAs(BTreeMap::from([(x, x_facts)])),
+        )
+    };
+    assert_eq!(
+        select_knowing(ExecutedFacts::Unread),
+        Err(RecoveryError::ExecutedRowsUnread { commands: vec![x] })
+    );
+    // Whatever the row says, the entry stays as reported here. The campaign
+    // commits it before it binds it, if it agrees with the row.
+    for known in [
+        ExecutedFacts::No,
+        ExecutedFacts::WithoutRow,
+        ExecutedFacts::With(executed_row(x, &[a])),
+        ExecutedFacts::With(executed_row(x, &[])),
+    ] {
+        let decision = select_knowing(known).unwrap();
+        assert_eq!(decision.entries[&x].phase, Phase::Accept);
+        assert_eq!(decision.entries[&x].deps, vec![a]);
     }
 }
 
@@ -2255,6 +2341,7 @@ fn a_fast_decision_after_a_command_committed_past_its_members_record_is_kept() {
         ),
     ];
     let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&f).map(|e| e.deps.clone()),
         Some(vec![b])
@@ -2266,6 +2353,391 @@ fn a_fast_decision_after_a_command_committed_past_its_members_record_is_kept() {
         decision.reproposed
     );
     assert!(decision.reproposed.contains(&e));
+}
+
+/// task-d123 (protocol_sim row 5, three voters, seed 771, with every
+/// acknowledgement to followers lost and task-d121's rule on): x was
+/// decided fast after f by the source leader and r1. The leader then
+/// accepted f after b, and r1, whose fast acknowledgement of f had named
+/// e, still holds that pre-acceptance. r1's pre-acceptance of e is a
+/// candidate the order check drops, since f, adopted and conflicting, is
+/// not before it. The member's closure of x went through r1's record of
+/// f to e, so x was dropped after it and re-proposed under other
+/// dependencies than the ones it was learned with. What r1's record of f
+/// names behind it is r1's own, and no evidence of what the leader ordered
+/// before x: x is kept, whichever path that record carries. A record under
+/// another path can be of an earlier proposal of f, by a leader before
+/// this one, and x decided fast after f all the same (task-d148).
+#[test]
+fn a_fast_decision_after_a_command_accepted_past_its_members_record_is_kept() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, e, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4));
+    let reports = vec![
+        report_for(
+            1,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                pre_accept_with(e, &[b], 5),
+                pre_accept_with(f, &[e], 6),
+                pre_accept_with(x, &[f], 7),
+            ],
+        ),
+        report_for(
+            2,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                ReportEntry {
+                    path: Digest32([6; 32]),
+                    paths: vec![(b"*".to_vec(), Digest32([6; 32]))],
+                    ..entry(f, Phase::Accept, &[b])
+                },
+            ],
+        ),
+    ];
+    let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
+    assert_eq!(
+        decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![b]))
+    );
+    assert_eq!(
+        decision.entries.get(&x).map(|e| e.deps.clone()),
+        Some(vec![f]),
+        "reproposed {:?}",
+        decision.reproposed
+    );
+    assert!(decision.reproposed.contains(&e));
+
+    let mut other_path = reports;
+    other_path[1].entries[1].path = Digest32([8; 32]);
+    let decision = select(&cfg, &other_path).unwrap();
+    assert_never_dropped(&cfg, &other_path, &Executed(Vec::new()), &[x]);
+    assert_eq!(
+        decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![b]))
+    );
+    assert_eq!(
+        decision.entries.get(&x).map(|e| e.deps.clone()),
+        Some(vec![f]),
+        "reproposed {:?}",
+        decision.reproposed
+    );
+}
+
+/// task-d123, the relayed-latest shape (#312 verdict, test 1): r1's
+/// record of f carries the path the leader accepted f under, with its
+/// own dependency z, a record a Sync demoted, which names u, a
+/// pre-acceptance no ballot decided. The order check drops u, which f,
+/// adopted and conflicting, is not before. Reading r1's record of f, the
+/// selection reached u through z and dropped x, which the leader decided
+/// fast after f.
+#[test]
+fn a_fast_decision_after_an_acceptance_whose_record_names_a_demoted_command_is_kept() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, u, z, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4), cmd(5));
+    let reports = vec![
+        report_for(
+            1,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                pre_accept_with(u, &[b], 4),
+                ReportEntry {
+                    path: coord_consensus::demoted_path(),
+                    paths: vec![(b"*".to_vec(), coord_consensus::demoted_path())],
+                    ..entry(z, Phase::PreAccept, &[u])
+                },
+                pre_accept_with(f, &[z], 6),
+                pre_accept_with(x, &[f], 7),
+            ],
+        ),
+        report_for(
+            2,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                ReportEntry {
+                    path: Digest32([6; 32]),
+                    paths: vec![(b"*".to_vec(), Digest32([6; 32]))],
+                    ..entry(f, Phase::Accept, &[b])
+                },
+            ],
+        ),
+    ];
+    let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
+    assert_eq!(
+        decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![f])),
+        "reproposed {:?}",
+        decision.reproposed
+    );
+    assert!(decision.reproposed.contains(&u));
+}
+
+/// task-d123 review: an acceptance and the member's record of it that
+/// both carry the demoted path. x, after the acceptance, is kept; e, which
+/// only the member's demoted record names, is re-proposed. So it is with
+/// the acceptance under a path of its own (task-d148): that a Sync demoted
+/// the record says that it is of an earlier ballot.
+#[test]
+fn a_fast_decision_after_an_acceptance_whose_record_is_demoted_is_kept() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, e, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4));
+    let demoted = coord_consensus::demoted_path();
+    let run = |accepted_path: Digest32| {
+        let reports = vec![
+            report_for(
+                1,
+                ballot(1, 2),
+                0,
+                vec![
+                    entry(b, Phase::Commit, &[]),
+                    pre_accept_with(e, &[b], 5),
+                    ReportEntry {
+                        path: demoted,
+                        paths: vec![(b"*".to_vec(), demoted)],
+                        ..entry(f, Phase::PreAccept, &[e])
+                    },
+                    pre_accept_with(x, &[f], 7),
+                ],
+            ),
+            report_for(
+                2,
+                ballot(1, 2),
+                0,
+                vec![
+                    entry(b, Phase::Commit, &[]),
+                    ReportEntry {
+                        path: accepted_path,
+                        paths: vec![(b"*".to_vec(), accepted_path)],
+                        ..entry(f, Phase::Accept, &[b])
+                    },
+                ],
+            ),
+        ];
+        let decision = select(&cfg, &reports).unwrap();
+        assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
+        decision
+    };
+    for path in [demoted, Digest32([6; 32])] {
+        let decision = run(path);
+        assert_eq!(
+            decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
+            Some((Phase::Accept, vec![f])),
+            "reproposed {:?}",
+            decision.reproposed
+        );
+        assert!(
+            decision.reproposed.contains(&e),
+            "{:?}",
+            decision.reproposed
+        );
+    }
+}
+
+/// task-d123's still-drops control (#312 verdict, test 2): the seed 771
+/// shape, with g, a conflicting command the source leader accepted,
+/// that r1 never held and x's dependencies don't reach. The leader
+/// would have ordered g before x had g come first, and g names nothing
+/// of x, so no fast quorum decided x with these dependencies: the order
+/// check drops it.
+#[test]
+fn a_candidate_behind_an_adopted_command_it_does_not_follow_is_still_reproposed() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, e, f, x, g) = (cmd(1), cmd(2), cmd(3), cmd(4), cmd(5));
+    let accepted = |c: CommandId, path: u8| ReportEntry {
+        path: Digest32([path; 32]),
+        paths: vec![(b"*".to_vec(), Digest32([path; 32]))],
+        ..entry(c, Phase::Accept, &[b])
+    };
+    let reports = vec![
+        report_for(
+            1,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                pre_accept_with(e, &[b], 5),
+                pre_accept_with(f, &[e], 6),
+                pre_accept_with(x, &[f], 7),
+            ],
+        ),
+        report_for(
+            2,
+            ballot(1, 2),
+            0,
+            vec![entry(b, Phase::Commit, &[]), accepted(f, 6), accepted(g, 9)],
+        ),
+    ];
+    let decision = select(&cfg, &reports).unwrap();
+    assert_eq!(
+        decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![b]))
+    );
+    assert!(
+        decision.reproposed.contains(&x),
+        "kept {:?}",
+        decision.entries.get(&x)
+    );
+}
+
+/// task-d123, the question-1 shape (#312 verdict, test 3): r1's record of
+/// f, under the path the leader accepted f with, names e, its own
+/// dependency, and the leader ordered e between f and x: x was decided
+/// fast after e. e is an entry the selection holds, a candidate it keeps,
+/// or a re-proposal x waits on. x is kept after e in each.
+#[test]
+fn a_fast_decision_after_a_command_the_member_named_before_the_acceptance_is_kept() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, e, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4));
+    let f_accepted = ReportEntry {
+        path: Digest32([6; 32]),
+        paths: vec![(b"*".to_vec(), Digest32([6; 32]))],
+        ..entry(f, Phase::Accept, &[b])
+    };
+    let member = |e_record: ReportEntry| {
+        report_for(
+            1,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                e_record,
+                pre_accept_with(f, &[e], 6),
+                pre_accept_with(x, &[e], 7),
+            ],
+        )
+    };
+    let kept_after_e = |reports: &[RecoveryReport], how: &str| {
+        let decision = select(&cfg, reports).unwrap();
+        assert_never_dropped(&cfg, reports, &Executed(Vec::new()), &[x]);
+        assert_eq!(
+            decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
+            Some((Phase::Accept, vec![e])),
+            "{how}: reproposed {:?}",
+            decision.reproposed
+        );
+        decision
+    };
+
+    // e an entry: the leader accepted it after f; r1 still holds its own
+    // pre-acceptance of e, from before f.
+    let as_entry = vec![
+        member(pre_accept_with(e, &[b], 4)),
+        report_for(
+            2,
+            ballot(1, 2),
+            0,
+            vec![
+                entry(b, Phase::Commit, &[]),
+                f_accepted.clone(),
+                ReportEntry {
+                    path: Digest32([5; 32]),
+                    paths: vec![(b"*".to_vec(), Digest32([5; 32]))],
+                    ..entry(e, Phase::Accept, &[f])
+                },
+            ],
+        ),
+    ];
+    let decision = kept_after_e(&as_entry, "entry");
+    assert_eq!(
+        decision.entries.get(&e).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![f]))
+    );
+
+    // e a candidate: r1 took the leader's proposal of e after f.
+    let r2 = report_for(
+        2,
+        ballot(1, 2),
+        0,
+        vec![entry(b, Phase::Commit, &[]), f_accepted],
+    );
+    let as_candidate = vec![member(pre_accept_with(e, &[f], 5)), r2.clone()];
+    let decision = kept_after_e(&as_candidate, "candidate");
+    assert_eq!(
+        decision.entries.get(&e).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![f]))
+    );
+
+    // e a re-proposal: r1 holds the leader's proposal of e after f without
+    // its payload, so it is no candidate; x waits on it.
+    let as_reproposal = vec![
+        member(ReportEntry {
+            payload_present: false,
+            ..pre_accept_with(e, &[f], 5)
+        }),
+        r2,
+    ];
+    let decision = kept_after_e(&as_reproposal, "re-proposal");
+    assert!(decision.reproposed.contains(&e));
+}
+
+/// Two conflict keys (#312 verdict, test 7): x writes key a alone, and f
+/// both a and k. r1 pre-accepted o, on k alone, before f, so its record of
+/// f names o and carries a path that differs from the acceptance's on k,
+/// while its chain on a, the only key x's path digests, is the leader's:
+/// the leader decided x fast after f. The selection read r1's record of f
+/// to o, which the order check drops, and dropped x after it, until it
+/// stopped asking what such a record names (task-d148).
+#[test]
+fn a_fast_decision_after_an_acceptance_another_key_re_based_is_kept() {
+    let cfg = config(3, 2, &[2, 0], 1);
+    let (b, o, f, x) = (cmd(1), cmd(2), cmd(3), cmd(4));
+    let keyed =
+        |c: CommandId, phase: Phase, deps: &[CommandId], paths: &[(&[u8], u8)], path: u8| {
+            ReportEntry {
+                path: Digest32([path; 32]),
+                paths: paths
+                    .iter()
+                    .map(|(k, p)| (k.to_vec(), Digest32([*p; 32])))
+                    .collect(),
+                keys: paths.iter().map(|(k, _)| k.to_vec()).collect(),
+                ..entry(c, phase, deps)
+            }
+        };
+    let b_committed = keyed(b, Phase::Commit, &[], &[(b"a", 1), (b"k", 1)], 1);
+    let reports = vec![
+        report_for(
+            1,
+            ballot(1, 2),
+            0,
+            vec![
+                b_committed.clone(),
+                keyed(o, Phase::PreAccept, &[b], &[(b"k", 4)], 4),
+                keyed(f, Phase::PreAccept, &[o], &[(b"a", 6), (b"k", 8)], 8),
+                keyed(x, Phase::PreAccept, &[f], &[(b"a", 7)], 7),
+            ],
+        ),
+        report_for(
+            2,
+            ballot(1, 2),
+            0,
+            vec![
+                b_committed,
+                keyed(f, Phase::Accept, &[b], &[(b"a", 6), (b"k", 6)], 6),
+            ],
+        ),
+    ];
+    let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
+    assert_eq!(
+        decision.entries.get(&f).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![b]))
+    );
+    assert!(decision.reproposed.contains(&o));
+    assert_eq!(
+        decision.entries.get(&x).map(|e| (e.phase, e.deps.clone())),
+        Some((Phase::Accept, vec![f])),
+        "reproposed {:?}",
+        decision.reproposed
+    );
 }
 
 /// task-d71 (protocol_sim row 14, three voters, seed 11, on task-d67's
@@ -2300,6 +2772,7 @@ fn a_candidate_after_a_command_executed_after_an_adopted_one_is_kept() {
             .unwrap()
     };
     let decision = select_after(vec![a, d]);
+    assert_never_dropped(&cfg, &reports, &Executed(vec![a, d]), &[c]);
     assert!(decision.entries.contains_key(&a));
     assert_eq!(
         decision.entries.get(&c).map(|e| e.deps.clone()),
@@ -2437,6 +2910,7 @@ fn a_candidate_after_a_command_its_member_retired_past_the_window_is_kept() {
         report_for(2, ballot(2, 2), 0, vec![]),
     ];
     let decision = select(&cfg, &reports).unwrap();
+    assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &[x]);
     assert_eq!(
         decision.entries.get(&x).map(|e| e.deps.clone()),
         Some(vec![f]),
@@ -2459,8 +2933,9 @@ fn a_candidate_after_a_command_its_member_retired_past_the_window_is_kept() {
 #[test]
 fn a_pre_acceptance_no_reporter_holds_a_payload_row_for_is_left_out() {
     let cfg = config(3, 2, &[2, 0], 2);
-    let rules = coord_consensus::SelectionRules {
+    let rules = SelectionRules {
         leave_out_unheld: true,
+        decide_nothing: false,
     };
     let select = |cfg: &coord_consensus::BallotConfiguration, reports: &[RecoveryReport]| {
         coord_consensus::select_ruled(
@@ -2534,9 +3009,10 @@ fn without_the_rule_a_pre_acceptance_no_reporter_holds_a_payload_for_is_repropos
         report_for(2, ballot(2, 2), 1, vec![]),
     ];
     assert_eq!(
-        coord_consensus::SelectionRules::default(),
-        coord_consensus::SelectionRules {
-            leave_out_unheld: false
+        SelectionRules::default(),
+        SelectionRules {
+            leave_out_unheld: false,
+            decide_nothing: false,
         }
     );
     let decision = select(&cfg, &reports).unwrap();
@@ -2547,8 +3023,430 @@ fn without_the_rule_a_pre_acceptance_no_reporter_holds_a_payload_for_is_repropos
         |_, _| false,
         |_| None,
         &|_: &CommandId| false,
-        coord_consensus::SelectionRules::default(),
+        SelectionRules::default(),
     )
     .unwrap();
     assert!(decision.reproposed.contains(&f), "{decision:?}");
+}
+
+/// task-d125 (protocol_sim row 19, three voters, seeds 507 and 2564): the
+/// source ballot's Sync carried `y4` at COMMIT after `y3`, and left `y3`
+/// out: the voter that executed `y3` had forgotten it. A voter below the
+/// source holds `y3` only at PRE-ACCEPT. The selection re-proposes `y3`
+/// beside `y4` at COMMIT, the shape a candidate that did not commit `y3`
+/// refuses as `Behind` (`Follower::selection_gap`; the follower's unit
+/// test and the activation tests `review_507_*`). task-d121's rule does
+/// not decide `y3` as nothing, though no reporter holds its payload: it
+/// was decided with `y4`. A candidate that executed `y3` carries it at
+/// COMMIT from its row, as task-d77 does.
+#[test]
+fn a_commit_entrys_dependency_held_only_below_the_source_is_never_decided_again() {
+    let cfg = config(3, 2, &[2, 0], 2);
+    let (y2, y3, y4) = (cmd(1), cmd(2), cmd(3));
+    let below = ReportEntry {
+        payload_present: false,
+        ..pre_accept_with(y3, &[y2], 5)
+    };
+    let reports = vec![
+        report_for(1, ballot(2, 2), 0, vec![below]),
+        report_for(2, ballot(2, 2), 1, vec![entry(y4, Phase::Commit, &[y3])]),
+    ];
+    let rules = [
+        SelectionRules::default(),
+        SelectionRules {
+            leave_out_unheld: true,
+            decide_nothing: true,
+        },
+    ];
+    for rules in rules {
+        let decision = coord_consensus::select_ruled(
+            &cfg,
+            &reports,
+            |_, _| false,
+            |_| None,
+            &ExecutedAs(BTreeMap::new()),
+            rules,
+        )
+        .unwrap();
+        let kept = &decision.entries[&y4];
+        assert_eq!((kept.phase, kept.deps.clone()), (Phase::Commit, vec![y3]));
+        assert!(decision.reproposed.contains(&y3), "{rules:?}: {decision:?}");
+        assert!(!decision.nothing.contains(&y3), "{rules:?}: {decision:?}");
+        assert!(!decision.entries.contains_key(&y3), "{rules:?}");
+        // The candidate executed y3: carried at COMMIT under y2.
+        let decision = coord_consensus::select_ruled(
+            &cfg,
+            &reports,
+            |_, _| false,
+            |_| None,
+            &ExecutedAs(BTreeMap::from([(
+                y3,
+                ExecutedFacts::With(executed_row(y3, &[y2])),
+            )])),
+            rules,
+        )
+        .unwrap();
+        let carried = &decision.entries[&y3];
+        assert_eq!(
+            (carried.phase, carried.deps.clone()),
+            (Phase::Commit, vec![y2])
+        );
+        assert!(!decision.reproposed.contains(&y3), "{rules:?}");
+    }
+}
+
+/// The selection carries the facts that a copy at COMMIT names, whichever
+/// report has it and whether or not the payload arrived there, and none
+/// where no copy names any. So a decision is carried under its own facts if
+/// anyone names them, and under no others.
+#[test]
+fn a_commit_is_carried_under_the_facts_that_a_copy_names() {
+    let cfg = config(3, 2, &[2, 0], 2);
+    let x = cmd(1);
+    let facts = Digest32([7; 32]);
+    let copy = |(admission, payload_present)| ReportEntry {
+        admission,
+        payload_present,
+        ..entry(x, Phase::Commit, &[])
+    };
+    let decided = |facts| Decision {
+        command: x,
+        deps: vec![],
+        facts,
+        ballot: ballot(1, 0),
+        voted: BTreeSet::from([r(0), r(1), r(2)]),
+        path: None,
+    };
+    // What a Sync left that named no facts, one that named them before the
+    // payload arrived, and a copy with its payload.
+    let (unnamed, named) = ((None, false), (Some(facts), false));
+    let held = (Some(facts), true);
+    let copies = [unnamed, named, held];
+    for (one, two) in copies.iter().flat_map(|a| copies.map(|b| (*a, b))) {
+        let carried = one.0.or(two.0);
+        let reports = vec![
+            report_for(1, ballot(2, 2), 1, vec![copy(one)]),
+            report_for(2, ballot(2, 2), 1, vec![copy(two)]),
+        ];
+        // The selection doesn't look for a payload of what it can supply.
+        let decision = coord_consensus::select_with(&cfg, &reports, |_, _| true).unwrap();
+        assert_eq!(decision.entries[&x].admission, carried, "{one:?}, {two:?}");
+        let who = |_: &CommandId| false;
+        assert_eq!(
+            recorded(&decided(facts), &who, &reports),
+            Some(Recorded::Committed)
+        );
+        // Under other facts it is no decision that a copy names.
+        assert_eq!(
+            recorded(&decided(Digest32([8; 32])), &who, &reports),
+            carried.is_none().then_some(Recorded::Committed)
+        );
+    }
+}
+
+/// A voter's recovery report read off its table, as `Follower::report`
+/// reads its ledger: every initialized record, with its phase,
+/// dependencies and path evidence.
+fn table_report(
+    replica: u8,
+    new_ballot: Ballot,
+    table: &coord_consensus::CommandTable,
+) -> RecoveryReport {
+    let entries = table
+        .records()
+        .filter(|(_, rec)| rec.payload.is_some())
+        .map(|(c, rec)| ReportEntry {
+            command: *c,
+            phase: rec.phase,
+            deps: rec.deps.clone(),
+            path: rec.path,
+            paths: rec.paths.clone(),
+            seqnum: rec.synced_seq.unwrap_or(0),
+            keys: rec.keys.clone(),
+            payload_present: true,
+            admission: rec.payload,
+        })
+        .collect();
+    report_for(replica, new_ballot, 0, entries)
+}
+
+/// Every order of every subset of `items`.
+fn arrangements<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    let mut out = vec![Vec::new()];
+    for i in 0..items.len() {
+        let mut rest = items.to_vec();
+        let head = rest.remove(i);
+        for mut tail in arrangements(&rest) {
+            tail.insert(0, head.clone());
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// task-d123's bounded model (#312 verdict 7372818224, test 6), through
+/// the real `CommandTable`. Three voters: r0 led b0 with r1 in its fast
+/// set and is lost; r2 campaigns for b1 on r1's and r2's reports. Three
+/// commands share one key.
+/// - r0 proposes any order of any subset of them.
+/// - r1 takes, in any order, any subset of the payloads (a pre-acceptance,
+///   whose fast acknowledgement is the record's dependencies and path as
+///   initialized) and of r0's proposals (adopted once its dependencies
+///   are accepted here; one that arrives before its payload is relayed,
+///   task-d102).
+/// - r2 adopts any prefix of r0's order.
+///
+/// A command is decided where r0 learned it: fast, from r1's fast
+/// acknowledgement with r0's dependencies and path, or slow, from an
+/// adoption at r1 or r2. Every selection made from such reports keeps
+/// every decided command with r0's dependencies. Some of these states are
+/// task-d123's: a fast decision kept through a command r2 holds accepted
+/// whose record at r1 has r0's path and other dependencies. Read through
+/// r1's own record of such a command, the first of them failed:
+/// r0 orders c0, c1, c2; r1 takes c2's proposal, relayed, then c0's and
+/// c1's payloads, so it pre-accepts c0 after c2 under r0's path, and c1
+/// after c0, which r0 learns fast; r2 adopts c0. c1 is re-proposed.
+///
+/// Each decision is also asked for the premises of the theorems on what
+/// survives a selection, `recorded` and, of the fast ones, that no pass of
+/// the order check drops it. A second selection, for b2, then reads the
+/// first one's Sync and r0's own records.
+///
+/// Bounded at three commands (16,192 selections): four are past a unit
+/// test's budget, at about 3 million member schedules and 14 million
+/// selections before the duplicate payloads are pruned.
+#[test]
+fn task_d123_every_decision_a_bounded_member_log_allows_is_kept() {
+    use coord_consensus::{CommandTable, RelayRoom};
+    #[derive(Clone, Copy, Debug)]
+    enum Ev {
+        Payload(usize),
+        Proposal(usize),
+    }
+    let key = coord_consensus::CONSERVATIVE_KEY.to_vec();
+    let payload = coord_core::capability::admission_digest(None, 0);
+    let b0 = ballot(0, 0);
+    let b1 = ballot(1, 2);
+    let cfg = config(3, 2, &[2, 0], 1);
+    let cmds = [cmd(1), cmd(2), cmd(3)];
+    let set = |deps: &[CommandId]| deps.iter().copied().collect::<BTreeSet<_>>();
+    let (mut checked, mut refused, mut fast_only, mut through_acceptance) =
+        (0u64, 0u64, 0u64, 0u64);
+    let (mut witnessed, mut recorded_fast) = (0u64, 0u64);
+    for order in arrangements(&[0usize, 1, 2]) {
+        // r0's proposals: (seqnum, dependencies, paths, path).
+        let mut leader = CommandTable::new();
+        let mut proposed = BTreeMap::new();
+        for (seq, &i) in order.iter().enumerate() {
+            let init = leader
+                .initialize(cmds[i], payload, vec![key.clone()])
+                .unwrap();
+            leader.synchronize_own(cmds[i], b0, seq as u64);
+            proposed.insert(i, (seq as u64, init.deps, init.paths, init.path));
+        }
+        let events: Vec<Ev> = (0..cmds.len())
+            .map(Ev::Payload)
+            .chain(order.iter().map(|&i| Ev::Proposal(i)))
+            .collect();
+        'member: for schedule in arrangements(&events) {
+            let mut member = CommandTable::new();
+            let mut held = BTreeSet::new();
+            let mut acks: BTreeMap<usize, (Vec<CommandId>, Digest32)> = BTreeMap::new();
+            for ev in &schedule {
+                match *ev {
+                    Ev::Payload(i) => {
+                        // A relayed command's payload is already here.
+                        if member.is_initialized(&cmds[i]) {
+                            continue 'member;
+                        }
+                        let init = member
+                            .initialize(cmds[i], payload, vec![key.clone()])
+                            .unwrap();
+                        acks.insert(i, (init.deps, init.path));
+                    }
+                    Ev::Proposal(i) => {
+                        if !member.is_initialized(&cmds[i]) {
+                            member
+                                .initialize_relayed(
+                                    cmds[i],
+                                    payload,
+                                    vec![key.clone()],
+                                    RelayRoom::Admission,
+                                )
+                                .unwrap();
+                        }
+                        held.insert(i);
+                    }
+                }
+                // Adopt what is held once its dependencies are accepted
+                // here, as the follower's `advance_pending` does.
+                while let Some(i) = held
+                    .iter()
+                    .copied()
+                    .find(|i| member.accepts(&cmds[*i], &proposed[i].1))
+                {
+                    held.remove(&i);
+                    let (seq, deps, paths, path) = &proposed[&i];
+                    member.record_leader_path(cmds[i], *seq, Some(b0), paths);
+                    member
+                        .adopt(cmds[i], deps.clone(), Some(paths), *path)
+                        .unwrap();
+                }
+            }
+            for adopted_at_r2 in 0..=order.len() {
+                let mut third = CommandTable::new();
+                for &i in &order[..adopted_at_r2] {
+                    let (seq, deps, paths, path) = &proposed[&i];
+                    third
+                        .initialize_relayed(
+                            cmds[i],
+                            payload,
+                            vec![key.clone()],
+                            RelayRoom::Admission,
+                        )
+                        .unwrap();
+                    third.record_leader_path(cmds[i], *seq, Some(b0), paths);
+                    third
+                        .adopt(cmds[i], deps.clone(), Some(paths), *path)
+                        .unwrap();
+                }
+                let reports = vec![table_report(1, b1, &member), table_report(2, b1, &third)];
+                let decision = match select(&cfg, &reports) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        refused += 1;
+                        continue;
+                    }
+                };
+                checked += 1;
+                let learned_fast: Vec<CommandId> = order
+                    .iter()
+                    .filter(|i| {
+                        let (_, deps, _, path) = &proposed[i];
+                        acks.get(i)
+                            .is_some_and(|(d, p)| set(d) == set(deps) && p == path)
+                    })
+                    .map(|i| cmds[*i])
+                    .collect();
+                assert_never_dropped(&cfg, &reports, &Executed(Vec::new()), &learned_fast);
+                // r2 leads b1, installs the selection and is all that r0 finds
+                // when it comes back and campaigns for b2.
+                let installed = decision
+                    .entries
+                    .values()
+                    .map(|e| ReportEntry {
+                        command: e.command,
+                        phase: e.phase,
+                        deps: e.deps.clone(),
+                        path: e.path,
+                        paths: e.paths.clone(),
+                        seqnum: e.seqnum,
+                        keys: vec![key.clone()],
+                        payload_present: true,
+                        admission: e.admission,
+                    })
+                    .collect();
+                let b2 = ballot(2, 0);
+                let mut synchronized = report_for(2, b2, 1, installed);
+                synchronized.committed_ballot = b1;
+                let later = vec![table_report(0, b2, &leader), synchronized];
+                let next = select(&config(3, 0, &[0, 1], 2), &later).unwrap();
+                for c in &learned_fast {
+                    let i = cmds.iter().position(|x| x == c).unwrap();
+                    let (_, deps, _, path) = &proposed[&i];
+                    let decided = Decision {
+                        command: *c,
+                        deps: deps.clone(),
+                        facts: payload,
+                        ballot: b0,
+                        voted: BTreeSet::from([r(0), r(1)]),
+                        path: Some(*path),
+                    };
+                    let who = Executed(Vec::new());
+                    for (reports, source) in [(&reports, b0), (&later, b1)] {
+                        assert_eq!(
+                            decided.recorded(&who, reports, &source),
+                            Some(Recorded::Shown),
+                            "{c:?} of {reports:?}"
+                        );
+                    }
+                    let kept = next.entries.get(c).map(|e| set(&e.deps));
+                    assert_eq!(kept, Some(set(deps)), "{c:?} of {later:?}");
+                    assert_eq!(next.entries[c].admission, Some(payload), "{c:?}");
+                    recorded_fast += 1;
+                }
+                for (pos, &i) in order.iter().enumerate() {
+                    let (_, deps, _, path) = &proposed[&i];
+                    let fast = acks
+                        .get(&i)
+                        .is_some_and(|(d, p)| set(d) == set(deps) && p == path);
+                    let slow =
+                        pos < adopted_at_r2 || member.phase_of(&cmds[i]) == Some(Phase::Accept);
+                    if !fast && !slow {
+                        continue;
+                    }
+                    let kept = decision.entries.get(&cmds[i]).map(|e| set(&e.deps));
+                    assert_eq!(
+                        kept,
+                        Some(set(deps)),
+                        "decided {i} (fast {fast}, slow {slow}) not kept: order {order:?}, \
+                         r1 {schedule:?}, r2 adopted {adopted_at_r2}, reproposed {:?}",
+                        decision.reproposed
+                    );
+                    assert_eq!(decision.entries[&cmds[i]].admission, Some(payload));
+                    if slow {
+                        // r0 adopted its own proposal, and with it whichever
+                        // of the two holds the command at ACCEPT.
+                        let mut voted = BTreeSet::from([r(0)]);
+                        if member.phase_of(&cmds[i]) == Some(Phase::Accept) {
+                            voted.insert(r(1));
+                        }
+                        if pos < adopted_at_r2 {
+                            voted.insert(r(2));
+                        }
+                        let decided = Decision {
+                            command: cmds[i],
+                            deps: deps.clone(),
+                            facts: payload,
+                            ballot: b0,
+                            voted,
+                            path: None,
+                        };
+                        assert_eq!(
+                            recorded(&decided, &Executed(Vec::new()), &reports),
+                            Some(Recorded::Shown),
+                            "decided {i}: order {order:?}, r1 {schedule:?}, r2 {adopted_at_r2}"
+                        );
+                        witnessed += 1;
+                        continue;
+                    }
+                    fast_only += 1;
+                    // Kept through a command r2 holds accepted whose record
+                    // at r1 is under r0's path with other dependencies.
+                    if deps.iter().any(|d| {
+                        let at_r1 = member.record(d);
+                        let j = cmds.iter().position(|c| c == d).unwrap();
+                        let (_, d_deps, _, d_path) = &proposed[&j];
+                        let pos_d = order.iter().position(|k| *k == j).unwrap();
+                        pos_d < adopted_at_r2
+                            && at_r1.is_some_and(|r| {
+                                r.phase == Phase::PreAccept
+                                    && r.path == *d_path
+                                    && set(&r.deps) != set(d_deps)
+                            })
+                    }) {
+                        through_acceptance += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "selections {checked}, refused {refused}, fast-only decisions kept {fast_only}, \
+         through an acceptance past the member's record {through_acceptance}"
+    );
+    assert!(checked > 10_000, "{checked}");
+    assert!(witnessed > 10_000, "{witnessed}");
+    assert!(recorded_fast > 5_000, "{recorded_fast}");
+    assert!(through_acceptance > 0);
 }

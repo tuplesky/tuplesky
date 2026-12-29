@@ -133,7 +133,7 @@ fn read_genesis(dir: &Path) -> coord_membership::GenesisManifest {
             std::fs::read_to_string(dir.join("genesis.json")).expect("read"),
         ),
         &admin,
-        coord_membership::PROTOCOL_VERSION,
+        coord_membership::SUPPORTED_PROTOCOL_VERSIONS,
     )
     .expect("the fixture is signed")
 }
@@ -149,12 +149,38 @@ fn resign(dir: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
     let manifest = coord_membership::verify_genesis(
         &coord_membership::SignedGenesis(signed),
         &admin,
-        coord_membership::PROTOCOL_VERSION,
+        coord_membership::SUPPORTED_PROTOCOL_VERSIONS,
     )
     .expect("the fixture is signed");
     let mut value = serde_json::to_value(&manifest).expect("json");
     edit(&mut value);
     write_genesis(dir, &value);
+}
+
+/// Re-sign this directory's manifest after `edit` as a signer that
+/// applies no version rule would: the claims `sign_genesis` writes, with
+/// no `check_protocol` (#329 review). What `init` makes of a manifest
+/// this build's signer refuses to issue.
+fn resign_unchecked(dir: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    let mut value = serde_json::to_value(read_genesis(dir)).expect("json");
+    edit(&mut value);
+    let cluster = value["cluster"].clone();
+    let domain = value["domain"].clone();
+    if let serde_json::Value::Object(map) = &mut value {
+        map.insert("iss".into(), "tuplesky-genesis".into());
+        map.insert("sub".into(), cluster);
+        map.insert("aud".into(), domain);
+        map.insert("exp".into(), (u64::MAX / 2).into());
+    }
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    header.typ = Some("genesis+jwt".into());
+    let der = <rustls_pki_types::PrivatePkcs8KeyDer<'_> as rustls_pki_types::pem::PemObject>::from_pem_slice(
+        &admin_key(dir),
+    )
+    .expect("admin key");
+    let key = jsonwebtoken::EncodingKey::from_ec_der(der.secret_pkcs8_der());
+    let token = jsonwebtoken::encode(&header, &value, &key).expect("signed");
+    std::fs::write(dir.join("genesis.json"), token).expect("write manifest");
 }
 
 /// The same manifest with `count` committed voters.
@@ -207,6 +233,8 @@ pub struct Ca {
     /// endpoint catalog with it, which is the only way a catalog becomes
     /// this domain's rather than anybody's.
     node_key: Vec<u8>,
+    /// The cluster this authority's callers and catalog belong to.
+    cluster: [u8; 16],
 }
 
 impl Ca {
@@ -224,6 +252,7 @@ impl Ca {
             certificate,
             node_spki: Vec::new(),
             node_key: Vec::new(),
+            cluster: CLUSTER,
         }
     }
 
@@ -327,6 +356,7 @@ fn credentials_of_cluster(
     role: coord_types::wire_v1::PeerRole,
 ) -> Ca {
     let mut ca = Ca::new();
+    ca.cluster = cluster;
     let (certificate, key) = ca.issue(SERVER_NAME, cluster, replica, role);
     ca.node_spki = spki_of(certificate.der());
     ca.node_key = key.serialize_der();
@@ -405,7 +435,7 @@ fn endpoints(dir: &Path, ca: &Ca, count: u8, addresses: &[(u8, Vec<String>)]) {
         })
         .collect();
     let mut catalog = EndpointCatalogV1 {
-        cluster: coord_types::ids::ClusterId(CLUSTER),
+        cluster: coord_types::ids::ClusterId(ca.cluster),
         domain: coord_types::ids::DomainId(DOMAIN),
         epoch: coord_types::ids::ConfigurationEpoch::new(1).expect("nonzero"),
         generation: coord_types::ids::EndpointGeneration::new(1).expect("nonzero"),
@@ -565,7 +595,10 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
 /// The trigger is a local setting precisely so that it can be one: no
 /// replicated result depends on when a node images its own storage, so
 /// a test may ask for the cycle to happen now instead of waiting out
-/// the four thousand records the default tolerates.
+/// the 65,536 records the default tolerates. It also takes off the
+/// least time between publications (`checkpoint_after_seconds = 0`),
+/// which is 30 s under the replay profile, so the trigger is by records
+/// alone under either profile.
 fn checkpoint_after(config: &Path, after: u64) {
     let mut text = std::fs::read_to_string(config).expect("read config");
     text.push_str(&format!(
@@ -574,7 +607,8 @@ fn checkpoint_after(config: &Path, after: u64) {
          max_response_bytes = 8388608\n\
          max_outstanding_per_session = 256\n\
          max_live_subscriptions = 4096\n\
-         checkpoint_after_records = {after}\n"
+         checkpoint_after_records = {after}\n\
+         checkpoint_after_seconds = 0\n"
     ));
     std::fs::write(config, text).expect("write config");
 }
@@ -686,6 +720,118 @@ fn initializing_is_deliberate_and_happens_exactly_once() {
     // The first generation is untouched: the refusal is a refusal, not a
     // partial replacement.
     assert!(dir.join("state").join("gen-000001").is_dir());
+}
+
+/// The features a genesis manifest names are written by `init` in its
+/// genesis-policy batch (task-d121): two rows more, this voter's support
+/// row and the activation record. A manifest naming one without the
+/// feature it rests on is refused, and nothing is created.
+#[test]
+fn init_writes_the_features_genesis_names_and_refuses_one_it_cannot() {
+    let rows = |out: &str| -> usize {
+        out.lines()
+            .find_map(|line| line.strip_prefix("genesis policy rows="))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no genesis policy line: {out}"))
+    };
+    let plain = workspace("init-no-features");
+    let plain_run = run(&config(&plain), &["init"]);
+    assert_eq!(
+        plain_run.code,
+        Some(0),
+        "{}{}",
+        plain_run.out,
+        plain_run.err
+    );
+
+    let named = workspace("init-features");
+    let named_config = config(&named);
+    resign(&named, |m| {
+        m["features"] = serde_json::json!(["release-at-execution", "decided-nothing"]);
+        m["protocol_version"] = coord_membership::FEATURES_PROTOCOL_VERSION.into();
+    });
+    let named_run = run(&named_config, &["init"]);
+    assert_eq!(
+        named_run.code,
+        Some(0),
+        "{}{}",
+        named_run.out,
+        named_run.err
+    );
+    assert_eq!(
+        rows(&named_run.out),
+        rows(&plain_run.out) + 2,
+        "the support row and the activation record: {}",
+        named_run.out
+    );
+
+    let alone = workspace("init-feature-alone");
+    let alone_config = config(&alone);
+    resign(&alone, |m| {
+        m["features"] = serde_json::json!(["decided-nothing"]);
+        m["protocol_version"] = coord_membership::FEATURES_PROTOCOL_VERSION.into();
+    });
+    let refused = run(&alone_config, &["init"]);
+    assert_eq!(refused.code, Some(2), "{}{}", refused.out, refused.err);
+    assert!(
+        refused.err.contains("decided-nothing") && refused.err.contains("release-at-execution"),
+        "the refusal does not say which feature, or what it rests on: {}",
+        refused.err
+    );
+    assert!(!alone.join("state").join("gen-000001").exists());
+
+    // Features at the version a build without them accepts are refused
+    // too: such a build would drop them and pin another digest, so a
+    // manifest naming any carries the version it refuses (#329 review).
+    // This build's signer won't issue one (#329 review, 61bf620c); one
+    // from a signer that doesn't check is refused at `init`.
+    let old = workspace("init-features-old-version");
+    let old_config = config(&old);
+    let mut features_at_one = read_genesis(&old);
+    features_at_one.features = vec!["release-at-execution".into(), "decided-nothing".into()];
+    assert!(
+        matches!(
+            coord_membership::sign_genesis_pem(&features_at_one, &admin_key(&old)),
+            Err(coord_membership::GenesisError::Feature { .. })
+        ),
+        "the signer issued features at protocol version 1"
+    );
+    resign_unchecked(&old, |m| {
+        m["features"] = serde_json::json!(["release-at-execution", "decided-nothing"]);
+    });
+    let refused = run(&old_config, &["init"]);
+    assert_eq!(refused.code, Some(2), "{}{}", refused.out, refused.err);
+    assert!(
+        refused.err.contains("protocol version 2"),
+        "the refusal does not say which version: {}",
+        refused.err
+    );
+    assert!(!old.join("state").join("gen-000001").exists());
+
+    // The features' version naming none: refused by the signer, and at
+    // `init` by the same rule `verify_genesis` applies (#329 review).
+    let bare = workspace("init-features-version-bare");
+    let bare_config = config(&bare);
+    let mut bare_manifest = read_genesis(&bare);
+    bare_manifest.protocol_version = coord_membership::FEATURES_PROTOCOL_VERSION;
+    assert_eq!(
+        coord_membership::sign_genesis_pem(&bare_manifest, &admin_key(&bare)),
+        Err(coord_membership::GenesisError::VersionWithoutFeatures {
+            version: coord_membership::FEATURES_PROTOCOL_VERSION
+        })
+    );
+    resign_unchecked(&bare, |m| {
+        m["protocol_version"] = coord_membership::FEATURES_PROTOCOL_VERSION.into();
+    });
+    let refused = run(&bare_config, &["init"]);
+    assert_eq!(refused.code, Some(2), "{}{}", refused.out, refused.err);
+    assert!(
+        refused.err.contains("VersionWithoutFeatures"),
+        "the refusal does not say why: {}",
+        refused.err
+    );
+    assert!(!bare.join("state").join("gen-000001").exists());
 }
 
 /// An initialization that failed before it finished can be run again,
@@ -1467,9 +1613,44 @@ fn start(config: &Path) -> Running {
     start_with(config, &[])
 }
 
+/// Whether the last thing `said` says about this voter's policy is that
+/// it is fresh (#320): the voter says so on each turn to fresh or stale.
+fn policy_fresh(said: &str) -> bool {
+    said.lines()
+        .rev()
+        .find(|line| line.contains("this voter's policy is "))
+        .is_some_and(|line| line.contains("this voter's policy is fresh"))
+}
+
+/// Wait for a restarted single voter to lead again before a caller
+/// binds to it. A restarted voter answers from its own policy only once
+/// its leader has confirmed its store (#320), and a single voter is its
+/// own leader once its campaign wins: a bind before that is refused.
+/// `Caller::bind` then waits for the policy's fresh line.
+fn leads_again(daemon: &Running) {
+    assert!(
+        daemon.waits_until(60, |said| said.contains("this voter leads")),
+        "the restarted voter never led\n{}",
+        daemon.said()
+    );
+}
+
 /// Start `coordd` with `env` added to its environment and leave it
 /// serving.
 fn start_with(config: &Path, env: &[(&str, &str)]) -> Running {
+    launch(config, env, true)
+}
+
+/// [`start_with`] for a daemon that may end before it serves, such as one
+/// killed at a kill point during its boot (task-j05 step 6): one that
+/// ended is handed back as it is, with no api listener.
+#[cfg(debug_assertions)]
+fn start_may_end(config: &Path, env: &[(&str, &str)]) -> Running {
+    launch(config, env, false)
+}
+
+/// Start `coordd`; with `must_serve`, fail unless it comes to serve.
+fn launch(config: &Path, env: &[(&str, &str)], must_serve: bool) -> Running {
     use std::io::{BufRead, BufReader};
 
     let mut child = Command::new(binary())
@@ -1520,15 +1701,15 @@ fn start_with(config: &Path, env: &[(&str, &str)]) -> Running {
             held.push('\n');
         }
     });
-    let api = rx
-        .recv_timeout(Duration::from_secs(30))
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| {
-            let _ = child.kill();
-            let said = said.lock().expect("not poisoned").clone();
-            panic!("coordd did not report a serving api listener within 30s:\n{said}")
-        });
+    let api = match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(None) if !must_serve => Some(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
+        other => other.ok().flatten(),
+    }
+    .unwrap_or_else(|| {
+        let _ = child.kill();
+        let said = said.lock().expect("not poisoned").clone();
+        panic!("coordd did not report a serving api listener within 30s:\n{said}")
+    });
     Running {
         child,
         api,
@@ -1556,6 +1737,7 @@ fn start_with(config: &Path, env: &[(&str, &str)]) -> Running {
 struct Caller {
     connection: quinn::Connection,
     session: coord_types::ids::SessionId,
+    cluster: [u8; 16],
     _endpoint: quinn::Endpoint,
     // Kept alive: dropping the control stream ends the negotiation the
     // daemon bound this connection under.
@@ -1566,12 +1748,61 @@ struct Caller {
 impl Caller {
     /// Dial `daemon`, negotiate as a client of this domain, and bind
     /// `session` with a token the daemon's own keys verify.
+    ///
+    /// A voter answers from its policy only while its leader has
+    /// confirmed, within the allowance, a position its store has reached
+    /// (#320). Until then it refuses a bind as unavailable. It says on
+    /// its log when its policy turns fresh, and a caller binds once the
+    /// last thing it said about its policy is that: "voters submittable"
+    /// says a node holds its submission links, not that its policy is
+    /// current.
+    ///
+    /// A fresh policy can lapse between that line and the bind: a test
+    /// that has just killed this voter's leader binds while the voter
+    /// still last said fresh, and the voter goes stale once the
+    /// allowance passes without a confirmation. The voter then refuses
+    /// the bind as unavailable, which tells a client to try again, so
+    /// the caller does that, on a new connection, until the policy is
+    /// fresh again or a minute has passed.
     async fn bind(daemon: &Running, ca: &Ca, ring: &coord_sts::KeyRing, session: [u8; 16]) -> Self {
-        let (endpoint, connection, control, control_recv) = Self::negotiated(daemon, ca).await;
         let token = service_token(ring, session);
         let bind = coord_session::bind_frame(token.as_bytes()).expect("bind frame");
-        let answer = ask(&connection, &bind)
-            .await
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let (endpoint, connection, control, control_recv, answer) = loop {
+            assert!(
+                daemon.waits_until(60, policy_fresh),
+                "the voter's policy never turned fresh\n{}",
+                daemon.said()
+            );
+            let (endpoint, connection, control, control_recv) = Self::negotiated(daemon, ca).await;
+            let answered = try_ask(&connection, &bind).await;
+            // A refusal ends the bind stream unanswered and closes the
+            // connection after it, so the read can see either first.
+            let closed = match &answered {
+                Err(lost) => Some(lost.clone()),
+                Ok(None) => tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                    .await
+                    .ok(),
+                Ok(Some(_)) => None,
+            };
+            let unavailable = matches!(
+                &closed,
+                Some(quinn::ConnectionError::ApplicationClosed(close))
+                    if close.reason[..] == b"bind unavailable"[..]
+            );
+            if unavailable && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            let answer = answered.unwrap_or_else(|e| {
+                panic!(
+                    "the binding's connection was lost: {e:?}\n{}",
+                    daemon.said()
+                )
+            });
+            break (endpoint, connection, control, control_recv, answer);
+        };
+        let answer = answer
             .unwrap_or_else(|| panic!("the daemon did not answer the binding:\n{}", daemon.said()));
         let ack = coord_session::decode_bind_ack(&answer).expect("a binding acknowledgement");
         assert_eq!(
@@ -1584,6 +1815,7 @@ impl Caller {
         Caller {
             connection,
             session: ack.session,
+            cluster: ca.cluster,
             _endpoint: endpoint,
             _control: control,
             _control_recv: control_recv,
@@ -1606,7 +1838,7 @@ impl Caller {
     ) {
         use coord_types::wire_v1::PeerRole;
 
-        let (certificate, key) = ca.issue("caller.coordd.test", CLUSTER, 0x0c, PeerRole::Client);
+        let (certificate, key) = ca.issue("caller.coordd.test", ca.cluster, 0x0c, PeerRole::Client);
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(rustls_pki_types::CertificateDer::from(
@@ -1643,7 +1875,7 @@ impl Caller {
         let (mut control, mut control_recv) = connection.open_bi().await.expect("control stream");
         let hello = coord_types::wire_v1::MessageV1::Hello(coord_types::wire_v1::HelloV1 {
             role: PeerRole::Client,
-            cluster_id: coord_types::ids::ClusterId(CLUSTER),
+            cluster_id: coord_types::ids::ClusterId(ca.cluster),
             domain_id: coord_types::ids::DomainId(DOMAIN),
             incarnation: None,
             capabilities: coord_types::wire_v1::BoundedVec::new(vec![
@@ -1692,7 +1924,7 @@ impl Caller {
     /// The retry key of this caller's `sequence`th invocation.
     fn invocation(&self, sequence: u64) -> coord_types::RetryKey {
         coord_types::RetryKey {
-            cluster_id: coord_types::ids::ClusterId(CLUSTER),
+            cluster_id: coord_types::ids::ClusterId(self.cluster),
             domain_id: coord_types::ids::DomainId(DOMAIN),
             session_id: self.session,
             client_instance_id: coord_types::ids::ClientInstanceId([0x0c; 16]),
@@ -1702,19 +1934,46 @@ impl Caller {
 
     /// One `Put`, as a client would send it.
     fn put(&self, sequence: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
+        self.put_acking(sequence, key, value, 0)
+    }
+
+    /// A put that acknowledges every result through `ack_through`.
+    fn put_acking(&self, sequence: u64, key: &[u8], value: &[u8], ack_through: u64) -> Vec<u8> {
+        self.put_with(sequence, key, value, ack_through, false)
+    }
+
+    /// A put whose result carries the value it replaced: what it
+    /// produced is then something only a reader of `key` may have.
+    fn put_returning_previous(&self, sequence: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
+        self.put_with(sequence, key, value, 0, true)
+    }
+
+    fn put_with(
+        &self,
+        sequence: u64,
+        key: &[u8],
+        value: &[u8],
+        ack_through: u64,
+        prev_kv: bool,
+    ) -> Vec<u8> {
         let mut logical = coord_types::logical_v1::LogicalRequest::new(
             coord_types::ids::NamespaceId([0x5e; 16]),
             coord_types::logical_v1::CanonicalOperation::Put(coord_types::logical_v1::PutOp {
                 key: key.to_vec(),
                 value: value.to_vec(),
                 lease: None,
-                prev_kv: false,
+                prev_kv,
             }),
         );
         logical.canonicalize();
         coord_types::wire_v1::MessageV1::Request(
-            coord_types::wire_v1::RequestV1::new(self.invocation(sequence), &logical, 0, 0)
-                .expect("bounded"),
+            coord_types::wire_v1::RequestV1::new(
+                self.invocation(sequence),
+                &logical,
+                0,
+                ack_through,
+            )
+            .expect("bounded"),
         )
         .encode()
         .expect("bounded")
@@ -1790,8 +2049,20 @@ impl Caller {
 /// Write `frame` on a fresh stream and read the answer the daemon
 /// writes back on it, or `None` if it never comes.
 async fn ask(connection: &quinn::Connection, frame: &[u8]) -> Option<coord_types::wire_v1::Frame> {
-    let (mut send, mut recv) = connection.open_bi().await.expect("request stream");
-    send.write_all(frame).await.expect("written");
+    try_ask(connection, frame).await.expect("readable")
+}
+
+/// [`ask`], with the connection's loss returned rather than a panic.
+async fn try_ask(
+    connection: &quinn::Connection,
+    frame: &[u8],
+) -> Result<Option<coord_types::wire_v1::Frame>, quinn::ConnectionError> {
+    let (mut send, mut recv) = connection.open_bi().await?;
+    match send.write_all(frame).await {
+        Ok(()) => {}
+        Err(quinn::WriteError::ConnectionLost(lost)) => return Err(lost),
+        Err(e) => panic!("written: {e:?}"),
+    }
     send.finish().expect("finished");
     // Generous on purpose. Every caller of this helper asserts that an
     // answer arrived, never that one arrived quickly: the timeout is
@@ -1800,22 +2071,29 @@ async fn ask(connection: &quinn::Connection, frame: &[u8]) -> Option<coord_types
     // can legitimately take tens of seconds for one request without
     // anything being wrong. A test that needs the whole load to finish
     // inside a bound sets that bound itself.
-    let bytes = tokio::time::timeout(Duration::from_secs(45), async {
+    let read = tokio::time::timeout(Duration::from_secs(45), async {
         let mut bytes = Vec::new();
         let mut buf = [0u8; 4096];
-        while let Some(n) = recv.read(&mut buf).await.expect("readable") {
-            bytes.extend_from_slice(&buf[..n]);
+        loop {
+            match recv.read(&mut buf).await {
+                Ok(Some(n)) => bytes.extend_from_slice(&buf[..n]),
+                Ok(None) => return Ok(bytes),
+                Err(quinn::ReadError::ConnectionLost(lost)) => return Err(lost),
+                Err(e) => panic!("readable: {e:?}"),
+            }
         }
-        bytes
     })
-    .await
-    .ok()?;
+    .await;
+    let Ok(bytes) = read else {
+        return Ok(None);
+    };
+    let bytes = bytes?;
     if bytes.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut reader = coord_types::wire_v1::FrameReader::new();
     reader.push(&bytes).expect("within the reader bound");
-    reader.next_frame().expect("a frame")
+    Ok(reader.next_frame().expect("a frame"))
 }
 
 /// A caller binds a session against the running daemon, and the
@@ -1854,7 +2132,8 @@ async fn a_caller_binds_a_session_against_the_running_daemon() {
 }
 
 /// A process that only serves clients starts, binds no peer listener,
-/// and takes a caller's binding to the voters.
+/// negotiates with a caller, and refuses the caller's binding as
+/// unavailable.
 ///
 /// A frontend reaches every committed voter over the api plane, as a
 /// collector: they are its destinations, not peers it votes with. A
@@ -1862,9 +2141,12 @@ async fn a_caller_binds_a_session_against_the_running_daemon() {
 /// has a peer plane" would demand a peer listener a frontend is not
 /// required to bind, and so a supported role could never start.
 ///
-/// A binding is a replicated command, so with none of the committed
-/// voters running the frontend holds it rather than answering it: that
-/// it negotiates and holds the binding is what says it is serving.
+/// It has no voter, so no leader confirms that the policy it would
+/// answer from is current, and under the staleness cap (#320) it
+/// answers nothing from that policy: a binding is refused at the door,
+/// before it is submitted to any voter, and the caller may present its
+/// credential again elsewhere. So it submits nothing, and has nothing to
+/// offer again (task-c01's quiet re-offer is no longer reachable here).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_frontend_only_process_starts_without_a_peer_plane() {
     let dir = workspace("frontend");
@@ -1885,93 +2167,41 @@ async fn a_frontend_only_process_starts_without_a_peer_plane() {
     let daemon = start(&path);
     let (_endpoint, connection, _control, _control_recv) = Caller::negotiated(&daemon, &ca).await;
     let token = service_token(&ring, [0x45; 16]);
-    let (mut send, mut recv) = connection.open_bi().await.expect("bind stream");
-    send.write_all(&coord_session::bind_frame(token.as_bytes()).expect("bind frame"))
+    let bind = coord_session::bind_frame(token.as_bytes()).expect("bind frame");
+    let answered = tokio::time::timeout(Duration::from_secs(10), try_ask(&connection, &bind))
         .await
-        .expect("written");
-    send.finish().expect("finished");
-    let mut buf = [0u8; 4096];
-    let early = tokio::time::timeout(Duration::from_secs(3), recv.read(&mut buf)).await;
+        .unwrap_or_else(|_| panic!("a frontend held a binding:\n{}", daemon.said()));
+    // A refusal ends the bind stream unanswered and closes the
+    // connection after it, so the read can see either first: an empty
+    // stream is a refusal only if the close that follows it says so. A
+    // serving-only process is never fresh, so it says it can't bind now
+    // rather than refusing the token (#320 follow-up): a client keeps
+    // its credential for a node that can.
+    let closed = match &answered {
+        Err(lost) => Some(lost.clone()),
+        Ok(None) => tokio::time::timeout(Duration::from_secs(3), connection.closed())
+            .await
+            .ok(),
+        Ok(Some(_)) => None,
+    };
     assert!(
-        early.is_err(),
-        "a frontend answered a binding no voter agreed to: {early:?}"
+        matches!(
+            &closed,
+            Some(quinn::ConnectionError::ApplicationClosed(close))
+                if close.reason[..] == b"bind unavailable"[..]
+        ),
+        "a frontend with no voter took a binding: {answered:?} then {closed:?}\n{}",
+        daemon.said()
     );
     let said = daemon.said();
     assert!(
         !said.contains("peer listener"),
         "a frontend was asked for a peer plane: {said}"
     );
-}
-
-/// A submission no voter could take is offered again on a quiet
-/// frontend-only domain, without the caller sending anything more
-/// (task-c01).
-///
-/// The collector schedules the re-offer, but nothing in it runs on its
-/// own: the domain loop carries it out. A rejected fan-out is recorded
-/// before the retry floor has passed, so the pass that recorded it finds
-/// nothing due, and a frontend-only domain has no voter turn and no
-/// payload timer -- it waited on its sockets, and the submission was
-/// offered again only when unrelated traffic arrived or the caller gave
-/// up and retried. The loop now wakes when the collector's next re-offer
-/// falls due. Here no voter is running, so every offer is refused as
-/// unavailable, and the caller sends its binding once and then nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_quiet_frontend_offers_a_refused_submission_again_without_a_caller_retry() {
-    let dir = workspace("frontend-reoffer");
-    let ca = credentials(&dir, 7, coord_types::wire_v1::PeerRole::Frontend);
-    genesis(&dir, Some(&ca.node_spki));
-    endpoints(&dir, &ca, 3, &[]);
-    let ring = sts_keys(&dir);
-    let path = config_only(&dir);
-    let text = std::fs::read_to_string(&path).expect("read");
-    std::fs::write(
-        &path,
-        text.replace("role = \"voter-frontend-observer\"", "role = \"frontend\"")
-            .replace("peer_quic = \"127.0.0.1:0\"\n", ""),
-    )
-    .expect("write");
-
-    assert_eq!(run(&path, &["init"]).code, Some(0));
-    let daemon = start(&path);
-    let (_endpoint, connection, _control, _control_recv) = Caller::negotiated(&daemon, &ca).await;
-    let token = service_token(&ring, [0x46; 16]);
-    let (mut send, _recv) = connection.open_bi().await.expect("bind stream");
-    send.write_all(&coord_session::bind_frame(token.as_bytes()).expect("bind frame"))
-        .await
-        .expect("written");
-    send.finish().expect("finished");
-
-    // The binding is a replicated command: the frontend submits it to
-    // the three committed voters, none of which is there. After that the
-    // caller is silent and nothing else reaches this process.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let said = loop {
-        let said = daemon.said();
-        if said.contains("offered a submission again") {
-            break said;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a quiet frontend never offered the refused submission again:\n{said}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    // And it goes on doing so on the collector's schedule, still with
-    // nothing arriving: the wake is not a one-off.
-    let before = said.matches("offered a submission again").count();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let said = daemon.said();
-        if said.matches("offered a submission again").count() > before {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the re-offers stopped on a quiet frontend:\n{said}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert!(
+        !said.contains("offered a submission again"),
+        "a frontend submitted a binding it refused: {said}"
+    );
 }
 
 /// A request is carried all the way through by the voter in this
@@ -2059,6 +2289,16 @@ async fn a_request_is_served_end_to_end_by_the_voter_in_this_process() {
     assert!(
         revision.is_some(),
         "a mutation that executed produced no revision: {response:?}"
+    );
+
+    // At startup the api endpoint said what the kernel gave its UDP
+    // socket, against what it asked for.
+    let said = daemon.said();
+    assert!(
+        said.lines()
+            .any(|line| line.starts_with("api endpoint: udp receive buffer ")
+                && line.contains("; send buffer ")),
+        "no startup line for the api endpoint's UDP buffers:\n{said}"
     );
 }
 
@@ -2191,6 +2431,7 @@ async fn the_same_invocation_is_answered_the_same_way_after_a_restart() {
     // process that held it; what answers now is the record the command
     // left behind.
     let daemon = start(&path);
+    leads_again(&daemon);
     let caller = Caller::bind(&daemon, &ca, &ring, [0x44; 16]).await;
     let answer = ask(&caller.connection, &caller.put(1, b"k", b"v"))
         .await
@@ -2298,6 +2539,7 @@ async fn a_read_retried_after_a_restart_gets_its_retained_result() {
     );
 
     let daemon = start(&path);
+    leads_again(&daemon);
     let caller = Caller::bind(&daemon, &ca, &ring, [0x46; 16]).await;
     let answer = ask(&caller.connection, &caller.range(2, b"k"))
         .await
@@ -2308,6 +2550,328 @@ async fn a_read_retried_after_a_restart_gets_its_retained_result() {
         again.outcome, first.outcome,
         "a read retried after a restart was not given its retained result"
     );
+}
+
+/// A follower cut off from the domain answers a retry or a resolve of a
+/// read it executed only past a cut (#312 finding 1, task-d145).
+///
+/// Its policy stays fresh for the allowance after its leader last
+/// confirmed it, and a revocation the domain completed in that time is
+/// not in it. A live result answered then is within the stated bound;
+/// one retained from the past is not, since the caller asked after the
+/// revocation. So a frame naming a past invocation waits for an answer
+/// to a freshness ask sent after it arrived. Cut off, none comes, and
+/// once the allowance from its arrival has run the follower answers as
+/// a stale voter does: nothing of the result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_follower_answers_a_retry_only_past_a_cut() {
+    let dir = workspace("retry-cut");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let mut running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    assert!(
+        running[0].waits_to_say("this voter leads ballot 0"),
+        "voter 1 does not lead the genesis ballot:\n{}",
+        running[0].said()
+    );
+    let caller = Caller::bind(&running[1], &cluster.ca, &cluster.ring, [0x51; 16]).await;
+    ask(&caller.connection, &caller.put(1, b"k", b"v"))
+        .await
+        .expect("the follower answered the write");
+    // What this put produced is the value it replaced, which only a
+    // caller the policy lets read `k` may have. A plain put's result
+    // discloses nothing the gate protects, and a read is the leader's to
+    // serve.
+    let read = caller.put_returning_previous(2, b"k", b"w");
+    let first = response_of(
+        &ask(&caller.connection, &read)
+            .await
+            .expect("the follower answered the put"),
+    );
+    assert!(
+        matches!(first.outcome, coord_types::wire_v1::OutcomeV1::Ok { .. }),
+        "the put was answered {first:?}"
+    );
+    let resolve =
+        coord_types::wire_v1::MessageV1::ResolveRequest(coord_types::wire_v1::ResolveRequestV1 {
+            retry_key: caller.invocation(2),
+            command_id: first.command_id,
+        })
+        .encode()
+        .expect("bounded");
+
+    // The others go away. The follower's policy is still fresh by the
+    // allowance: what it last said of it is that.
+    let follower = running.remove(1);
+    drop(running);
+    assert!(
+        policy_fresh(&follower.said()),
+        "the follower turned stale before it was asked, so this is not the case under test\n{}",
+        follower.said()
+    );
+    let asked = std::time::Instant::now();
+    let (retry, resolved) = tokio::join!(
+        ask(&caller.connection, &read),
+        ask(&caller.connection, &resolve)
+    );
+    let took = asked.elapsed();
+    for (what, answer) in [("retry", retry), ("resolve", resolved)] {
+        let answer = response_of(
+            &answer.unwrap_or_else(|| panic!("the {what} was not answered\n{}", follower.said())),
+        );
+        assert_eq!(answer.command_id, first.command_id);
+        assert!(
+            !matches!(answer.outcome, coord_types::wire_v1::OutcomeV1::Ok { .. }),
+            "a cut-off follower answered a {what} with the result after {took:?}: {answer:?}\n{}",
+            follower.said()
+        );
+    }
+}
+
+/// Open watch `watch_id` on `key` from revision `start`, on a stream of its
+/// own, and return that stream.
+async fn open_watch(
+    connection: &quinn::Connection,
+    watch_id: u64,
+    key: &[u8],
+    start: u64,
+    progress_notify: bool,
+) -> quinn::RecvStream {
+    let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
+        watch_id,
+        namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+        key: coord_types::wire_v1::BoundedBytes::new(key.to_vec()).expect("bounded"),
+        range_end: None,
+        start_revision: Some(coord_types::ids::KvRevision::new(start).expect("nonzero")),
+        prev_kv: false,
+        progress_notify,
+    })
+    .encode()
+    .expect("bounded");
+    let (mut send, recv) = connection.open_bi().await.expect("a stream for the watch");
+    send.write_all(&open).await.expect("the open is written");
+    send.finish().expect("the open is complete");
+    recv
+}
+
+/// A client that stops a watch's stream on a quiet domain has the watch
+/// forgotten: nothing is written that could fail, so it would stay for as
+/// long as its connection does, and with it its stream. More watches than
+/// a connection may have streams, one after the other, then wouldn't be
+/// opened (#473 review).
+#[tokio::test(flavor = "multi_thread")]
+async fn watches_stopped_on_a_quiet_domain_are_forgotten() {
+    let watches = 3 * u64::from(coord_transport::LaneLimits::UNARY.max_bidi_streams);
+    let dir = workspace("quiet-watches");
+    let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
+    genesis_of(&dir, 1, Some(&ca.node_spki));
+    let ring = sts_keys(&dir);
+    let path = config_only(&dir);
+    assert_eq!(run(&path, &["init"]).code, Some(0));
+    let daemon = start(&path);
+    let caller = Caller::bind(&daemon, &ca, &ring, [0x79; 16]).await;
+    ask(&caller.connection, &caller.put(1, b"w", b"v"))
+        .await
+        .expect("the daemon answered the write");
+
+    for watch_id in 1..=watches {
+        // From a revision that never comes, so with no progress to report.
+        let mut recv = tokio::time::timeout(
+            Duration::from_secs(5),
+            open_watch(&caller.connection, watch_id, b"w", 1000, true),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("no stream for watch {watch_id} of {watches}"));
+        let sent = tokio::time::timeout(Duration::from_millis(10), recv.read(&mut [0; 1])).await;
+        assert!(sent.is_err(), "a quiet watch was sent {sent:?}");
+        recv.stop(0u32.into()).expect("stopped");
+    }
+}
+
+/// A watch opened on a cut-off follower replays nothing of its history
+/// until a cut (#312 finding 1, task-d145).
+///
+/// History below the frontier was produced before the caller asked, as
+/// a retained result was, so a revocation the domain completed before
+/// then must be in this voter's policy first. Cut off, no cut comes, and
+/// once the allowance from the open has run the watch is pumped as a
+/// stale voter pumps one: closed, with nothing of the value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_follower_replays_a_watch_only_past_a_cut() {
+    let dir = workspace("watch-cut");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let mut running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    let caller = Caller::bind(&running[1], &cluster.ca, &cluster.ring, [0x52; 16]).await;
+    ask(&caller.connection, &caller.put(1, b"w", b"history"))
+        .await
+        .expect("the follower answered the write");
+    // A second revision, so a watch can start above 1 and still have
+    // history to replay.
+    ask(&caller.connection, &caller.put(2, b"x", b"later"))
+        .await
+        .expect("the follower answered the second write");
+    // The follower may answer a write before it has applied it, and a
+    // watch from a revision it hasn't applied is live, not history. So
+    // wait for it to deliver the second write, on a watch of its own.
+    let mut recv = open_watch(&caller.connection, 8, b"x", 2, false).await;
+    let delivered = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut reader = coord_types::wire_v1::FrameReader::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(Some(n)) = recv.read(&mut buf).await {
+            reader.push(&buf[..n]).expect("within the reader bound");
+            if let Some(frame) = reader.next_frame().expect("a frame") {
+                return Some(
+                    coord_types::wire_v1::decode(&frame).expect("a decodable watch frame"),
+                );
+            }
+        }
+        None
+    })
+    .await;
+    assert!(
+        matches!(
+            &delivered,
+            Ok(Some(coord_types::wire_v1::MessageV1::WatchEvents(events)))
+                if events.revision.get() == 2
+        ),
+        "the second write was delivered as {delivered:?}\n{}",
+        running[1].said()
+    );
+    drop(recv);
+
+    let follower = running.remove(1);
+    drop(running);
+    assert!(
+        policy_fresh(&follower.said()),
+        "the follower turned stale before it was asked, so this is not the case under test\n{}",
+        follower.said()
+    );
+    // Four watches at once, all opened while the policy is fresh: the
+    // written key's history, a key nothing matches (with progress asked
+    // for and without), and that key from revision 2, which is still
+    // history. Each must end with
+    // one source-lost close naming where it resumes, and nothing else,
+    // whether or not anything it matches happened (Astra on #418).
+    // (watch id, key, start revision, progress, resume point named)
+    type Case = (u64, &'static [u8], u64, bool, Option<u64>);
+    let cases: [Case; 4] = [
+        (9, b"w", 1, false, Some(0)),
+        (10, b"absent", 1, true, Some(0)),
+        (11, b"absent", 1, false, Some(0)),
+        (12, b"absent", 2, false, Some(1)),
+    ];
+    let watches = cases.map(|(watch_id, key, start, progress, resume)| {
+        let connection = caller.connection.clone();
+        async move {
+            let mut recv = open_watch(&connection, watch_id, key, start, progress).await;
+            // Everything the stream carries until the follower ends it,
+            // within the allowance and then some.
+            let mut reader = coord_types::wire_v1::FrameReader::new();
+            let mut frames = Vec::new();
+            let ended = tokio::time::timeout(Duration::from_secs(15), async {
+                let mut buf = [0u8; 4096];
+                while let Ok(Some(n)) = recv.read(&mut buf).await {
+                    reader.push(&buf[..n]).expect("within the reader bound");
+                    while let Some(frame) = reader.next_frame().expect("a frame") {
+                        frames.push(frame);
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            (watch_id, resume, ended, frames)
+        }
+    });
+    let watches = watches.map(tokio::spawn);
+    // A fifth, cancelled by its caller while it waits: the cancel is
+    // answered `Cancelled` on its own stream, and the watch's stream
+    // ends with nothing on it, not a source-lost close for a
+    // subscription the caller already ended (Astra on #418).
+    let mut recv = open_watch(&caller.connection, 13, b"w", 1, false).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cancel = coord_types::wire_v1::MessageV1::WatchClose(coord_types::wire_v1::WatchCloseV1 {
+        watch_id: 13,
+        reason: coord_types::wire_v1::WatchCloseReasonV1::Cancelled,
+        last_complete_revision: None,
+    })
+    .encode()
+    .expect("bounded");
+    let acknowledged = ask(&caller.connection, &cancel)
+        .await
+        .unwrap_or_else(|| panic!("the cancel was not answered\n{}", follower.said()));
+    assert!(
+        matches!(
+            coord_types::wire_v1::decode(&acknowledged),
+            Ok(coord_types::wire_v1::MessageV1::WatchClose(close))
+                if close.watch_id == 13
+                    && close.reason == coord_types::wire_v1::WatchCloseReasonV1::Cancelled
+        ),
+        "the cancel was answered {acknowledged:?}"
+    );
+    let mut carried = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut buf = [0u8; 4096];
+        while let Ok(Some(n)) = recv.read(&mut buf).await {
+            carried.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        ended && carried.is_empty(),
+        "the cancelled watch's stream ended={ended} carrying {} bytes\n{}",
+        carried.len(),
+        follower.said()
+    );
+    for watch in watches {
+        let (watch_id, resume, ended, frames) = watch.await.expect("the watch's task");
+        assert!(
+            ended,
+            "watch {watch_id}'s stream did not end within the bound: {frames:?}\n{}",
+            follower.said()
+        );
+        let decoded: Vec<_> = frames
+            .iter()
+            .map(|frame| coord_types::wire_v1::decode(frame).expect("a decodable watch frame"))
+            .collect();
+        match decoded.as_slice() {
+            [coord_types::wire_v1::MessageV1::WatchClose(close)] => {
+                assert_eq!(close.watch_id, watch_id);
+                assert_eq!(
+                    close.reason,
+                    coord_types::wire_v1::WatchCloseReasonV1::SourceLost
+                );
+                assert_eq!(
+                    close.last_complete_revision.map(|r| r.get()),
+                    resume,
+                    "watch {watch_id} names another resume point"
+                );
+            }
+            other => panic!(
+                "watch {watch_id} got {other:?}, not one source-lost close\n{}",
+                follower.said()
+            ),
+        }
+    }
 }
 
 /// A session that only reads keeps being served past its window.
@@ -2670,13 +3234,32 @@ async fn one_co_located_voter_is_not_a_quorum() {
         .expect("written");
     send.finish().expect("finished");
 
-    // Held, not answered and not closed. The caller is waiting on
-    // evidence from two voters that are not running, which is the
-    // correct thing for it to be waiting on.
+    // Not acknowledged. Held, the caller waits on evidence from two
+    // voters that are not running, which is the correct thing for it to
+    // be waiting on. Or refused at the door: a voter whose leader has
+    // not confirmed its freshness answers nothing from its policy (#312,
+    // #320), and this one, alone of three, has no leader to ask, so it
+    // says it can't bind now. A refusal ends the bind stream unanswered
+    // and closes the connection after it, so the read can see either
+    // first.
     let mut buf = [0u8; 4096];
     let early = tokio::time::timeout(Duration::from_secs(3), recv.read(&mut buf)).await;
+    let bind_unavailable = |closed: &quinn::ConnectionError| {
+        matches!(
+            closed,
+            quinn::ConnectionError::ApplicationClosed(close)
+                if close.reason[..] == b"bind unavailable"[..]
+        )
+    };
+    let refused = match &early {
+        Ok(Err(quinn::ReadError::ConnectionLost(closed))) => bind_unavailable(closed),
+        Ok(Ok(None)) => tokio::time::timeout(Duration::from_secs(3), connection.closed())
+            .await
+            .is_ok_and(|closed| bind_unavailable(&closed)),
+        _ => false,
+    };
     assert!(
-        early.is_err(),
+        early.is_err() || refused,
         "one voter established a session for a quorum of three: {early:?}"
     );
 }
@@ -2813,8 +3396,13 @@ struct Cluster {
 }
 
 fn three_voters(dir: &Path) -> Cluster {
-    let ca = Ca::new();
-    let mut ca = ca;
+    three_voters_of(dir, CLUSTER)
+}
+
+/// [`three_voters`] of `cluster`.
+fn three_voters_of(dir: &Path, cluster: [u8; 16]) -> Cluster {
+    let mut ca = Ca::new();
+    ca.cluster = cluster;
     let mut spki = Vec::new();
     let mut keys = Vec::new();
     let api: Vec<u16> = (0..3).map(|_| free_port()).collect();
@@ -2833,7 +3421,7 @@ fn three_voters(dir: &Path) -> Cluster {
         std::fs::create_dir_all(&node).expect("node dir");
         let (certificate, key) = ca.issue(
             SERVER_NAME,
-            CLUSTER,
+            cluster,
             n,
             coord_types::wire_v1::PeerRole::Voter,
         );
@@ -2849,7 +3437,7 @@ fn three_voters(dir: &Path) -> Cluster {
             std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
                 .expect("chmod");
         }
-        collector_credential(&node, &ca, CLUSTER, n);
+        collector_credential(&node, &ca, cluster, n);
         std::fs::write(
             node.join("sts-jwks.json"),
             serde_json::to_vec_pretty(&ring.jwks()).expect("jwks"),
@@ -2869,7 +3457,7 @@ fn three_voters(dir: &Path) -> Cluster {
         })
         .collect();
     let manifest = serde_json::json!({
-        "cluster": hex(&CLUSTER),
+        "cluster": hex(&cluster),
         "domain": hex(&DOMAIN),
         "epoch": 1,
         "voters": voters,
@@ -3234,6 +3822,108 @@ fn a_node_serves_only_under_the_genesis_it_was_initialized_with() {
     }
 }
 
+/// A start the genesis refuses changes nothing on disk, even where its
+/// projection is unreadable and the replay profile would reinstall it:
+/// the pin is checked on the staged generation before it is selected,
+/// on the path a real start takes (Codex review on #212). Checked after
+/// the store opened, the reinstall had already moved `CURRENT` and
+/// pruned the earlier generations by the time the start was refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_genesis_refused_start_leaves_an_unreadable_projection_selected() {
+    let dir = workspace("pinned-reinstall");
+    let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
+    genesis_of(&dir, 1, Some(&ca.node_spki));
+    let ring = sts_keys(&dir);
+    let path = config_only(&dir);
+    let text = std::fs::read_to_string(&path).expect("read");
+    std::fs::write(
+        &path,
+        text.replace(
+            "[journal]\nroot",
+            "[journal]\nprofile = \"journaled-replay-v1\"\nroot",
+        ),
+    )
+    .expect("write");
+    // By records alone: the replay profile's 30 s between publications
+    // is lifted there.
+    checkpoint_after(&path, 1);
+    let init = run(&path, &["init"]);
+    assert_eq!(init.code, Some(0), "{}{}", init.out, init.err);
+    // A write, and the checkpoint a reinstall starts from.
+    {
+        let daemon = start(&path);
+        let caller = Caller::bind(&daemon, &ca, &ring, [0x44; 16]).await;
+        ask(&caller.connection, &caller.put(1, b"k", b"v"))
+            .await
+            .unwrap_or_else(|| panic!("the daemon answered the request\n{}", daemon.said()));
+        assert!(
+            daemon.waits_to_say("retired=true"),
+            "the daemon never published a recovery checkpoint\n{}",
+            daemon.said()
+        );
+    }
+    let state = dir.join("state");
+    let current = std::fs::read_to_string(state.join("CURRENT")).expect("CURRENT");
+    let database = state.join(current.trim()).join("domain.redb");
+    std::fs::write(&database, vec![0x5a; 64 << 10]).expect("garbage");
+    let generations = || {
+        let mut names: Vec<String> = std::fs::read_dir(&state)
+            .expect("state")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("gen-"))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = generations();
+
+    let manifest = std::fs::read_to_string(dir.join("genesis.json")).expect("read");
+    // Two more voters beside this one, signed by the same admin: what
+    // refuses it is the pin.
+    resign(&dir, |m| {
+        for id in [4u8, 5] {
+            let mut stranger = m["voters"][0].clone();
+            stranger["node"] = serde_json::json!(hex(&[id; 16]));
+            m["voters"].as_array_mut().expect("voters").push(stranger);
+        }
+    });
+    let refused = comes_up(&path).expect_err("a start under another genesis");
+    assert_eq!(refused.code, Some(2), "{}{}", refused.out, refused.err);
+    assert!(
+        refused.err.contains("genesis quarantine"),
+        "the refusal did not say why: {}",
+        refused.err
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("CURRENT")).expect("CURRENT"),
+        current,
+        "the refused start selected the reinstall"
+    );
+    assert_eq!(
+        std::fs::read(&database).expect("kept"),
+        vec![0x5a; 64 << 10]
+    );
+    assert_eq!(
+        generations(),
+        before,
+        "the refused start pruned a generation, or left its staging"
+    );
+
+    // Under its own genesis the next start reinstalls and serves.
+    std::fs::write(dir.join("genesis.json"), manifest).expect("restore");
+    if let Err(refused) = comes_up(&path) {
+        panic!(
+            "the node did not reinstall under its own genesis: {}{}",
+            refused.out, refused.err
+        );
+    }
+    assert_ne!(
+        std::fs::read_to_string(state.join("CURRENT")).expect("CURRENT"),
+        current,
+        "the start under its own genesis did not reinstall"
+    );
+}
+
 /// A manifest is read only through the admin's signature: at `init`,
 /// where an unsigned one pins nothing, and at every start, where a
 /// signed manifest replaced by the same content unsigned is refused.
@@ -3254,7 +3944,7 @@ fn a_manifest_the_admin_did_not_sign_is_refused_at_init_and_at_start() {
             &std::fs::read(dir.join("genesis-admin.pem")).expect("admin key"),
         )
         .expect("key"),
-        coord_membership::PROTOCOL_VERSION,
+        coord_membership::SUPPORTED_PROTOCOL_VERSIONS,
     )
     .expect("the fixture is signed");
     let plain = serde_json::to_vec_pretty(&manifest).expect("json");
@@ -3537,6 +4227,12 @@ impl SdkCaller {
     ) -> Self {
         use coord_types::wire_v1::PeerRole;
 
+        // As `Caller::bind`: once the voter says its policy is fresh.
+        assert!(
+            daemon.waits_until(60, policy_fresh),
+            "the voter's policy never turned fresh\n{}",
+            daemon.said()
+        );
         let (certificate, key) = ca.issue("caller.coordd.test", CLUSTER, 0x0c, PeerRole::Client);
         let mut roots = rustls::RootCertStore::empty();
         roots
@@ -3585,6 +4281,7 @@ impl SdkCaller {
                     role: PeerRole::Voter,
                     replica: Some(coord_types::ids::ReplicaId([1; 16])),
                     incarnation: Some(coord_types::ids::ReplicaIncarnation::new(1).expect("one")),
+                    collector_of: None,
                     capabilities: Vec::new(),
                 },
             )
@@ -3894,6 +4591,318 @@ fn response_of_frame(frame: &coord_types::wire_v1::Frame) -> coord_types::wire_v
     }
 }
 
+/// task-j05 step 5: a journal sync that fails stops the service.
+///
+/// The journal's failpoint is armed with a marker that only one put's key
+/// carries, so the sync that fails is the one that put's journal group
+/// waited on. The puts before it are answered; the marked one never is,
+/// and the process ends with the reason and serves nothing more. At the
+/// pinned engine it ends by aborting, in the appender thread, on a second
+/// panic during the first's unwind. A restart without the failpoint
+/// reopens the journal, and every put that was answered is there; the
+/// marked one is either there, replayed, or absent. A process's death
+/// keeps the bytes the failed sync did not persist (the kernel holds
+/// them), so here it is always there; the absent case is step 6's, on a
+/// file system that drops what was not synced.
+#[cfg(debug_assertions)]
+async fn a_journal_sync_that_fails_stops_the_service(name: &str, profile: &str) {
+    let dir = workspace(name);
+    let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
+    genesis_of(&dir, 1, Some(&ca.node_spki));
+    let ring = sts_keys(&dir);
+    let path = config_only(&dir);
+    // The profile is written in either case, so neither run depends on
+    // which profile is the default.
+    let text = std::fs::read_to_string(&path).expect("read");
+    let text = text.replace(
+        "[journal]\nroot",
+        &format!("[journal]\nprofile = \"{profile}\"\nroot"),
+    );
+    assert!(text.contains(profile), "{text}");
+    std::fs::write(&path, text).expect("write");
+    assert_eq!(run(&path, &["init"]).code, Some(0));
+
+    let before: u64 = std::env::var("SYNCFAIL_BEFORE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40);
+    let marker = "syncfail-marker-6a05";
+    let mut daemon = start_with(
+        &path,
+        &[("COORDD_TEST_FAIL_JOURNAL_SYNC_AFTER_WRITE_OF", marker)],
+    );
+    let caller = Caller::bind(&daemon, &ca, &ring, [0x44; 16]).await;
+    for i in 1..=before {
+        let key = format!("k{i}");
+        let answer = try_ask(&caller.connection, &caller.put(i, key.as_bytes(), b"v"))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                panic!(
+                    "put {i}, before the marked one, was not answered\n{}",
+                    daemon.said()
+                )
+            });
+        assert!(
+            matches!(
+                response_of(&answer).outcome,
+                coord_types::wire_v1::OutcomeV1::Ok { .. }
+            ),
+            "put {i} was refused\n{}",
+            daemon.said()
+        );
+    }
+    // The marked put: its journal group's sync is the one that fails. It
+    // must have no terminal reply while that sync is uncertain: accepted
+    // are no answer, a lost connection, or an outcome the service leaves
+    // unresolved (`Pending`, `Unknown`).
+    let marked = before + 1;
+    let answer = try_ask(
+        &caller.connection,
+        &caller.put(marked, marker.as_bytes(), b"v"),
+    )
+    .await;
+    if let Ok(Some(answer)) = &answer {
+        let outcome = response_of(answer).outcome;
+        assert!(
+            matches!(
+                outcome,
+                coord_types::wire_v1::OutcomeV1::Pending | coord_types::wire_v1::OutcomeV1::Unknown
+            ),
+            "the put whose sync failed was answered {outcome:?}\n{}",
+            daemon.said()
+        );
+    }
+
+    // The process ends, with the reason.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = daemon.child.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon went on after its journal failed\n{}",
+            daemon.said()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        !status.success(),
+        "it ended as if nothing failed: {status:?}"
+    );
+    // Its stderr is read on another thread: wait for the whole reason to
+    // have arrived rather than read it the moment the process is gone.
+    // At the pinned engine the appender thread's panic is not unwound to
+    // the domain thread: a destructor syncs again during the unwind and
+    // panics, and the process aborts there (SIGABRT), at the failed sync
+    // itself, with the engine's panic as the reason. Where the panic does
+    // unwind, the domain thread's own line carries the appender's reason.
+    use std::os::unix::process::ExitStatusExt as _;
+    let aborted = status.signal() == Some(6);
+    assert!(
+        daemon.waits_until(10, |said| said
+            .contains(coord_journal_raft_engine::INJECTED_SYNC_FAILURE)
+            && (aborted
+                || said.contains("the appender thread ended with an append out:"))),
+        "it ended some other way: {status:?}\n{}",
+        daemon.said()
+    );
+    drop(caller);
+    drop(daemon);
+
+    // A restart reopens the journal, under the same profile, and every
+    // answered put is there.
+    let daemon = start(&path);
+    leads_again(&daemon);
+    let caller = Caller::bind(&daemon, &ca, &ring, [0x45; 16]).await;
+    for i in 1..=before {
+        let key = format!("k{i}");
+        let answer = ask(&caller.connection, &caller.range(i, key.as_bytes()))
+            .await
+            .unwrap_or_else(|| panic!("the restarted daemon answered\n{}", daemon.said()));
+        assert_eq!(
+            read_value(&answer).as_deref(),
+            Some(&b"v"[..]),
+            "answered put {i} was lost\n{}",
+            daemon.said()
+        );
+    }
+    // The marked put: there or not, never half.
+    let answer = ask(&caller.connection, &caller.range(marked, marker.as_bytes()))
+        .await
+        .unwrap_or_else(|| panic!("the restarted daemon answered\n{}", daemon.said()));
+    let in_flight = read_value(&answer);
+    assert!(
+        in_flight.is_none() || in_flight.as_deref() == Some(&b"v"[..]),
+        "{in_flight:?}"
+    );
+    eprintln!(
+        "{name}: {before} answered, the marked put was {}",
+        if in_flight.is_some() {
+            "replayed"
+        } else {
+            "absent"
+        }
+    );
+}
+
+#[cfg(debug_assertions)] // The failpoint is compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer_under_strict() {
+    a_journal_sync_that_fails_stops_the_service("syncfail-strict", "journaled-strict-v1").await;
+}
+
+#[cfg(debug_assertions)] // The failpoint is compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journal_sync_that_fails_stops_the_service_and_loses_no_answer_under_replay() {
+    a_journal_sync_that_fails_stops_the_service("syncfail-replay", "journaled-replay-v1").await;
+}
+
+/// task-j06: a node keeps every answer when its journal profile changes
+/// between starts, in either direction, the default (replay) included.
+///
+/// The profile is recorded nowhere durable, and the attach replays the
+/// journal above the projection's stamp under either. So a node that
+/// served under strict, is killed and starts under replay, keeps what it
+/// answered; and one killed under replay, whose projection holds nothing
+/// durable since its last durable commit, starts under strict and replays
+/// what that run left working. Each run is ended by SIGKILL.
+///
+/// So that the replay runs leave something working, they run with a
+/// cadence that makes nothing durable on its own (as the multi-host
+/// replay case does), and each is killed only once a metrics snapshot
+/// taken after its last acknowledged put shows every journaled record
+/// applied and the projection's durable frontier below it (#377 review):
+/// the next start has to replay those puts from the journal to answer
+/// them. The runs are strict, default, strict, replay, default, and a
+/// last strict start that only reads: replay hands working puts to
+/// strict twice (after the first default run and after the last one) and
+/// to replay once (named replay to the default).
+#[cfg(debug_assertions)] // A single voter is refused in a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_keeps_every_answer_when_its_journal_profile_changes_between_starts() {
+    let dir = workspace("profile-switch");
+    let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
+    genesis_of(&dir, 1, Some(&ca.node_spki));
+    let ring = sts_keys(&dir);
+    let path = config_only(&dir);
+    let mut template = std::fs::read_to_string(&path).expect("read");
+    assert!(!template.contains("profile ="), "{template}");
+    template.push_str("\n[metrics]\ninterval_seconds = 1\n");
+    // `None` leaves the profile unnamed: the default, replay. A replay run
+    // gets a cadence that never makes the projection durable on its own.
+    let write_profile = |profile: Option<&str>| {
+        let named = profile.map_or(String::new(), |p| format!("profile = \"{p}\"\n"));
+        let cadence = if profile.is_none_or(|p| p == "journaled-replay-v1") {
+            "projection_durable_commits = 4294967295\n\
+             projection_durable_records = 4294967295\n\
+             projection_durable_ms = 3600000\n"
+        } else {
+            ""
+        };
+        let text = template.replace(
+            "[journal]\nroot",
+            &format!("[journal]\n{named}{cadence}root"),
+        );
+        std::fs::write(&path, text).expect("write");
+    };
+    write_profile(Some("journaled-strict-v1"));
+    assert_eq!(run(&path, &["init"]).code, Some(0));
+
+    const PER_RUN: u64 = 20;
+    let runs = [
+        Some("journaled-strict-v1"),
+        None,
+        Some("journaled-strict-v1"),
+        Some("journaled-replay-v1"),
+        None,
+        // Reads only: the last default run's puts, after its kill.
+        Some("journaled-strict-v1"),
+    ];
+    let last = runs.len() - 1;
+    let mut written = 0u64;
+    for (run_no, profile) in runs.into_iter().enumerate() {
+        write_profile(profile);
+        let daemon = start(&path);
+        leads_again(&daemon);
+        let caller = Caller::bind(&daemon, &ca, &ring, [0x50 + run_no as u8; 16]).await;
+        let mut id = 0u64;
+        // Every put answered by an earlier run, under whichever profile.
+        for i in 1..=written {
+            id += 1;
+            let key = format!("k{i}");
+            let answer = ask(&caller.connection, &caller.range(id, key.as_bytes()))
+                .await
+                .unwrap_or_else(|| {
+                    panic!("run {run_no} ({profile:?}) answered\n{}", daemon.said())
+                });
+            assert_eq!(
+                read_value(&answer).as_deref(),
+                Some(format!("v{i}").as_bytes()),
+                "run {run_no} ({profile:?}) lost put {i}\n{}",
+                daemon.said()
+            );
+        }
+        let puts = if run_no == last { 0 } else { PER_RUN };
+        for i in written + 1..=written + puts {
+            id += 1;
+            let key = format!("k{i}");
+            let value = format!("v{i}");
+            let answer = ask(
+                &caller.connection,
+                &caller.put(id, key.as_bytes(), value.as_bytes()),
+            )
+            .await
+            .unwrap_or_else(|| panic!("run {run_no} ({profile:?}) answered\n{}", daemon.said()));
+            assert!(
+                matches!(
+                    response_of(&answer).outcome,
+                    coord_types::wire_v1::OutcomeV1::Ok { .. }
+                ),
+                "run {run_no} ({profile:?}) refused put {i}\n{}",
+                daemon.said()
+            );
+        }
+        written += puts;
+        if profile.is_none_or(|p| p == "journaled-replay-v1") {
+            // A snapshot after the last put: every journaled record
+            // applied, and the projection durable below them, so the kill
+            // loses working commits the next start must replay.
+            let since = daemon.said().len();
+            let working = |said: &str| {
+                said.get(since..).unwrap_or_default().lines().any(|line| {
+                    let Some(json) = line.strip_prefix("metrics ") else {
+                        return false;
+                    };
+                    let Ok(snapshot) = serde_json::from_str::<serde_json::Value>(json) else {
+                        return false;
+                    };
+                    let frontiers = &snapshot["frontiers"]["Observed"];
+                    let (Some(journal), Some(applied), Some(durable)) = (
+                        frontiers["journal"].as_u64(),
+                        frontiers["materialized"].as_u64(),
+                        frontiers["projection_durable"].as_u64(),
+                    ) else {
+                        return false;
+                    };
+                    applied == journal && durable < applied
+                })
+            };
+            assert!(
+                daemon.waits_until(10, working),
+                "run {run_no} ({profile:?}) never showed its puts applied past the durable \
+                 frontier\n{}",
+                daemon.said()
+            );
+        }
+        // Ended by SIGKILL, with no shutdown.
+        drop(caller);
+        drop(daemon);
+    }
+}
+
 /// A running node publishes its own recovery baseline, reclaims the
 /// journal prefix it represents, and comes back on it.
 ///
@@ -3912,13 +4921,22 @@ fn response_of_frame(frame: &coord_types::wire_v1::Frame) -> coord_types::wire_v
 /// evidence for that is the same invocation being answered the same
 /// way by a process that started from the image plus what the journal
 /// still holds.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_publishes_its_own_baseline_and_comes_back_on_it() {
-    let dir = workspace("baseline");
+///
+/// It runs under each profile, named, so neither depends on which one is
+/// the default.
+async fn a_node_publishes_its_own_baseline_and_comes_back_on_it(name: &str, profile: &str) {
+    let dir = workspace(name);
     let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
     genesis_of(&dir, 1, Some(&ca.node_spki));
     let ring = sts_keys(&dir);
     let path = config_only(&dir);
+    let text = std::fs::read_to_string(&path).expect("read");
+    let text = text.replace(
+        "[journal]\nroot",
+        &format!("[journal]\nprofile = \"{profile}\"\nroot"),
+    );
+    assert!(text.contains(profile), "{text}");
+    std::fs::write(&path, text).expect("write");
     checkpoint_after(&path, 1);
     assert_eq!(run(&path, &["init"]).code, Some(0));
 
@@ -4030,6 +5048,7 @@ async fn a_node_publishes_its_own_baseline_and_comes_back_on_it() {
     // the image was taken, so it is inside the image; the journal no
     // longer holds the records that produced it.
     let daemon = start(&path);
+    leads_again(&daemon);
     let caller = Caller::bind(&daemon, &ca, &ring, [0x44; 16]).await;
     let answer = ask(&caller.connection, &caller.put(1, b"k", b"v"))
         .await
@@ -4043,6 +5062,24 @@ async fn a_node_publishes_its_own_baseline_and_comes_back_on_it() {
         again.outcome, first.outcome,
         "the node answered differently once its journal prefix was reclaimed"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_publishes_its_own_baseline_and_comes_back_on_it_under_strict() {
+    a_node_publishes_its_own_baseline_and_comes_back_on_it(
+        "baseline-strict",
+        "journaled-strict-v1",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_publishes_its_own_baseline_and_comes_back_on_it_under_replay() {
+    a_node_publishes_its_own_baseline_and_comes_back_on_it(
+        "baseline-replay",
+        "journaled-replay-v1",
+    )
+    .await;
 }
 
 /// `coordd inspect` says what this node's credential is, and starts
@@ -4415,6 +5452,7 @@ async fn a_replacement_in_an_edited_genesis_is_quarantined_before_anything_is_ad
     std::fs::write(dir.join("collector.pem"), &retired_collector).expect("collector cert");
     std::fs::write(dir.join("collector.key"), &retired_collector_key).expect("collector key");
     let daemon = start(&path);
+    leads_again(&daemon);
     let caller = Caller::bind(&daemon, &ca, &ring, [0x5a; 16]).await;
     let answer = ask(&caller.connection, &caller.put(1, b"k", b"v"))
         .await
@@ -4520,6 +5558,15 @@ async fn a_backup_restores_a_new_cluster_and_refuses_to_restore_the_old_one() {
     let verified = run(&path, &["verify", "--dir", out.to_str().unwrap()]);
     assert_eq!(verified.code, Some(0), "{}", verified.err);
     assert!(verified.out.contains("backup verified chunks="));
+    // And it prints what a successor's genesis names of it (#390).
+    assert!(
+        verified.out.contains(&format!(
+            "successor genesis restores abandoned={} backup=",
+            hex(&CLUSTER)
+        )),
+        "the verification did not say what a successor's genesis names:\n{}",
+        verified.out
+    );
 
     // And from a machine that is a voter of no cluster: the recovery
     // host's certificate need not be one the committed configuration
@@ -4619,8 +5666,59 @@ async fn a_backup_restores_a_new_cluster_and_refuses_to_restore_the_old_one() {
         refused.out
     );
 
-    // The real one. Planning writes nothing and says what will be lost.
+    // A successor's genesis names the backup it restores (#390). Under
+    // one that doesn't, the restore is refused before anything is
+    // written, and the refusal says what to name.
     let attestation = fencing_file(&dir, "fencing.json", CLUSTER, new_cluster, &root);
+    let restore_args = [
+        "restore",
+        "--dir",
+        out.to_str().unwrap(),
+        "--fencing",
+        attestation.to_str().unwrap(),
+    ];
+    let unnamed = run(&new_path, &restore_args);
+    assert_eq!(unnamed.code, Some(2), "{}", unnamed.out);
+    assert!(
+        unnamed.err.contains("\"restores\"") && unnamed.err.contains(&hex(&CLUSTER)),
+        "the refusal did not say what the genesis must name:\n{}",
+        unnamed.err
+    );
+    assert!(
+        !new_dir.join("state").exists(),
+        "a refused restore made a store"
+    );
+    // Nor under one naming another backup.
+    let mut other = manifest.clone();
+    other["root"] = serde_json::json!(vec![0x5au8; 32]);
+    mark_successor(&new_dir, &other);
+    let elsewhere = run(&new_path, &restore_args);
+    assert_eq!(elsewhere.code, Some(2), "{}", elsewhere.out);
+    assert!(
+        elsewhere.err.contains("names a restore from cluster"),
+        "{}",
+        elsewhere.err
+    );
+    assert!(
+        !new_dir.join("state").exists(),
+        "a refused restore made a store"
+    );
+    mark_successor(&new_dir, &manifest);
+    // Under the successor's genesis, `init` makes no store: it would be
+    // an empty voter below the backup's boundary.
+    let inited = run(&new_path, &["init"]);
+    assert_eq!(inited.code, Some(2), "{}", inited.out);
+    assert!(
+        inited.err.contains("coordd restore"),
+        "the refusal did not say what makes this store:\n{}",
+        inited.err
+    );
+    assert!(
+        !new_dir.join("state").exists(),
+        "a refused init made a store"
+    );
+
+    // The real one. Planning writes nothing and says what will be lost.
     let planned = run(
         &new_path,
         &[
@@ -4681,17 +5779,350 @@ async fn a_backup_restores_a_new_cluster_and_refuses_to_restore_the_old_one() {
 
     // Restoring a second time onto the same node is refused: a restore
     // writes a whole cluster's state and has nothing to merge with.
-    let again = run(
-        &new_path,
-        &[
-            "restore",
-            "--dir",
-            out.to_str().unwrap(),
-            "--fencing",
-            attestation.to_str().unwrap(),
-        ],
-    );
+    let again = run(&new_path, &restore_args);
     assert_eq!(again.code, Some(2), "{}", again.out);
+    // And `init` finds nothing to finish.
+    let inited = run(&new_path, &["init"]);
+    assert_eq!(inited.code, Some(2), "{}", inited.out);
+    assert!(inited.err.contains("already initialized"), "{}", inited.err);
+}
+
+/// One backup restores every voter of a three-voter successor, and the
+/// three serve the restored state and agree past it (#307; task-d27's
+/// note on a restore's boundary).
+///
+/// The runbook fills one node. A voter of the successor that started
+/// from `init` instead would hold nothing at or below the backup's
+/// boundary, and no donor can serve it those commands with a decided
+/// record, because a shared checkpoint carries none. So until task-d32
+/// every voter of a successor is restored from the same backup, under
+/// the same attestation, each on its own configuration. This is that
+/// flow end to end.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_backup_restores_every_voter_of_a_successor() {
+    // Three voters on both sides, so that a release build serves them
+    // too: it refuses the one-voter test profile. The same setup as
+    // #313 T10's negative tests below, with no voter `init`ed.
+    let successor = successor_with_inited("restore-every-voter", &[]).await;
+    // Each voter serves what the backup held, and the three agree on
+    // writes past the boundary.
+    let first = restored_pair_serves(&successor, [1, 2], 0, 1).await;
+    restored_pair_serves(&successor, [3, 1], 1, first).await;
+}
+
+/// A successor of three voters made from one backup, with the voters
+/// numbered in `inited` brought up with `coordd init` by mistake and the
+/// others restored, all started and linked (#313 T10). The backup holds
+/// `k` = `v`, written through the old cluster.
+struct MixedSuccessor {
+    cluster: Cluster,
+    running: Vec<Running>,
+}
+
+async fn successor_with_inited(name: &str, inited: &[usize]) -> MixedSuccessor {
+    let dir = workspace(name);
+    let old = three_voters(&dir);
+    for config in &old.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0), "each store is made");
+    }
+    {
+        let running: Vec<Running> = old.configs.iter().map(|c| start(c)).collect();
+        for node in &running {
+            assert!(
+                node.waits_to_say("voters submittable=2 of 2"),
+                "{}",
+                node.said()
+            );
+        }
+        let caller = Caller::bind(&running[0], &old.ca, &old.ring, [0x59; 16]).await;
+        ask(&caller.connection, &caller.put(1, b"k", b"v"))
+            .await
+            .unwrap_or_else(|| panic!("the cluster answered the request\n{}", running[0].said()));
+        let read = ask(&caller.connection, &caller.range(2, b"k"))
+            .await
+            .expect("voter 1 answered the read");
+        assert_eq!(read_value(&read).as_deref(), Some(&b"v"[..]));
+    }
+    let out = dir.join("backup");
+    let taken = run(&old.configs[0], &["backup", "--out", out.to_str().unwrap()]);
+    assert_eq!(taken.code, Some(0), "{}", taken.err);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("backup.json")).expect("manifest"))
+            .expect("json");
+
+    let new_dir = workspace(&format!("{name}-successor"));
+    let new_cluster = [0xc8u8; 16];
+    let cluster = three_voters_of(&new_dir, new_cluster);
+    mark_successor(&new_dir, &manifest);
+    let attestation = fencing_file(
+        &dir,
+        "fencing.json",
+        CLUSTER,
+        new_cluster,
+        &manifest["root"],
+    );
+    for (n, config) in cluster.configs.iter().enumerate() {
+        let made = if inited.contains(&(n + 1)) {
+            // The successor's genesis refuses `init` (#390), so this
+            // voter is `init`ed under one signed without the marker.
+            let refused = run(config, &["init"]);
+            assert_eq!(
+                refused.code,
+                Some(2),
+                "voter {} was init'ed under the successor's genesis:\n{}",
+                n + 1,
+                refused.out
+            );
+            use_unmarked_genesis(config);
+            run(config, &["init"])
+        } else {
+            run(
+                config,
+                &[
+                    "restore",
+                    "--dir",
+                    out.to_str().unwrap(),
+                    "--fencing",
+                    attestation.to_str().unwrap(),
+                ],
+            )
+        };
+        assert_eq!(
+            made.code,
+            Some(0),
+            "voter {} of the successor was not made:\n{}{}",
+            n + 1,
+            made.out,
+            made.err
+        );
+    }
+    let running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for (n, node) in running.iter().enumerate() {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "voter {} cannot submit to the other two:\n{}",
+            n + 1,
+            node.said()
+        );
+    }
+    MixedSuccessor { cluster, running }
+}
+
+/// Every voter's output, for a failure message.
+fn all_said(running: &[Running]) -> String {
+    running
+        .iter()
+        .enumerate()
+        .map(|(n, node)| format!("-- voter {} --\n{}", n + 1, node.said()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether a voter said it leads any ballot.
+fn led_any(said: &str) -> bool {
+    said.lines()
+        .any(|line| line.starts_with("this voter leads ballot "))
+}
+
+/// Whether a voter's policy was ever fresh, at any point of what it
+/// said: a voter that turned fresh and then stale again would have
+/// served in between. [`policy_fresh`] is for waiting until one is.
+fn ever_fresh(said: &str) -> bool {
+    said.lines()
+        .any(|line| line.contains("this voter's policy is fresh"))
+}
+
+/// The restored pair of `successor` (voters `pair`) serves the backup's
+/// key from each of them and agrees on a write past `after`, a revision
+/// (the backup's, or one an earlier round returned), and no voter
+/// stopped. Each `round` binds its own sessions, so no answer of an
+/// earlier round is a retry's. Returns the highest revision written.
+async fn restored_pair_serves(
+    successor: &MixedSuccessor,
+    pair: [usize; 2],
+    round: u8,
+    after: u64,
+) -> u64 {
+    let MixedSuccessor { cluster, running } = successor;
+    let mut highest = after;
+    for (i, n) in pair.into_iter().enumerate() {
+        let node = &running[n - 1];
+        assert!(
+            node.waits_until(60, policy_fresh),
+            "restored voter {n} never turned fresh\n{}",
+            all_said(running)
+        );
+        let session = 0x70 + 2 * round + i as u8;
+        let caller = Caller::bind(node, &cluster.ca, &cluster.ring, [session; 16]).await;
+        let read = ask(&caller.connection, &caller.range(1, b"k"))
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "restored voter {n} did not answer the read\n{}",
+                    all_said(running)
+                )
+            });
+        assert_eq!(
+            read_value(&read).as_deref(),
+            Some(&b"v"[..]),
+            "restored voter {n} did not serve the backup's key\n{}",
+            all_said(running)
+        );
+        let put = ask(
+            &caller.connection,
+            &caller.put(2, format!("k{n}").as_bytes(), b"w"),
+        )
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "the restored pair did not agree on a write\n{}",
+                all_said(running)
+            )
+        });
+        let response = response_of(&put);
+        let revision = match response.outcome {
+            coord_types::wire_v1::OutcomeV1::Ok {
+                revision: Some(r), ..
+            } => r.get(),
+            _ => 0,
+        };
+        assert!(
+            revision > after,
+            "a write through restored voter {n} was answered {response:?}, not past revision {after}"
+        );
+        highest = highest.max(revision);
+    }
+    for (n, node) in running.iter().enumerate() {
+        assert!(
+            !node.said().contains("this node stopped"),
+            "voter {} stopped\n{}",
+            n + 1,
+            node.said()
+        );
+    }
+    highest
+}
+
+/// A voter `init`ed beside two restored voters can't win the successor's
+/// election (#313 T10, the restore rule's negative test).
+///
+/// It holds nothing at or below the backup's boundary. Asked to
+/// campaign, its candidate is refused as behind the voters it asks, so
+/// it never leads, never serves, and the restored pair keeps serving
+/// the backup's state.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inited_voter_cannot_win_a_restored_successors_election() {
+    let successor = successor_with_inited("t10-inited-campaigns", &[3]).await;
+    let running = &successor.running;
+    // The backup's one write is revision 1.
+    let first = restored_pair_serves(&successor, [1, 2], 0, 1).await;
+
+    let asked = std::process::Command::new("kill")
+        .args(["-USR1", &running[2].child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(asked.success());
+    assert!(
+        running[2].waits_to_say("this voter was asked to campaign"),
+        "{}",
+        running[2].said()
+    );
+    assert!(
+        running[2].waits_to_say("BehindVoters"),
+        "the init'ed voter's campaign was not refused as behind\n{}",
+        all_said(running)
+    );
+    // Long enough for a won campaign to have said so.
+    std::thread::sleep(Duration::from_secs(10));
+    assert!(
+        !led_any(&running[2].said()),
+        "the init'ed voter led a ballot\n{}",
+        all_said(running)
+    );
+    assert!(
+        !ever_fresh(&running[2].said()),
+        "the init'ed voter's policy turned fresh, so it would serve\n{}",
+        running[2].said()
+    );
+    // Writes still progress past the first round's, under new sessions.
+    restored_pair_serves(&successor, [1, 2], 1, first).await;
+}
+
+/// The genesis leader `init`ed beside two restored voters can't lead
+/// them (#313 T10).
+///
+/// A fresh store at the genesis ballot comes back leading it, with no
+/// election. Before a restored store refused the genesis ballot, the
+/// restored pair followed this one: the domain answered the backup's key
+/// as absent, wrote from revision 1, and a restored voter stopped on a
+/// release it had executed elsewhere. Now the pair refuses its ballot,
+/// elects one of themselves, and serves the backup's state.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inited_genesis_leader_cannot_lead_restored_voters() {
+    let successor = successor_with_inited("t10-inited-genesis-leader", &[1]).await;
+    let running = &successor.running;
+    assert!(
+        running[0].waits_to_say("this voter leads ballot 0"),
+        "the init'ed genesis leader did not come back leading the genesis ballot\n{}",
+        running[0].said()
+    );
+    restored_pair_serves(&successor, [2, 3], 0, 1).await;
+    for (n, node) in running.iter().enumerate().skip(1) {
+        assert!(
+            !node.said().contains("this voter follows ballot 0"),
+            "restored voter {} followed the genesis ballot\n{}",
+            n + 1,
+            node.said()
+        );
+    }
+    assert!(
+        running[1..].iter().any(|node| led_any(&node.said())),
+        "neither restored voter leads\n{}",
+        all_said(running)
+    );
+    assert!(
+        !ever_fresh(&running[0].said()),
+        "the init'ed genesis leader's policy turned fresh, so it would serve\n{}",
+        running[0].said()
+    );
+}
+
+/// Two voters `init`ed beside a restored genesis leader serve nothing
+/// (#313 T10): an init'ed majority can't serve a state without the
+/// restored keys.
+///
+/// The restored voter campaigns and the init'ed pair follows it, but
+/// they hold nothing at or below the boundary and no peer can bring
+/// them past it, so nothing executes and no voter's policy turns fresh:
+/// every caller is refused. An init'ed majority that includes the
+/// genesis leader is a new, empty cluster that nothing tells apart from
+/// one, and does serve; the release notes say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inited_majority_beside_a_restored_genesis_leader_cannot_serve() {
+    let successor = successor_with_inited("t10-inited-majority", &[2, 3]).await;
+    let running = &successor.running;
+    // Long enough for a restored voter's campaign and a policy turned
+    // fresh, as the other two tests see within seconds.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut served = false;
+    while !served && std::time::Instant::now() < deadline {
+        served = running.iter().any(|node| ever_fresh(&node.said()));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !served,
+        "a voter of the init'ed majority's successor turned fresh, so it would serve\n{}",
+        all_said(running)
+    );
+    for (n, node) in running.iter().enumerate() {
+        assert!(
+            !node.said().contains("this node stopped"),
+            "voter {} stopped\n{}",
+            n + 1,
+            node.said()
+        );
+    }
 }
 
 /// A restore that stopped after its policy and before its pin is refused
@@ -4738,6 +6169,7 @@ async fn a_restore_that_stopped_before_its_pin_is_finished_by_init() {
         coord_types::wire_v1::PeerRole::Voter,
     );
     genesis_of_cluster(&new_dir, new_cluster, &new_ca.node_spki);
+    mark_successor(&new_dir, &manifest);
     let _ = sts_keys(&new_dir);
     let new_path = config_only(&new_dir);
     let attestation = fencing_file(
@@ -4859,6 +6291,42 @@ fn fencing_file(
     )
     .expect("write");
     path
+}
+
+/// Mark `dir`'s genesis as the successor of the backup `backup` (its
+/// `backup.json`), as the runbook's step 2 has an operator sign it: the
+/// manifest names the abandoned cluster and the backup's root, at the
+/// marker's protocol version (#390). The manifest as it was is kept
+/// beside it as `genesis-unmarked.json`, for [`use_unmarked_genesis`].
+fn mark_successor(dir: &Path, backup: &serde_json::Value) {
+    let bytes = |value: &serde_json::Value| -> Vec<u8> {
+        serde_json::from_value(value.clone()).expect("an array of bytes")
+    };
+    let source: [u8; 16] = bytes(&backup["source"]).try_into().expect("16 bytes");
+    let root: [u8; 32] = bytes(&backup["root"]).try_into().expect("32 bytes");
+    let unmarked = dir.join("genesis-unmarked.json");
+    if !unmarked.exists() {
+        std::fs::copy(dir.join("genesis.json"), &unmarked).expect("keep the unmarked manifest");
+    }
+    let mut manifest = read_genesis(dir);
+    manifest.restores = Some(coord_membership::RestoreMarker::new(
+        coord_types::ids::ClusterId(source),
+        &coord_types::identity::Digest32(root),
+    ));
+    manifest.protocol_version = coord_membership::RESTORE_PROTOCOL_VERSION;
+    let signed = coord_membership::sign_genesis_pem(&manifest, &admin_key(dir)).expect("signed");
+    std::fs::write(dir.join("genesis.json"), signed.0).expect("write manifest");
+}
+
+/// Point the node configured at `config` at the successor's genesis as
+/// it was before [`mark_successor`] marked it: an admin who also signed
+/// one without the marker, the only way left to `init` a voter beside
+/// restored ones.
+fn use_unmarked_genesis(config: &Path) {
+    let text = std::fs::read_to_string(config).expect("config");
+    let pointed = text.replace("/genesis.json\"", "/genesis-unmarked.json\"");
+    assert_ne!(pointed, text, "the configuration names no genesis.json");
+    std::fs::write(config, pointed).expect("config");
 }
 
 /// Copy a backup directory, for the tampering case.
@@ -5254,6 +6722,147 @@ async fn a_watch_is_served_the_revisions_that_follow_it() {
         seen[0].0 < seen[1].0,
         "the watch delivered revisions out of order: {seen:?}"
     );
+}
+
+/// A watch consumer that stops reading holds up no other caller's write
+/// and no election (#312 finding 2).
+///
+/// The domain loop used to write each watch's frames itself, and a write
+/// waits on the consumer's flow control for up to the frame deadline
+/// (10 s), then on the budgets with no deadline at all. A client that
+/// opened a watch and stopped reading held up the loop that runs the
+/// voter: every other caller's write, the voter's votes, its elections.
+/// The output is written by a worker for each watch now, off the loop.
+///
+/// The stalled client opens enough watches on voter 3, a follower, that
+/// once each has a revision of about 1 MiB in its 1.25 MB stream window
+/// and a second waiting to be written, its connection's budget is spent
+/// (14 MiB): later frames, and its own answers, wait for room too. A
+/// healthy client on the same voter writes to the watched key throughout.
+/// Each write is answered well inside one frame deadline, voter 3 takes
+/// the lead when it is asked to and the writes go on under it, and the
+/// stalled client's own request ends within its deadline rather than
+/// waiting for room for as long as the budget stays spent.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_consumer_that_stops_reading_holds_up_no_write_and_no_election() {
+    let dir = workspace("stalled-watch");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    let said = || {
+        format!(
+            "-- 1 --\n{}\n-- 2 --\n{}\n-- 3 --\n{}",
+            running[0].said(),
+            running[1].said(),
+            running[2].said()
+        )
+    };
+    let stalled = Caller::bind(&running[2], &cluster.ca, &cluster.ring, [0x61; 16]).await;
+    let healthy = Caller::bind(&running[2], &cluster.ca, &cluster.ring, [0x62; 16]).await;
+
+    // Watches the stalled client opens and never reads: their receiving
+    // halves are kept, unread, so the daemon's writes find no room.
+    const WATCHES: u64 = 16;
+    let mut unread = Vec::new();
+    for watch_id in 1..=WATCHES {
+        let (mut send, recv) = stalled
+            .connection
+            .open_bi()
+            .await
+            .expect("a stream for the watch");
+        let open = coord_types::wire_v1::MessageV1::WatchOpen(coord_types::wire_v1::WatchOpenV1 {
+            watch_id,
+            namespace: coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+            key: coord_types::wire_v1::BoundedBytes::new(b"w".to_vec()).expect("bounded"),
+            range_end: None,
+            start_revision: Some(coord_types::ids::KvRevision::new(1).expect("nonzero")),
+            prev_kv: false,
+            progress_notify: false,
+        })
+        .encode()
+        .expect("bounded");
+        send.write_all(&open).await.expect("the open is written");
+        send.finish().expect("the open is complete");
+        unread.push((send, recv));
+    }
+
+    // Inside one frame deadline (10 s): a write that waited on the stalled
+    // watches' writes would take at least that long (11 s before #312
+    // finding 2). Not tighter: on a loaded host a write here can take
+    // about 5.3 s with no stalled watch at all.
+    const BOUND: Duration = Duration::from_secs(8);
+    let value = vec![0x77; 1024 * 1024 - 1024];
+    let mut sequence = 0;
+    let mut write = async |what: &str| {
+        sequence += 1;
+        let started = std::time::Instant::now();
+        let answer = ask(&healthy.connection, &healthy.put(sequence, b"w", &value))
+            .await
+            .unwrap_or_else(|| panic!("no answer to write {sequence} {what}\n{}", said()));
+        let took = started.elapsed();
+        assert!(
+            matches!(
+                response_of(&answer).outcome,
+                coord_types::wire_v1::OutcomeV1::Ok { .. }
+            ),
+            "write {sequence} {what} did not execute"
+        );
+        assert!(
+            took < BOUND,
+            "write {sequence} {what} took {took:?}\n{}",
+            said()
+        );
+    };
+    // Two revisions fill every watch's window and leave a frame waiting
+    // on each, which spends the stalled connection's budget; the rest
+    // are written while they wait.
+    for _ in 0..6 {
+        write("beside the stalled watches").await;
+    }
+
+    // The stalled client's own request: its answer needs room on the
+    // spent budget, and ends within its deadline either way.
+    let started = std::time::Instant::now();
+    let own = tokio::time::timeout(
+        Duration::from_secs(25),
+        try_ask(&stalled.connection, &stalled.put(1, b"own", b"v")),
+    )
+    .await;
+    assert!(
+        own.is_ok(),
+        "the stalled client's own request was still waiting after {:?}\n{}",
+        started.elapsed(),
+        said()
+    );
+
+    // An election on the voter the stalled watches are served from.
+    let asked = std::process::Command::new("kill")
+        .args(["-USR1", &running[2].child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(asked.success());
+    let started = std::time::Instant::now();
+    assert!(
+        running[2].waits_until(10, |said| said.contains("this voter leads ballot 1")),
+        "voter 3 did not take the lead it was asked to within 10 s\n{}",
+        said()
+    );
+    let elected = started.elapsed();
+    for _ in 0..4 {
+        write("under the new leader").await;
+    }
+    eprintln!("voter 3 led {elected:?} after it was asked");
+    drop(unread);
 }
 
 /// Two callers asking at the same time are both served by a quorum.
@@ -6771,34 +8380,6 @@ async fn peers_admit_a_voters_renewed_leaf() {
     }
 }
 
-/// A `Range` of exactly `key` at `caller`'s node, asked again while the
-/// node answers it `Pending`.
-///
-/// The frontend's output gate answers a read `Pending`, not refused, when
-/// its own node has not yet projected the caller's session. A follower executes a command one
-/// leader turn and a hop after the leader does (task-d74), so a session
-/// bound at a follower just before the read can be that far behind. A
-/// read changes nothing, so a test that wants the value presents it
-/// again, under the same invocation, until the node has caught up.
-async fn read_projected(
-    caller: &Caller,
-    sequence: u64,
-    key: &[u8],
-) -> Option<coord_types::wire_v1::Frame> {
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let answer = ask(&caller.connection, &caller.range(sequence, key)).await?;
-        let pending = matches!(
-            response_of(&answer).outcome,
-            coord_types::wire_v1::OutcomeV1::Pending
-        );
-        if !pending || std::time::Instant::now() >= until {
-            return Some(answer);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 /// The value a `Range` of one key answered with, if any.
 fn read_value(answer: &coord_types::wire_v1::Frame) -> Option<Vec<u8>> {
     let response = response_of(answer);
@@ -6899,7 +8480,7 @@ async fn a_leader_restarted_before_it_is_missed_campaigns_rather_than_resuming_i
         Caller::bind(&running[2], &cluster.ca, &cluster.ring, [0x64; 16]).await,
     ];
     for (n, caller) in callers.iter().enumerate() {
-        let read = read_projected(caller, 1, b"k")
+        let read = ask(&caller.connection, &caller.range(1, b"k"))
             .await
             .unwrap_or_else(|| panic!("voter {} did not answer a read", n + 1));
         assert_eq!(
@@ -6917,7 +8498,7 @@ async fn a_leader_restarted_before_it_is_missed_campaigns_rather_than_resuming_i
         coord_types::wire_v1::OutcomeV1::Ok { .. }
     ));
     for (n, caller) in callers.iter().enumerate() {
-        let read = read_projected(caller, 3, b"k")
+        let read = ask(&caller.connection, &caller.range(3, b"k"))
             .await
             .unwrap_or_else(|| panic!("voter {} did not answer a read", n + 1));
         assert_eq!(
@@ -7036,7 +8617,7 @@ async fn a_leader_that_sent_early_and_restarted_comes_back_following() {
         Caller::bind(&running[2], &cluster.ca, &cluster.ring, [0x68; 16]).await,
     ];
     for (n, caller) in callers.iter().enumerate() {
-        let read = read_projected(caller, 1, b"k")
+        let read = ask(&caller.connection, &caller.range(1, b"k"))
             .await
             .unwrap_or_else(|| panic!("voter {} did not answer a read", n + 1));
         assert_eq!(
@@ -7048,7 +8629,7 @@ async fn a_leader_that_sent_early_and_restarted_comes_back_following() {
     }
 }
 
-/// `coordctl feature`'s request to voter `n`'s admin socket (task-d99).
+/// `coordctl`'s request to voter `n`'s admin socket (task-d99).
 async fn admin(dir: &Path, n: u8, line: &str) -> coordctl::admin::Answer {
     let socket = dir.join(format!("n{n}")).join("admin.sock");
     let line = line.to_owned();
@@ -7211,6 +8792,24 @@ async fn an_operator_activates_a_feature_in_a_running_domain() {
         "the restarted voter's release switch is off:\n{}",
         mine.text
     );
+    // `coordctl catch-up status` (task-d173): every voter answers, and
+    // the leader's reserve holds nothing on a domain in step.
+    let mut leaders = 0;
+    for n in 1..=3u8 {
+        let status = admin(&dir, n, "catch-up status").await;
+        assert!(status.ok, "voter {n}: {}", status.text);
+        if status.text.starts_with("reserve ") {
+            leaders += 1;
+            assert_eq!(status.text.trim(), "reserve none", "voter {n}");
+        } else {
+            assert!(
+                status.text.contains("ask the leader"),
+                "voter {n}: {}",
+                status.text
+            );
+        }
+    }
+    assert!(leaders <= 1, "{leaders} voters lead");
     // The restart may have moved leadership: the leader's view is the
     // domain's, wherever it is now.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -7231,6 +8830,207 @@ async fn an_operator_activates_a_feature_in_a_running_domain() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+}
+
+/// An operator ends a session in a running domain with `coordctl session`
+/// (task-d157). The leader refuses to until every voter's build can read
+/// the command, and a follower always. Once the leader says `ok`, the
+/// session's next command changes nothing, through whichever voter it
+/// comes, its credential binds nowhere, and other sessions go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_revokes_a_session_in_a_running_domain() {
+    let dir = workspace("revoke");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    let ended = "72".repeat(16);
+    let victim = Caller::bind(&running[1], &cluster.ca, &cluster.ring, [0x72; 16]).await;
+    let other = Caller::bind(&running[0], &cluster.ca, &cluster.ring, [0x73; 16]).await;
+    let put = |caller: &Caller, sequence, value: &'static [u8]| {
+        let (connection, frame) = (caller.connection.clone(), caller.put(sequence, b"k", value));
+        async move { try_ask(&connection, &frame).await }
+    };
+    let established = |answer: &coord_types::wire_v1::Frame| {
+        matches!(
+            response_of(answer).outcome,
+            coord_types::wire_v1::OutcomeV1::Ok {
+                revision: Some(_),
+                ..
+            }
+        )
+    };
+    let answer = put(&victim, 1, b"1")
+        .await
+        .expect("asked")
+        .expect("answered");
+    assert!(established(&answer), "{:?}", response_of(&answer));
+
+    let revoke = format!("session revoke {ended}");
+    let refused = admin(&dir, 1, &revoke).await;
+    assert!(
+        !refused.ok && refused.text.contains("session-retirement is not active"),
+        "{}",
+        refused.text
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !admin(&dir, 1, "feature activate session-retirement")
+        .await
+        .ok
+        || !admin(&dir, 1, "feature status")
+            .await
+            .text
+            .contains("active session-retirement")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}",
+            running[0].said()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let refused = admin(&dir, 2, &revoke).await;
+    assert!(
+        !refused.ok && refused.text.contains("does not lead"),
+        "{}",
+        refused.text
+    );
+    for (session, why) in [
+        ("72", "is not a session"),
+        (&"74".repeat(16), "there is no session"),
+    ] {
+        let refused = admin(&dir, 1, &format!("session revoke {session}")).await;
+        assert!(
+            !refused.ok && refused.text.contains(why),
+            "{}",
+            refused.text
+        );
+    }
+
+    let listed = admin(&dir, 1, "session list").await;
+    let (sessions, more) = coordctl::admin::session_page(&listed.text);
+    assert_eq!((sessions.len(), more), (2, None), "{}", listed.text);
+    assert!(sessions[0].starts_with(&format!("session {ended} principal ")));
+
+    // Every voter has the session before it ends, so one that doesn't
+    // list it later has applied the retirement.
+    let shows = async |n: u8, listed: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let sessions = admin(&dir, n, "session list").await;
+            if sessions.ok && sessions.text.contains(&ended) == listed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "voter {n}, listed {listed}: {}\n{}",
+                sessions.text,
+                running[usize::from(n) - 1].said()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    for n in 1..=3 {
+        shows(n, true).await;
+    }
+
+    // Asked twice at once and once more after: one retirement.
+    let (first, second) = tokio::join!(admin(&dir, 1, &revoke), admin(&dir, 1, &revoke));
+    for answer in [first, second, admin(&dir, 1, &revoke).await] {
+        assert!(answer.ok, "{}\n{}", answer.text, running[0].said());
+    }
+    // Refused, or the connection is closed: never established.
+    let after = put(&victim, 2, b"2").await;
+    if let Ok(Some(answer)) = &after {
+        assert!(!established(answer), "{:?}", response_of(answer));
+    }
+    let listed = admin(&dir, 1, "session list").await;
+    assert!(!listed.text.contains(&ended), "{}", listed.text);
+
+    // Its credential is still good for an hour, and every voter that has
+    // applied the retirement refuses it for good.
+    let token = service_token(&cluster.ring, [0x72; 16]);
+    let bind = coord_session::bind_frame(token.as_bytes()).expect("bind frame");
+    for (n, node) in (1u8..).zip(&running) {
+        shows(n, false).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let (_endpoint, connection, _control, _recv) =
+                Caller::negotiated(node, &cluster.ca).await;
+            let answered = try_ask(&connection, &bind).await;
+            assert!(
+                !matches!(&answered, Ok(Some(_))),
+                "a revoked session was bound: {}",
+                node.said()
+            );
+            // An empty answer comes before the close that says why.
+            let why = tokio::time::timeout(Duration::from_secs(10), connection.closed()).await;
+            match &why {
+                Ok(quinn::ConnectionError::ApplicationClosed(close))
+                    if close.reason[..] == *coord_transport::BIND_REFUSED.as_bytes() =>
+                {
+                    break;
+                }
+                // A voter whose policy isn't fresh says so, and is asked again.
+                Ok(quinn::ConnectionError::ApplicationClosed(close))
+                    if close.reason[..] == *coord_transport::BIND_UNAVAILABLE.as_bytes()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                _ => panic!(
+                    "voter {n} never refused the credential: {why:?}\n{}",
+                    node.said()
+                ),
+            }
+        }
+    }
+
+    // No caller may order one itself, and no voter is even asked.
+    let mut logical = coord_types::logical_v1::LogicalRequest::new(
+        coord_types::ids::NamespaceId(REQUEST_NAMESPACE),
+        coord_types::logical_v1::CanonicalOperation::RetireSession {
+            session: other.session,
+        },
+    );
+    logical.canonicalize();
+    let own = coord_types::wire_v1::MessageV1::Request(
+        coord_types::wire_v1::RequestV1::new(other.invocation(1), &logical, 0, 0).expect("bounded"),
+    )
+    .encode()
+    .expect("bounded");
+    let answer = ask(&other.connection, &own).await.expect("answered");
+    assert!(
+        matches!(
+            response_of(&answer).outcome,
+            coord_types::wire_v1::OutcomeV1::Err {
+                code: coord_collector::codes::NOT_ADMITTED,
+                ..
+            }
+        ),
+        "{:?}",
+        response_of(&answer)
+    );
+
+    let written = put(&other, 1, b"3")
+        .await
+        .expect("asked")
+        .expect("answered");
+    assert!(established(&written), "{:?}", response_of(&written));
+    // Three writes were asked for, and the revoked session's second is not
+    // among those that ran.
+    let coord_types::wire_v1::OutcomeV1::Ok { revision, .. } = response_of(&written).outcome else {
+        unreachable!()
+    };
+    assert_eq!(revision.map(|r| r.get()), Some(2));
 }
 
 /// The survivors of a stopped leader elect one of themselves and go on
@@ -7314,13 +9114,15 @@ async fn the_survivors_of_a_stopped_leader_elect_another_and_it_follows_when_it_
     // the write made under the old leader is still what a read sees
     // before it.
     let after = Caller::bind(&running[0], &cluster.ca, &cluster.ring, [0x50; 16]).await;
-    let read = read_projected(&after, 1, b"k").await.unwrap_or_else(|| {
-        panic!(
-            "the new leader's domain did not answer a read\n-- 2 --\n{}\n-- 3 --\n{}",
-            running[0].said(),
-            running[1].said()
-        )
-    });
+    let read = ask(&after.connection, &after.range(1, b"k"))
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "the new leader's domain did not answer a read\n-- 2 --\n{}\n-- 3 --\n{}",
+                running[0].said(),
+                running[1].said()
+            )
+        });
     assert_eq!(read_value(&read).as_deref(), Some(&b"before"[..]));
     let put = ask(&after.connection, &after.put(2, b"k", b"after"))
         .await
@@ -7545,6 +9347,101 @@ async fn an_operator_moves_leadership_and_the_old_leader_steps_down() {
         response_of(&put).outcome,
         coord_types::wire_v1::OutcomeV1::Ok { .. }
     ));
+}
+
+/// Every voter's `coordctl state digest`, asked again until all three
+/// answer with one position, or `seconds` have passed; the text they agree
+/// on. Voters at one position with different roots fail at once.
+#[cfg(unix)]
+async fn agreed_digest(dir: &Path, seconds: u64) -> String {
+    let position = |text: &str| {
+        text.strip_prefix("position ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("a digest names its position: {text}"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let mut said = Vec::new();
+        for n in 1..=3 {
+            let answer = admin(dir, n, "state digest").await;
+            assert!(answer.ok, "voter {n}: {}", answer.text);
+            said.push(answer.text);
+        }
+        if said.iter().all(|t| position(t) == position(&said[0])) {
+            assert!(said.iter().all(|t| *t == said[0]), "{said:#?}");
+            return said.swap_remove(0);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the voters did not reach one position: {said:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A voter that was down, and caught up, holds the state the others hold,
+/// leads when an operator moves leadership to it, and the state every
+/// voter then reaches under it is one again (#390 row A, task-d152).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_recovered_voter_takes_the_lead_and_every_state_digest_agrees() {
+    let dir = workspace("recovered-leads");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let mut running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    let caller = Caller::bind(&running[0], &cluster.ca, &cluster.ring, [0x53; 16]).await;
+    let put = async |sequence: u64, key: &[u8], value: &[u8]| {
+        let answer = ask(&caller.connection, &caller.put(sequence, key, value))
+            .await
+            .unwrap_or_else(|| panic!("put {sequence} was not answered"));
+        assert!(matches!(
+            response_of(&answer).outcome,
+            coord_types::wire_v1::OutcomeV1::Ok { .. }
+        ));
+    };
+    put(1, b"k", b"before").await;
+    let before = agreed_digest(&dir, 20).await;
+
+    // Voter 3 is down while the others go on, and comes back behind.
+    drop(running.remove(2));
+    for n in 2..=20_u64 {
+        put(n, format!("k{n}").as_bytes(), b"while it was down").await;
+    }
+    running.push(start(&cluster.configs[2]));
+    let caught_up = agreed_digest(&dir, 60).await;
+    assert_ne!(before, caught_up);
+
+    // Leadership moves to it, and the domain writes through it.
+    let asked = std::process::Command::new("kill")
+        .args(["-USR1", &running[2].child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(asked.success());
+    assert!(
+        running[2].waits_until(20, |said| said.contains("this voter leads ballot ")),
+        "voter 3 did not take the lead it was asked to:\n{}",
+        running[2].said()
+    );
+    for n in 21..=30_u64 {
+        put(
+            n,
+            b"k",
+            format!("under the recovered leader {n}").as_bytes(),
+        )
+        .await;
+    }
+    let under_it = agreed_digest(&dir, 20).await;
+    assert_ne!(caught_up, under_it);
 }
 
 /// `limits.max_request_bytes` bounds what a caller may send, refused at
@@ -7791,4 +9688,692 @@ async fn the_runtime_runs_the_configured_number_of_workers() {
         .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
     assert_eq!(workers(&running[2]), default);
+}
+
+// ---------------------------------------------------------------------
+// Subprocess death under the oracles (task-j05 step 6).
+// ---------------------------------------------------------------------
+
+/// Whether `said` holds the line `coordd` prints as its kill point fires
+/// (`store.rs`, `reached`): a whole line, so the line announcing the
+/// armed point at startup, which contains the same words, is not taken
+/// for it.
+fn kill_fired(said: &str, site: &str, at: u64) -> bool {
+    let line = format!("killed before {site} {at} (COORDD_TEST_KILL_AT)");
+    said.lines().any(|l| l == line)
+}
+
+#[test]
+fn a_kill_counts_only_by_the_line_printed_as_it_fires() {
+    let announced = "this process is killed before journal-sync 1 (COORDD_TEST_KILL_AT)\n";
+    assert!(!kill_fired(announced, "journal-sync", 1));
+    let fired = format!("{announced}killed before journal-sync 1 (COORDD_TEST_KILL_AT)\n");
+    assert!(kill_fired(&fired, "journal-sync", 1));
+    assert!(!kill_fired(&fired, "journal-sync", 10));
+    assert!(!kill_fired(&fired, "journal-write", 1));
+}
+
+/// The kill points [`coordd`'s `COORDD_TEST_KILL_AT`] takes, each with the
+/// range a seeded kill picks its operation from: wide enough to land
+/// before, inside and after a publication at the test's cadence.
+#[cfg(debug_assertions)]
+const KILL_SITES: [(&str, u64); 4] = [
+    ("journal-write", 120),
+    ("journal-sync", 80),
+    ("projection-write", 120),
+    ("projection-sync", 30),
+];
+
+/// The most puts a round makes before it gives its kill point up: within
+/// the session's window with the round's retries.
+#[cfg(debug_assertions)]
+const PUTS_PER_ROUND: usize = 200;
+
+/// A small deterministic generator, so a failing seed runs again the
+/// same way (`KILL_SEED`).
+#[cfg(debug_assertions)]
+struct Lcg(u64);
+
+#[cfg(debug_assertions)]
+impl Lcg {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// What the history records of one answer: the domain's revision and
+/// the outcome, in the oracle's terms.
+#[cfg(debug_assertions)]
+fn observed(answer: &coord_types::wire_v1::Frame) -> Option<coord_oracle::ModelResponse> {
+    let response = response_of(answer);
+    let coord_types::wire_v1::OutcomeV1::Ok { result, .. } = &response.outcome else {
+        return None;
+    };
+    let decoded: coord_state::Response =
+        postcard::from_bytes(result.as_slice()).expect("the result decodes");
+    let entry = |e: &coord_state::KvEntry| coord_oracle::KvEntry {
+        value: e.value.clone(),
+        create_revision: e.create_revision.get(),
+        mod_revision: e.mod_revision.get(),
+        version: e.version,
+        lease: e.lease.map(|l| l.0),
+    };
+    let outcome = match decoded.outcome {
+        coord_state::Outcome::Put { prev } => coord_oracle::Outcome::Put {
+            prev: prev.as_ref().map(entry),
+        },
+        coord_state::Outcome::Range { items, count, more } => coord_oracle::Outcome::Range {
+            items: items
+                .iter()
+                .map(|i| coord_oracle::RangeItem {
+                    key: i.key.clone(),
+                    entry: entry(&i.entry),
+                })
+                .collect(),
+            count,
+            more,
+        },
+        other => panic!("answered with {other:?}"),
+    };
+    Some(coord_oracle::ModelResponse {
+        revision: decoded.revision.get(),
+        outcome,
+    })
+}
+
+/// The history the oracles read: every invocation and every answer, in
+/// the order the test saw them.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct Recorded {
+    history: coord_oracle::History,
+    tick: u64,
+    next: coord_oracle::OpId,
+}
+
+#[cfg(debug_assertions)]
+impl Recorded {
+    fn tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    /// Ask `frame` of `caller` as operation `op`, with retry identity
+    /// `retry`, and record it. The answer, if one came.
+    async fn ask(
+        &mut self,
+        caller: &Caller,
+        frame: &[u8],
+        retry: Option<u64>,
+        op: coord_types::logical_v1::CanonicalOperation,
+    ) -> Option<coord_oracle::ModelResponse> {
+        let id = self.next;
+        self.next += 1;
+        let tick = self.tick();
+        self.history.push(coord_oracle::Observation::Invoke {
+            id,
+            client: 0,
+            tick,
+            retry,
+            op,
+        });
+        let answer = try_ask(&caller.connection, frame).await.ok().flatten()?;
+        let response = observed(&answer)?;
+        let tick = self.tick();
+        self.history.push(coord_oracle::Observation::Respond {
+            id,
+            tick,
+            response: response.clone(),
+        });
+        Some(response)
+    }
+}
+
+#[cfg(debug_assertions)]
+fn put_op(key: &[u8], value: &[u8]) -> coord_types::logical_v1::CanonicalOperation {
+    coord_types::logical_v1::CanonicalOperation::Put(coord_types::logical_v1::PutOp {
+        key: key.to_vec(),
+        value: value.to_vec(),
+        lease: None,
+        prev_kv: false,
+    })
+}
+
+#[cfg(debug_assertions)]
+fn get_op(key: &[u8]) -> coord_types::logical_v1::CanonicalOperation {
+    coord_types::logical_v1::CanonicalOperation::Range(coord_types::logical_v1::RangeOp {
+        range: coord_types::logical_v1::KeyRange::exact(key.to_vec()),
+        revision: None,
+        limit: 0,
+        keys_only: false,
+        count_only: false,
+    })
+}
+
+/// Voters killed with `SIGKILL` at seeded points among the journal's and
+/// the projection's writes lose no answered put (task-j05 step 6).
+///
+/// Three voters on real files, each with its profile written into its
+/// config. Each round restarts one voter (in turn) with a kill point,
+/// `SITE:N` (the sites of [`KILL_SITES`] in turn, `N` seeded), and puts
+/// through another until the armed voter has killed itself; then restarts
+/// it without one, and asks again the last put answered before the kill
+/// and one after, under their own retry identities. A site that no seeded
+/// round's kill confirmed gets a round at its first operation, and the run
+/// fails unless every site's kill point fired: a disconnected hook would
+/// otherwise pass as plain kills. At the end:
+/// - every pair of voters, alone and each pair from its own copy of the
+///   stopped cluster, reads every answered put at its revision: each
+///   answer is durable at every quorum, not only at the one that
+///   answered;
+/// - `coord-oracle` checks the whole history, which includes the
+///   retries: each retry must be answered as the first answer was, and
+///   the reads must find each put at its revision.
+///
+/// None of this compares rows with a reference replay. A kill keeps what
+/// the process wrote and did not sync, since the kernel holds it. Given
+/// `lazyfs`, each voter's directory is its own LazyFS mount, and what the
+/// victim did not sync is dropped after each kill, and every voter's when
+/// the cluster stops: the power-loss variant.
+#[cfg(debug_assertions)]
+async fn voters_killed_mid_write_keep_every_answer(
+    name: &str,
+    profile: &str,
+    lazyfs: Option<&LazyFs>,
+) {
+    let dir = match lazyfs {
+        Some(lazyfs) => lazyfs.emptied(),
+        None => workspace(name),
+    };
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        // Publications often enough that the kills land around them,
+        // by records alone under either profile.
+        checkpoint_after(config, 64);
+        // The profile is written in either case, so neither run depends
+        // on which profile is the default.
+        let text = std::fs::read_to_string(config).expect("read");
+        let text = text.replace(
+            "[journal]\nroot",
+            &format!("[journal]\nprofile = \"{profile}\"\nroot"),
+        );
+        assert!(text.contains(profile), "{text}");
+        std::fs::write(config, text).expect("write");
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    if lazyfs.is_some() {
+        // What the operator wrote before the first start -- configuration,
+        // keys, certificates -- is on disk before any power is lost, as on
+        // a real node; only what the voters write after is the test's.
+        for config in &cluster.configs {
+            sync_tree(config.parent().expect("node dir"));
+        }
+    }
+    let seed: u64 = std::env::var("KILL_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x6a05_0006);
+    let rounds: usize = std::env::var("KILL_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut rng = Lcg(seed);
+    eprintln!("seed {seed:#x}, {rounds} rounds");
+
+    let mut running: Vec<Option<Running>> =
+        cluster.configs.iter().map(|c| Some(start(c))).collect();
+    for node in running.iter().flatten() {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+
+    let mut recorded = Recorded::default();
+    // Every put answered: sequence, key, value, the answer.
+    let mut answered: Vec<(u64, Vec<u8>, Vec<u8>, coord_oracle::ModelResponse)> = Vec::new();
+    let mut sequence = 0u64;
+    let session = [0x6a; 16];
+
+    // The seeded rounds: each site in turn, the operation the seed's.
+    // After them, a round at the first operation of any site no seeded
+    // round confirmed, so every run kills at every site at least once.
+    let mut plan: std::collections::VecDeque<(&str, u64)> = (0..rounds)
+        .map(|round| {
+            let (site, range) = KILL_SITES[round % KILL_SITES.len()];
+            (site, 1 + rng.below(range))
+        })
+        .collect();
+    let mut confirmed = std::collections::BTreeSet::new();
+    let mut covering = false;
+    let mut round = 0usize;
+    loop {
+        let Some((site, at)) = plan.pop_front() else {
+            if covering {
+                break;
+            }
+            covering = true;
+            plan.extend(
+                KILL_SITES
+                    .iter()
+                    .filter(|(site, _)| !confirmed.contains(site))
+                    .map(|(site, _)| (*site, 1)),
+            );
+            continue;
+        };
+        let victim = round % 3;
+        let via = (victim + 1) % 3;
+        round += 1;
+        let point = format!("{site}:{at}");
+        eprintln!("round {round}: voter {} killed before {point}", victim + 1);
+
+        // The victim, restarted under the kill point.
+        drop(running[victim].take());
+        let mut armed = start_may_end(&cluster.configs[victim], &[("COORDD_TEST_KILL_AT", &point)]);
+        if !running[via]
+            .as_ref()
+            .expect("running")
+            .waits_until(60, policy_fresh)
+        {
+            for (i, node) in running.iter().enumerate() {
+                if let Some(node) = node {
+                    eprintln!("-- voter {} --\n{}", i + 1, node.said());
+                }
+            }
+            panic!("-- armed voter --\n{}", armed.said());
+        }
+        let caller = Caller::bind(
+            running[via].as_ref().expect("running"),
+            &cluster.ca,
+            &cluster.ring,
+            session,
+        )
+        .await;
+
+        // Puts until the victim kills itself, or a bound. Each acknowledges
+        // the rounds before this one, whose retries are done, so the
+        // session's window (256 outstanding, `checkpoint_after`'s limits)
+        // never fills.
+        let floor = sequence;
+        let mut before = None;
+        let mut died = None;
+        for _ in 0..PUTS_PER_ROUND {
+            if let Some(status) = armed.child.try_wait().expect("wait") {
+                died = Some(status);
+                break;
+            }
+            sequence += 1;
+            let key = format!("r{round}-k{sequence}").into_bytes();
+            let value = format!("v{sequence}").into_bytes();
+            let frame = caller.put_acking(sequence, &key, &value, floor);
+            if let Some(response) = recorded
+                .ask(&caller, &frame, Some(sequence), put_op(&key, &value))
+                .await
+            {
+                before = Some(answered.len());
+                answered.push((sequence, key, value, response));
+            }
+        }
+        // The last put may have been the one the kill point stopped: look
+        // again, briefly, before calling the point unreached.
+        if died.is_none() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while died.is_none() && std::time::Instant::now() < deadline {
+                died = armed.child.try_wait().expect("wait");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let status = match died {
+            Some(status) => status,
+            None => {
+                // Not reached: the workload never made that many of the
+                // site's operations. Said, and the round goes on as a
+                // plain kill.
+                eprintln!("round {round}: {point} not reached in {PUTS_PER_ROUND} puts");
+                let _ = armed.child.kill();
+                armed.child.wait().expect("wait")
+            }
+        };
+        use std::os::unix::process::ExitStatusExt as _;
+        let said = armed.said();
+        if died.is_some() {
+            assert_eq!(
+                status.signal(),
+                Some(9),
+                "voter {} ended some other way: {status:?}\n{said}",
+                victim + 1
+            );
+            // Its stderr is read on another thread: wait for the line
+            // the hook prints as it fires, not the one announcing it.
+            assert!(
+                armed.waits_until(10, |said| kill_fired(said, site, at)),
+                "{}",
+                armed.said()
+            );
+            confirmed.insert(site);
+        }
+        drop(armed);
+        // The power-loss variant: what the victim wrote and did not sync
+        // is gone, as at a power cut, before it starts again.
+        if let Some(lazyfs) = lazyfs {
+            lazyfs.clear_cache(victim + 1);
+        }
+
+        // Back without a kill point; it catches up with the others.
+        let back = start(&cluster.configs[victim]);
+        assert!(
+            back.waits_to_say("voters submittable=2 of 2"),
+            "voter {} did not come back\n{}",
+            victim + 1,
+            back.said()
+        );
+        running[victim] = Some(back);
+
+        // One more put, then the retries: the last put answered before
+        // the kill and this one, asked again under the same identity.
+        sequence += 1;
+        let key = format!("r{round}-after").into_bytes();
+        let frame = caller.put_acking(sequence, &key, b"after", floor);
+        let after = recorded
+            .ask(&caller, &frame, Some(sequence), put_op(&key, b"after"))
+            .await
+            .unwrap_or_else(|| panic!("the put after round {round} was not answered"));
+        answered.push((sequence, key, b"after".to_vec(), after));
+        let last = answered.len() - 1;
+        for i in before.into_iter().chain([last]) {
+            let (seq, key, value, first) = answered[i].clone();
+            let again = recorded
+                .ask(
+                    &caller,
+                    &caller.put(seq, &key, &value),
+                    Some(seq),
+                    put_op(&key, &value),
+                )
+                .await
+                .unwrap_or_else(|| panic!("the retry of {seq} was not answered"));
+            assert_eq!(again, first, "the retry of {seq} was answered differently");
+        }
+    }
+
+    // A missing hook must not pass as a plain kill.
+    let sites: std::collections::BTreeSet<&str> = KILL_SITES.iter().map(|(s, _)| *s).collect();
+    assert_eq!(confirmed, sites, "sites whose kill point never fired");
+
+    // Every quorum holds every answer. Each pair starts from its own copy
+    // of the stopped cluster: a pair that ran first could otherwise repair
+    // a voter that a later pair relies on.
+    drop(running);
+    if let Some(lazyfs) = lazyfs {
+        // The stopped cluster is a cluster that lost power: no voter keeps
+        // what it did not sync.
+        for n in 1..=3 {
+            lazyfs.clear_cache(n);
+        }
+    }
+    let node_dir = |i: usize| cluster.configs[i].parent().expect("node dir").to_path_buf();
+    let stopped = dir.join("stopped");
+    for i in 0..3 {
+        copy_contents(&node_dir(i), &stopped.join(format!("n{}", i + 1)));
+    }
+    for (pair_index, (a, b)) in [(0usize, 1usize), (1, 2), (0, 2)].into_iter().enumerate() {
+        for i in [a, b] {
+            copy_contents(&stopped.join(format!("n{}", i + 1)), &node_dir(i));
+        }
+        let pair = [start(&cluster.configs[a]), start(&cluster.configs[b])];
+        for node in &pair {
+            assert!(
+                node.waits_to_say("voters submittable=1 of 2"),
+                "{}",
+                node.said()
+            );
+        }
+        // The pair must commit again on its own: a leader whose policy
+        // never turns fresh is a quorum that stopped committing, and both
+        // voters' lines say why (the follower names what a held proposal
+        // waits on), not only the one a caller dials.
+        if !pair[0].waits_until(60, policy_fresh) {
+            panic!(
+                "voters {} and {} never turned fresh\n-- voter {} --\n{}\n-- voter {} --\n{}",
+                a + 1,
+                b + 1,
+                a + 1,
+                pair[0].said(),
+                b + 1,
+                pair[1].said()
+            );
+        }
+        // A fresh reader session for each pair.
+        let session = [0x6b + u8::try_from(pair_index).expect("three pairs"); 16];
+        let reader = Caller::bind(&pair[0], &cluster.ca, &cluster.ring, session).await;
+        let mut read_sequence = 0u64;
+        for (_, key, value, put) in &answered {
+            read_sequence += 1;
+            let frame = reader.range_acking(read_sequence, key, read_sequence - 1);
+            let read = recorded
+                .ask(&reader, &frame, None, get_op(key))
+                .await
+                .unwrap_or_else(|| panic!("voters {} and {} did not answer a read", a + 1, b + 1));
+            let coord_oracle::Outcome::Range { items, .. } = &read.outcome else {
+                panic!("a read answered {read:?}");
+            };
+            let found = items
+                .first()
+                .map(|i| (&i.entry.value, i.entry.mod_revision));
+            assert_eq!(
+                found,
+                Some((value, put.revision)),
+                "voters {} and {} lost the put of {}",
+                a + 1,
+                b + 1,
+                String::from_utf8_lossy(key)
+            );
+        }
+    }
+
+    // The oracle's search recurses over the history: a debug build's
+    // default thread stack is too small for a few hundred operations.
+    let history = recorded.history;
+    let verdict = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || coord_oracle::check_history(&history))
+        .expect("the oracle's thread")
+        .join()
+        .expect("the oracle ran");
+    assert!(verdict.ok(), "the history oracle: {verdict:?}");
+    eprintln!(
+        "{} puts answered and read back at every quorum",
+        answered.len()
+    );
+}
+
+#[cfg(debug_assertions)] // The kill points are compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn voters_killed_mid_write_keep_every_answer_under_strict() {
+    voters_killed_mid_write_keep_every_answer("kill-strict", "journaled-strict-v1", None).await;
+}
+
+#[cfg(debug_assertions)] // The kill points are compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn voters_killed_mid_write_keep_every_answer_under_replay() {
+    voters_killed_mid_write_keep_every_answer("kill-replay", "journaled-replay-v1", None).await;
+}
+
+/// The power-loss variant (task-j05 step 6): the same rounds with each
+/// voter on its own LazyFS mount, whose unsynced writes are dropped when
+/// the voter is killed. Needs the mounts `scripts/ci/lazyfs_kill.sh`
+/// makes, named by `COORDD_TEST_LAZYFS`.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs three LazyFS mounts (scripts/ci/lazyfs_kill.sh, COORDD_TEST_LAZYFS)"]
+async fn voters_killed_mid_write_on_lazyfs_keep_every_answer_under_strict() {
+    let lazyfs = LazyFs::from_env();
+    voters_killed_mid_write_keep_every_answer(
+        "kill-lazyfs-strict",
+        "journaled-strict-v1",
+        Some(&lazyfs),
+    )
+    .await;
+}
+
+/// [`voters_killed_mid_write_on_lazyfs_keep_every_answer_under_strict`],
+/// under the replay-backed profile.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs three LazyFS mounts (scripts/ci/lazyfs_kill.sh, COORDD_TEST_LAZYFS)"]
+async fn voters_killed_mid_write_on_lazyfs_keep_every_answer_under_replay() {
+    let lazyfs = LazyFs::from_env();
+    voters_killed_mid_write_keep_every_answer(
+        "kill-lazyfs-replay",
+        "journaled-replay-v1",
+        Some(&lazyfs),
+    )
+    .await;
+}
+
+/// Three LazyFS mounts, one per voter (task-j05 step 6's power-loss
+/// variant), under the directory `COORDD_TEST_LAZYFS` names:
+/// - `n1`, `n2`, `n3`: the mounts, each a voter's directory;
+/// - `n1.fifo` ...: each mount's fault FIFO;
+/// - `n1.done.log` ...: what a reader the script keeps on each mount's
+///   completion FIFO has read, one `finished::clear-cache` a clear.
+#[cfg(debug_assertions)]
+struct LazyFs {
+    root: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl LazyFs {
+    fn from_env() -> Self {
+        let root = std::env::var_os("COORDD_TEST_LAZYFS")
+            .map(PathBuf::from)
+            .expect("COORDD_TEST_LAZYFS names the directory of three LazyFS mounts");
+        for n in 1..=3 {
+            let mount = root.join(format!("n{n}"));
+            let mounted = Command::new("mountpoint")
+                .arg("-q")
+                .arg(&mount)
+                .status()
+                .expect("mountpoint");
+            assert!(mounted.success(), "{} is not a mount", mount.display());
+        }
+        LazyFs { root }
+    }
+
+    /// The cluster's directory, with each mount emptied of an earlier
+    /// run's files and the stopped copies gone.
+    fn emptied(&self) -> PathBuf {
+        for n in 1..=3 {
+            empty_dir(&self.root.join(format!("n{n}")));
+        }
+        let _ = std::fs::remove_dir_all(self.root.join("stopped"));
+        self.root.clone()
+    }
+
+    /// Drop every write voter `n`'s mount holds unsynced, and wait until
+    /// LazyFS says it has: one more `finished::clear-cache` than before
+    /// the command was sent. One deadline covers opening the fault FIFO,
+    /// sending the command and the acknowledgement, so a LazyFS that
+    /// stopped reading names the voter rather than hanging the test.
+    fn clear_cache(&self, n: usize) {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Nonblocking: an open for writing then fails at once, rather
+        // than blocking, while the FIFO has no reader.
+        let nonblock = i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).expect("a flag");
+        let done = self.root.join(format!("n{n}.done.log"));
+        let finished = || -> usize {
+            std::fs::read_to_string(&done)
+                .unwrap_or_else(|e| panic!("n{n}'s completion log {}: {e}", done.display()))
+                .lines()
+                .filter(|l| *l == "finished::clear-cache")
+                .count()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let before = finished();
+        let fifo_path = self.root.join(format!("n{n}.fifo"));
+        let mut fifo = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nonblock)
+                .open(&fifo_path)
+            {
+                Ok(fifo) => break fifo,
+                Err(e) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "n{n}'s LazyFS is not reading its fault FIFO: {e}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        fifo.write_all(b"lazyfs::clear-cache\n")
+            .unwrap_or_else(|e| panic!("n{n}'s clear-cache command: {e}"));
+        drop(fifo);
+        loop {
+            let now = finished();
+            assert!(
+                now >= before,
+                "n{n}'s completion log went back from {before} to {now}"
+            );
+            if now > before {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "LazyFS did not finish clearing n{n}'s cache"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("n{n}: unsynced writes dropped");
+    }
+}
+
+/// Sync every file and directory under `dir`, and `dir` itself.
+fn sync_tree(dir: &Path) {
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() && !path.is_symlink() {
+            sync_tree(&path);
+        } else if path.is_file() {
+            std::fs::File::open(&path)
+                .and_then(|f| f.sync_all())
+                .unwrap_or_else(|e| panic!("sync {}: {e}", path.display()));
+        }
+    }
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .unwrap_or_else(|e| panic!("sync {}: {e}", dir.display()));
+}
+
+/// Remove everything inside `dir`, leaving `dir` itself, which may be a
+/// mount point.
+fn empty_dir(dir: &Path) {
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() && !path.is_symlink() {
+            std::fs::remove_dir_all(&path).expect("remove");
+        } else {
+            std::fs::remove_file(&path).expect("remove");
+        }
+    }
+}
+
+/// Make `to` hold exactly what `from` holds. `to` is emptied, not
+/// replaced, since it may be a mount point.
+fn copy_contents(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create");
+    empty_dir(to);
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(from.join("."))
+        .arg(to)
+        .status()
+        .expect("cp");
+    assert!(copied.success());
 }

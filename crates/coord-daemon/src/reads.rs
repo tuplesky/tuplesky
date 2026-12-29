@@ -15,9 +15,12 @@
 //! drives it ([`crate::voter::Voter::on_read`] and
 //! [`crate::voter::Voter::pump_reads`]), and [`evaluate`] is the plan.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
-use coord_collector::{MonotonicMillis, ReadAnswerV1, ReadOutcomeV1, ReadRefusal, ReadV1};
+use coord_collector::{
+    FreshnessAnswerV1, FreshnessAskV1, FreshnessOutcomeV1, MonotonicMillis, ReadAnswerV1,
+    ReadOutcomeV1, ReadRefusal, ReadV1,
+};
 use coord_state::{PlanLimits, plan};
 use coord_storage::retry::{self, Admission, RetryBinding};
 use coord_storage::{GatedView, ViewBudget, build_authorized_view};
@@ -27,6 +30,12 @@ use coord_types::ids::{Ballot, ExecutionPosition, ReplicaId};
 use coord_types::logical_v1::LogicalRequest;
 
 use crate::voter::Origin;
+
+pub mod rounds;
+pub mod wait;
+
+use rounds::Rounds;
+use wait::{Lapse, Standing, Wait};
 
 /// How many reads a leader holds at once. Past it a read is refused and
 /// ordered instead, which costs it latency and nothing else.
@@ -60,6 +69,24 @@ pub const READ_WAIT_MILLIS: u64 = 1_000;
 /// nothing back for longer than this.
 pub const ROUND_SPACING_MILLIS: u64 = 5;
 
+/// How many freshness asks a leader holds at once (#320). Each voter asks
+/// about once a half allowance, so a domain's leader holds a handful at
+/// most; past this an ask is refused, and its voter asks again.
+pub const ASKS_HELD: usize = 256;
+
+/// How many freshness asks a leader holds from one origin (#320 follow-up),
+/// so one voter, or one connection, can't take the slots the others need.
+///
+/// A voter asks once a half allowance while its asks are held, and an
+/// answer stamps its ask's send time, which is no use once the allowance
+/// has passed (the voter forgets such an ask). So at most three of a
+/// voter's asks can still make it fresh: one sent now, one half an
+/// allowance ago and one a whole allowance ago. Four is room for those
+/// and one more. Past it the ask is refused as busy, the voter asks
+/// again an eighth of an allowance later, and an ask held for nothing
+/// leaves at [`READ_WAIT_MILLIS`] at the latest.
+pub const ASKS_HELD_PER_ORIGIN: usize = 4;
+
 pub use coord_collector::servable;
 
 /// What the leader knows when a read arrives or is pumped.
@@ -82,27 +109,32 @@ pub struct Held {
     pub read: ReadV1,
     /// The request it carries, decoded.
     pub logical: LogicalRequest,
-    /// Its read index.
-    index: u64,
-    /// The first round that started after it arrived.
-    after_round: u64,
-    /// When it arrived.
-    arrived: MonotonicMillis,
-    /// When a round started after it arrived was first seen confirmed.
-    confirmed_at: Option<MonotonicMillis>,
-    /// When everything below its index had also executed.
-    due_at: Option<MonotonicMillis>,
-    /// The position the snapshot it is planned over must reach, once
-    /// everything below its index has executed.
-    pub required: Option<ExecutionPosition>,
+    /// What it waits for.
+    pub wait: Wait,
+    /// Where it stood at the last pump.
+    standing: Standing,
 }
 
-/// A confirmation round in flight.
+/// A freshness ask held at the leader (#320). Held as a read is, without
+/// the request: it is due on the read's two conditions, and its answer is
+/// the position the leader had executed through then.
 #[derive(Clone, Debug)]
-struct Round {
-    ballot: Ballot,
-    started: MonotonicMillis,
-    confirmed_by: BTreeSet<ReplicaId>,
+struct HeldAsk {
+    /// Where its answer goes.
+    origin: Origin,
+    /// The ask as the voter sent it.
+    ask: FreshnessAskV1,
+    /// What it waits for.
+    wait: Wait,
+}
+
+/// What [`ReadBarrier`] did with freshness asks since boot (#320).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AskCounts {
+    /// Asks answered with a position.
+    pub answered: u64,
+    /// Asks refused.
+    pub refused: u64,
 }
 
 /// What [`ReadBarrier`] has done since boot (diagnostic).
@@ -140,14 +172,14 @@ pub struct ReadBarrier {
     /// Boxed (task-d60, step 3): a pump moves the reads it takes out and
     /// the ones it holds again, and a held read carries its request.
     held: VecDeque<Box<Held>>,
-    /// The number the next round takes. Rounds are numbered across
-    /// ballots, so an answer to a round of another ballot never matches.
-    next_round: u64,
-    rounds: BTreeMap<u64, Round>,
-    /// The highest round confirmed, and its ballot.
-    confirmed: Option<(Ballot, u64)>,
+    /// The freshness asks held (#320), which share the reads' rounds.
+    asks: VecDeque<HeldAsk>,
+    /// The rounds, and which confirmed.
+    rounds: Rounds,
     /// What came of it.
     pub counts: ReadCounts,
+    /// What came of the freshness asks.
+    pub ask_counts: AskCounts,
 }
 
 impl ReadBarrier {
@@ -159,6 +191,117 @@ impl ReadBarrier {
     /// Reads held.
     pub fn held(&self) -> usize {
         self.held.len()
+    }
+
+    /// Whether anything is held: a read or a freshness ask.
+    pub fn holds_any(&self) -> bool {
+        !self.held.is_empty() || !self.asks.is_empty()
+    }
+
+    /// Take a freshness ask from `origin`, or refuse it at once (#320).
+    ///
+    /// Refused where a read would be: the voter does not lead the ballot
+    /// the ask names, or has proposed nothing in it yet, or holds as many
+    /// asks as it bounds, from `origin` or from all.
+    pub fn admit_ask(
+        &mut self,
+        origin: Origin,
+        ask: FreshnessAskV1,
+        leading: Option<Leading>,
+        now: MonotonicMillis,
+    ) -> Result<(), (Origin, FreshnessAnswerV1)> {
+        let refuse = |this: &mut Self, ballot: Ballot, reason| {
+            this.ask_counts.refused += 1;
+            Err((origin, ask_refusal(ask.ask, ballot, reason)))
+        };
+        let Some(leading) = leading.filter(|l| l.ballot == ask.ballot) else {
+            let ballot = leading.map_or(ask.ballot, |l| l.ballot);
+            return refuse(self, ballot, ReadRefusal::NotLeading);
+        };
+        let Some(index) = leading.index else {
+            return refuse(self, leading.ballot, ReadRefusal::NothingProposed);
+        };
+        if self.asks.len() >= ASKS_HELD
+            || self
+                .asks
+                .iter()
+                .filter(|held| held.origin == origin)
+                .count()
+                >= ASKS_HELD_PER_ORIGIN
+        {
+            return refuse(self, leading.ballot, ReadRefusal::Busy);
+        }
+        self.asks.push_back(HeldAsk {
+            origin,
+            ask,
+            wait: Wait::new(leading.ballot, index, &self.rounds, now),
+        });
+        Ok(())
+    }
+
+    /// The answers due to the freshness asks held (#320).
+    ///
+    /// An ask is answered once a round started after it arrived has
+    /// confirmed and everything the leader proposed below its index has
+    /// executed: the two conditions a read is due on (task-d50). The
+    /// answer is `executed_through` at that moment. Everything the domain
+    /// committed before the ask arrived was either proposed in this
+    /// ballot below the index or learned in an earlier one, which the
+    /// total chain orders ahead of this ballot's first proposal (task-d06),
+    /// so it has executed at or below that position. An ask past
+    /// [`READ_WAIT_MILLIS`], or held when the ballot is no longer led, is
+    /// refused.
+    ///
+    /// Called before [`ReadBarrier::take_due`], which drops the rounds
+    /// that have aged out.
+    pub fn take_due_asks(
+        &mut self,
+        leading: Option<Leading>,
+        now: MonotonicMillis,
+        executed_below: impl Fn(u64) -> bool,
+        executed_through: ExecutionPosition,
+    ) -> Vec<(Origin, FreshnessAnswerV1)> {
+        if self.asks.is_empty() {
+            return Vec::new();
+        }
+        let mut answers = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.asks.len());
+        for mut held in core::mem::take(&mut self.asks) {
+            let standing = held.wait.advance(
+                leading.map(|l| l.ballot),
+                &self.rounds,
+                now,
+                READ_WAIT_MILLIS,
+                &executed_below,
+                executed_through,
+            );
+            let outcome = match standing {
+                Standing::Waits => {
+                    kept.push_back(held);
+                    continue;
+                }
+                Standing::Due(position) => {
+                    self.ask_counts.answered += 1;
+                    FreshnessOutcomeV1::Through { position }
+                }
+                Standing::Lapsed(lapse) => {
+                    self.ask_counts.refused += 1;
+                    FreshnessOutcomeV1::Refused {
+                        reason: lapse.into(),
+                    }
+                }
+            };
+            answers.push((
+                held.origin,
+                FreshnessAnswerV1 {
+                    ballot: held.wait.ballot(),
+                    ask: held.ask.ask,
+                    outcome,
+                },
+            ));
+        }
+        self.asks = kept;
+        answers
     }
 
     /// Take `read` from `origin`, or refuse it at once (boxed: the
@@ -194,12 +337,8 @@ impl ReadBarrier {
             origin,
             read,
             logical,
-            index,
-            after_round: self.next_round,
-            arrived: now,
-            confirmed_at: None,
-            due_at: None,
-            required: None,
+            wait: Wait::new(leading.ballot, index, &self.rounds, now),
+            standing: Standing::Waits,
         }));
         Ok(())
     }
@@ -241,18 +380,15 @@ impl ReadBarrier {
             return None;
         }
         self.rounds
-            .values()
-            .filter(|r| r.ballot == ballot)
-            .map(|r| r.started.plus(ROUND_SPACING_MILLIS))
-            .max()
+            .youngest(ballot)
+            .map(|started| started.plus(ROUND_SPACING_MILLIS))
     }
 
     /// Whether a held read of `ballot` arrived after the last round
     /// started, so it needs one of its own.
     fn uncovered(&self, ballot: Ballot) -> bool {
-        self.held
-            .iter()
-            .any(|h| h.read.ballot == ballot && h.after_round >= self.next_round)
+        let needs = |wait: &Wait| wait.needs_a_round(ballot, &self.rounds);
+        self.held.iter().any(|h| needs(&h.wait)) || self.asks.iter().any(|a| needs(&a.wait))
     }
 
     /// [`ReadBarrier::round_to_start`] with the spacing given, so the
@@ -267,58 +403,25 @@ impl ReadBarrier {
         if !self.uncovered(ballot) {
             return None;
         }
-        let too_soon = self
-            .rounds
-            .values()
-            .any(|r| r.ballot == ballot && now.get().saturating_sub(r.started.get()) < spacing);
-        if too_soon {
-            return None;
-        }
-        let round = self.next_round;
-        self.next_round += 1;
-        self.rounds.insert(
-            round,
-            Round {
-                ballot,
-                started: now,
-                confirmed_by: BTreeSet::new(),
-            },
-        );
-        self.counts.rounds += 1;
         // The negative control (`skip-read-confirmation`, never in a
         // shipped build) confirms every round as it starts, so that the
         // register check can show what the round is for.
-        if slow_size <= 1 || cfg!(feature = "skip-read-confirmation") {
-            self.confirmed = Some((ballot, round));
-            self.counts.confirmed += 1;
-            self.rounds.remove(&round);
-        }
-        Some(round)
+        let slow_size = if cfg!(feature = "skip-read-confirmation") {
+            1
+        } else {
+            slow_size
+        };
+        let started = self.rounds.start(ballot, slow_size, now, spacing)?;
+        self.counts.rounds += 1;
+        self.counts.confirmed += u64::from(started.confirmed);
+        Some(started.round)
     }
 
     /// `from` confirmed `round` at `ballot`. The round confirms once
     /// `slow_size` voters have, the leader counted as one of them.
     pub fn on_confirmed(&mut self, from: ReplicaId, ballot: Ballot, round: u64, slow_size: usize) {
-        let Some(r) = self.rounds.get_mut(&round) else {
-            return;
-        };
-        if r.ballot != ballot || from == ballot.leader {
-            return;
-        }
-        r.confirmed_by.insert(from);
-        if r.confirmed_by.len() + 1 < slow_size {
-            return;
-        }
-        if self
-            .confirmed
-            .is_none_or(|(b, at)| b != ballot || at < round)
-        {
-            self.confirmed = Some((ballot, round));
-            self.counts.confirmed += 1;
-        }
-        // A later round confirming covers every read an earlier one
-        // would have.
-        self.rounds.retain(|n, _| *n > round);
+        let confirmed = self.rounds.answered(from, ballot, round, slow_size);
+        self.counts.confirmed += u64::from(confirmed);
     }
 
     /// The reads that may be planned now, and the refusals due.
@@ -336,50 +439,43 @@ impl ReadBarrier {
         executed_below: impl Fn(u64) -> bool,
         executed_through: ExecutionPosition,
     ) -> (Vec<Box<Held>>, Vec<(Origin, ReadAnswerV1)>) {
+        let leads = leading.map(|l| l.ballot);
         let mut due = Vec::new();
         let mut refused = Vec::new();
         // In place first: most pumps neither refuse a read nor find one
         // due, and then nothing leaves the queue (task-d60, step 3).
         let mut leaving = false;
         for held in &mut self.held {
-            let ballot = held.read.ballot;
-            if refusal_of(held, leading, now).is_some() {
-                leaving = true;
-                continue;
-            }
-            if held.confirmed_at.is_none() && covered(self.confirmed, held, ballot) {
-                held.confirmed_at = Some(now);
-            }
-            if held.required.is_none() && held.confirmed_at.is_some() && executed_below(held.index)
-            {
-                held.required = Some(executed_through);
-                held.due_at = Some(now);
-            }
-            leaving |= held.required.is_some();
+            held.standing = held.wait.advance(
+                leads,
+                &self.rounds,
+                now,
+                READ_WAIT_MILLIS,
+                &executed_below,
+                executed_through,
+            );
+            leaving |= held.standing != Standing::Waits;
         }
         if leaving {
             let mut kept = VecDeque::with_capacity(self.held.len());
             for held in core::mem::take(&mut self.held) {
-                let ballot = held.read.ballot;
-                if let Some(reason) = refusal_of(&held, leading, now) {
-                    self.counts.refused += 1;
-                    refused.push((
-                        held.origin,
-                        refusal(held.read.request.retry_key, ballot, reason),
-                    ));
-                } else if held.required.is_some() {
-                    due.push(held);
-                } else {
-                    kept.push_back(held);
+                match held.standing {
+                    Standing::Waits => kept.push_back(held),
+                    Standing::Due(_) => due.push(held),
+                    Standing::Lapsed(lapse) => {
+                        self.counts.refused += 1;
+                        let ballot = held.wait.ballot();
+                        refused.push((
+                            held.origin,
+                            refusal(held.read.request.retry_key, ballot, lapse.into()),
+                        ));
+                    }
                 }
             }
             self.held = kept;
         }
         // A round older than any read's wait is not going to answer one.
-        self.rounds.retain(|_, r| {
-            now.get().saturating_sub(r.started.get()) <= READ_WAIT_MILLIS
-                && leading.is_some_and(|l| l.ballot == r.ballot)
-        });
+        self.rounds.forget(leads, now, READ_WAIT_MILLIS);
         (due, refused)
     }
 
@@ -397,13 +493,10 @@ impl ReadBarrier {
 
     /// Count `held` served at `now`, and how long it waited.
     pub fn served(&mut self, held: &Held, now: MonotonicMillis) {
-        let since = |at: Option<MonotonicMillis>| {
-            at.map_or(0, |at| at.get().saturating_sub(held.arrived.get()))
-        };
+        let [confirm, index, waited] = held.wait.waited(now);
         self.counts.served += 1;
-        self.counts.waited_confirm_ms += since(held.confirmed_at);
-        self.counts.waited_index_ms += since(held.due_at);
-        let waited = since(Some(now));
+        self.counts.waited_confirm_ms += confirm;
+        self.counts.waited_index_ms += index;
         self.counts.waited_ms += waited;
         self.counts
             .waited
@@ -416,22 +509,13 @@ impl ReadBarrier {
     }
 }
 
-/// Whether a round of `ballot` that confirmed covers `held`.
-fn covered(confirmed: Option<(Ballot, u64)>, held: &Held, ballot: Ballot) -> bool {
-    confirmed.is_some_and(|(b, round)| b == ballot && round >= held.after_round)
-}
-
-/// Why `held` is refused now, if it is: its ballot is no longer led,
-/// or it waited past [`READ_WAIT_MILLIS`].
-fn refusal_of(held: &Held, leading: Option<Leading>, now: MonotonicMillis) -> Option<ReadRefusal> {
-    match leading {
-        Some(l) if l.ballot == held.read.ballot => None,
-        _ => Some(ReadRefusal::NotLeading),
+impl From<Lapse> for ReadRefusal {
+    fn from(lapse: Lapse) -> Self {
+        match lapse {
+            Lapse::NotLeading => ReadRefusal::NotLeading,
+            Lapse::Expired => ReadRefusal::Expired,
+        }
     }
-    .or_else(|| {
-        (now.get().saturating_sub(held.arrived.get()) > READ_WAIT_MILLIS)
-            .then_some(ReadRefusal::Expired)
-    })
 }
 
 /// A refusal answer.
@@ -444,6 +528,15 @@ pub fn refusal(
         retry_key,
         ballot,
         outcome: ReadOutcomeV1::Refused { reason },
+    }
+}
+
+/// A freshness ask's refusal (#320).
+pub fn ask_refusal(ask: u64, ballot: Ballot, reason: ReadRefusal) -> FreshnessAnswerV1 {
+    FreshnessAnswerV1 {
+        ballot,
+        ask,
+        outcome: FreshnessOutcomeV1::Refused { reason },
     }
 }
 
@@ -478,7 +571,7 @@ pub enum Evaluated {
 /// refusal is an outcome the ordered path records, and recording it is
 /// not this path's to skip.
 pub fn evaluate<V: OrderedRead>(gated: &GatedView<V>, held: &Held) -> Evaluated {
-    let Some(required) = held.required else {
+    let Some(required) = held.wait.required() else {
         return Evaluated::NotYet;
     };
     if gated.meta().frontier.execution_position < required {
@@ -553,6 +646,8 @@ fn read_only(outcome: &coord_state::Outcome) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::*;
     use coord_types::RetryKey;
     use coord_types::ids::{
@@ -827,10 +922,10 @@ mod tests {
             "a proposal below the index has not executed"
         );
         let (due, _) = barrier.take_due(leading(b, 9), T0, |index| index <= 7, at(8));
-        assert_eq!(due[0].required, Some(at(8)));
+        assert_eq!(due[0].wait.required(), Some(at(8)));
         barrier.hold_again(due.into_iter().next().unwrap());
         let (due, _) = barrier.take_due(leading(b, 9), T0, |_| true, at(12));
-        assert_eq!(due[0].required, Some(at(8)));
+        assert_eq!(due[0].wait.required(), Some(at(8)));
     }
 
     /// A served read's waits are counted from its arrival: until its
@@ -887,6 +982,143 @@ mod tests {
         let (due, refused) = barrier.take_due(leading(b, 3), later, |_| true, at(5));
         assert!(due.is_empty());
         assert_eq!(refusal_of(&refused[0].1), Some(ReadRefusal::Expired));
+    }
+
+    fn ask(n: u64, b: Ballot) -> FreshnessAskV1 {
+        FreshnessAskV1 { ballot: b, ask: n }
+    }
+
+    fn through(answer: &FreshnessAnswerV1) -> Result<ExecutionPosition, ReadRefusal> {
+        match answer.outcome {
+            FreshnessOutcomeV1::Through { position } => Ok(position),
+            FreshnessOutcomeV1::Refused { reason } => Err(reason),
+        }
+    }
+
+    /// A freshness ask (#320) is answered on a read's two conditions: a
+    /// round started after it arrived confirmed, and everything below its
+    /// index executed. The answer is the position executed through then.
+    /// A round already out when it arrived does not answer it.
+    #[test]
+    fn a_freshness_ask_is_answered_once_a_later_round_confirms_and_its_index_executed() {
+        let b = ballot(1);
+        let mut barrier = ReadBarrier::new();
+        barrier
+            .admit(Origin::Local, read(1, b, range()), leading(b, 3), T0)
+            .unwrap();
+        let first = barrier.round_to_start(b, 2, T0).unwrap();
+        barrier
+            .admit_ask(Origin::Connection(4), ask(7, b), leading(b, 5), T0)
+            .unwrap();
+        assert!(barrier.holds_any());
+        barrier.on_confirmed(ReplicaId([2; 16]), b, first, 2);
+        assert!(
+            barrier
+                .take_due_asks(leading(b, 5), T0, |_| true, at(9))
+                .is_empty(),
+            "the round out when the ask arrived does not answer it"
+        );
+        let second = barrier
+            .round_to_start(b, 2, T0.plus(ROUND_SPACING_MILLIS))
+            .expect("the ask needs a round of its own");
+        barrier.on_confirmed(ReplicaId([2; 16]), b, second, 2);
+        assert!(
+            barrier
+                .take_due_asks(leading(b, 6), T0, |index| index < 5, at(9))
+                .is_empty(),
+            "a proposal below its index has not executed"
+        );
+        let answers = barrier.take_due_asks(leading(b, 6), T0, |index| index <= 5, at(11));
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].0, Origin::Connection(4));
+        assert_eq!(answers[0].1.ask, 7);
+        assert_eq!(through(&answers[0].1), Ok(at(11)));
+        assert_eq!(barrier.ask_counts.answered, 1);
+        // The read is still held; the asks are not.
+        assert_eq!(barrier.held(), 1);
+    }
+
+    /// An ask is refused where a read is: another ballot, nothing
+    /// proposed, the leader gone from its ballot, or too long a wait.
+    #[test]
+    fn a_freshness_ask_is_refused_where_a_read_is() {
+        let b = ballot(1);
+        let mut barrier = ReadBarrier::new();
+        let (_, answer) = barrier
+            .admit_ask(Origin::Local, ask(1, b), leading(ballot(2), 3), T0)
+            .unwrap_err();
+        assert_eq!(through(&answer), Err(ReadRefusal::NotLeading));
+        let mut nothing = leading(b, 0).unwrap();
+        nothing.index = None;
+        let (_, answer) = barrier
+            .admit_ask(Origin::Local, ask(2, b), Some(nothing), T0)
+            .unwrap_err();
+        assert_eq!(through(&answer), Err(ReadRefusal::NothingProposed));
+
+        barrier
+            .admit_ask(Origin::Local, ask(3, b), leading(b, 3), T0)
+            .unwrap();
+        let answers = barrier.take_due_asks(leading(ballot(2), 1), T0, |_| true, at(5));
+        assert_eq!(through(&answers[0].1), Err(ReadRefusal::NotLeading));
+
+        barrier
+            .admit_ask(Origin::Local, ask(4, b), leading(b, 3), T0)
+            .unwrap();
+        let later = T0.plus(READ_WAIT_MILLIS + 1);
+        let answers = barrier.take_due_asks(leading(b, 3), later, |_| true, at(5));
+        assert_eq!(through(&answers[0].1), Err(ReadRefusal::Expired));
+        assert!(!barrier.holds_any());
+        assert_eq!(barrier.ask_counts.refused, 4);
+    }
+
+    /// One origin holds at most [`ASKS_HELD_PER_ORIGIN`] asks and all of
+    /// them at most [`ASKS_HELD`] (#320 follow-up): past either an ask
+    /// is refused as busy, and one origin's asks don't take the others'
+    /// slots. Answering an origin's asks frees its slots.
+    #[test]
+    fn a_leader_holds_a_bounded_number_of_freshness_asks_from_each_origin() {
+        let b = ballot(1);
+        let mut barrier = ReadBarrier::new();
+        let busy = Err(ReadRefusal::Busy);
+        for n in 0..ASKS_HELD_PER_ORIGIN as u64 {
+            barrier
+                .admit_ask(Origin::Connection(4), ask(n, b), leading(b, 3), T0)
+                .unwrap();
+        }
+        let (origin, answer) = barrier
+            .admit_ask(Origin::Connection(4), ask(99, b), leading(b, 3), T0)
+            .unwrap_err();
+        assert_eq!((origin, through(&answer)), (Origin::Connection(4), busy));
+        // Another origin is not held back by the first.
+        barrier
+            .admit_ask(Origin::Connection(5), ask(100, b), leading(b, 3), T0)
+            .unwrap();
+        barrier
+            .admit_ask(Origin::Local, ask(101, b), leading(b, 3), T0)
+            .unwrap();
+
+        // Answered, the first origin's asks free its slots.
+        let round = barrier.round_to_start(b, 2, T0).unwrap();
+        barrier.on_confirmed(ReplicaId([2; 16]), b, round, 2);
+        let answers = barrier.take_due_asks(leading(b, 3), T0, |_| true, at(5));
+        assert_eq!(answers.len(), ASKS_HELD_PER_ORIGIN + 2);
+        assert!(answers.iter().all(|(_, a)| through(a) == Ok(at(5))));
+        barrier
+            .admit_ask(Origin::Connection(4), ask(102, b), leading(b, 3), T0)
+            .unwrap();
+
+        // All origins together hold at most ASKS_HELD.
+        let mut barrier = ReadBarrier::new();
+        for n in 0..ASKS_HELD as u64 {
+            barrier
+                .admit_ask(Origin::Connection(n), ask(n, b), leading(b, 3), T0)
+                .unwrap();
+        }
+        let (_, answer) = barrier
+            .admit_ask(Origin::Connection(u64::MAX), ask(0, b), leading(b, 3), T0)
+            .unwrap_err();
+        assert_eq!(through(&answer), busy);
+        assert_eq!(barrier.ask_counts.refused, 1);
     }
 
     /// Reads that arrive within the spacing of a round start none of
@@ -1119,7 +1351,7 @@ mod tests {
             assert!(refused.is_empty());
             for held in due {
                 let seq = held.read.request.retry_key.request_sequence.get();
-                let waited = t - held.arrived.get();
+                let waited = t - held.wait.arrived().get();
                 if clients.contains(&seq) {
                     client.push(waited);
                     if in_a_loop {

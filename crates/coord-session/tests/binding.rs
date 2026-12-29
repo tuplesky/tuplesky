@@ -791,6 +791,201 @@ fn watch_output_is_gated_per_selected_batch_and_progress_cannot_bypass_it() {
     ));
 }
 
+/// A policy this node may hold too stale to read (#312, #320 review)
+/// discloses nothing, and is not a denial either: a bind is refused as
+/// unavailable, output is held as pending, and a watch closes as
+/// source-lost at the last revision it gave, each of which the caller
+/// asks again about. The caller's credential is not refused, so a
+/// client does not throw it away: a stale node refuses a bind before it
+/// reads the credential, the same way for a good token and a bad one, so
+/// its refusal says nothing about the token (#320 follow-up). A barrier
+/// that cannot be read at all still denies.
+#[test]
+fn a_stale_policy_holds_output_and_loses_the_watch_rather_than_denying() {
+    struct Stale;
+    impl coord_session::PolicySource for Stale {
+        fn barrier(
+            &self,
+            _: NamespaceId,
+            _: &SessionId,
+        ) -> Result<coord_session::AuthorizationBarrier, coord_session::PolicyError> {
+            Err(coord_session::PolicyError::Stale)
+        }
+        fn fresh(&self) -> bool {
+            false
+        }
+    }
+    // A source that says it is fresh and then reads stale: the binding
+    // has read the credential by then, and is still refused as stale.
+    struct Lagging;
+    impl coord_session::PolicySource for Lagging {
+        fn barrier(
+            &self,
+            _: NamespaceId,
+            _: &SessionId,
+        ) -> Result<coord_session::AuthorizationBarrier, coord_session::PolicyError> {
+            Err(coord_session::PolicyError::Stale)
+        }
+    }
+    struct Down;
+    impl coord_session::PolicySource for Down {
+        fn barrier(
+            &self,
+            _: NamespaceId,
+            _: &SessionId,
+        ) -> Result<coord_session::AuthorizationBarrier, coord_session::PolicyError> {
+            Err(coord_session::PolicyError::Unavailable)
+        }
+    }
+    let ring = ring();
+    let domain = Domain::new();
+    let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+    let mut f = frontend(&ring);
+    let bind = frame_of(&bind_frame(&token(&ring, SESSION, NOW + 1000)).unwrap());
+    assert_eq!(
+        f.on_frame(&clock(NOW), at(NOW), 2, &bind, &hub, &Stale),
+        Ingress::Rejected(BindError::Stale)
+    );
+    // The same refusal for a token signed by a key the frontend does not
+    // trust: a stale node never reads the credential, so it can't say
+    // whether it would have taken it. A fresh node refuses that token
+    // for what it is.
+    let foreign = frame_of(&bind_frame(&token(&ring_other(), SESSION, NOW + 1000)).unwrap());
+    assert_eq!(
+        f.on_frame(&clock(NOW), at(NOW), 3, &foreign, &hub, &Stale),
+        Ingress::Rejected(BindError::Stale)
+    );
+    assert!(matches!(
+        f.on_frame(&clock(NOW), at(NOW), 3, &foreign, &hub, &domain.policy()),
+        Ingress::Rejected(BindError::Token(_))
+    ));
+    assert_eq!(
+        f.on_frame(&clock(NOW), at(NOW), 5, &bind, &hub, &Lagging),
+        Ingress::Rejected(BindError::Stale)
+    );
+    assert_eq!(
+        f.on_frame(&clock(NOW), at(NOW), 6, &bind, &hub, &Down),
+        Ingress::Rejected(BindError::Unavailable)
+    );
+    assert!(matches!(
+        f.on_frame(&clock(NOW), at(NOW), 1, &bind, &hub, &domain.policy()),
+        Ingress::Bound(_)
+    ));
+
+    // Output: pending while stale, answered once fresh, denied by a
+    // barrier that cannot be read.
+    let (c4, read) = request(4, range(b"a"));
+    assert!(matches!(
+        f.on_frame(&clock(NOW), at(NOW), 1, &read, &hub, &domain.policy()),
+        Ingress::Action(Action::FanOut(_))
+    ));
+    let held = f
+        .deliver(delivery(1, 4, c4, range_outcome(b"a")), &Stale)
+        .answered();
+    assert!(matches!(outcome_of(&held), OutcomeV1::Pending), "{held:?}");
+    assert_eq!((f.deferred, f.denied), (1, 0), "deferred, not denied");
+    let answered = f
+        .deliver(delivery(1, 4, c4, range_outcome(b"a")), &domain.policy())
+        .answered();
+    assert!(matches!(outcome_of(&answered), OutcomeV1::Ok { .. }));
+    assert!(is_denied(
+        &f.deliver(delivery(1, 4, c4, range_outcome(b"a")), &Down)
+            .answered()
+    ));
+    assert_eq!((f.deferred, f.denied), (1, 1));
+
+    // A watch: a revision given while fresh, then the next one stale.
+    let open = frame_of(
+        &MessageV1::WatchOpen(WatchOpenV1 {
+            watch_id: 7,
+            namespace: NS,
+            key: BoundedBytes::new(b"a".to_vec()).unwrap(),
+            range_end: None,
+            start_revision: None,
+            prev_kv: false,
+            progress_notify: true,
+        })
+        .encode()
+        .unwrap(),
+    );
+    let registration = match f.on_frame(&clock(NOW), at(NOW), 1, &open, &hub, &domain.policy()) {
+        Ingress::Action(Action::WatchOpened { registration, .. }) => registration,
+        other => panic!("{other:?}"),
+    };
+    hub.replay_complete(registration.id).unwrap();
+    let event = KvEvent {
+        kind: KvEventKind::Put,
+        key: b"a".to_vec(),
+        entry: Some(entry(b"v")),
+        prev: None,
+    };
+    let kinds = |frames: &[Vec<u8>]| -> Vec<String> {
+        frames
+            .iter()
+            .map(|fr| match decode_stream(fr).unwrap().remove(0) {
+                MessageV1::WatchEvents(e) => format!("events@{}", e.revision.get()),
+                MessageV1::WatchProgress(p) => format!("progress@{}", p.revision.get()),
+                MessageV1::WatchClose(c) => format!(
+                    "close:{:?}@{}",
+                    c.reason,
+                    c.last_complete_revision.map_or(0, KvRevision::get)
+                ),
+                _ => "other".into(),
+            })
+            .collect()
+    };
+    hub.publish(
+        NS,
+        KvRevision::new(1).unwrap(),
+        std::slice::from_ref(&event),
+    )
+    .unwrap();
+    let frames = f.pump_watch(&clock(NOW), 1, 7, &hub, &domain.policy());
+    assert_eq!(kinds(&frames), ["events@1"]);
+    hub.publish(
+        NS,
+        KvRevision::new(2).unwrap(),
+        std::slice::from_ref(&event),
+    )
+    .unwrap();
+    let frames = f.pump_watch(&clock(NOW), 1, 7, &hub, &Stale);
+    assert_eq!(kinds(&frames), ["close:SourceLost@1"]);
+    assert_eq!(
+        (f.deferred, f.denied),
+        (1, 1),
+        "a lost source is not a denial"
+    );
+    // The same batch under a barrier that cannot be read: unauthorized.
+    let open8 = frame_of(
+        &MessageV1::WatchOpen(WatchOpenV1 {
+            watch_id: 8,
+            namespace: NS,
+            key: BoundedBytes::new(b"a".to_vec()).unwrap(),
+            range_end: None,
+            start_revision: None,
+            prev_kv: false,
+            progress_notify: false,
+        })
+        .encode()
+        .unwrap(),
+    );
+    let registration = match f.on_frame(&clock(NOW), at(NOW), 1, &open8, &hub, &domain.policy()) {
+        Ingress::Action(Action::WatchOpened { registration, .. }) => registration,
+        other => panic!("{other:?}"),
+    };
+    hub.replay_complete(registration.id).unwrap();
+    hub.publish(
+        NS,
+        KvRevision::new(3).unwrap(),
+        std::slice::from_ref(&event),
+    )
+    .unwrap();
+    let frames = f.pump_watch(&clock(NOW), 1, 8, &hub, &Down);
+    let closed = kinds(&frames);
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert!(closed[0].starts_with("close:Unauthorized@"), "{closed:?}");
+}
+
 #[test]
 fn previously_authorized_in_flight_work_follows_documented_semantics() {
     let ring = ring();
@@ -1219,6 +1414,372 @@ fn a_projection_that_is_behind_holds_a_disclosure_instead_of_refusing_it() {
     assert_eq!(f.denied, 1);
 }
 
+/// A frontend bound from an establishment this node has not projected
+/// yet, with one read of `a` admitted as `command` under `deadline_ms`.
+fn bound_behind(
+    ring: &KeyRing,
+    hub: &WatchHub,
+    domain: &Domain,
+    deadline_ms: u32,
+) -> (BoundFrontend, CommandId) {
+    let mut f = frontend(ring);
+    let credential = token(ring, SESSION, NOW + 1000);
+    let bind = frame_of(&bind_frame(&credential).unwrap());
+    assert!(matches!(
+        f.on_frame(&clock(NOW), at(NOW), 7, &bind, hub, &Behind),
+        Ingress::Establishing(_)
+    ));
+    let key = coord_session::verify_bind(&config(ring), &credential, &clock(NOW), None)
+        .unwrap()
+        .establishment_key(&config(ring));
+    let mut logical = LogicalRequest::new(NS, range(b"a"));
+    logical.canonicalize();
+    let retry = retry_key(1);
+    let command = CommandId::derive(&retry, &logical).unwrap();
+    let read = frame_of(
+        &MessageV1::Request(RequestV1::new(retry, &logical, deadline_ms, 0).unwrap())
+            .encode()
+            .unwrap(),
+    );
+    let mut created = delivery(7, 1, command, Outcome::SessionCreated { session: SESSION });
+    created.retry_key = key;
+    assert!(matches!(
+        f.deliver(created, &Behind),
+        coord_session::Delivered::Answer(_)
+    ));
+    assert!(matches!(
+        f.on_frame(&clock(NOW), at(NOW), 7, &read, hub, &domain.policy()),
+        Ingress::Action(Action::FanOut(_))
+    ));
+    (f, command)
+}
+
+/// A disclosure the gate holds keeps its request's record while it is
+/// held, through any number of requests accepted since (task-d93, Codex on
+/// #98): the dispatcher let a leader-read answer go when it was answered,
+/// so without the hold counting as held the record turned over, and the
+/// release found no record to authorize from and refused a permitted read
+/// with a final `OUTPUT_WITHHELD`.
+#[test]
+fn a_held_disclosure_keeps_its_record_through_request_churn() {
+    let ring = ring();
+    let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+    let domain = Domain::new();
+    let mut f = frontend_remembering(&ring, 4);
+    f.dispatcher_mut().set_leader_reads(true);
+    let credential = token(&ring, SESSION, NOW + 1000);
+    let bind = frame_of(&bind_frame(&credential).unwrap());
+    assert!(matches!(
+        f.on_frame(&clock(NOW), at(NOW), 7, &bind, &hub, &Behind),
+        Ingress::Establishing(_)
+    ));
+    let key = coord_session::verify_bind(&config(&ring), &credential, &clock(NOW), None)
+        .unwrap()
+        .establishment_key(&config(&ring));
+    let mut logical = LogicalRequest::new(NS, range(b"a"));
+    logical.canonicalize();
+    let command = CommandId::derive(&retry_key(1), &logical).unwrap();
+    let mut created = delivery(7, 1, command, Outcome::SessionCreated { session: SESSION });
+    created.retry_key = key;
+    assert!(matches!(
+        f.deliver(created, &Behind),
+        coord_session::Delivered::Answer(_)
+    ));
+    let (_, req) = request(1, range(b"a"));
+    assert!(matches!(
+        f.on_frame(&clock(NOW), at(NOW), 7, &req, &hub, &domain.policy()),
+        Ingress::Action(Action::Read(_))
+    ));
+    let response = postcard::to_allocvec(&Response {
+        revision: KvRevision::new(1).unwrap(),
+        outcome: range_outcome(b"a"),
+    })
+    .unwrap();
+    let Some(coord_collector::ReadResolution::Answer(answer)) = f.dispatcher_mut().on_read_answer(
+        at(NOW),
+        PeerProvenance::from_transport(
+            r(0),
+            ReplicaIncarnation::new(1).unwrap(),
+            coord_types::wire_v1::PeerRole::Voter,
+            1,
+        ),
+        coord_collector::ReadAnswerV1 {
+            retry_key: retry_key(1),
+            ballot: Ballot {
+                epoch: ConfigurationEpoch::new(1).unwrap(),
+                number: 0,
+                leader: r(0),
+            },
+            outcome: coord_collector::ReadOutcomeV1::Served { response },
+        },
+    ) else {
+        panic!("answered")
+    };
+    assert!(matches!(
+        f.deliver_at(at(NOW), answer, &Behind),
+        coord_session::Delivered::Held
+    ));
+    // More requests than the frontend remembers are accepted and answered
+    // while the projection lags.
+    for seq in 2..=11 {
+        let mut logical = LogicalRequest::new(NS, range(b"a"));
+        logical.canonicalize();
+        let command = CommandId::derive(&retry_key(seq), &logical).unwrap();
+        f.deliver_retained(
+            delivery(7, seq, command, range_outcome(b"a")),
+            command,
+            &logical,
+            &Behind,
+        );
+    }
+    assert!(f.remembered() <= 6, "{} remembered", f.remembered());
+    // The projection catches up: the held read goes out, disclosed.
+    let out = f.release_held(at(NOW).plus(20), &domain.policy());
+    assert_eq!(out.len(), 1);
+    assert!(
+        !is_denied(&out[0]) && !is_pending(&out[0]),
+        "{:?}",
+        outcome_of(&out[0])
+    );
+}
+
+/// Delivered at a time, a disclosure whose session this node has not
+/// projected yet is held at the gate, and goes out, disclosed, once the
+/// projection shows the session (task-d93).
+///
+/// A follower projects a command one leader turn and a hop after the
+/// leader does (task-d74), so a read right after a bind there would
+/// otherwise come back `Pending`: the client library reports that as an
+/// unknown outcome, and resolving a read finds nothing, so the
+/// application reads again for what was a few milliseconds of lag.
+#[test]
+fn a_disclosure_the_projection_is_behind_for_is_held_until_it_catches_up() {
+    let ring = ring();
+    let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+    let domain = Domain::new();
+    let (mut f, command) = bound_behind(&ring, &hub, &domain, 0);
+
+    assert!(matches!(
+        f.deliver_at(
+            at(NOW),
+            delivery(7, 1, command, range_outcome(b"a")),
+            &Behind
+        ),
+        coord_session::Delivered::Held
+    ));
+    assert_eq!((f.holds, f.deferred, f.denied), (1, 0, 0));
+    assert_eq!(
+        f.next_hold_deadline(),
+        Some(at(NOW).plus(coord_session::GATE_HOLD_MILLIS))
+    );
+
+    // Still behind: it stays held, and nothing is written.
+    assert!(f.release_held(at(NOW).plus(10), &Behind).is_empty());
+    assert!(f.holds_any());
+
+    // The projection catches up: the held answer goes out, disclosed.
+    let out = f.release_held(at(NOW).plus(20), &domain.policy());
+    assert_eq!(out.len(), 1);
+    assert!(
+        !is_denied(&out[0]) && !is_pending(&out[0]),
+        "{:?}",
+        outcome_of(&out[0])
+    );
+    assert!(!f.holds_any());
+    assert_eq!((f.holds, f.deferred, f.denied), (1, 0, 0));
+}
+
+/// A held disclosure the projection still has not caught up with by its
+/// deadline is answered `Pending`, as it was before the hold: the
+/// client's own deadline when it named an earlier one than the gate's
+/// bound, and the gate's bound otherwise (task-d93).
+#[test]
+fn a_held_disclosure_still_behind_at_its_deadline_is_answered_pending() {
+    let ring = ring();
+    let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+    let domain = Domain::new();
+
+    // The client named 50 ms.
+    let (mut f, command) = bound_behind(&ring, &hub, &domain, 50);
+    assert!(matches!(
+        f.deliver_at(
+            at(NOW),
+            delivery(7, 1, command, range_outcome(b"a")),
+            &Behind
+        ),
+        coord_session::Delivered::Held
+    ));
+    assert_eq!(f.next_hold_deadline(), Some(at(NOW).plus(50)));
+    assert!(f.release_held(at(NOW).plus(49), &Behind).is_empty());
+    let out = f.release_held(at(NOW).plus(50), &Behind);
+    assert_eq!(out.len(), 1);
+    assert!(is_pending(&out[0]), "{:?}", outcome_of(&out[0]));
+    assert!(!f.holds_any());
+    assert_eq!((f.holds, f.deferred, f.denied), (1, 1, 0));
+
+    // The client named none: the gate's own bound.
+    let (mut g, command) = bound_behind(&ring, &hub, &domain, 0);
+    assert!(matches!(
+        g.deliver_at(
+            at(NOW),
+            delivery(7, 1, command, range_outcome(b"a")),
+            &Behind
+        ),
+        coord_session::Delivered::Held
+    ));
+    let bound = coord_session::GATE_HOLD_MILLIS;
+    assert!(g.release_held(at(NOW).plus(bound - 1), &Behind).is_empty());
+    let out = g.release_held(at(NOW).plus(bound), &Behind);
+    assert!(out.len() == 1 && is_pending(&out[0]));
+}
+
+/// A retry the dispatcher accepts waits under the deadline it presented,
+/// and so does the disclosure the gate holds for it: the first request's
+/// deadline is not the one the caller is now waiting on (#186 review).
+#[test]
+fn a_held_disclosure_waits_under_the_deadline_its_retry_presented() {
+    let ring = ring();
+    let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+    let domain = Domain::new();
+    // The first request named no deadline: the gate's own bound.
+    let (mut f, command) = bound_behind(&ring, &hub, &domain, 0);
+    assert!(matches!(
+        f.deliver_at(
+            at(NOW),
+            delivery(7, 1, command, range_outcome(b"a")),
+            &Behind
+        ),
+        coord_session::Delivered::Held
+    ));
+    assert_eq!(
+        f.next_hold_deadline(),
+        Some(at(NOW).plus(coord_session::GATE_HOLD_MILLIS))
+    );
+
+    // Its retry, 10 ms later, names 50 ms.
+    let mut logical = LogicalRequest::new(NS, range(b"a"));
+    logical.canonicalize();
+    let retry = frame_of(
+        &MessageV1::Request(RequestV1::new(retry_key(1), &logical, 50, 0).unwrap())
+            .encode()
+            .unwrap(),
+    );
+    let accepted = f.on_frame(
+        &clock(NOW),
+        at(NOW).plus(10),
+        7,
+        &retry,
+        &hub,
+        &domain.policy(),
+    );
+    assert!(
+        matches!(
+            accepted,
+            Ingress::Action(Action::Pending { .. } | Action::FanOut(_))
+        ),
+        "the retry was not accepted"
+    );
+    assert_eq!(f.next_hold_deadline(), Some(at(NOW).plus(60)));
+    assert!(f.release_held(at(NOW).plus(59), &Behind).is_empty());
+    let out = f.release_held(at(NOW).plus(60), &Behind);
+    assert!(out.len() == 1 && is_pending(&out[0]));
+}
+
+/// A held disclosure goes with its connection: nobody is waiting for it,
+/// and nothing is written later to a stream that is gone.
+#[test]
+fn a_held_disclosure_goes_with_its_connection() {
+    let ring = ring();
+    let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+    let domain = Domain::new();
+    let (mut f, command) = bound_behind(&ring, &hub, &domain, 0);
+    assert!(matches!(
+        f.deliver_at(
+            at(NOW),
+            delivery(7, 1, command, range_outcome(b"a")),
+            &Behind
+        ),
+        coord_session::Delivered::Held
+    ));
+    f.on_connection_closed(7, &hub);
+    assert!(!f.holds_any());
+    assert!(
+        f.release_held(at(NOW).plus(10), &domain.policy())
+            .is_empty()
+    );
+}
+
+/// A held disclosure is gated again at its release, and a policy that
+/// can't be read then withholds it, as it does an answer. The disclosure
+/// is neither left held nor answered `Pending`.
+#[test]
+fn a_held_disclosure_is_withheld_when_its_release_cannot_read_the_policy() {
+    struct Down;
+    impl coord_session::PolicySource for Down {
+        fn barrier(
+            &self,
+            _: NamespaceId,
+            _: &SessionId,
+        ) -> Result<coord_session::AuthorizationBarrier, coord_session::PolicyError> {
+            Err(coord_session::PolicyError::Unavailable)
+        }
+    }
+    let ring = ring();
+    let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+    let domain = Domain::new();
+    let (mut f, command) = bound_behind(&ring, &hub, &domain, 0);
+    assert!(matches!(
+        f.deliver_at(
+            at(NOW),
+            delivery(7, 1, command, range_outcome(b"a")),
+            &Behind
+        ),
+        coord_session::Delivered::Held
+    ));
+    let out = f.release_held(at(NOW).plus(10), &Down);
+    assert_eq!(out.len(), 1);
+    assert!(is_denied(&out[0]), "{:?}", outcome_of(&out[0]));
+    assert!(!f.holds_any());
+    assert_eq!((f.holds, f.deferred, f.denied), (1, 0, 1));
+}
+
+/// coordd releases a held disclosure with the barrier it answers with,
+/// which is stale once the voter's policy is past its allowance (#320).
+/// Stale is "not yet", not "no": the disclosure goes out at that release
+/// as `Pending`, as an answer would, and is not denied. It is not held
+/// on: the voter is cut off, and the caller's resolve may reach one that
+/// isn't.
+#[test]
+fn a_held_disclosure_released_while_the_policy_is_stale_is_answered_pending() {
+    struct Stale;
+    impl coord_session::PolicySource for Stale {
+        fn barrier(
+            &self,
+            _: NamespaceId,
+            _: &SessionId,
+        ) -> Result<coord_session::AuthorizationBarrier, coord_session::PolicyError> {
+            Err(coord_session::PolicyError::Stale)
+        }
+    }
+    let ring = ring();
+    let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+    let domain = Domain::new();
+    let (mut f, command) = bound_behind(&ring, &hub, &domain, 0);
+    assert!(matches!(
+        f.deliver_at(
+            at(NOW),
+            delivery(7, 1, command, range_outcome(b"a")),
+            &Behind
+        ),
+        coord_session::Delivered::Held
+    ));
+    let out = f.release_held(at(NOW).plus(10), &Stale);
+    assert_eq!(out.len(), 1);
+    assert!(is_pending(&out[0]), "{:?}", outcome_of(&out[0]));
+    assert!(!f.holds_any());
+    assert_eq!((f.holds, f.deferred, f.denied), (1, 1, 0));
+}
+
 /// A second binding of a session whose establishment already executed
 /// is settled from that outcome, also before this node's projection
 /// shows the row.
@@ -1335,6 +1896,80 @@ fn a_second_binding_after_the_establishment_executed_is_bound_from_its_outcome()
         f.binding(8).is_some(),
         "the second connection was not bound"
     );
+}
+
+/// While the domain hasn't decided a session's establishment, another
+/// connection that presents the same credential is told that the node
+/// can't say yet, never that the credential is refused. What the domain
+/// did decide is final, unless it only says that the session exists and
+/// this node doesn't show it yet.
+#[test]
+fn an_undecided_establishment_refuses_no_credential() {
+    let ring = ring();
+    let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+    let bind = frame_of(&bind_frame(&token(&ring, SESSION, NOW + 1000)).unwrap());
+    let ok = |outcome| OutcomeV1::Ok {
+        revision: None,
+        result: BoundedBytes::new(
+            postcard::to_allocvec(&Response {
+                revision: KvRevision::ZERO,
+                outcome,
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    };
+    let err = |code| OutcomeV1::Err {
+        code,
+        detail: BoundedBytes::new(Vec::new()).unwrap(),
+    };
+    let mut retired = Domain::new();
+    retired.revoke();
+    let retired = retired.policy();
+    let behind: &dyn coord_session::PolicySource = &Behind;
+    let consumed = || ok(Outcome::ErrReceiptConsumed);
+    for (outcome, policy, reason) in [
+        (OutcomeV1::Pending, behind, BindError::Unavailable),
+        (OutcomeV1::Unknown, behind, BindError::Unavailable),
+        (err(codes::BACKPRESSURE), behind, BindError::Unavailable),
+        (consumed(), behind, BindError::Unavailable),
+        (consumed(), &retired, BindError::SessionDisagrees),
+        (err(codes::NOT_ADMITTED), behind, BindError::NotEstablished),
+        (
+            ok(Outcome::ErrTrustRuleInvalid),
+            behind,
+            BindError::NotEstablished,
+        ),
+    ] {
+        let mut f = frontend(&ring);
+        let Ingress::Establishing(plan) = f.on_frame(&clock(NOW), at(NOW), 7, &bind, &hub, &Behind)
+        else {
+            panic!("the first binding did not submit its establishment");
+        };
+        assert_eq!(
+            f.on_frame(&clock(NOW), at(NOW), 8, &bind, &hub, &Behind),
+            Ingress::Rejected(BindError::Unavailable),
+            "while the first is undecided"
+        );
+        let said = format!("{outcome:?}");
+        let answer = Delivery {
+            connection: 7,
+            retry_key: plan.retry_key,
+            frame: MessageV1::Response(ResponseV1 {
+                command_id: plan.command,
+                outcome,
+            })
+            .encode()
+            .unwrap(),
+        };
+        match f.deliver(answer, policy) {
+            coord_session::Delivered::Unbound { reason: got, .. } => {
+                assert_eq!(got, reason, "{said}");
+            }
+            _ => panic!("{said} bound the session"),
+        }
+        assert!(f.binding(7).is_none());
+    }
 }
 
 /// The bind barrier counts as having seen the row. A connection that
@@ -1709,4 +2344,29 @@ fn answered_reads_presented_again_keep_the_records_within_the_bound() {
         "remembered at most {most_remembered} over 600 reads and {again} presented again; most held at once {most_held}; bound {bound}"
     );
     assert_eq!(disclosed, 600 + again, "every read is disclosed");
+}
+
+/// A pre-bind gate holds the frontend's own configuration, shared, not a
+/// copy (#334 review): a key rotation through the frontend reaches the
+/// gate, so the two never verify against different keys.
+#[test]
+fn a_key_rotation_reaches_the_pre_bind_gate_through_the_shared_config() {
+    let old = ring();
+    let new = ring_other();
+    let mut f = frontend(&old);
+    let gate = f.shared_config();
+    let by_new = frame_of(&bind_frame(&token(&new, SESSION, NOW + 100)).unwrap());
+    let by_old = frame_of(&bind_frame(&token(&old, SESSION, NOW + 100)).unwrap());
+    assert!(coord_session::check_bind(&gate.load(), &by_old, &clock(NOW)).is_ok());
+    assert!(coord_session::check_bind(&gate.load(), &by_new, &clock(NOW)).is_err());
+    f.set_jwks(new.jwks());
+    assert!(
+        coord_session::check_bind(&gate.load(), &by_new, &clock(NOW)).is_ok(),
+        "the gate verifies against the rotated keys"
+    );
+    assert!(
+        coord_session::check_bind(&gate.load(), &by_old, &clock(NOW)).is_err(),
+        "and no longer against the old ones"
+    );
+    assert_eq!(f.config().jwks, new.jwks(), "as the frontend does");
 }

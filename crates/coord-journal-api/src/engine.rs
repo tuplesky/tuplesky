@@ -15,7 +15,9 @@
 //!    absence.
 //! 4. `retire_prefix` may retire only entries represented by a durably
 //!    published checkpoint pointer, and the compaction is itself synced.
-//!    Engine purge suggestions never authorize loss of required history.
+//!    Engine purge suggestions never authorize loss of required history;
+//!    `purge_retired` deletes only storage that holds nothing retained,
+//!    and its deletions are durable before it returns.
 //! 5. Stream mapping metadata is durable before a stream is used.
 //! 6. Failures are typed: definite only with specific noncommit evidence,
 //!    otherwise indeterminate; corruption quarantines.
@@ -99,6 +101,18 @@ pub trait JournalEngine {
         stream: StorageStreamId,
         pointer: &CheckpointPointerV1,
     ) -> Result<(), JournalFailure>;
+
+    /// Delete the storage that holds nothing retained any more, after a
+    /// retirement (task-d141), and make the deletion durable before
+    /// returning. Nothing a stream retains is lost, and a crash before it
+    /// returns leaves the journal reading the same records. The default
+    /// deletes nothing, for an engine with nothing to delete.
+    ///
+    /// A failure leaves the journal's state uncertain: the engine
+    /// fail-stops, and every later call refuses until a fresh open.
+    fn purge_retired(&mut self) -> Result<(), JournalError> {
+        Ok(())
+    }
 
     /// Durable stream mapping metadata and its high-water mark.
     fn mappings(&self) -> Result<(StreamHighWater, Vec<StreamMappingV1>), JournalError>;

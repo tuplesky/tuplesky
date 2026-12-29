@@ -22,7 +22,7 @@ use coord_core::capability::{AdmissionReceipt, AttestedAdmission, VerifierToken}
 use coord_core::effect::{BootId, PeerId};
 use coord_core::event::{AdmittedRequest, PeerProvenance};
 use coord_core::outbox::BarrierAllocator;
-use coord_daemon::catch_up::Pacer;
+use coord_daemon::catch_up::{LEVEL_CHECK, PROBE_RETRY, Pacer};
 use coord_daemon::mailbox::{Ingress, IngressBudget};
 use coord_daemon::node::{Machine, Node, Outbound};
 use coord_daemon::voter::{Origin, Voter};
@@ -111,11 +111,18 @@ fn membership() -> Membership {
         wif_rules: vec![serde_json::json!({ "issuer": "test" })],
         admin: hex(&[0xa; 16]),
         protocol_version: 1,
+        features: Vec::new(),
+        restores: None,
     };
     Membership::from_genesis(&manifest).expect("membership")
 }
 
 fn identity(me: u8) -> ConfigurationIdentity {
+    identity_on(me, coord_types::ids::StoreInstanceId(r(me).0))
+}
+
+/// [`identity`], on the store `store`.
+fn identity_on(me: u8, store: coord_types::ids::StoreInstanceId) -> ConfigurationIdentity {
     ConfigurationIdentity {
         cluster: CLUSTER,
         domain: DOMAIN,
@@ -123,6 +130,7 @@ fn identity(me: u8) -> ConfigurationIdentity {
         voters: (0..3).map(r).collect(),
         replica: r(me),
         incarnation: inc(),
+        store,
         role: ReplicaRole::Voter,
     }
 }
@@ -176,13 +184,22 @@ fn store(boot: BootId) -> Applier<StoreWorker<ModelEngine>> {
 /// Voter `me`, booted, with the ingress a co-located collector may
 /// deliver through. Replica 0 leads the ballot.
 fn voter(me: u8, capacity: usize) -> Voter<StoreWorker<ModelEngine>> {
+    voter_on(me, capacity, coord_types::ids::StoreInstanceId(r(me).0))
+}
+
+/// [`voter`], on an empty store `store`.
+fn voter_on(
+    me: u8,
+    capacity: usize,
+    instance: coord_types::ids::StoreInstanceId,
+) -> Voter<StoreWorker<ModelEngine>> {
     let boot = BootId([me + 1; 16]);
     let applier = store(boot);
     let bootstrapped = applier.store().application_base().execution_position;
     let machine = if me == 0 {
         let mut machine = Leader::new(
             LeaderConfig {
-                identity: identity(0),
+                identity: identity_on(0, instance),
                 quorum: quorum(),
                 genesis: ballot(),
                 frontend: FRONTEND,
@@ -195,7 +212,7 @@ fn voter(me: u8, capacity: usize) -> Voter<StoreWorker<ModelEngine>> {
         Machine::Leader(Box::new(machine))
     } else {
         let mut machine = Follower::new(FollowerConfig {
-            identity: identity(me),
+            identity: identity_on(me, instance),
             quorum: quorum(),
             genesis: ballot(),
             frontend: FRONTEND,
@@ -229,10 +246,15 @@ fn retry_key(sequence: u64) -> RetryKey {
 }
 
 fn logical(sequence: u64, value_len: usize) -> LogicalRequest {
+    put_of(format!("k{sequence}").as_bytes(), value_len)
+}
+
+/// A put of `key`.
+fn put_of(key: &[u8], value_len: usize) -> LogicalRequest {
     let mut logical = LogicalRequest::new(
         NS,
         CanonicalOperation::Put(PutOp {
-            key: format!("k{sequence}").into_bytes(),
+            key: key.to_vec(),
             value: vec![b'v'; value_len],
             lease: None,
             prev_kv: false,
@@ -245,7 +267,12 @@ fn logical(sequence: u64, value_len: usize) -> LogicalRequest {
 /// One admitted client request, as the collector's admission gate
 /// hands it to the collector.
 fn admitted(sequence: u64, value_len: usize) -> AdmittedRequest {
-    let request = RequestV1::new(retry_key(sequence), &logical(sequence, value_len), 0, 0).unwrap();
+    admitted_as(sequence, &logical(sequence, value_len))
+}
+
+/// [`admitted`], of `logical`.
+fn admitted_as(sequence: u64, logical: &LogicalRequest) -> AdmittedRequest {
+    let request = RequestV1::new(retry_key(sequence), logical, 0, 0).unwrap();
     AdmittedRequest {
         receipt: AdmissionReceipt::submitting(
             VerifierToken::for_boundary(),
@@ -300,6 +327,10 @@ struct Cluster {
     /// once `.1` more of them have gone through: a voter cut off from
     /// every donor's catch-up for a while.
     cut: Option<(usize, usize)>,
+    /// Every frame to voter `.0` but a `NewLeader` or a Sync is lost: a
+    /// voter that promises and installs a leader's Sync and hears nothing
+    /// else from it, a proposal or a payload included.
+    syncs_only: Option<usize>,
 }
 
 impl Cluster {
@@ -323,6 +354,7 @@ impl Cluster {
             lose_after: 0,
             mute: None,
             cut: None,
+            syncs_only: None,
         }
     }
 
@@ -364,6 +396,15 @@ impl Cluster {
                 }
                 *through -= 1;
             }
+            if self.syncs_only == Some(to)
+                && !matches!(
+                    coord_consensus::ProtocolMessage::decode(&frame),
+                    Ok(coord_consensus::ProtocolMessage::NewLeader { .. }
+                        | coord_consensus::ProtocolMessage::Sync(_))
+                )
+            {
+                continue;
+            }
             if self.mute == Some((from, to))
                 && !matches!(
                     coord_consensus::ProtocolMessage::decode(&frame),
@@ -380,28 +421,43 @@ impl Cluster {
 
     /// One client request, submitted to every voter that is up.
     fn submit(&mut self) {
+        let request = logical(self.sequence + 1, self.value_len);
+        self.submit_request(&request, &[0, 1, 2]);
+    }
+
+    /// A put of `key` as the next client request, submitted to each voter
+    /// of `to` that is up. Returns its command, and its submission for a
+    /// voter it reaches later.
+    fn submit_put(&mut self, key: &[u8], to: &[usize]) -> (CommandId, Frame) {
+        let put = put_of(key, self.value_len);
+        let submit = self.submit_request(&put, to);
+        let command = CommandId::derive(&retry_key(self.sequence), &put).unwrap();
+        (command, submit)
+    }
+
+    /// `request` as the next client request, through the collector, and
+    /// submitted to each voter of `to` that is up. Returns its submission.
+    fn submit_request(&mut self, request: &LogicalRequest, to: &[usize]) -> Frame {
         self.sequence += 1;
         let Submitted::FanOut(fan_out) = self
             .collector
-            .submit(
-                MonotonicMillis::ZERO,
-                &admitted(self.sequence, self.value_len),
-            )
+            .submit(MonotonicMillis::ZERO, &admitted_as(self.sequence, request))
             .expect("submitted")
         else {
             panic!("not new work")
         };
         let submit = frame(&fan_out.frame);
-        for to in 0..3 {
-            if self.down.contains(&to) {
+        for &i in to {
+            if self.down.contains(&i) {
                 continue;
             }
-            let out = self.voters[to]
+            let out = self.voters[i]
                 .on_submission(PeerRole::Frontend, &submit, Origin::Connection(7))
                 .expect("driven")
                 .expect("admitted");
-            self.carry(to, out);
+            self.carry(i, out);
         }
+        submit
     }
 
     /// The peer plane and execution until nothing moves.
@@ -464,6 +520,18 @@ impl Cluster {
         }
     }
 
+    /// `step` of simulated time for voter `i`'s catch-up pacer alone, as
+    /// `coordd`'s loop gives it a turn between seconds.
+    fn pace(&mut self, i: usize, step: Duration) {
+        self.now += step;
+        let now = self.now;
+        let mut pacer = std::mem::take(&mut self.pacers[i]);
+        let out = self.voters[i].catch_up(&mut pacer, now).expect("asked");
+        self.pacers[i] = pacer;
+        self.carry(i, out);
+        self.settle();
+    }
+
     /// One simulated second of load.
     fn second(&mut self) {
         for _ in 0..RATE {
@@ -471,6 +539,15 @@ impl Cluster {
             self.settle();
         }
         self.tick();
+    }
+
+    /// Whether voter `i`'s pacer has nothing to wake for before its next
+    /// level check (#312 finding 3): a level voter holding nothing asks
+    /// once every `LEVEL_CHECK`, and nothing sooner.
+    fn waits_for_the_level_check(&self, i: usize) -> bool {
+        self.pacers[i]
+            .next_deadline()
+            .is_some_and(|at| at > self.now && at <= self.now + LEVEL_CHECK)
     }
 
     fn executed_through(&self, i: usize) -> u64 {
@@ -555,11 +632,19 @@ fn a_follower_cut_off_for_thirty_seconds_serves_within_ten_of_the_heal() {
         let out = donor.serve_catch_up(from, at, ExecutionPosition::ZERO);
         assert!(out.peer.is_empty(), "{from:?} {at:?}");
     }
-    assert!(
-        donor
-            .serve_catch_up(r(2), ballot(), through)
-            .peer
-            .is_empty()
+    // Nothing past its frontier: answered with no command and that
+    // frontier (#312 finding 3), where it was silence.
+    let level = donor.serve_catch_up(r(2), ballot(), through).peer;
+    assert_eq!(level.len(), 1, "a donor level with the ask said nothing");
+    assert_eq!(level[0].0.replica, r(2));
+    assert_eq!(
+        coord_consensus::ProtocolMessage::decode(&level[0].1).expect("decoded"),
+        coord_consensus::ProtocolMessage::CatchUpPage {
+            ballot: ballot(),
+            after: through,
+            through,
+            entries: Vec::new(),
+        }
     );
     let after = donor.unserved;
     assert_eq!(
@@ -614,8 +699,8 @@ fn a_follower_cut_off_for_thirty_seconds_serves_within_ten_of_the_heal() {
 /// A voter that restarts behind holding nothing asks, whatever it holds,
 /// since nothing else would make it ask (task-d08). When that ask, or
 /// the page that answers it, is lost in a quiet cluster, it asks again
-/// until a page arrives; with nothing past it at any donor, it stops once
-/// every voter has been asked (#98, Codex on the carry's `catch_up.rs`).
+/// until a page arrives; level, it stops once a donor says it has nothing
+/// past it (#98, Codex on the carry's `catch_up.rs`; #312 finding 3).
 ///
 /// Two cases each. With the leader's traffic, the leader re-sends what
 /// the voter has not adopted, which gives it work to ask for. Muted, the
@@ -673,9 +758,193 @@ fn a_voter_restarted_behind_whose_first_ask_is_lost_still_catches_up_in_a_quiet_
                 asked,
                 "{what}: a level voter kept asking"
             );
-            assert_eq!(cluster.pacers[2].next_deadline(), None, "{what}");
+            assert!(cluster.waits_for_the_level_check(2), "{what}");
         }
     }
+}
+
+/// #312 finding 3: a voter restarted behind, holding nothing, whose every
+/// catch-up ask and page is lost for longer than a round of every voter
+/// -- the leader's other frames still flowing, or muted -- and then heals
+/// in a quiet domain with no new writes. A round with no answer used to
+/// end the probe, and with nothing held and no chain open the voter had
+/// no deadline and never asked again. Now silence slows the probe to one
+/// ask every `PROBE_RETRY` and never ends it, so the voter reaches the
+/// leader's frontier within that period of the heal, and asks a bounded
+/// number of times while cut off.
+#[test]
+fn a_voter_whose_every_ask_is_lost_for_rounds_catches_up_once_they_flow() {
+    for muted in [true, false] {
+        for lost_for in [8u32, 25] {
+            let what = format!("lost for {lost_for} ticks, muted {muted}");
+            let mut cluster = Cluster::new();
+            for _ in 0..2 {
+                cluster.second();
+            }
+            cluster.down = vec![2];
+            for _ in 0..5 {
+                cluster.second();
+            }
+            cluster.down.clear();
+            cluster.pacers[2] = Pacer::default();
+            assert!(
+                !cluster.voters[2].node().machine().holds_unexecuted(),
+                "{what}: r2 holds work, so this is not the quiet case"
+            );
+            let behind = cluster.executed_through(0) - cluster.executed_through(2);
+            assert!(behind >= 5 * RATE, "{what}: r2 is only {behind} behind");
+            cluster.cut = Some((2, 0));
+            cluster.mute = muted.then_some((0, 2));
+            for _ in 0..lost_for {
+                cluster.tick();
+            }
+            let asked = cluster.voters[2].node().machine().catch_up_paths().asked;
+            // Holding nothing (muted): a round of four a second apart,
+            // then one every `PROBE_RETRY`. With the leader's traffic it
+            // holds what the leader re-sends, and asks as a voter holding
+            // work does, once a second.
+            let lost_for = u64::from(lost_for);
+            let bound = if muted {
+                4 + lost_for / PROBE_RETRY.as_secs() + 1
+            } else {
+                lost_for + 1
+            };
+            assert!(
+                (4..=bound).contains(&asked),
+                "{what}: {asked} asks while cut off, bound {bound}"
+            );
+            assert!(
+                cluster.executed_through(2) < cluster.executed_through(0),
+                "{what}: r2 caught up while cut off"
+            );
+            cluster.cut = None;
+            for _ in 0..PROBE_RETRY.as_secs() + 2 {
+                cluster.tick();
+            }
+            assert_eq!(
+                cluster.executed_through(2),
+                cluster.executed_through(0),
+                "{what}: r2 stayed behind after the heal ({:?}, deadline {:?})",
+                cluster.voters[2].node().machine().catch_up_paths(),
+                cluster.pacers[2].next_deadline()
+            );
+            // Level, and told so: no more asks until the level check.
+            let asked = cluster.voters[2].node().machine().catch_up_paths().asked;
+            for _ in 0..20 {
+                cluster.tick();
+            }
+            assert_eq!(
+                cluster.voters[2].node().machine().catch_up_paths().asked,
+                asked,
+                "{what}: a level voter kept asking"
+            );
+            assert!(cluster.waits_for_the_level_check(2), "{what}");
+        }
+    }
+}
+
+/// #312 finding 3, asking again when a link comes back: a voter level
+/// with the others is cut off while the domain goes on, and heals into a
+/// quiet domain where the leader has nothing left for it to adopt. It
+/// holds nothing, so nothing showed it was behind: it stayed there until
+/// a write came. Told its links came back, it probes, and is level
+/// within a few seconds; told nothing, the level check finds it within a
+/// minute.
+#[test]
+fn a_voter_healed_into_a_quiet_domain_asks_again_when_its_links_return() {
+    for reconnect in [true, false] {
+        let what = format!("reconnect told {reconnect}");
+        let mut cluster = Cluster::new();
+        for _ in 0..2 {
+            cluster.second();
+        }
+        // r2 level, its probe answered.
+        for _ in 0..5 {
+            cluster.tick();
+        }
+        assert_eq!(cluster.executed_through(2), cluster.executed_through(0));
+        assert!(cluster.waits_for_the_level_check(2), "{what}");
+        cluster.down = vec![2];
+        for _ in 0..5 {
+            cluster.second();
+        }
+        cluster.down.clear();
+        cluster.mute = Some((0, 2));
+        assert!(
+            !cluster.voters[2].node().machine().holds_unexecuted(),
+            "{what}: r2 holds work, so this is not the quiet case"
+        );
+        assert!(cluster.executed_through(2) < cluster.executed_through(0));
+        if reconnect {
+            let now = cluster.now;
+            cluster.pacers[2].reconnected(now);
+        }
+        for _ in 0..3 {
+            cluster.tick();
+        }
+        assert_eq!(
+            cluster.executed_through(2) == cluster.executed_through(0),
+            reconnect,
+            "{what}: {} of {}",
+            cluster.executed_through(2),
+            cluster.executed_through(0)
+        );
+        for _ in 0..LEVEL_CHECK.as_secs() {
+            cluster.tick();
+        }
+        assert_eq!(
+            cluster.executed_through(2),
+            cluster.executed_through(0),
+            "{what}: the level check did not find r2 behind"
+        );
+    }
+}
+
+/// Astra on #409: links that keep coming back must never hold an ask
+/// off. The same quiet heal, the leader muted, with a peer's links coming
+/// back every half second and the voter's loop turning every quarter: r2
+/// asks within a second and a quarter of the heal and is level within
+/// five. Before, each return started its one-second window over, and
+/// after 70 simulated seconds it had asked nothing and stood at 41 of
+/// 141.
+#[test]
+fn a_voter_whose_links_keep_coming_back_still_asks_on_time() {
+    let mut cluster = Cluster::new();
+    for _ in 0..2 {
+        cluster.second();
+    }
+    for _ in 0..5 {
+        cluster.tick();
+    }
+    cluster.down = vec![2];
+    for _ in 0..5 {
+        cluster.second();
+    }
+    cluster.down.clear();
+    cluster.mute = Some((0, 2));
+    assert!(cluster.executed_through(2) < cluster.executed_through(0));
+    let asked = cluster.voters[2].node().machine().catch_up_paths().asked;
+    let quarter = Duration::from_millis(250);
+    let mut first = None;
+    for i in 0..20u32 {
+        if i % 2 == 0 {
+            let now = cluster.now;
+            cluster.pacers[2].reconnected(now);
+        }
+        cluster.pace(2, quarter);
+        let now_asked = cluster.voters[2].node().machine().catch_up_paths().asked;
+        if first.is_none() && now_asked > asked {
+            first = Some(quarter * (i + 1));
+        }
+    }
+    let first = first.expect("r2 never asked while its links kept coming back");
+    assert!(first <= quarter * 5, "r2 first asked after {first:?}");
+    assert_eq!(
+        cluster.executed_through(2),
+        cluster.executed_through(0),
+        "r2 not level after 5 s of returns ({:?})",
+        cluster.voters[2].node().machine().catch_up_paths()
+    );
 }
 
 /// A chain's later ask or page lost in a quiet domain (#226 review): the
@@ -732,7 +1001,7 @@ fn a_voter_whose_chain_loses_any_ask_or_page_still_catches_up_in_a_quiet_cluster
                     asked,
                     "{what}: a level voter kept asking"
                 );
-                assert_eq!(cluster.pacers[2].next_deadline(), None, "{what}");
+                assert!(cluster.waits_for_the_level_check(2), "{what}");
             }
         }
     }
@@ -804,7 +1073,7 @@ fn a_voter_whose_chain_loses_every_answer_for_a_round_still_catches_up_in_a_quie
                 asked,
                 "{what}: a level voter kept asking"
             );
-            assert_eq!(cluster.pacers[2].next_deadline(), None, "{what}");
+            assert!(cluster.waits_for_the_level_check(2), "{what}");
         }
     }
 }
@@ -1090,11 +1359,11 @@ impl Held {
 
 /// A group whose execution led to more than its results asks for its
 /// commit, since what it led to goes out only once that commit is back
-/// (task-d86): here the batch installing the next catch-up window, which
-/// a window's last pulled command leads to (the next page was asked for
-/// and taken while the first window ran). The lagging voter's commits
+/// (task-d86): here the ask for the page after next, which a window's last
+/// pulled command leads to as it installs the next window. That window
+/// itself waits for no commit (#469 review). The lagging voter's commits
 /// are held for an hour and nothing else asks: without the group's ask
-/// the next window would wait that long.
+/// the rest would wait that long.
 #[test]
 fn a_group_that_leads_to_the_next_catch_up_window_is_not_held() {
     let (lagging, handle) = held_follower(2);
@@ -1120,9 +1389,9 @@ fn a_group_that_leads_to_the_next_catch_up_window_is_not_held() {
         w.voters[0].node().machine().executed_through().get(),
         "the lagging voter executed the first command with the others"
     );
-    // Cut off for more than a page.
+    // Cut off for more than two pages.
     w.cut = true;
-    let behind = MAX_CATCH_UP_COMMANDS as u64 + 5;
+    let behind = 2 * MAX_CATCH_UP_COMMANDS as u64 + 5;
     for _ in 0..behind {
         w.submit();
         w.settle();
@@ -1139,8 +1408,8 @@ fn a_group_that_leads_to_the_next_catch_up_window_is_not_held() {
 
     // It asks the leader; the first page fills a window, the second is
     // asked for and taken while the window runs, and the window's last
-    // command leads to the batch installing it, which waits for its
-    // group's commit.
+    // command installs it and leads to the ask for the third, which waits
+    // for its group's commit.
     let out = w
         .lagging
         .node_mut()
@@ -1150,18 +1419,591 @@ fn a_group_that_leads_to_the_next_catch_up_window_is_not_held() {
     w.settle();
     assert_eq!(
         through(&w),
-        start + MAX_CATCH_UP_COMMANDS as u64,
-        "one window executed"
+        start + 2 * MAX_CATCH_UP_COMMANDS as u64,
+        "two windows executed"
     );
     assert_eq!(
         handle.waiting(),
         1,
-        "the group that led to the next window asked for its commit"
+        "the group that led to the next ask asked for its commit"
     );
-    // The commit comes back, the window is installed, and the rest is
+    // The commit comes back, the page is asked for, and the rest is
     // executed.
     while handle.run() {
         w.settle();
     }
     assert_eq!(through(&w), leader);
+}
+
+/// A lagging voter two tables behind the others, with one page of what it
+/// lacks taken and not yet journaled.
+fn a_page_in_hand() -> (Held, coord_storage::ManualHandle<ModelEngine>) {
+    let (lagging, handle) = held_follower(2);
+    let mut w = Held {
+        voters: (0..2).map(|me| voter(me, CAPACITY)).collect(),
+        lagging,
+        collector: Collector::new(CollectorConfig {
+            quorum: quorum(),
+            max_pending: 1 << 16,
+            max_resolved: 16,
+            max_undelivered_bytes: usize::MAX,
+        }),
+        peers: std::collections::VecDeque::new(),
+        sequence: 0,
+        cut: false,
+    };
+    w.submit();
+    w.settle();
+    w.cut = true;
+    for _ in 0..2 * CAPACITY {
+        w.submit();
+        w.settle();
+    }
+    w.cut = false;
+    let out = w
+        .lagging
+        .node_mut()
+        .request_catch_up(r(0), &ballot())
+        .expect("asked");
+    w.carry(w.lagging.provenance(), out);
+    let (to, from, ask) = w.peers.pop_front().expect("an ask");
+    let page = w.voters[to].on_peer(from, ask).expect("driven");
+    w.carry(w.voters[to].provenance(), page);
+    let (_, from, page) = w.peers.pop_front().expect("a page");
+    w.lagging.on_peer(from, page).expect("driven");
+    (w, handle)
+}
+
+/// The command of a [`Held`] world's request `sequence`.
+fn command_at(sequence: u64) -> CommandId {
+    CommandId::derive(&retry_key(sequence), &logical(sequence, 1)).expect("derived")
+}
+
+/// A campaign of voter `by` at ballot number `number`, as the lagging voter
+/// hears it.
+fn campaign(w: &mut Held, number: u64, by: u8) -> Ballot {
+    let next = Ballot {
+        number,
+        leader: r(by),
+        ..ballot()
+    };
+    let message = coord_consensus::ProtocolMessage::NewLeader {
+        ballot: next,
+        executed: w.voters[0].node().machine().executed_through(),
+        store: coord_types::ids::StoreInstanceId(r(by).0),
+    };
+    let from = PeerProvenance::from_local_voter(r(by), inc());
+    w.lagging.on_peer(from, message.encode()).expect("driven");
+    next
+}
+
+/// The Sync of `next`, with `entries`, as the lagging voter hears it.
+fn sync_of(w: &mut Held, next: Ballot, entries: Vec<coord_consensus::SyncEntry>) {
+    let sync = coord_consensus::ProtocolMessage::Sync(coord_consensus::SyncDecision {
+        ballot: next,
+        source_ballot: ballot(),
+        entries: entries.into_iter().map(|e| (e.command, e)).collect(),
+        reproposed: Default::default(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    });
+    let from = PeerProvenance::from_local_voter(next.leader, inc());
+    w.lagging.on_peer(from, sync.encode()).expect("driven");
+}
+
+/// Every commit of the projection comes back, and what was held for one
+/// goes out.
+fn commit_all(w: &mut Held, handle: &coord_storage::ManualHandle<ModelEngine>) {
+    loop {
+        w.settle();
+        let store = w.lagging.node_mut().applier_mut().store_mut();
+        coord_storage::Persistence::request_projection_commit(store);
+        w.settle();
+        if !handle.run() {
+            break;
+        }
+    }
+}
+
+/// The batches an execution leads to go to the store in the order the
+/// machine made them, not with what is held for the group's commit (#469
+/// review). A follower whose table is full keeps a relayed payload, and
+/// adopts its proposal in the execution that makes room. Held for the
+/// commit, that row at ACCEPT was journaled behind the marker of a newer
+/// ballot's Sync that leaves the command out, and the next report gave it
+/// as an acceptance of that ballot.
+#[test]
+fn an_adoption_an_execution_leads_to_is_no_acceptance_of_a_later_ballot() {
+    use coord_consensus::Phase;
+    let (mut w, handle) = a_page_in_hand();
+    // The leader relays one command more, which has no room there.
+    w.voters[0].node_mut().mark_next_relayed();
+    w.submit();
+    let command = command_at(w.sequence);
+    for (to, from, bytes) in core::mem::take(&mut w.peers) {
+        if to == 2 && from.from() == r(0) {
+            w.lagging.on_peer(from, bytes).expect("driven");
+        }
+    }
+    let kept = |w: &Held| {
+        let taken = w.lagging.node().relay_taken_since_start();
+        (taken.kept, taken.kept_taken)
+    };
+    assert_eq!(kept(&w), (1, 0), "the relayed payload was not kept");
+    // The page's commands are executed, and the last ones make the room.
+    // No commit of the projection runs.
+    w.lagging.flush().expect("journaled");
+    w.lagging.execute().expect("handed off");
+    assert_eq!(kept(&w), (1, 1), "the kept payload was not taken");
+
+    // Voter 1 leads a new ballot, whose selection leaves the command out.
+    let next = campaign(&mut w, ballot().number + 1, 1);
+    w.lagging.flush().expect("journaled");
+    sync_of(&mut w, next, Vec::new());
+    w.lagging.flush().expect("journaled");
+    commit_all(&mut w, &handle);
+    let Machine::Follower(f) = w.lagging.node().machine() else {
+        panic!("it follows")
+    };
+    assert_eq!(f.ballots().synced(), next, "the Sync was not installed");
+    assert_eq!(
+        f.executed_through(),
+        w.voters[0].node().machine().executed_through(),
+        "nobody decided the command"
+    );
+    let report = f.report(Ballot {
+        number: next.number + 1,
+        ..next
+    });
+    let mut entries = report.entries.iter();
+    let phase = entries.find(|e| e.command == command).map(|e| e.phase);
+    assert!(
+        phase < Some(Phase::Accept),
+        "an acceptance of the old ballot is reported as the new one's: {phase:?}"
+    );
+}
+
+/// The same for a Sync held behind an execution (task-d147), whose marker
+/// that execution leads to. The marker's batch has the promise row as it
+/// stood when the marker was made. Held for the group's commit, it was
+/// journaled behind the row of a newer promise, already sent, and put the
+/// older one back: restarted, the voter could vote in the ballot it had
+/// promised away.
+#[test]
+fn a_sync_an_execution_installs_takes_back_no_later_promise() {
+    use coord_consensus::{Phase, SyncEntry};
+    let (mut w, handle) = a_page_in_hand();
+    // Voter 1's Sync has a command decided after the page's last, which it
+    // leaves out: it is held until the lagging voter has executed that.
+    let last = command_at(w.sequence);
+    let first = campaign(&mut w, ballot().number + 1, 1);
+    let entry = SyncEntry {
+        command: command_at(w.sequence + 1),
+        phase: Phase::Commit,
+        deps: vec![last],
+        path: coord_consensus::empty_path(),
+        paths: Vec::new(),
+        seqnum: 1,
+        admission: Some(Digest32([9; 32])),
+    };
+    sync_of(&mut w, first, vec![entry]);
+    let held = |w: &Held| {
+        let Machine::Follower(f) = w.lagging.node().machine() else {
+            panic!("it follows")
+        };
+        f.sync_execution_wait()
+    };
+    assert_eq!(held(&w), Some((first, last)), "the Sync is not held");
+    w.lagging.execute().expect("handed off");
+    assert_eq!(held(&w), None, "the Sync still waits");
+
+    // Voter 0 campaigns at a higher ballot, and the promise is journaled.
+    let second = campaign(&mut w, first.number + 1, 0);
+    w.lagging.flush().expect("journaled");
+    commit_all(&mut w, &handle);
+    let view = w.lagging.node().applier().read_view().expect("a view");
+    let row = coord_storage::protocol::read_promise(view.view(), ballot().epoch)
+        .expect("read")
+        .expect("a promise row");
+    assert_eq!(row.synced, first, "the Sync's marker was not written");
+    assert_eq!(row.promised, second, "a promise was taken back");
+}
+
+/// Voter `i` as the wiped-voter schedule runs it: release at execution
+/// on, task-d121's rule (`DecidedNothing`) where `rule` says, so its
+/// campaigns select with it, and the peer store check kept where `check`
+/// says.
+fn ruled_voter(voter: &mut Voter<StoreWorker<ModelEngine>>, i: u8, check: bool, rule: bool) {
+    let node = voter.node_mut();
+    if check {
+        node.keep_peer_stores(coord_daemon::peer_store::PeerStores::new(
+            inc(),
+            BootId([i + 1; 16]),
+        ));
+    }
+    node.set_release_at_execution(true);
+    node.set_decided_nothing(rule);
+}
+
+/// The plan's wiped voter that campaigns (task-d121, C5b; the C4
+/// precondition under the store identity's limits), at three voters:
+/// `f2` is r0, `f1` r1, and `L` r2.
+///
+/// 1. `f1` leads `b1` with `L`, `f2` down. With `L` down too, it
+///    proposes `D`, and `X` on `D`'s key, so `X` names `D`. Neither is
+///    decided: an adoption at `L` would have decided both with `f1`'s
+///    own acceptance.
+/// 2. `L` campaigns at `b2`. `f2` comes up hearing only `L`'s `NewLeader`
+///    and Sync, with no catch-up. `f2`'s promise is lost, so `L` counts
+///    `f1`'s, and `f2` records `f1`'s store from the Sync that counted
+///    it.
+/// 3. `f2` holds `D` and `X` from the Sync, `X` naming `D`, without
+///    either payload. `L` and `f1` decide and execute both; `f2` hears
+///    none of it.
+/// 4. `f1` is wiped and comes back on an empty store under its identity.
+///    `L` is lost. `f2` hears everyone again and takes `X`'s submission,
+///    so it holds `X`'s payload, and still not `D`'s, which only `L` and
+///    the wiped `f1` held.
+/// 5. `f1` campaigns with `f2`, as often as it is refused, and its wait
+///    for the holders of `D`'s payload ends at its bound.
+///
+/// `f2`'s report holds `D` with no payload anywhere, and `X`, which needs
+/// `D`. Without the rule the selection waits for `D`'s payload, and with
+/// it decides `D` as nothing: the write `L` executed and answered is
+/// lost. That is plan step 5, and the store check is what stops it.
+///
+/// `f2` holds `D`'s record, from the Sync, not `X` alone. A schedule where
+/// `f2` names `D` from `X` without holding `D` isn't reachable here: a
+/// follower adopts a leader's proposals in its order, so a proposal of
+/// `X` waits behind the `D` it never heard, and a Sync from after `D`
+/// executed leaves `f2` behind (task-d119's cut), so the campaign stops
+/// as `BehindVoters` with the check on or off.
+///
+/// Returns the cluster, `D` and `X`.
+fn wiped_voter_campaigns(check: bool, rule: bool) -> (Cluster, CommandId, CommandId) {
+    let mut cluster = Cluster::new();
+    for (i, voter) in cluster.voters.iter_mut().enumerate() {
+        ruled_voter(voter, i as u8, check, rule);
+    }
+    // 1. f1 leads b1 with L, f2 down, and proposes D and X with L down
+    // too.
+    cluster.down = vec![0];
+    let (_, out) = cluster.voters[1]
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    cluster.carry(1, out);
+    cluster.settle();
+    assert!(cluster.voters[1].leads(), "f1 did not lead b1");
+    cluster.down = vec![0, 2];
+    let (d, _) = cluster.submit_put(b"kD", &[1]);
+    cluster.settle();
+    let (x, x_submit) = cluster.submit_put(b"kD", &[1]);
+    cluster.settle();
+    let rec = record_of(&cluster.voters[1], &x).expect("f1 holds X");
+    assert!(rec.deps.contains(&d), "f1's X names D: {rec:?}");
+    assert!(
+        rec.phase < coord_consensus::Phase::Commit,
+        "f1 decided X: {rec:?}"
+    );
+    // 2. L campaigns at b2. f2 hears only its NewLeader and Sync, with
+    // no catch-up, and its promise is lost.
+    cluster.down.clear();
+    cluster.syncs_only = Some(0);
+    cluster.cut = Some((0, 0));
+    cluster.mute = Some((0, 2));
+    let (_, out) = cluster.voters[2]
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    cluster.carry(2, out);
+    cluster.settle();
+    cluster.mute = None;
+    assert!(cluster.voters[2].leads(), "L did not lead b2");
+    if check {
+        let gated = coord_storage::Persistence::reader(cluster.voters[0].node().applier().store())
+            .snapshot()
+            .expect("a view");
+        assert_eq!(
+            coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(1), inc())
+                .expect("the row reads")
+                .map(|row| row.store),
+            Some(coord_types::ids::StoreInstanceId(r(1).0)),
+            "f2's row for f1"
+        );
+    }
+    // 3. f2 holds D and X from the Sync, X naming D, with neither
+    // payload; L and f1 decide and execute both.
+    let coord_daemon::node::Machine::Follower(f2) = cluster.voters[0].node().machine() else {
+        panic!("f2 leads")
+    };
+    let synced = f2.synced_selection().expect("f2 installed L's Sync");
+    assert_eq!(synced.ballot.leader, r(2), "L's Sync");
+    let entry = |c: &CommandId| synced.entries.get(c).map(|e| (e.phase, e.deps.clone()));
+    assert_eq!(
+        entry(&d),
+        Some((coord_consensus::Phase::Accept, Vec::new())),
+        "f2's D"
+    );
+    assert_eq!(
+        entry(&x),
+        Some((coord_consensus::Phase::Accept, vec![d])),
+        "f2's X"
+    );
+    assert_eq!(
+        cluster.voters[0].missing_payloads(),
+        2,
+        "f2 lacks both payloads"
+    );
+    for _ in 0..2 {
+        cluster.tick();
+    }
+    for i in [1, 2] {
+        let executed = cluster.executed_rows(i);
+        for (name, c) in [("D", d), ("X", x)] {
+            assert!(
+                executed.iter().any(|(_, e, _)| *e == c),
+                "voter {i} executed {name}"
+            );
+        }
+    }
+    assert!(
+        cluster.executed_rows(0).is_empty(),
+        "f2 executed nothing yet"
+    );
+    // 4. f1 is wiped, and comes back on an empty store under its
+    // identity; L is lost; f2 hears everyone and takes X's submission.
+    cluster.voters[1] = voter_on(1, CAPACITY, coord_types::ids::StoreInstanceId([0xee; 16]));
+    ruled_voter(&mut cluster.voters[1], 1, check, rule);
+    cluster.down = vec![2];
+    cluster.syncs_only = None;
+    let out = cluster.voters[0]
+        .on_submission(PeerRole::Frontend, &x_submit, Origin::Connection(7))
+        .expect("driven")
+        .expect("admitted");
+    cluster.carry(0, out);
+    cluster.settle();
+    assert_eq!(
+        cluster.voters[0].missing_payloads(),
+        1,
+        "f2 lacks D's payload alone"
+    );
+    // 5. f1 campaigns with f2, as often as it is refused; its wait for the
+    // holders of D's payload ends at the bound.
+    for _ in 0..6 {
+        if cluster.voters[1].leads() {
+            break;
+        }
+        if let Some((_, out)) = cluster.voters[1].campaign().expect("stepped") {
+            cluster.carry(1, out);
+        }
+        cluster.settle();
+        if cluster.voters[1].node().machine().report_wait().is_some() {
+            let out = cluster.voters[1].end_report_wait().expect("ended");
+            cluster.carry(1, out);
+            cluster.settle();
+        }
+    }
+    (cluster, d, x)
+}
+
+/// Whether voter `i` holds `command` as nothing: its record, or its
+/// executed row under the canonical refusal's digest.
+fn holds_as_nothing(cluster: &Cluster, i: usize, command: &CommandId) -> bool {
+    record_of(&cluster.voters[i], command).is_some_and(|rec| rec.is_nothing())
+        || cluster.executed_rows(i).iter().any(|(_, c, digest)| {
+            c == command && *digest == coord_storage::retry::decided_nothing_digest()
+        })
+}
+
+/// With the check on, `f2` refuses the wiped candidate a promise, so no
+/// selection from `{f1, f2}` binds: `D`, which `L` executed, is not
+/// decided as nothing. Once `L` is back, `f2` executes `D` with `L`'s
+/// result, then `X`.
+///
+/// **Control:** [`without_the_check_a_wiped_voter_decides_a_decided_command_as_nothing`],
+/// the same schedule with no voter keeping the check.
+#[test]
+fn a_wiped_voter_that_campaigns_does_not_decide_a_decided_command_as_nothing() {
+    let (mut cluster, d, x) = wiped_voter_campaigns(true, true);
+    assert!(!cluster.voters[1].leads(), "the wiped voter led");
+    let counts = cluster.voters[0].node().peer_stores().expect("kept").counts;
+    assert!(counts.refused_candidates >= 1, "{counts:?}");
+    for i in [0, 1] {
+        assert!(
+            !holds_as_nothing(&cluster, i, &d),
+            "voter {i} decided D as nothing"
+        );
+    }
+    // L comes back, and D stays its own.
+    cluster.down.clear();
+    for _ in 0..3 {
+        cluster.tick();
+    }
+    let at_l = cluster.executed_rows(2);
+    let at_f2 = cluster.executed_rows(0);
+    for (name, c) in [("D", d), ("X", x)] {
+        let digest = |rows: &[(u64, CommandId, Digest32)]| {
+            rows.iter()
+                .find(|(_, e, _)| *e == c)
+                .map(|(_, _, digest)| *digest)
+        };
+        assert!(digest(&at_l).is_some(), "L executed {name}");
+        assert_eq!(digest(&at_f2), digest(&at_l), "f2 executes {name} as L did");
+    }
+}
+
+/// The control: with no voter keeping the check, `f2` promises the wiped
+/// candidate, whose selection from `{f1, f2}` decides `D` as nothing once
+/// its wait for `D`'s payload ends, and leads. `X` executes on top of it.
+/// `D`, which `L` executed and answered, is lost.
+///
+/// Each survivor's durable rows show it, not a live marker alone (Astra on
+/// #340): `D` executed as the canonical refusal, at a position below
+/// `X`'s.
+#[test]
+fn without_the_check_a_wiped_voter_decides_a_decided_command_as_nothing() {
+    let (mut cluster, d, x) = wiped_voter_campaigns(false, true);
+    assert!(cluster.voters[1].leads(), "the wiped voter did not lead");
+    for _ in 0..2 {
+        cluster.tick();
+    }
+    for i in [0, 1] {
+        let rows = cluster.executed_rows(i);
+        let row = |c: CommandId| {
+            rows.iter()
+                .find(|(_, e, _)| *e == c)
+                .map(|(position, _, digest)| (*position, *digest))
+        };
+        let (at_d, d_digest) = row(d).unwrap_or_else(|| panic!("voter {i} executed D: {rows:?}"));
+        let (at_x, _) = row(x).unwrap_or_else(|| panic!("voter {i} executed X: {rows:?}"));
+        assert_eq!(
+            d_digest,
+            coord_storage::retry::decided_nothing_digest(),
+            "voter {i} executed D as nothing"
+        );
+        assert!(
+            at_d < at_x,
+            "voter {i} executed X ({at_x}) on top of D ({at_d})"
+        );
+    }
+    assert!(
+        !holds_as_nothing(&cluster, 2, &d),
+        "L executed D with its payload"
+    );
+}
+
+/// The rule is what loses the write: with the check off and the rule off,
+/// the wiped candidate's selection waits for `D`'s payload, which nobody
+/// it can reach holds, and doesn't lead. Nothing decides `D` as nothing.
+///
+/// It waits on `D`'s payload, not short of a quorum (Astra on #340). The
+/// campaign holds both complete reports, `f2`'s with `D` accepted and
+/// neither with `D`'s payload, and selecting from them fails as
+/// `HalfInitialized` on `D`, named by `f2`. Without the rule, a campaign
+/// that fails so with a voter unheard from waits for that voter's report
+/// (`Campaign::try_select`), here `L`'s, which nobody delivers.
+#[test]
+fn without_the_check_or_the_rule_a_wiped_voter_waits_for_the_payload() {
+    let (cluster, d, _) = wiped_voter_campaigns(false, false);
+    assert!(!cluster.voters[1].leads(), "the wiped voter led");
+    let coord_daemon::Machine::Follower(m) = cluster.voters[1].node().machine() else {
+        panic!("the wiped voter leads")
+    };
+    let campaign = m
+        .campaign_state()
+        .expect("the wiped voter's campaign waits");
+    assert!(campaign.decision().is_none(), "the wiped voter selected");
+    assert_eq!(campaign.unpromised(), vec![r(2)], "it waits for L alone");
+    let reports = campaign.reports();
+    let mut from: Vec<ReplicaId> = reports.iter().map(|r| r.replica).collect();
+    from.sort();
+    assert_eq!(from, vec![r(0), r(1)], "both reports are complete");
+    let of_d = |replica: ReplicaId| {
+        reports
+            .iter()
+            .find(|r| r.replica == replica)
+            .and_then(|r| r.entries.iter().find(|e| e.command == d))
+    };
+    let at_f2 = of_d(r(0)).expect("f2 reports D");
+    assert!(
+        at_f2.phase >= coord_consensus::Phase::Accept && !at_f2.payload_present,
+        "f2 accepted D without its payload: {at_f2:?}"
+    );
+    assert!(of_d(r(1)).is_none(), "the wiped voter reports D");
+    assert!(
+        matches!(
+            coord_consensus::recovery::select(campaign.config(), &reports),
+            Err(coord_consensus::RecoveryError::HalfInitialized { replica, command })
+                if replica == r(0) && command == d
+        ),
+        "selecting from the two reports fails on D's payload"
+    );
+    for i in [0, 1] {
+        assert!(
+            !holds_as_nothing(&cluster, i, &d),
+            "voter {i} decided D as nothing"
+        );
+    }
+}
+
+/// The check's limit (task-d121, C4): it covers a candidate whose store
+/// reached a voter the campaign needs. Here `L` counts `f2`'s promise,
+/// not `f1`'s, so `f2` has no row for `f1`. With the check on, it promises
+/// the wiped candidate as before, and the candidate leads from
+/// `{f1, f2}`. Closing this needs more than a check on what a voter
+/// receives (the plan's C4 precondition).
+///
+/// This tests the check alone. In the lost-write schedule above, `D` is in
+/// `f2`'s Sync only because `L` counted `f1`'s report, and a Sync that
+/// counted it gives `f2` the row.
+#[test]
+fn with_no_row_for_it_a_wiped_candidate_is_promised() {
+    let mut cluster = Cluster::new();
+    for (i, voter) in cluster.voters.iter_mut().enumerate() {
+        ruled_voter(voter, i as u8, true, true);
+    }
+    // L campaigns, and f1's promise is lost, so L counts f2's.
+    cluster.mute = Some((1, 2));
+    let (_, out) = cluster.voters[2]
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    cluster.carry(2, out);
+    cluster.settle();
+    cluster.mute = None;
+    assert!(cluster.voters[2].leads(), "L did not lead");
+    let gated = coord_storage::Persistence::reader(cluster.voters[0].node().applier().store())
+        .snapshot()
+        .expect("a view");
+    assert_eq!(
+        coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(1), inc())
+            .expect("the row reads"),
+        None,
+        "f2 has no row for f1"
+    );
+    // f1 is wiped, L is lost, and f1 campaigns with f2.
+    cluster.voters[1] = voter_on(1, CAPACITY, coord_types::ids::StoreInstanceId([0xee; 16]));
+    ruled_voter(&mut cluster.voters[1], 1, true, true);
+    cluster.down = vec![2];
+    for _ in 0..6 {
+        if cluster.voters[1].leads() {
+            break;
+        }
+        if let Some((_, out)) = cluster.voters[1].campaign().expect("stepped") {
+            cluster.carry(1, out);
+        }
+        cluster.settle();
+    }
+    assert!(cluster.voters[1].leads(), "the wiped voter did not lead");
+    let counts = cluster.voters[0].node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.refused_candidates, 0, "{counts:?}");
+}
+
+/// Voter `voter`'s record of `command`, in either role.
+fn record_of(
+    voter: &Voter<StoreWorker<ModelEngine>>,
+    command: &CommandId,
+) -> Option<coord_consensus::CommandRecord> {
+    voter.node().machine().table().record(command).cloned()
 }

@@ -38,9 +38,12 @@ pub struct Limits {
     pub max_live_subscriptions: usize,
     /// Journal records a domain may hold beyond its published
     /// checkpoint before the next one is published and the prefix
-    /// reclaimed. Zero never publishes. Unset, 4,096 under the strict
-    /// profile and 65,536 under the replay profile (task-d51); see
-    /// [`Config::checkpoint_cadence`].
+    /// reclaimed. Zero never publishes. Unset, 65,536 under either
+    /// profile (task-d51; strict's was 4,096 until its replay time at
+    /// 65,536 was measured); see [`Config::checkpoint_cadence`]. It is
+    /// when a publication is due, not a bound on the journal: replay's
+    /// minimum interval can hold the next past it, and a failed
+    /// publication keeps the previous image until its retry.
     ///
     /// A local setting, and only a local one: what it decides is when
     /// this node spends I/O on its own redo, and no replicated result
@@ -89,11 +92,56 @@ pub struct Limits {
     /// ([`DEFAULT_MAX_ADMITTED_PER_SECOND`]).
     #[serde(default = "default_max_admitted_per_second")]
     pub max_admitted_per_second: u32,
+    /// New commands the domain admits a second, with a second's worth as
+    /// a burst, kept by its leader (task-d170): one bound for the domain
+    /// however many frontends serve it, where
+    /// [`Limits::max_admitted_per_second`] bounds each frontend alone.
+    /// Past it the leader drops a submission of a command it doesn't hold
+    /// yet, as it does one its full table has no room for, and the caller
+    /// retries it. A retry of a command it holds is not a new one.
+    ///
+    /// Not set by default: nothing is refused at the domain until an
+    /// operator names a rate. Each voter reads its own, and the one that
+    /// leads keeps it, so voters of one domain should name the same.
+    #[serde(default)]
+    pub max_domain_admitted_per_second: Option<u32>,
+    /// Whether a leader slows the domain while a voter that reaches it
+    /// lags (task-d172): more than a command table behind for 30 s, the
+    /// domain's rate drops to 80% of that voter's catch-up rate, never
+    /// below a quarter of what it runs at otherwise, for at most 10
+    /// minutes. On by default; `false` lets a lagging voter stay behind
+    /// under full load, as before.
+    #[serde(default = "default_catch_up_reserve")]
+    pub catch_up_reserve: bool,
+    /// How long, in milliseconds, a voter's frontend still answers from
+    /// its own policy after the send time of its last freshness ask that
+    /// its leader confirmed and its store then reached (#312, #320). Past
+    /// it, the voter decides nothing from its policy: binds are refused as
+    /// unavailable, output is held as pending and watches close as
+    /// source-lost, each of which the caller retries, until an answer
+    /// stamps it fresh again. A voter is past it from its start until its
+    /// first stamp, and a process with no voter always is. Between
+    /// [`MIN_POLICY_STALENESS_MILLIS`] and [`MAX_POLICY_STALENESS_MILLIS`].
+    ///
+    /// A voter cut off, healed, restarted or lagging stops authorizing
+    /// from what it last learned within this of the last instant its store
+    /// was confirmed to hold everything the domain had committed. A voter
+    /// asks about every half allowance, so staying fresh needs an ask's
+    /// round trip, a confirmation round, the leader's execution and this
+    /// voter's projection commit within half of it: a value near the
+    /// minimum suits a domain on one site only. A local setting: no
+    /// replicated result depends on it.
+    #[serde(default = "default_max_policy_staleness_millis")]
+    pub max_policy_staleness_millis: u64,
 }
 
 /// The checkpoint interval in records a strict configuration that names
-/// none gets.
-pub const DEFAULT_CHECKPOINT_AFTER_RECORDS: u64 = 4096;
+/// none gets (task-d51): the replay profile's, since boot replays `(C, J]`
+/// under both profiles. At 4,096 the image's export, a copy of the whole
+/// projection, was 60 to 84% of strict's CPU over replay on the CI
+/// runners (#364); at 65,536 the runner's strict faults runs replayed a
+/// restart's tail in at most 0.66 s (runs 48654093373 and 48654132184).
+pub const DEFAULT_CHECKPOINT_AFTER_RECORDS: u64 = 65_536;
 /// The checkpoint interval in records a replay configuration that names
 /// none gets (task-d51). One publication in two minutes at this interval
 /// cost the Jepsen runner's six-node row nothing visible against none at
@@ -125,9 +173,36 @@ pub const DEFAULT_REPLAY_CHECKPOINT_AFTER_SECONDS: u64 = 30;
 /// admitting the sum of several frontends' bounds outruns it.
 pub const DEFAULT_MAX_ADMITTED_PER_SECOND: u32 = 1000;
 
+const fn default_catch_up_reserve() -> bool {
+    true
+}
+
 const fn default_max_admitted_per_second() -> u32 {
     DEFAULT_MAX_ADMITTED_PER_SECOND
 }
+
+/// The policy staleness a configuration that names none gets: a voter
+/// answers from its own policy for at most 5 s past the send time of the
+/// last freshness ask its leader confirmed and its store reached, so a
+/// cut-off voter stops authorizing within 5 s of the last instant its
+/// store was confirmed current (#312, #320). It asks every 2.5 s.
+pub const DEFAULT_MAX_POLICY_STALENESS_MILLIS: u64 = 5_000;
+
+const fn default_max_policy_staleness_millis() -> u64 {
+    DEFAULT_MAX_POLICY_STALENESS_MILLIS
+}
+
+/// The smallest policy staleness a configuration may name. A voter asks
+/// every half allowance, and each ask needs a round trip, a confirmation
+/// round, the leader's execution and this voter's projection commit
+/// before it stamps. Below this, half an allowance leaves too little
+/// room for that, and a voter linked and current could go stale between
+/// asks and decide nothing.
+pub const MIN_POLICY_STALENESS_MILLIS: u64 = 100;
+
+/// The largest policy staleness a configuration may name: past it the
+/// setting no longer bounds what #312 asks it to bound.
+pub const MAX_POLICY_STALENESS_MILLIS: u64 = 60_000;
 
 /// The command table capacity a configuration that names none gets: the
 /// largest (task-d20).
@@ -165,6 +240,9 @@ impl Default for Limits {
             checkpoint_after_seconds: None,
             command_table_capacity: default_command_table_capacity(),
             max_admitted_per_second: default_max_admitted_per_second(),
+            max_domain_admitted_per_second: None,
+            catch_up_reserve: default_catch_up_reserve(),
+            max_policy_staleness_millis: default_max_policy_staleness_millis(),
         }
     }
 }
@@ -312,18 +390,24 @@ pub const STATE_PROFILE: &str = "strict-single-store-v1";
 /// The journal engine this build serves, and its profile: journal the
 /// authoritative transition first, then apply atomically (Section 17.3).
 pub const JOURNAL_ENGINE: &str = "raft-engine";
-/// Profile of [`JOURNAL_ENGINE`].
-pub const JOURNAL_PROFILE: &str = "journaled-strict-v1";
-/// The replay-backed profile (task-j06, Section 17.3.4): projection
-/// commits are working commits, made durable on
-/// [`JournalConfig::projection_durable_commits`],
+/// The strict profile of [`JOURNAL_ENGINE`]: every projection commit is
+/// durable before anything is disclosed from it. Supported, and named to
+/// be chosen: the default is [`JOURNAL_REPLAY_PROFILE`].
+pub const JOURNAL_STRICT_PROFILE: &str = "journaled-strict-v1";
+/// The replay-backed profile (task-j06, Section 17.3.4), and the default
+/// ([`DEFAULT_JOURNAL_PROFILE`]): projection commits are working commits,
+/// made durable on [`JournalConfig::projection_durable_commits`],
 /// [`JournalConfig::projection_durable_records`] and
 /// [`JournalConfig::projection_durable_ms`], before every checkpoint
 /// publication and at a clean stop, and a crash's loss is replayed from
-/// the journal before the node answers. Named, never defaulted: the
-/// strict profile stays the default until task-j05 qualifies the journal
-/// this one leans on for more.
+/// the journal before the node answers. The default since task-j06's
+/// gate: task-j05's composed fault matrix passes with the unsynced live
+/// projection discarded or invalid.
 pub const JOURNAL_REPLAY_PROFILE: &str = "journaled-replay-v1";
+/// The profile a configuration that names none runs.
+pub const DEFAULT_JOURNAL_PROFILE: &str = JOURNAL_REPLAY_PROFILE;
+/// The profiles this build serves, as a refusal names them.
+pub const JOURNAL_PROFILES: &str = "journaled-replay-v1 or journaled-strict-v1";
 /// An engine that is built and tested but carries no production support:
 /// it reports its own platforms, and task-s03's review boundary keeps it
 /// out of a production graph. Named here so configuring it is refused for
@@ -342,7 +426,9 @@ pub struct StateConfig {
     pub profile: String,
     /// Root directory, relative to `state_directory` unless absolute.
     pub root: String,
-    /// Engine page cache.
+    /// Engine page cache. 32 MiB by default (task-d127): on the runner's
+    /// pairs, 32 MiB rather than 64 kept about 50 MiB less resident a
+    /// voter at no CPU cost the pairs could see.
     #[serde(default = "default_cache_bytes")]
     pub cache_bytes: usize,
     /// Directory local recovery checkpoints are published into,
@@ -369,7 +455,7 @@ fn state_profile() -> String {
 }
 
 fn default_cache_bytes() -> usize {
-    64 * 1024 * 1024
+    32 * 1024 * 1024
 }
 
 impl StateConfig {
@@ -396,7 +482,8 @@ pub struct JournalConfig {
     /// Engine name, which must match the journal's own metadata.
     #[serde(default = "journal_engine")]
     pub engine: String,
-    /// Durability profile.
+    /// Durability profile: [`JOURNAL_REPLAY_PROFILE`] (the default) or
+    /// [`JOURNAL_STRICT_PROFILE`].
     #[serde(default = "journal_profile")]
     pub profile: String,
     /// Root directory, relative to `state_directory` unless absolute.
@@ -419,18 +506,17 @@ pub struct JournalConfig {
     /// the end is synced by its own loop.
     #[serde(default = "projection_durable_ms")]
     pub projection_durable_ms: u64,
-    /// Under [`JOURNAL_REPLAY_PROFILE`], journal records a projection
-    /// commit waits for before it goes out (task-d86): records the
-    /// materializer is owed are held for one larger commit until this
-    /// many are, [`JournalConfig::projection_commit_ms`] has passed, or
-    /// something that reads the projection waits for one of them. Zero
-    /// holds nothing: a commit goes out as soon as the last is back.
-    /// Ignored under the strict profile.
+    /// Journal records a projection commit waits for before it goes out
+    /// (task-d86), under either profile: records the materializer is
+    /// owed are held for one larger commit until this many are,
+    /// [`JournalConfig::projection_commit_ms`] has passed, or something
+    /// that reads the projection waits for one of them. Zero holds
+    /// nothing: a commit goes out as soon as the last is back. Under the
+    /// strict profile each commit the hold lets out is still durable.
     #[serde(default = "projection_commit_records")]
     pub projection_commit_records: u32,
-    /// Under [`JOURNAL_REPLAY_PROFILE`], milliseconds at most a record
-    /// is held for a larger projection commit (task-d86). Zero holds
-    /// nothing. Ignored under the strict profile.
+    /// Milliseconds at most a record is held for a larger projection
+    /// commit (task-d86), under either profile. Zero holds nothing.
     #[serde(default = "projection_commit_ms")]
     pub projection_commit_ms: u64,
 }
@@ -442,18 +528,15 @@ impl JournalConfig {
     }
 
     /// The projection commit hold (task-d86): records and the longest
-    /// wait, or `None` where nothing is held (the strict profile, or
-    /// either bound zero).
+    /// wait, under either profile, or `None` where nothing is held
+    /// (either bound zero).
     pub fn projection_commit_hold(&self) -> Option<(u32, std::time::Duration)> {
-        (self.replays_projection()
-            && self.projection_commit_records > 0
-            && self.projection_commit_ms > 0)
-            .then(|| {
-                (
-                    self.projection_commit_records,
-                    std::time::Duration::from_millis(self.projection_commit_ms),
-                )
-            })
+        (self.projection_commit_records > 0 && self.projection_commit_ms > 0).then(|| {
+            (
+                self.projection_commit_records,
+                std::time::Duration::from_millis(self.projection_commit_ms),
+            )
+        })
     }
 }
 
@@ -482,7 +565,7 @@ fn journal_engine() -> String {
 }
 
 fn journal_profile() -> String {
-    JOURNAL_PROFILE.to_owned()
+    DEFAULT_JOURNAL_PROFILE.to_owned()
 }
 
 fn one_shard() -> u16 {
@@ -1092,6 +1175,22 @@ impl Config {
                 max: u64::from(u32::MAX),
             });
         }
+        if self.limits.max_domain_admitted_per_second == Some(0) {
+            return Err(ConfigError::OutOfRange {
+                field: "limits.max_domain_admitted_per_second",
+                min: 1,
+                max: u64::from(u32::MAX),
+            });
+        }
+        if !(MIN_POLICY_STALENESS_MILLIS..=MAX_POLICY_STALENESS_MILLIS)
+            .contains(&self.limits.max_policy_staleness_millis)
+        {
+            return Err(ConfigError::OutOfRange {
+                field: "limits.max_policy_staleness_millis",
+                min: MIN_POLICY_STALENESS_MILLIS,
+                max: MAX_POLICY_STALENESS_MILLIS,
+            });
+        }
         // Durable state is opened under the name this build implements or
         // it is not opened at all. A name this build does not serve is a
         // different store, not a compatible one, and the manifest is what
@@ -1100,8 +1199,15 @@ impl Config {
         engine_named("state", &self.state.engine, STATE_ENGINE)?;
         engine_named("state.profile", &self.state.profile, STATE_PROFILE)?;
         engine_named("journal", &self.journal.engine, JOURNAL_ENGINE)?;
-        if !self.journal.replays_projection() {
-            engine_named("journal.profile", &self.journal.profile, JOURNAL_PROFILE)?;
+        // Two names are served, so the one-name check above doesn't fit:
+        // anything but either name is refused, the list text included
+        // (#377 review).
+        if !self.journal.replays_projection() && self.journal.profile != JOURNAL_STRICT_PROFILE {
+            return Err(ConfigError::UnsupportedEngine {
+                section: "journal.profile",
+                named: self.journal.profile.clone(),
+                supported: JOURNAL_PROFILES,
+            });
         }
         for (field, value, max) in [
             (
@@ -1298,6 +1404,26 @@ allow_insecure_loopback = {allow}
         toml::from_str(&text).expect("the fixture parses")
     }
 
+    /// task-d170: no domain rate unless one is named, and a named rate
+    /// of zero is refused, as the frontend's is.
+    #[test]
+    fn the_domain_rate_is_off_unless_named_and_never_zero() {
+        let mut config = with_renewal(true);
+        assert_eq!(config.limits.max_domain_admitted_per_second, None);
+        assert_eq!(config.validate_as(Build::Test), Ok(()));
+        config.limits.max_domain_admitted_per_second = Some(3000);
+        assert_eq!(config.validate_as(Build::Test), Ok(()));
+        config.limits.max_domain_admitted_per_second = Some(0);
+        assert_eq!(
+            config.validate_as(Build::Test),
+            Err(ConfigError::OutOfRange {
+                field: "limits.max_domain_admitted_per_second",
+                min: 1,
+                max: u64::from(u32::MAX),
+            })
+        );
+    }
+
     #[test]
     fn the_insecure_loopback_switch_is_honoured_only_by_a_test_build() {
         let set = with_renewal(true);
@@ -1383,8 +1509,9 @@ allow_insecure_loopback = {allow}
     #[test]
     fn the_checkpoint_cadence_follows_the_profile_unless_named() {
         use core::time::Duration;
-        let strict = with_renewal(false);
-        assert_eq!(strict.checkpoint_cadence(), (4096, None));
+        let mut strict = with_renewal(false);
+        strict.journal.profile = super::JOURNAL_STRICT_PROFILE.to_owned();
+        assert_eq!(strict.checkpoint_cadence(), (65_536, None));
 
         let mut replay = with_renewal(false);
         replay.journal.profile = super::JOURNAL_REPLAY_PROFILE.to_owned();

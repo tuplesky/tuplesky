@@ -29,7 +29,7 @@
 //! the trusted collector, timers and entropy to the runtime that owns
 //! real time and real randomness.
 
-use std::collections::VecDeque;
+mod owed;
 
 use coord_collector::frontend_frame;
 use coord_consensus::{AppliedOutcome, Follower, Leader, PayloadRecordV1, SyncDecision};
@@ -42,6 +42,7 @@ use coord_storage::{Applier, Persistence, Refused};
 use coord_types::CommandId;
 use coord_types::ids::{Ballot, ExecutionPosition};
 
+use self::owed::Owed;
 use crate::metrics::{Recorder, Stage};
 
 /// A voter's protocol machine in its current role.
@@ -58,14 +59,18 @@ pub enum Machine {
 }
 
 impl Machine {
+    /// The command table this machine holds, in either role.
+    pub fn table(&self) -> &coord_consensus::CommandTable {
+        match self {
+            Machine::Leader(m) => m.table(),
+            Machine::Follower(m) => m.table(),
+        }
+    }
+
     /// The commands this machine holds below EXECUTE: every one it may
     /// still execute, learned or not.
     fn unexecuted(&self) -> std::collections::BTreeSet<CommandId> {
-        let table = match self {
-            Machine::Leader(m) => m.table(),
-            Machine::Follower(m) => m.table(),
-        };
-        table
+        self.table()
             .records()
             .filter(|(_, record)| record.phase < coord_consensus::Phase::Executed)
             .map(|(command, _)| *command)
@@ -77,6 +82,20 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.step(event),
             Machine::Follower(m) => m.step(event),
+        }
+    }
+
+    /// Feed a step of storage events, in order, and take the effects
+    /// they produced: what one journal group, or one apply, made known.
+    /// A follower learns once the step where an event changes nothing a
+    /// learning pass would commit (lever 2, step 1).
+    pub fn step_storage(&mut self, events: Vec<StorageEvent>) -> Vec<Effect> {
+        match self {
+            Machine::Leader(m) => events
+                .into_iter()
+                .flat_map(|event| m.step(Event::Storage(event)))
+                .collect(),
+            Machine::Follower(m) => m.step_storage(events),
         }
     }
 
@@ -153,6 +172,15 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.admitted(),
             Machine::Follower(f) => f.admitted(),
+        }
+    }
+
+    /// Commands this machine proposed from submissions since it began
+    /// leading (task-d170); a follower proposes none.
+    pub fn entered(&self) -> u64 {
+        match self {
+            Machine::Leader(l) => l.entered(),
+            Machine::Follower(_) => 0,
         }
     }
 
@@ -442,6 +470,24 @@ impl Machine {
         }
     }
 
+    /// The ballot of this replica's campaign while it waits for the
+    /// reports it hasn't read before giving up as `Behind`, and the
+    /// dependency it would give up on (task-d120).
+    pub fn report_wait(&self) -> Option<(Ballot, coord_types::CommandId)> {
+        match self {
+            Machine::Leader(_) => None,
+            Machine::Follower(m) => m.report_wait(),
+        }
+    }
+
+    /// The bound on that wait passed (task-d120).
+    pub fn end_report_wait(&mut self) -> Vec<Effect> {
+        match self {
+            Machine::Leader(_) => Vec::new(),
+            Machine::Follower(m) => m.end_report_wait(),
+        }
+    }
+
     /// What this replica executed through.
     pub const fn executed_through(&self) -> coord_types::ids::ExecutionPosition {
         match self {
@@ -514,6 +560,15 @@ impl Machine {
         }
     }
 
+    /// Whether an ask for catch-up made now would be published (#312
+    /// finding 3). A leader asks for nothing.
+    pub fn can_ask_catch_up(&self) -> bool {
+        match self {
+            Machine::Leader(_) => false,
+            Machine::Follower(m) => m.can_ask_catch_up(),
+        }
+    }
+
     /// Whether this replica's catch-up chain is owed more (#226 review).
     /// A leader asks for nothing.
     pub fn catch_up_chain_open(&self) -> bool {
@@ -572,6 +627,57 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.ballots().identity(),
             Machine::Follower(m) => m.ballots().identity(),
+        }
+    }
+
+    /// The ballot of the selection this replica is synchronized to and the
+    /// stores its Sync counted (task-d121, C1): a leader's own selection,
+    /// or a follower's once its Sync row is journal-durable, activated or
+    /// not -- a Sync whose row lands after a higher promise's is kept as
+    /// the synchronized selection without being activated, and what it
+    /// counted is as true. `None` while there is no such selection. Never
+    /// read from the projection, which a pipelined materializer leaves
+    /// behind the journal.
+    pub fn synced_counted(
+        &self,
+    ) -> Option<(
+        Ballot,
+        &std::collections::BTreeMap<
+            coord_types::ids::ReplicaId,
+            coord_consensus::recovery::CountedStore,
+        >,
+    )> {
+        let selection = match self {
+            Machine::Leader(m) => m.selection().filter(|d| d.ballot == m.quorum().ballot()),
+            Machine::Follower(m) => m.synced_selection(),
+        }?;
+        Some((selection.ballot, &selection.counted))
+    }
+
+    /// The stores each Sync whose row became durable since the last call
+    /// counted, a superseded one's included (task-d121, C1); none for a
+    /// leader, whose own selection [`Machine::synced_counted`] names.
+    pub fn take_durable_counted(
+        &mut self,
+    ) -> Vec<(
+        Ballot,
+        std::collections::BTreeMap<
+            coord_types::ids::ReplicaId,
+            coord_consensus::recovery::CountedStore,
+        >,
+    )> {
+        match self {
+            Machine::Leader(_) => Vec::new(),
+            Machine::Follower(m) => m.take_durable_counted(),
+        }
+    }
+
+    /// The ballot configuration this replica works under: the one it
+    /// leads, or the one it follows or campaigns in.
+    pub fn configuration(&self) -> &coord_consensus::BallotConfiguration {
+        match self {
+            Machine::Leader(m) => m.quorum(),
+            Machine::Follower(m) => m.quorum(),
         }
     }
 
@@ -688,6 +794,14 @@ impl Machine {
         }
     }
 
+    /// Whether `command` executes as a decided nothing (task-d121).
+    pub fn executes_as_nothing(&self, command: &CommandId) -> bool {
+        match self {
+            Machine::Leader(m) => m.executes_as_nothing(command),
+            Machine::Follower(m) => m.executes_as_nothing(command),
+        }
+    }
+
     /// The payload of a command this replica has learned.
     pub fn payload(&self, command: &CommandId) -> Option<PayloadRecordV1> {
         match self {
@@ -733,7 +847,8 @@ pub struct Outbound {
     pub entropy: Vec<u64>,
     /// Answers to reads the leader read barrier held, each an encoded
     /// `ReadAnswerV1` frame for the collector that sent the read
-    /// (task-d50).
+    /// (task-d50), and to freshness asks, each a `FreshnessAnswerV1`
+    /// frame for the frontend that asked (#320).
     pub reads: Vec<(crate::voter::Origin, Vec<u8>)>,
 }
 
@@ -807,7 +922,10 @@ pub struct Unserved {
     pub ballot: u64,
     /// While this node is halted or diverged.
     pub stopped: u64,
-    /// After this node's own frontier: nothing executed past it.
+    /// After this node's own frontier: nothing executed past it. Since
+    /// #312 finding 3 these are answered, with no command and this node's
+    /// frontier, rather than left silent; still counted here, as asks
+    /// served no page.
     pub nothing_after: u64,
     /// With no executed order readable from this node's rows. No longer
     /// counted since task-d113's step 2, which reads a range of the rows
@@ -878,19 +996,12 @@ pub struct Node<P: Persistence> {
     /// Whether a [`Node::flush`] is running: its rounds lower what they
     /// persist rather than leave it queued.
     flushing: bool,
-    /// What the commands of a staged execution group led to, carried out
-    /// once [`Node::finish`] has materialized the group (task-d47).
+    /// What the commands of a staged execution group led to besides
+    /// batches, carried out once [`Node::finish`] has materialized the
+    /// group (task-d47).
     staged: Vec<Effect>,
-    /// What groups handed to a pipelined store led to, each held until the
-    /// projection has committed through its position (task-d52), oldest
-    /// first. A group's results are not here but in `results`.
-    releases: VecDeque<(ExecutionPosition, Vec<Effect>)>,
-    /// The results and establishments of groups handed to a pipelined
-    /// store, each held until the group is in the journal (task-d63),
-    /// oldest first: the voter counts its executions durable then
-    /// (task-d90, point 2). Where the domain activated the release rule,
-    /// the results went out as each command executed instead (task-d90).
-    results: VecDeque<(ExecutionPosition, Vec<Effect>)>,
+    /// What groups handed to a pipelined store led to, until it may go out.
+    owed: Owed<Effect>,
     /// What this replica's re-sends did, over every ballot it led since
     /// boot (task-d49).
     resends: coord_consensus::ResendCounts,
@@ -899,6 +1010,11 @@ pub struct Node<P: Persistence> {
     /// them, exactly, where the log says them only at each doubling. Not
     /// door refusals alone: see [`crate::metrics::Cost::table_full`].
     table_full: u64,
+    /// Campaigns this node's followers refused as `Behind` because their
+    /// selection only re-proposed a dependency of a COMMIT entry
+    /// (task-d125), over the followers it was before its current role:
+    /// a follower's own count starts again at zero when it leads.
+    reproposed_commit_dependency_refusals: u64,
     /// Whether a leader of this node sends its proposal before its batch
     /// is durable, where it may (task-d98). The node's, not the role's:
     /// every leader this node becomes is given it.
@@ -912,6 +1028,18 @@ pub struct Node<P: Persistence> {
     early_without_activation: bool,
     /// This voter's part in activating features (task-d99).
     features: Option<crate::feature::Features>,
+    /// The store each peer voter spoke from (task-d121, C1).
+    peer_stores: Option<crate::peer_store::PeerStores>,
+    /// What [`Machine::take_durable_counted`] gave up at a role change,
+    /// for the voter to learn (task-d121, C1): the follower that held it
+    /// is gone by the time the voter looks.
+    durable_counted: Vec<(
+        Ballot,
+        std::collections::BTreeMap<
+            coord_types::ids::ReplicaId,
+            coord_consensus::recovery::CountedStore,
+        >,
+    )>,
     /// Whether this node reads `Feature::AnswerOnRelease` active
     /// (task-d100, step A): the collector beside it marks its
     /// submissions as answered on the leader's release alone.
@@ -942,6 +1070,10 @@ pub struct Node<P: Persistence> {
     /// payload rows and forgetting only what its journal holds, and an
     /// older build in the domain does neither.
     release_at_execution: bool,
+    /// Whether the domain has `DecidedNothing` active (task-d121): with
+    /// `release_at_execution`, it turns on the selection rule that decides
+    /// as nothing a command whose payload no report holds.
+    decided_nothing: bool,
     /// The commands this node held unexecuted when the rule was switched
     /// on. They keep the group's release: one may have been learned over
     /// a vote an older build cast before its voter upgraded.
@@ -1022,14 +1154,16 @@ impl<P: Persistence> Node<P> {
             grouped: false,
             flushing: false,
             staged: Vec::new(),
-            releases: VecDeque::new(),
-            results: VecDeque::new(),
+            owed: Owed::new(),
             resends: coord_consensus::ResendCounts::default(),
             table_full: 0,
+            reproposed_commit_dependency_refusals: 0,
             early_proposal: false,
             early_holders: None,
             early_without_activation: false,
             features: None,
+            peer_stores: None,
+            durable_counted: Vec::new(),
             answer_on_release: false,
             batched_round: false,
             sent_bytes: coord_consensus::SentBytes::default(),
@@ -1038,6 +1172,7 @@ impl<P: Persistence> Node<P> {
             relay_before: coord_consensus::RelayTaken::default(),
             release: crate::learned::ReleaseTiming::default(),
             release_at_execution: false,
+            decided_nothing: false,
             release_held: std::collections::BTreeSet::new(),
             unordered_since: std::collections::BTreeMap::new(),
         };
@@ -1048,13 +1183,16 @@ impl<P: Persistence> Node<P> {
         node
     }
 
-    /// Whether a command's turn has come and this replica holds its
-    /// payload: whether [`Node::execute`] would apply something now.
+    /// Whether a command's turn has come and this replica can apply it:
+    /// it holds the command's payload, or the command is a decided
+    /// nothing (task-d121), which has none to wait for. Whether
+    /// [`Node::execute`] would apply something now, and so whether the
+    /// runtime owes a flush (Astra on #328).
     pub fn can_execute(&self) -> bool {
         let machine = self.machine();
-        machine
-            .next_executable()
-            .is_some_and(|command| machine.holds_payload(&command))
+        machine.next_executable().is_some_and(|command| {
+            machine.holds_payload(&command) || machine.executes_as_nothing(&command)
+        })
     }
 
     /// Whether this node lowers in groups ([`Node::lower_in_groups`]).
@@ -1433,6 +1571,31 @@ impl<P: Persistence> Node<P> {
         if !change {
             return Ok(None);
         }
+        // A deposed leader's saved Sync (`Leader::pending_sync`) passed the
+        // leader-store check as it arrived, but a row recorded since can
+        // name another store for its leader (task-d121, C4; #332 review).
+        // It is checked again before the follower this leader becomes
+        // replays it, and a disagreement is refused as an arriving Sync
+        // would be: logged, counted as `refused_syncs`, and dropped.
+        let pending_leader = match self.machine() {
+            Machine::Leader(l) => l.pending_sync().and_then(|(_, decision)| {
+                let leader = decision.ballot.leader;
+                decision
+                    .counted
+                    .get(&leader)
+                    .map(|own| (leader, own.incarnation, own.store))
+            }),
+            Machine::Follower(_) => None,
+        };
+        let refuse_pending = match pending_leader {
+            Some((leader, incarnation, store)) => self.refuses_leader_store(
+                leader,
+                incarnation,
+                store,
+                crate::peer_store::Named::SyncLeader,
+            )?,
+            None => false,
+        };
         let counts = self.machine_mut().take_resend_counts();
         self.resends.add(&counts);
         if let Machine::Leader(l) = self.machine() {
@@ -1443,6 +1606,9 @@ impl<P: Persistence> Node<P> {
         let machine = self.machine.take().expect("a node always holds a machine");
         let (machine, effects) = match machine {
             Machine::Follower(f) => {
+                self.reproposed_commit_dependency_refusals = self
+                    .reproposed_commit_dependency_refusals
+                    .saturating_add(f.reproposed_commit_dependency_refusals());
                 let decision = f.won().cloned().expect("checked above");
                 let quorum = f.quorum().clone();
                 let (mut leader, effects) =
@@ -1456,7 +1622,7 @@ impl<P: Persistence> Node<P> {
             }
             Machine::Leader(l) => {
                 let quorum = l.config_quorum();
-                let pending = l.pending_sync().cloned();
+                let pending = l.pending_sync().cloned().filter(|_| !refuse_pending);
                 let mut follower = Follower::from_recovered(l.into_recovered(), quorum);
                 follower.set_selection_rules(self.selection_rules());
                 self.won = None;
@@ -1476,6 +1642,8 @@ impl<P: Persistence> Node<P> {
     /// commands it had learned and not released are not timed: the role
     /// that would release them is going.
     fn leave_role(&mut self) {
+        let counted = self.machine_mut().take_durable_counted();
+        self.durable_counted.extend(counted);
         let counts = self.machine_mut().take_fast_path_counts();
         self.fast_path.add(&counts);
         // A follower's catch-up counts start again with the role: kept
@@ -1507,6 +1675,21 @@ impl<P: Persistence> Node<P> {
         )
     }
 
+    /// Answers to this node's catch-up asks since it started, through
+    /// every role it held (#312 finding 3): the pages it took and the
+    /// answers that a donor had nothing past where it asked from. The
+    /// pacer ends a probe on a change in this count, never on silence.
+    ///
+    /// Read on every pass of the loop, so it adds the two counts it needs
+    /// rather than every path.
+    pub fn catch_up_answers_since_start(&self) -> u64 {
+        let machine = self.machine();
+        self.catch_up_before.0
+            + self.catch_up_before.2.level
+            + machine.catch_up_counts().0
+            + machine.catch_up_paths().level
+    }
+
     /// What this node did with relayed payloads since it started, through
     /// every follower role it held (task-d102, #224 review).
     pub fn relay_taken_since_start(&self) -> coord_consensus::RelayTaken {
@@ -1520,6 +1703,20 @@ impl<P: Persistence> Node<P> {
         let mut counts = self.fast_path;
         counts.add(&self.machine().fast_path_counts());
         counts
+    }
+
+    /// Whether the domain has `DecidedNothing` active (task-d121). The
+    /// selection rule it gates is on only where release at execution is
+    /// too ([`Node::selection_rules`]).
+    pub fn set_decided_nothing(&mut self, on: bool) {
+        if on == self.decided_nothing {
+            return;
+        }
+        self.decided_nothing = on;
+        let rules = self.selection_rules();
+        if let Machine::Follower(f) = self.machine_mut() {
+            f.set_selection_rules(rules);
+        }
     }
 
     /// Release a leader's results as their commands execute, rather than
@@ -1546,10 +1743,14 @@ impl<P: Persistence> Node<P> {
     /// The rules this node's campaigns select under: under the release
     /// rule's activation, a re-proposal no reporter holds a payload row for
     /// is left out (`SelectionRules::leave_out_unheld`, #197 review), since
-    /// it rests on what the release does, point 4 at every voter.
+    /// it rests on what the release does, point 4 at every voter. Under
+    /// both that and `DecidedNothing`, a selection may decide a nothing
+    /// (`SelectionRules::decide_nothing`, task-d121): the rule rests on
+    /// the same premise.
     pub const fn selection_rules(&self) -> coord_consensus::SelectionRules {
         coord_consensus::SelectionRules {
             leave_out_unheld: self.release_at_execution,
+            decide_nothing: self.release_at_execution && self.decided_nothing,
         }
     }
 
@@ -1726,11 +1927,15 @@ impl<P: Persistence> Node<P> {
         let batched_round = features
             .active()
             .contains(&coord_types::formats::Feature::BatchedRound);
+        let decided_nothing = features
+            .active()
+            .contains(&coord_types::formats::Feature::DecidedNothing);
         self.set_early_holders(Some(holders));
         if on != self.early_proposal {
             self.set_early_proposal(on);
         }
         self.set_release_at_execution(release);
+        self.set_decided_nothing(decided_nothing);
         self.answer_on_release = answer_on_release;
         self.batched_round = answer_on_release && batched_round;
         self.apply_turn_settings();
@@ -1902,11 +2107,210 @@ impl<P: Persistence> Node<P> {
         counts
     }
 
-    /// Take what the machine refused since the last call, rendered.
+    /// Take what the machine refused since the last call, rendered, and
+    /// the promises and reports the peer store check refused.
     pub fn take_rejections(&mut self) -> Vec<String> {
-        let (rendered, table_full) = self.machine_mut().take_rejections_counted();
+        let (mut rendered, table_full) = self.machine_mut().take_rejections_counted();
         self.table_full += table_full;
+        if let Some(stores) = self.peer_stores.as_mut() {
+            rendered.extend(stores.take_rejections());
+        }
         rendered
+    }
+
+    /// Check the store each peer voter speaks from (task-d121, C1).
+    pub fn keep_peer_stores(&mut self, stores: crate::peer_store::PeerStores) {
+        self.peer_stores = Some(stores);
+    }
+
+    /// This voter's peer store check, when it keeps one.
+    pub const fn peer_stores(&self) -> Option<&crate::peer_store::PeerStores> {
+        self.peer_stores.as_ref()
+    }
+
+    /// Check a peer's promise or report page naming `store`, journaling
+    /// the peer's row where it is the first. `None` where this node keeps
+    /// no check: the message goes on as before.
+    pub fn check_peer_store(
+        &mut self,
+        voter: coord_types::ids::ReplicaId,
+        incarnation: coord_types::ids::ReplicaIncarnation,
+        store: coord_types::ids::StoreInstanceId,
+        ballot: &Ballot,
+    ) -> Result<Option<(crate::peer_store::Check, Outbound)>, DriveError> {
+        let Some(stores) = self.peer_stores.as_mut() else {
+            return Ok(None);
+        };
+        let applier = &self.applier;
+        let check = stores
+            .check(voter, incarnation, store, || {
+                durable_peer_store(applier, &voter, incarnation)
+            })
+            .map_err(DriveError::Engine)?;
+        if matches!(check, crate::peer_store::Check::Record { .. }) {
+            self.refuse_held_syncs()?;
+        }
+        let out = match &check {
+            crate::peer_store::Check::Record { barrier, updates } => self.carry_out(
+                vec![Effect::Persist(PersistBatch {
+                    barrier: *barrier,
+                    base: None,
+                    updates: updates.clone(),
+                })],
+                ballot,
+            )?,
+            _ => Outbound::default(),
+        };
+        Ok(Some((check, out)))
+    }
+
+    /// Whether a candidate's `NewLeader`, or a Sync counting its own
+    /// leader's store, that names `store` for `leader` under `incarnation`
+    /// is refused because this voter recorded another store for it
+    /// (task-d121, C4). Nothing is recorded. False where this node keeps
+    /// no check.
+    pub fn refuses_leader_store(
+        &mut self,
+        leader: coord_types::ids::ReplicaId,
+        incarnation: coord_types::ids::ReplicaIncarnation,
+        store: coord_types::ids::StoreInstanceId,
+        named: crate::peer_store::Named,
+    ) -> Result<bool, DriveError> {
+        let Some(stores) = self.peer_stores.as_mut() else {
+            return Ok(false);
+        };
+        let applier = &self.applier;
+        let refused = stores
+            .check_leader(leader, incarnation, store, named, || {
+                durable_peer_store(applier, &leader, incarnation)
+            })
+            .map_err(DriveError::Engine)?;
+        Ok(refused.is_some())
+    }
+
+    /// The stores each Sync whose row became durable here counted, a
+    /// superseded one's included, since the last call (task-d121, C1).
+    pub fn take_durable_counted(
+        &mut self,
+    ) -> Vec<(
+        Ballot,
+        std::collections::BTreeMap<
+            coord_types::ids::ReplicaId,
+            coord_consensus::recovery::CountedStore,
+        >,
+    )> {
+        let mut out = core::mem::take(&mut self.durable_counted);
+        out.extend(self.machine_mut().take_durable_counted());
+        out
+    }
+
+    /// Record the stores an installed Sync from `leader` counted
+    /// (task-d121, C1), but this voter's own: a row for each voter with
+    /// none, and a disagreement with a row logged and counted.
+    pub fn learn_peer_stores(
+        &mut self,
+        leader: coord_types::ids::ReplicaId,
+        counted: &std::collections::BTreeMap<
+            coord_types::ids::ReplicaId,
+            coord_consensus::recovery::CountedStore,
+        >,
+        ballot: &Ballot,
+    ) -> Result<Outbound, DriveError> {
+        let me = self.machine().identity().replica;
+        // A Sync names only the epoch's voters; any other entry is
+        // skipped unread, so a Sync costs at most one row per voter
+        // (#326 review).
+        let voters = self.machine().configuration().voters().clone();
+        let applier = &self.applier;
+        let Some(stores) = self.peer_stores.as_mut() else {
+            return Ok(Outbound::default());
+        };
+        let mut effects = Vec::new();
+        for (voter, counted) in counted {
+            if *voter == me || !voters.contains(voter) {
+                continue;
+            }
+            if let Some((barrier, updates)) = stores
+                .learn(leader, *voter, counted.incarnation, counted.store, || {
+                    durable_peer_store(applier, voter, counted.incarnation)
+                })
+                .map_err(DriveError::Engine)?
+            {
+                effects.push(Effect::Persist(PersistBatch {
+                    barrier,
+                    base: None,
+                    updates,
+                }));
+            }
+        }
+        if effects.is_empty() {
+            return Ok(Outbound::default());
+        }
+        self.refuse_held_syncs()?;
+        self.carry_out(effects, ballot)
+    }
+
+    /// Check again the leader store of each Sync the follower holds to
+    /// install later, once this voter records a peer's store (task-d121,
+    /// C4; #332 review). Each was checked as it arrived, but one installed
+    /// later (once its promise is durable, every higher promise failed, or
+    /// the rows ahead of it are written) is installed by the machine
+    /// without a frame, and a row recorded since could name another
+    /// store for its leader. That Sync is refused as one arriving would
+    /// be, logged and counted, and dropped. It runs before the row's
+    /// batch is carried out, since carrying it out can install the Sync.
+    /// A leader's saved Sync is checked when it steps down, before the
+    /// follower it becomes replays it (`change_role`).
+    fn refuse_held_syncs(&mut self) -> Result<(), DriveError> {
+        let Some(Machine::Follower(follower)) = self.machine.as_mut() else {
+            return Ok(());
+        };
+        let Some(stores) = self.peer_stores.as_mut() else {
+            return Ok(());
+        };
+        let held: Vec<_> = follower
+            .held_syncs()
+            .filter_map(|decision| {
+                let leader = decision.ballot.leader;
+                decision
+                    .counted
+                    .get(&leader)
+                    .map(|own| (decision.ballot, leader, own.incarnation, own.store))
+            })
+            .collect();
+        let applier = &self.applier;
+        for (ballot, leader, incarnation, store) in held {
+            let refused = stores
+                .check_leader(
+                    leader,
+                    incarnation,
+                    store,
+                    crate::peer_store::Named::SyncLeader,
+                    || durable_peer_store(applier, &leader, incarnation),
+                )
+                .map_err(DriveError::Engine)?;
+            if refused.is_some() {
+                follower.refuse_held_sync(ballot);
+            }
+        }
+        Ok(())
+    }
+
+    /// Count a promise or report the voter did not hold behind its
+    /// peer's store row: a duplicate, or one past the bounds.
+    pub fn count_unheld(&mut self, held: crate::peer_store::Held) {
+        if let Some(stores) = self.peer_stores.as_mut() {
+            stores.count_unheld(held);
+        }
+    }
+
+    /// What became of the peer store rows' batches since the last call.
+    pub fn settle_peer_stores(&mut self) -> crate::peer_store::Settled {
+        let Some(stores) = self.peer_stores.as_mut() else {
+            return crate::peer_store::Settled::default();
+        };
+        let outbox = &self.outbox;
+        stores.settle(|b| outbox.is_durable(b), |b| outbox.is_failed(b))
     }
 
     /// Times this node's machine found its table full, since boot, as of
@@ -1915,6 +2319,22 @@ impl<P: Persistence> Node<P> {
     /// held for want of room.
     pub const fn table_full(&self) -> u64 {
         self.table_full
+    }
+
+    /// Selections this node's campaigns refused as `Behind` because they
+    /// only re-proposed a dependency of a COMMIT entry (task-d125), since
+    /// boot, over every follower it has been: each refusal counted, the
+    /// ones a campaign then waits on among them. The log's `Behind` line
+    /// is the same for task-d05's give-up on a dependency no report holds;
+    /// a count that keeps rising while the domain has no leader is
+    /// task-d125's stall.
+    pub fn reproposed_commit_dependency_refusals(&self) -> u64 {
+        let current = match self.machine() {
+            Machine::Follower(f) => f.reproposed_commit_dependency_refusals(),
+            Machine::Leader(_) => 0,
+        };
+        self.reproposed_commit_dependency_refusals
+            .saturating_add(current)
     }
 
     /// The command this replica cannot execute because it does not hold
@@ -1984,6 +2404,13 @@ impl<P: Persistence> Node<P> {
         self.carry_out(effects, ballot)
     }
 
+    /// End this replica's campaign's wait for the reports it hasn't read
+    /// (task-d120): the runtime's bound passed.
+    pub fn end_report_wait(&mut self, ballot: &Ballot) -> Result<Outbound, DriveError> {
+        let effects = self.machine_mut().end_report_wait();
+        self.carry_out(effects, ballot)
+    }
+
     /// Ask `donor` for the commands it executed after this replica's
     /// frontier (task-d08).
     pub fn request_catch_up(
@@ -1997,6 +2424,10 @@ impl<P: Persistence> Node<P> {
 
     /// Answer `from`'s ask for what this node executed after `after`, at
     /// `ballot` (task-d08).
+    ///
+    /// An ask at or past this node's frontier is answered with no command
+    /// and that frontier (#312 finding 3), so that the requester has
+    /// evidence of a donor with nothing more rather than silence.
     ///
     /// Answered only to a voter of this configuration other than this
     /// one, at a ballot of this node's epoch, by a donor that has not
@@ -2029,7 +2460,24 @@ impl<P: Persistence> Node<P> {
         let epoch = identity.epoch;
         let through = machine.executed_through();
         if after >= through {
+            // Nothing past the ask: said, with this node's frontier and no
+            // command (#312 finding 3). Silent, as before, it read the same
+            // at the requester as an ask or a page lost, and a probe nobody
+            // answered was taken for one nobody had more for.
             self.unserved.nothing_after += 1;
+            out.peer.push((
+                PeerId {
+                    replica: from,
+                    incarnation: coord_types::ids::ReplicaIncarnation::ZERO,
+                },
+                coord_consensus::ProtocolMessage::CatchUpPage {
+                    ballot,
+                    after,
+                    through,
+                    entries: Vec::new(),
+                }
+                .encode(),
+            ));
             return out;
         }
         let started = std::time::Instant::now();
@@ -2360,6 +2808,9 @@ impl<P: Persistence> Node<P> {
             outcome.events.extend(settled.events);
             outcome.indeterminate = settled.indeterminate;
         }
+        // The machine takes the group's protocol events as one step, in
+        // order, so a follower learns once the step (lever 2, step 1).
+        let mut protocol = Vec::with_capacity(outcome.events.len());
         for event in outcome.events {
             // A staged execution group's batches are journaled with the
             // protocol's (task-d47); they are the applier's to complete,
@@ -2379,6 +2830,7 @@ impl<P: Persistence> Node<P> {
                         ..
                     }
                 ) {
+                    next.extend(self.machine_mut().step_storage(protocol));
                     return Err(DriveError::Engine(
                         "an execution group was definitely not journaled".into(),
                     ));
@@ -2386,7 +2838,10 @@ impl<P: Persistence> Node<P> {
                 continue;
             }
             self.outbox.observe(&event);
-            next.extend(self.machine_mut().step(Event::Storage(event)));
+            protocol.push(event);
+        }
+        if !protocol.is_empty() {
+            next.extend(self.machine_mut().step_storage(protocol));
         }
         // Still unknown after a reconcile: an engine failure, so it
         // cannot be mistaken for a clean round.
@@ -2405,11 +2860,15 @@ impl<P: Persistence> Node<P> {
     /// this node's to deliver, and the sends they release go out with
     /// the next round.
     fn absorb_foreign(&mut self, next: &mut Vec<Effect>) {
-        for event in self.applier.take_foreign() {
-            self.unreleased = true;
-            self.outbox.observe(&event);
-            next.extend(self.machine_mut().step(Event::Storage(event)));
+        let foreign = self.applier.take_foreign();
+        if foreign.is_empty() {
+            return;
         }
+        self.unreleased = true;
+        for event in &foreign {
+            self.outbox.observe(event);
+        }
+        next.extend(self.machine_mut().step_storage(foreign));
     }
 
     /// Lower what is queued until the store has room for `batch`.
@@ -2491,8 +2950,9 @@ impl<P: Persistence> Node<P> {
 
     fn run_executions(&mut self, ballot: &Ballot, stage: bool) -> Result<Outbound, DriveError> {
         let mut out = Outbound::default();
-        // What the commands of an open group led to: carried out once the
-        // group has materialized, never before (task-d47).
+        // What the commands of an open group led to besides batches:
+        // carried out once the group has materialized, never before
+        // (task-d47).
         let mut held: Vec<Effect> = core::mem::take(&mut self.staged);
         loop {
             let Some(command) = self.machine().next_executable() else {
@@ -2507,11 +2967,18 @@ impl<P: Persistence> Node<P> {
                 }
                 break;
             };
+            // A decided nothing (task-d121) has no payload to wait for: it
+            // executes as its canonical refusal.
+            let nothing = self.machine().executes_as_nothing(&command);
             // A command whose turn has come but whose payload this
             // replica does not hold is not something to skip past: the
             // order is the whole of the guarantee, and going on would
             // apply a later command first.
-            let Some(payload) = self.machine().payload(&command) else {
+            let payload = if nothing {
+                None
+            } else if let Some(payload) = self.machine().payload(&command) {
+                Some(payload)
+            } else {
                 // Not something to skip past -- the order is the whole
                 // of the guarantee -- and not a fault either. A replica
                 // learns a command's identity from evidence and its
@@ -2545,7 +3012,10 @@ impl<P: Persistence> Node<P> {
             let applier = &mut self.applier;
             let outcome =
                 match Self::measured(self.recorder.as_deref(), Stage::Materialization, || {
-                    applier.apply(command, &payload)
+                    match &payload {
+                        Some(payload) => applier.apply(command, payload),
+                        None => applier.apply_nothing(command),
+                    }
                 }) {
                     // The group and the protocol's queued batches leave no
                     // room for this command's batch: lower them, and apply
@@ -2579,8 +3049,25 @@ impl<P: Persistence> Node<P> {
             // group is in the journal (task-d63), a send and everything
             // else until it has materialized. Where the domain activated
             // the release rule, a released result is not held: it goes
-            // out now (task-d90, below).
+            // out now (task-d90, below). Nor is a batch.
             let mut effects = self.machine_mut().applied(command, &outcome)?;
+            if grouping {
+                // The batches go to the store in the order the machine
+                // makes them, this command's own before them. Held with the
+                // rest, one was journaled behind those of later steps
+                // (#469 review):
+                // - an adoption of a kept proposal, behind the marker of a
+                //   newer ballot's Sync that had taken it back. The next
+                //   report gave it as that ballot's acceptance.
+                // - the marker of a Sync held behind the execution, behind
+                //   the row of a newer promise. The marker's batch has the
+                //   promise as it was before, so it took the newer one back.
+                let (batches, rest) = split_batches(effects);
+                effects = rest;
+                if !batches.is_empty() {
+                    out.absorb(self.carry_out(batches, ballot)?);
+                }
+            }
             if grouping && self.release_at_execution {
                 Self::release_executed(&mut effects, &mut out, self.frontend, &self.release_held)?;
             }
@@ -2663,7 +3150,8 @@ impl<P: Persistence> Node<P> {
     /// then (task-d63): a voter forgets only executions its journal holds
     /// (task-d90, point 2). Where the domain activated the release rule,
     /// its results have gone out already, as each command executed
-    /// ([`Node::release_executed`]). Everything else it led to is held
+    /// ([`Node::release_executed`]). The batches it led to went to the
+    /// store as each command executed. Everything else it led to is held
     /// until the projection has committed through it ([`Node::settle`]). Execution
     /// goes on meanwhile, planning over the groups in flight. Past
     /// `PIPELINE_RECORDS` owed it waits for them.
@@ -2691,11 +3179,10 @@ impl<P: Persistence> Node<P> {
                 if !rest.is_empty() {
                     self.applier.store_mut().request_projection_commit();
                 }
-                self.releases.push_back((position, rest));
-                self.results.push_back((position, results));
+                self.owed.hand_off(position, results, rest);
                 Outbound::default()
             }
-            None if self.releases.is_empty() => self.carry_out(effects, ballot)?,
+            None if self.owed.groups() == 0 => self.carry_out(effects, ballot)?,
             // Nothing of its own in flight, but what it led to still comes
             // after what the groups before it led to. Its results wait
             // with that group's, or go now if that group's have gone.
@@ -2704,16 +3191,11 @@ impl<P: Persistence> Node<P> {
                 if !rest.is_empty() {
                     self.applier.store_mut().request_projection_commit();
                 }
-                let last = self.releases.back_mut().expect("checked above");
-                last.1.extend(rest);
-                let position = last.0;
-                match self.results.back_mut() {
-                    Some(held) if held.0 == position => {
-                        held.1.extend(results);
-                        Outbound::default()
-                    }
-                    _ if results.is_empty() => Outbound::default(),
-                    _ => self.carry_out(results, ballot)?,
+                let now = self.owed.follow(results, rest);
+                if now.is_empty() {
+                    Outbound::default()
+                } else {
+                    self.carry_out(now, ballot)?
                 }
             }
         };
@@ -2803,7 +3285,7 @@ impl<P: Persistence> Node<P> {
 
     /// Groups handed off whose results are still held (task-d52).
     pub fn awaiting_materialization(&self) -> usize {
-        self.releases.len()
+        self.owed.groups()
     }
 
     fn release_through_settled(&mut self, ballot: &Ballot) -> Result<Outbound, DriveError> {
@@ -2818,15 +3300,7 @@ impl<P: Persistence> Node<P> {
         let Some(through) = self.applier.journaled_through() else {
             return Ok(Outbound::default());
         };
-        let mut effects = Vec::new();
-        while self
-            .results
-            .front()
-            .is_some_and(|(position, _)| *position <= through)
-        {
-            let (_, results) = self.results.pop_front().expect("checked above");
-            effects.extend(results);
-        }
+        let effects = self.owed.journaled(through);
         if effects.is_empty() {
             return Ok(Outbound::default());
         }
@@ -2841,23 +3315,7 @@ impl<P: Persistence> Node<P> {
         through: ExecutionPosition,
         ballot: &Ballot,
     ) -> Result<Outbound, DriveError> {
-        let mut effects = Vec::new();
-        while self
-            .results
-            .front()
-            .is_some_and(|(position, _)| *position <= through)
-        {
-            let (_, results) = self.results.pop_front().expect("checked above");
-            effects.extend(results);
-        }
-        while self
-            .releases
-            .front()
-            .is_some_and(|(position, _)| *position <= through)
-        {
-            let (_, released) = self.releases.pop_front().expect("checked above");
-            effects.extend(released);
-        }
+        let effects = self.owed.committed(through);
         // Run even with nothing released: the materializer's facts about
         // the protocol's batches are this node's to deliver.
         self.carry_out(effects, ballot)
@@ -2894,7 +3352,7 @@ impl<P: Persistence> Node<P> {
         })
         .map_err(Self::group_error)?;
         let mut out = Outbound::default();
-        if !self.releases.is_empty() {
+        if self.owed.groups() > 0 {
             let through = self.applier.drain().map_err(Self::group_error)?;
             out.absorb(self.release_through(through, ballot)?);
         }
@@ -2944,6 +3402,49 @@ impl<P: Persistence> Node<P> {
         self.carry_out(effects, ballot)
     }
 
+    /// Hand the batches a fence refused to whoever made them (#349
+    /// follow-up).
+    ///
+    /// The protocol's go to the machine, as any storage fact does. An
+    /// execution group's are the applier's, never the machine's: a batch
+    /// of one definitely not journaled is a command reported applied that
+    /// will not be, met here as [`Node::lower_once`] meets it on a
+    /// lowering. The applier is told ([`Applier::note_journaled`]), so it
+    /// refuses every later use, and the node stops; the replica restarts
+    /// from its journal. Handed to the machine instead, the refusal named
+    /// a barrier it never made, the applier kept the group as still to be
+    /// journaled, and the voter served on over executions no batch of
+    /// its would hold.
+    ///
+    /// `Voter::fence` journals what is queued before it fences, so this
+    /// is not expected to find one: only what a lowering left queued
+    /// (an uncertain head) can be refused here. The machine hears the
+    /// protocol's refusals before the node stops.
+    pub fn on_fence_refused(
+        &mut self,
+        refused: Vec<StorageEvent>,
+        ballot: &Ballot,
+    ) -> Result<Outbound, DriveError> {
+        let (application, protocol): (Vec<_>, Vec<_>) = refused.into_iter().partition(|event| {
+            event
+                .barrier()
+                .is_some_and(|barrier| coord_core::outbox::is_application(&barrier))
+        });
+        let mut out = Outbound::default();
+        for event in protocol {
+            out.absorb(self.on_storage(event, ballot)?);
+        }
+        if application.is_empty() {
+            return Ok(out);
+        }
+        for event in &application {
+            self.applier.note_journaled(event);
+        }
+        Err(DriveError::Engine(
+            "the fence refused an execution group's batch: it was definitely not journaled".into(),
+        ))
+    }
+
     /// Sends the outbox dropped rather than transmitted, and why.
     ///
     /// A dropped send is not a silent loss: it is a frame the protocol
@@ -2966,6 +3467,14 @@ fn split_results(effects: Vec<Effect>) -> (Vec<Effect>, Vec<Effect>) {
     effects
         .into_iter()
         .partition(|effect| matches!(effect, Effect::Released(_) | Effect::Established(_)))
+}
+
+/// The batches among what an execution led to, apart from everything else,
+/// each in its order.
+fn split_batches(effects: Vec<Effect>) -> (Vec<Effect>, Vec<Effect>) {
+    effects
+        .into_iter()
+        .partition(|effect| matches!(effect, Effect::Persist(_)))
 }
 
 /// The batch that journals a floor's rows under its own barrier, and,
@@ -3021,4 +3530,21 @@ enum Lowering {
     /// Wait for the journal append out, take it back, and lend nothing
     /// ([`Persistence::finish_append`], task-d54).
     Await,
+}
+
+/// The store this node durably recorded for `voter` under `incarnation`
+/// (task-d121, C1), read by the row's key.
+fn durable_peer_store<P: Persistence>(
+    applier: &Applier<P>,
+    voter: &coord_types::ids::ReplicaId,
+    incarnation: coord_types::ids::ReplicaIncarnation,
+) -> Result<Option<coord_types::ids::StoreInstanceId>, String> {
+    let gated = applier
+        .store()
+        .reader()
+        .snapshot()
+        .map_err(|e| format!("the peer store row cannot be read: {e:?}"))?;
+    coord_checkpoint::peer_store::read_peer_store(gated.view(), voter, incarnation)
+        .map(|row| row.map(|row| row.store))
+        .map_err(|e| format!("the peer store row cannot be read: {e:?}"))
 }

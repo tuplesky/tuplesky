@@ -13,9 +13,9 @@
 use std::collections::BTreeSet;
 
 use coord_collector::{
-    Collector, CollectorConfig, CollectorEvent, EvidenceError, HoldReason, MonotonicMillis,
-    OfferOutcome, Offered, Progress, RELAY_FALLBACK_MILLIS, SOLICIT_AFTER_MILLIS, SettleError,
-    SubmitRefusal, Submitted,
+    Collector, CollectorConfig, CollectorEvent, EvidenceError, HoldReason, MismatchCheck,
+    MonotonicMillis, OfferOutcome, Offered, Progress, RELAY_FALLBACK_MILLIS, SOLICIT_AFTER_MILLIS,
+    SettleError, SubmitRefusal, Submitted,
 };
 use coord_consensus::{BallotConfiguration, ProtocolMessage, SubmissionRefusal};
 use coord_core::capability::{AdmissionReceipt, AttestedAdmission, VerifierToken};
@@ -626,4 +626,408 @@ fn only_a_traced_collector_keeps_its_trace() {
     let taken = traced.take_trace();
     assert!(taken.len() >= 3, "{taken:?}");
     assert!(traced.trace().is_empty());
+}
+
+/// task-d121 (#325): a voter's answer from a decided nothing settles the
+/// entry at once, from that one voter, marked or not. It is the one
+/// refusal that does: a voter gives it only from a decision. The caller
+/// gets the nothing's canonical refusal, what a release of it would have
+/// handed over, and the entry no longer waits on a record an executed
+/// nothing never writes under its key.
+#[test]
+fn a_decided_nothing_from_one_voter_ends_the_entry_with_the_canonical_refusal() {
+    for marked in [false, true] {
+        let mut c = collector(4);
+        c.set_answer_on_release(marked);
+        let command = submit(&mut c, 1);
+        let Progress::Released(release) = c
+            .on_evidence(from(2), refused(command, SubmissionRefusal::DecidedNothing))
+            .unwrap()
+        else {
+            panic!("not settled");
+        };
+        assert_eq!(release.command, command);
+        assert!(!release.speculative && !release.fast);
+        match &release.response.outcome {
+            OutcomeV1::Ok {
+                revision: None,
+                result,
+            } => assert_eq!(
+                result.as_slice(),
+                coord_storage::retry::decided_nothing_response().as_slice()
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(c.half_established().is_empty());
+        assert!(c.trace().iter().any(|e| matches!(
+            e,
+            CollectorEvent::SettledFromRecord { corroborated, .. } if corroborated == "decided-nothing"
+        )));
+        // Another voter's answer finds the command answered.
+        assert!(matches!(
+            c.on_evidence(from(0), refused(command, SubmissionRefusal::DecidedNothing)),
+            Ok(Progress::Settled)
+        ));
+    }
+}
+
+/// The answer one voter's `DecidedNothing` settles is kept for the
+/// caller (Astra on #328): a caller whose reply was lost resolves the
+/// same invocation, or sends it again, and gets the canonical refusal,
+/// not `Unknown` or new work. The leader's late release of the nothing
+/// agrees with it whatever position it names, since the refusal names
+/// none; a late release of anything else does not.
+#[test]
+fn a_decided_nothing_from_one_voter_is_kept_for_resolution() {
+    use coord_collector::Resolution;
+    use coord_types::wire_v1::ResolveRequestV1;
+    let nothing = coord_storage::retry::decided_nothing_response();
+    let digest = coord_storage::retry::decided_nothing_digest();
+    for marked in [false, true] {
+        let mut c = collector(4);
+        c.set_answer_on_release(marked);
+        let (command, request) = admitted(1);
+        assert!(matches!(
+            c.submit(MonotonicMillis::ZERO, &request),
+            Ok(Submitted::FanOut(_))
+        ));
+        let Progress::Released(answer) = c
+            .on_evidence(from(2), refused(command, SubmissionRefusal::DecidedNothing))
+            .unwrap()
+        else {
+            panic!("not settled");
+        };
+        let resolve = ResolveRequestV1 {
+            retry_key: answer.retry_key,
+            command_id: command,
+        };
+        match c.resolve(&resolve) {
+            Resolution::Outcome(response) => assert_eq!(response, answer.response),
+            other => panic!("marked {marked}: {other:?}"),
+        }
+        match c.submit(MonotonicMillis::ZERO, &request) {
+            Ok(Submitted::Resolved(response)) => assert_eq!(response, answer.response),
+            other => panic!("marked {marked}: {other:?}"),
+        }
+        assert!(matches!(
+            release(&mut c, command, digest, nothing.clone()),
+            Ok(Progress::Settled)
+        ));
+        assert!(matches!(
+            release(&mut c, command, Digest32([9; 32]), vec![0xaa]),
+            Err(EvidenceError::AnsweredOtherwise(_))
+        ));
+        // The first final release fixed the position (Astra on #328): the
+        // same refusal at another position is another execution.
+        assert!(matches!(
+            release_at(&mut c, command, digest, nothing.clone(), 2),
+            Err(EvidenceError::AnsweredOtherwise(_))
+        ));
+        assert!(matches!(
+            release(&mut c, command, digest, nothing.clone()),
+            Ok(Progress::Settled)
+        ));
+    }
+}
+
+/// The leader releases `command` at position one with `digest` and
+/// `response`, final.
+fn release(
+    c: &mut Collector,
+    command: CommandId,
+    digest: Digest32,
+    response: Vec<u8>,
+) -> Result<Progress, EvidenceError> {
+    release_at(c, command, digest, response, 1)
+}
+
+/// The leader releases `command` at `position` with `digest` and
+/// `response`, final.
+fn release_at(
+    c: &mut Collector,
+    command: CommandId,
+    digest: Digest32,
+    response: Vec<u8>,
+    position: u64,
+) -> Result<Progress, EvidenceError> {
+    c.on_release(
+        from(0),
+        final_release(command, digest, response, position, None),
+    )
+}
+
+/// The leader's final release of `command`, as these.
+fn final_release(
+    command: CommandId,
+    digest: Digest32,
+    response: Vec<u8>,
+    position: u64,
+    revision: Option<KvRevision>,
+) -> coord_core::capability::ReleasedResult {
+    use coord_core::capability::{EstablishedResult, EstablishmentEvidence, ReleasedResult};
+    ReleasedResult::from_gate(
+        EstablishedResult::establish(EstablishmentEvidence {
+            command,
+            epoch: epoch(),
+            ballot: ballot(0, 0),
+            position: ExecutionPosition::new(position).unwrap(),
+            closed_predecessors: vec![],
+            result_digest: digest,
+            revision,
+            fast_path: false,
+        })
+        .unwrap(),
+        response,
+        false,
+    )
+}
+
+/// task-d121 (#325): a submission voters held while its command was a
+/// nothing below COMMIT is answered by the release. No voter voted for
+/// it, and a marked entry's release names the marker, not the admission
+/// it was submitted under, so neither release rule held it answerable:
+/// it waited for the caller to retry into a voter's `DecidedNothing`. The
+/// leader's final release of the canonical refusal now settles it, marked
+/// or not. A release of anything else, without votes, still waits.
+#[test]
+fn a_decided_nothings_release_answers_an_entry_no_voter_voted_for() {
+    let nothing = coord_storage::retry::decided_nothing_response();
+    let digest = coord_storage::retry::decided_nothing_digest();
+    for marked in [false, true] {
+        let mut c = collector(4);
+        c.set_answer_on_release(marked);
+        let command = submit(&mut c, 1);
+        let Progress::Released(answer) = release(&mut c, command, digest, nothing.clone()).unwrap()
+        else {
+            panic!("not settled, marked {marked}");
+        };
+        assert_eq!(answer.command, command);
+        assert!(!answer.speculative);
+        match &answer.response.outcome {
+            OutcomeV1::Ok {
+                revision: None,
+                result,
+            } => assert_eq!(result.as_slice(), nothing.as_slice()),
+            other => panic!("{other:?}"),
+        }
+        // A voter's `DecidedNothing` after it agrees with the answer.
+        assert_eq!(
+            c.on_evidence(from(2), refused(command, SubmissionRefusal::DecidedNothing)),
+            Ok(Progress::Settled)
+        );
+
+        // The control: another execution's release, with no votes.
+        let other = submit(&mut c, 2);
+        let held = release(&mut c, other, Digest32([9; 32]), vec![0xaa]).unwrap();
+        assert!(
+            matches!(held, Progress::Held(_)),
+            "marked {marked}: {held:?}"
+        );
+        // Each half of the clause alone (#328 review): the canonical
+        // digest with other bytes, and other digest with the canonical
+        // bytes, are held as any release without votes.
+        let half = submit(&mut c, 3);
+        let held = release(&mut c, half, digest, vec![0xaa]).unwrap();
+        assert!(
+            matches!(held, Progress::Held(_)),
+            "marked {marked}: {held:?}"
+        );
+        let half = submit(&mut c, 4);
+        let held = release(&mut c, half, Digest32([9; 32]), nothing.clone()).unwrap();
+        assert!(
+            matches!(held, Progress::Held(_)),
+            "marked {marked}: {held:?}"
+        );
+        // Both under a revision, which a nothing has none of, are held too,
+        // and a voter's `DecidedNothing` contradicts them (#460 review).
+        let written = submit(&mut c, 5);
+        let revision = KvRevision::new(2).ok();
+        let held = c
+            .on_release(
+                from(0),
+                final_release(written, digest, nothing.clone(), 1, revision),
+            )
+            .unwrap();
+        assert!(
+            matches!(held, Progress::Held(_)),
+            "marked {marked}: {held:?}"
+        );
+        assert!(matches!(
+            c.on_evidence(from(2), refused(written, SubmissionRefusal::DecidedNothing)),
+            Err(EvidenceError::AnsweredOtherwise(_))
+        ));
+    }
+}
+
+/// task-d121, C5b: a stray fast acknowledgement of the command under its
+/// digest, from a retry a voter admitted before the nothing's proposal
+/// reached it, reaches the collector before any of the nothing's votes.
+/// The entry's set counts it and refuses the nothing's votes, which come
+/// under the marker; the entry learns the nothing from the leader's
+/// final release of the canonical refusal instead, and a voter's
+/// `DecidedNothing` after it agrees.
+#[test]
+fn a_stray_acknowledgement_under_the_digest_does_not_keep_the_nothing_from_being_answered() {
+    let nothing = coord_storage::retry::decided_nothing_response();
+    let digest = coord_storage::retry::decided_nothing_digest();
+    for marked in [false, true] {
+        let mut c = collector(4);
+        c.set_answer_on_release(marked);
+        let command = submit(&mut c, 1);
+        let fast = |replica: u8, admission: Digest32| {
+            ProtocolMessage::FastAck(coord_consensus::FastAck {
+                replica: r(replica),
+                ballot: ballot(0, 0),
+                command,
+                deps: Vec::new(),
+                paths: Vec::new(),
+                path: coord_consensus::empty_path(),
+                admission,
+                seqnum: None,
+            })
+        };
+        let under_digest = c.admission(&command).expect("outstanding");
+        let stray = c.on_evidence(from(1), fast(1, under_digest));
+        assert!(
+            matches!(stray, Ok(Progress::Held(_))),
+            "marked {marked}: {stray:?}"
+        );
+        let vote = c.on_evidence(from(0), fast(0, coord_consensus::NOTHING_ADMISSION));
+        assert!(
+            matches!(
+                vote,
+                Err(EvidenceError::Vote(
+                    coord_consensus::VoteError::AdmissionConflict { .. }
+                ))
+            ),
+            "marked {marked}: {vote:?}"
+        );
+        let Progress::Released(answer) = release(&mut c, command, digest, nothing.clone()).unwrap()
+        else {
+            panic!("not answered, marked {marked}");
+        };
+        assert_eq!(answer.command, command);
+        assert!(!answer.speculative);
+        match &answer.response.outcome {
+            OutcomeV1::Ok {
+                revision: None,
+                result,
+            } => assert_eq!(result.as_slice(), nothing.as_slice()),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            c.on_evidence(from(2), refused(command, SubmissionRefusal::DecidedNothing)),
+            Ok(Progress::Settled)
+        );
+    }
+}
+
+/// A voter's `DecidedNothing` against a final release of other facts the
+/// entry holds is a divergence, not an answer (#328 reviews): the stop a
+/// release gives when it comes second, and the entry stays pending.
+#[test]
+fn a_decided_nothing_against_a_held_release_of_facts_is_refused() {
+    use coord_collector::Resolution;
+    use coord_types::wire_v1::ResolveRequestV1;
+    let (command, request) = admitted(1);
+    let mut c = collector(4);
+    assert!(matches!(
+        c.submit(MonotonicMillis::ZERO, &request),
+        Ok(Submitted::FanOut(_))
+    ));
+    let held = release(&mut c, command, Digest32([9; 32]), vec![0xaa]).unwrap();
+    assert!(matches!(held, Progress::Held(_)), "{held:?}");
+    match c.on_evidence(from(2), refused(command, SubmissionRefusal::DecidedNothing)) {
+        Err(EvidenceError::AnsweredOtherwise(mismatch)) => {
+            assert_eq!(mismatch.check, MismatchCheck::DecidedNothingAgainstRelease);
+            assert_eq!(mismatch.command, command);
+            assert!(mismatch.differs.result_digest && mismatch.differs.response);
+        }
+        other => panic!("{other:?}"),
+    }
+    let resolve = ResolveRequestV1 {
+        retry_key: RetryKey {
+            cluster_id: CLUSTER,
+            domain_id: DOMAIN,
+            session_id: SESSION,
+            client_instance_id: CLIENT,
+            request_sequence: RequestSequence::new(1).unwrap(),
+        },
+        command_id: command,
+    };
+    assert!(matches!(c.resolve(&resolve), Resolution::Pending));
+}
+
+/// A speculative release that says the same doesn't take the place of the
+/// final one held, which a voter's `DecidedNothing` is compared with
+/// (task-d140). One that names another revision is refused.
+#[test]
+fn a_speculative_release_does_not_replace_the_final_one_held() {
+    use coord_core::capability::{EstablishedResult, EstablishmentEvidence, ReleasedResult};
+    let mut c = collector(4);
+    let command = submit(&mut c, 1);
+    let sent = |revision, speculative| {
+        let established = EstablishedResult::establish(EstablishmentEvidence {
+            command,
+            epoch: epoch(),
+            ballot: ballot(0, 0),
+            position: ExecutionPosition::new(4).unwrap(),
+            closed_predecessors: Vec::new(),
+            result_digest: Digest32([9; 32]),
+            revision: KvRevision::new(revision).ok(),
+            fast_path: false,
+        })
+        .unwrap();
+        ReleasedResult::from_gate(established, vec![0xaa], speculative)
+    };
+    for (revision, speculative) in [(3, false), (3, true)] {
+        assert!(matches!(
+            c.on_release(from(0), sent(revision, speculative)),
+            Ok(Progress::Held(HoldReason::AwaitingVotes))
+        ));
+    }
+    assert_eq!(
+        c.on_release(from(0), sent(2, false)),
+        Err(EvidenceError::ReleaseMismatch)
+    );
+    assert!(matches!(
+        c.on_evidence(from(2), refused(command, SubmissionRefusal::DecidedNothing)),
+        Err(EvidenceError::AnsweredOtherwise(_))
+    ));
+}
+
+/// A voter's `DecidedNothing` after this collector answered from a
+/// record of other facts is the same divergence (Astra on #328): before,
+/// the answered command read as settled and nothing was compared. A
+/// voter's `DecidedNothing` before the release is compared by the late
+/// release, in `a_decided_nothing_from_one_voter_is_kept_for_resolution`.
+#[test]
+fn a_decided_nothing_after_an_answer_of_facts_is_a_divergence() {
+    for marked in [false, true] {
+        let mut c = collector(4);
+        c.set_answer_on_release(marked);
+        let command = submit(&mut c, 1);
+        assert_eq!(
+            c.on_evidence(from(0), refused(command, SubmissionRefusal::Forgotten))
+                .unwrap(),
+            Progress::Held(HoldReason::AwaitingRecord)
+        );
+        assert!(matches!(
+            c.settle_from_record(
+                command,
+                Digest32([1; 32]),
+                ExecutionPosition::new(1).unwrap(),
+                None,
+                b"done",
+            ),
+            Ok(Progress::Released(_))
+        ));
+        match c.on_evidence(from(2), refused(command, SubmissionRefusal::DecidedNothing)) {
+            Err(EvidenceError::AnsweredOtherwise(mismatch)) => {
+                assert_eq!(mismatch.check, MismatchCheck::DecidedNothingAgainstRelease);
+                assert!(mismatch.differs.result_digest, "marked {marked}");
+            }
+            other => panic!("marked {marked}: {other:?}"),
+        }
+    }
 }

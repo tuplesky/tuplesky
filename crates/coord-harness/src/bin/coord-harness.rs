@@ -64,8 +64,8 @@ struct Provisioning {
     /// other off-loopback address.
     #[arg(long, value_parser = Address::parse)]
     issuer_listen: Option<Address>,
-    /// The journal profile every voter runs: `strict` (the default) or
-    /// `replay`, the replay-backed projection of task-j06. Without the
+    /// The journal profile every voter runs: `replay` (the default), the
+    /// replay-backed projection of task-j06, or `strict`. Without the
     /// flag, `COORD_HARNESS_JOURNAL_PROFILE` is read, so a driver that
     /// runs this harness from its own environment (Jepsen's control
     /// node) can select it without passing anything through.
@@ -104,6 +104,24 @@ struct Provisioning {
     /// one.
     #[arg(long)]
     max_admitted_per_second: Option<u32>,
+    /// Bytes of each voter's projection page cache, where not the
+    /// daemon's default (task-d127; `COORD_HARNESS_STATE_CACHE_BYTES`); at
+    /// least one.
+    #[arg(long)]
+    state_cache_bytes: Option<u64>,
+    /// Write a genesis that names no feature, so `release-at-execution`,
+    /// task-d121's rule and the batching features (`early-proposal`,
+    /// `answer-on-release`, `batched-round`) stay off: a features-off
+    /// control, never the default (`COORD_HARNESS_FEATURELESS_GENESIS=true`).
+    #[arg(long)]
+    featureless_genesis: bool,
+    /// Provision the successor of the cluster that this backup directory
+    /// was taken from: a new cluster whose genesis names the backup. Each
+    /// voter's store is then made with
+    /// `coordd restore --dir BACKUP --fencing fencing.json`, never `init`,
+    /// once the old cluster is stopped.
+    #[arg(long, value_name = "BACKUP")]
+    restores: Option<PathBuf>,
 }
 
 /// A `COORD_HARNESS_*` variable: `None` when unset or empty, refused
@@ -130,10 +148,10 @@ impl Provisioning {
         let profile = match self.journal_profile {
             Some(profile) => profile,
             None => match std::env::var("COORD_HARNESS_JOURNAL_PROFILE") {
-                Ok(text) if text.is_empty() => JournalProfile::Strict,
+                Ok(text) if text.is_empty() => JournalProfile::default(),
                 Ok(text) => JournalProfile::parse(&text)
                     .map_err(|e| format!("COORD_HARNESS_JOURNAL_PROFILE: {e}"))?,
-                Err(std::env::VarError::NotPresent) => JournalProfile::Strict,
+                Err(std::env::VarError::NotPresent) => JournalProfile::default(),
                 Err(e) => return Err(format!("COORD_HARNESS_JOURNAL_PROFILE: {e}")),
             },
         };
@@ -181,6 +199,30 @@ impl Provisioning {
             return Err("max_admitted_per_second must be at least 1".into());
         }
         Ok(rate)
+    }
+
+    /// `state_cache_bytes` from its flag, or from its variable. Zero is
+    /// refused: a cache of nothing is not a setting a run should be
+    /// labelled by.
+    fn state_cache_bytes(&self) -> Result<Option<u64>, String> {
+        let bytes = match self.state_cache_bytes {
+            Some(n) => Some(n),
+            None => from_env("COORD_HARNESS_STATE_CACHE_BYTES")?,
+        };
+        if bytes == Some(0) {
+            return Err("state_cache_bytes must be at least 1".into());
+        }
+        Ok(bytes)
+    }
+
+    /// `featureless_genesis` from its flag, or from its variable, which
+    /// is `true` or `false`; anything else is refused, since a run would
+    /// otherwise be labelled features-off and run alpha's genesis.
+    fn featureless_genesis(&self) -> Result<bool, String> {
+        if self.featureless_genesis {
+            return Ok(true);
+        }
+        Ok(from_env("COORD_HARNESS_FEATURELESS_GENESIS")?.unwrap_or(false))
     }
 }
 
@@ -327,11 +369,16 @@ fn provision(
     let journal = provisioning.journal()?;
     let checkpoint_after_records = provisioning.checkpoint_after_records()?;
     let max_admitted_per_second = provisioning.max_admitted_per_second()?;
+    let state_cache_bytes = provisioning.state_cache_bytes()?;
+    let featureless_genesis = provisioning.featureless_genesis()?;
     Ok(coord_harness::provision(&Plan {
         hosts,
         journal,
         checkpoint_after_records,
         max_admitted_per_second,
+        state_cache_bytes,
+        featureless_genesis,
+        restores: provisioning.restores,
         listen_any: provisioning.listen_any,
         edge_host: provisioning.edge_host,
         issuer_listen: provisioning.issuer_listen,
@@ -463,12 +510,21 @@ fn up(
     // it would certify an outage instead. Only once fewer than a quorum
     // remain does the harness stop, because a run that kept going then
     // would report the wrong thing about the domain it was measuring.
+    // A voter a driver started again, and named in its directory's
+    // replacement file, counts as running while that process does
+    // (`coord_harness::run::replacement`).
     let mut stopped = vec![false; daemons.len()];
+    let mut replaced: Vec<Option<u32>> = vec![None; daemons.len()];
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let mut alive = 0;
         let mut changed = false;
-        for (daemon, gone) in daemons.iter_mut().zip(stopped.iter_mut()) {
+        for (((daemon, gone), standing_in), voter) in daemons
+            .iter_mut()
+            .zip(stopped.iter_mut())
+            .zip(replaced.iter_mut())
+            .zip(&provisioned.voters)
+        {
             if daemon.alive() {
                 alive += 1;
                 continue;
@@ -481,6 +537,18 @@ fn up(
                     daemon.node,
                     daemon.log.display()
                 );
+            }
+            let now = coord_harness::run::replacement(&voter.directory, &voter.config);
+            if now.is_some() {
+                alive += 1;
+            }
+            if now != *standing_in {
+                changed = true;
+                match now {
+                    Some(pid) => println!("harness voter-replaced node={} pid={pid}", daemon.node),
+                    None => println!("harness replacement-stopped node={}", daemon.node),
+                }
+                *standing_in = now;
             }
         }
         match coord_harness::run::standing(alive, daemons.len()) {

@@ -116,11 +116,34 @@ difference after the ALPN and `Hello` are known:
   optional. `Frontend` and `KineCollector` act for other principals and
   are still rejected without one; `Client` speaks only for itself and its
   authority is the session binding below, so it may negotiate without a
-  certificate and can do nothing until a `Bind` is acknowledged.
+  certificate and can do nothing until a `Bind` is acknowledged. Until
+  then such a connection is held to what binding needs (task-d122):
+  - the acceptor admits a bounded number of them at once, apart from
+    certificate holders, and a smaller number from any one address (an
+    IPv4 address or an IPv6 /64), and closes one that has not sent a
+    `Bind` whose token verifies within a deadline of its TLS handshake;
+  - it keeps the stream limits and windows the acceptor advertised at the
+    handshake, raised to its lane's only once its `BindAck` is written;
+    an acknowledgement that is not written whole within the frame
+    deadline, which covers its wait for send budget, closes the
+    connection with code `2` and "bind unavailable". That deadline
+    starts after the client's own wait for the answer, so a client whose
+    wait runs out with no answer keeps its token: nothing refused it;
+  - its first stream after `Hello` carries exactly one `Bind` of at most
+    8,208 bytes, length field included, and any other first frame, a
+    longer one, or a second stream before the `BindAck` closes the
+    connection with code `1`;
+  - the acceptor checks the token before the frontend sees it, and a
+    refusal closes the connection with code `2` and the reasons below.
 
 A certificate that is presented is always validated against the same
 trust anchors on both planes: only its presence is optional, never its
 validity.
+
+On either plane the first frame on the control stream must declare
+`Hello` in its header, and after `Hello` only a `Close` may follow on
+it; anything else closes the connection with code `1` from the header,
+before its payload is read (task-d122).
 
 | Kind | Value | Payload |
 |---|---|---|
@@ -128,8 +151,10 @@ validity.
 
 Close codes (in `CloseV1.code` and the QUIC application close): `0`
 orderly, `1` protocol violation (framing, unexpected frame), `2`
-negotiation rejected (origin, role class, version, identity), `3`
-deadline, `4` shutdown.
+negotiation rejected (origin, role class, version, identity) or a
+binding refused, `3` deadline, `4` shutdown, `5` expired (the
+credential the connection was authenticated under reached its end, or
+the connection reached its age cap, task-58).
 
 Lanes (task-31): a `Hello` declares exactly one lane through a frozen
 capability identifier; the acceptor admits it only for the dialing role.
@@ -143,7 +168,10 @@ capability identifier; the acceptor admits it only for the dialing role.
 
 Each lane is a separate connection with its own stream limits, windows and
 queues; a peer pair therefore holds at most one connection per admitted
-lane and direction.
+lane and direction. The acceptor learns the lane from `Hello`, after the
+handshake, so the per-stream receive window it advertised there, the
+least of every lane's, stays for the connection's life; its stream limits
+and connection windows are raised to the lane's (#312 finding 4).
 
 Several frames a stream (task-d61): on the peer plane, a `Hello` may offer
 capability `0x0020` and the acceptor grants it in `HelloAck` when it offers
@@ -157,16 +185,25 @@ violation. Where it is not granted, a peer stream carries exactly one
 frame, and a byte after it is a violation. The capability is never
 offered or granted on the API plane.
 
+Progress reports (task-d172): on the API plane, a collector's `Hello`
+offers capability `0x0021` and a voter grants it in `HelloAck` when it
+offers it too. Where it is granted, the collector may send a `Freshness`
+frame at version 2, a progress report, on that connection; where it is
+not, it never does, because an endpoint built before task-d172 closes
+the connection on a `Freshness` frame of any version but 1. The
+capability is never offered or granted on the peer plane.
+
 | Capability | Meaning | Plane |
 |---|---|---|
 | `0x0020` | several peer-evidence frames on one stream, at most 256 | peer |
+| `0x0021` | `Freshness` at version 2: a voter's progress report to its leader | API |
 
 ## Collector frames (task-33)
 
-The trusted collector (`spec/collector-v1.md`) uses five raw kinds. Two
-are in the API range because they carry a client request and take its
-class limit; the answers and the evidence frame are in the
-collector-evidence range. None is decodable by the typed decoder: they are dispatched by raw
+The trusted collector (`spec/collector-v1.md`) uses seven raw kinds.
+Three are in the API range because they carry a client request, or ask
+on a client's behalf, and take its class limit; the answers and the
+evidence frame are in the collector-evidence range. None is decodable by the typed decoder: they are dispatched by raw
 kind at the collector boundary, like peer evidence.
 
 | Kind | Value | Direction | Payload |
@@ -176,6 +213,8 @@ kind at the collector boundary, like peer evidence.
 | Evidence | `0x0700` | voter to collector | Opaque `coord-consensus` protocol message (`LeaderReply`, `FastAck`, `SlowAck`, `Refused`); collector-evidence class limit |
 | Read | `0x0107` | frontend to the leader it follows | `ReadV1 { ballot, request: RequestV1 }` (postcard): a Range without an explicit revision, for the leader read barrier (task-d50); API class limit |
 | ReadAnswer | `0x0702` | leader to frontend | `ReadAnswerV1 { retry_key, ballot, outcome: Served { response } \| Refused { reason } }` (postcard), `reason` one of `NotLeading`, `NothingProposed`, `Expired`, `NotServable`, `Busy`; collector-evidence class limit |
+| Freshness | `0x0108` | a voter's frontend to the leader of the ballot it follows | `FreshnessAskV1 { ballot, ask }` (postcard), version 1: the voter asks whether its policy is current (#320). The leader holds it as it holds a `Read` and answers once a round started after it arrived has confirmed its ballot and everything it proposed below its read index has executed; API class limit. Version 2, only where the connection was granted `0x0021`: `ProgressV1 { replica, ballot, executed }` (postcard), sent beside an ask, how far the asking voter has executed. Nothing answers it. A leader reads it only while it leads `ballot`, and only from a collector whose certificate names `replica` at its current voter incarnation (task-d172) |
+| FreshnessAnswer | `0x0703` | leader to the asking voter | `FreshnessAnswerV1 { ballot, ask, outcome: Through { position } \| Refused { reason } }` (postcard), version 1: `position` is the `ExecutionPosition` the leader had executed through then, `reason` as `ReadAnswer`'s; collector-evidence class limit. Taken only by a voter, and only from the voter it asked. A leader holds an ask at most 1 s, then refuses it `Expired`; it holds 256 at once and 4 from one connection or its own voter, and refuses past either `Busy`. An endpoint built before #320 does not know `0x0108` and closes the connection on it, so a voter with the bound under such a leader stays stale (fails closed) |
 
 A relayed command's proposal (task-d102) is the peer message
 `RelayedProposal { vote, payload }`, appended after every older
@@ -309,7 +348,16 @@ An API-class connection carries no session until its first frame after
 
 The frontend verifies the token locally against the STS's published keys
 under its clock health; a rejected binding closes the connection with
-code `2`. A later `Bind` on the same connection (rebind) must carry the
+code `2`. The reason tells a client whether to keep its token. "bind
+unavailable" is a node that can't decide now: its policy may be behind
+the domain's (#320), which it says before it reads the token, or the
+token verified and the domain hasn't decided its session yet, as while
+another connection is creating it (task-d161). A client keeps the token
+and binds again later or at another frontend. Every other refusal is
+"bind refused", and a client drops the token and exchanges for a new
+one. The close may follow an empty
+answer stream, so a client reads the connection's close as well as the
+stream. A later `Bind` on the same connection (rebind) must carry the
 same session: it refreshes validity, never identity or ceiling. Nothing
 is admitted before a binding, or after its validity ends; watches and
 results of already admitted work are released only through the fresh

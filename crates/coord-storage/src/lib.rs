@@ -96,6 +96,23 @@
 //!   only after the durable commit.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+
+// task-j05 step 7's negative controls each remove a guard so the suite can
+// show it catches the removal. A build without debug assertions refuses
+// them: every build of the workspace's release profile, though not a
+// profile that turns them on.
+#[cfg(all(
+    not(debug_assertions),
+    any(
+        feature = "negative-control-commit-before-journal-sync",
+        feature = "negative-control-reconcile-from-completion",
+        feature = "negative-control-late-completion-after-reconcile",
+        feature = "negative-control-pointer-before-durable-stamp",
+        feature = "negative-control-skip-replay-validation",
+    )
+))]
+compile_error!("negative-control features are for tests only; a release build refuses them");
 
 pub mod apply;
 pub mod authorizations;
@@ -112,9 +129,11 @@ pub mod persistence;
 pub mod pipeline;
 pub mod policy;
 pub mod protocol;
+pub mod recovery_map;
 pub mod retry;
 pub mod speculate;
 pub mod sync;
+pub mod tails;
 pub mod view;
 pub mod views;
 pub mod watch;

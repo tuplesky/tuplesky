@@ -83,6 +83,163 @@ fn genesis_commits_the_key_every_node_presents() {
     }
 }
 
+/// The genesis names task-d121's rule (`release-at-execution` and
+/// `decided-nothing`) and the batching features (`early-proposal`,
+/// `answer-on-release`, `batched-round`) and `session-retirement`, under
+/// the version a manifest naming features carries, and verifies with them:
+/// every voter records each active at `init`. The rule can't be switched on once a payload is
+/// lost with every holder, and without the batching features a domain
+/// pays about 1.6 times the servers' CPU an operation.
+#[test]
+fn the_genesis_turns_the_rule_and_the_batching_features_on() {
+    use coord_types::formats::Feature;
+
+    let (_dir, out) = provisioned(3);
+    let manifest =
+        coord_harness::domain::verified_genesis(&out.manifest).expect("a signed manifest");
+    assert_eq!(
+        manifest.protocol_version,
+        coord_membership::genesis::FEATURES_PROTOCOL_VERSION
+    );
+    assert_eq!(
+        manifest
+            .genesis_features()
+            .expect("features this build supports"),
+        [
+            Feature::EarlyProposal,
+            Feature::ReleaseAtExecution,
+            Feature::AnswerOnRelease,
+            Feature::BatchedRound,
+            Feature::DecidedNothing,
+            Feature::SessionRetirement,
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(
+        coord_harness::GENESIS_FEATURES
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        manifest
+            .genesis_features()
+            .expect("features this build supports"),
+        "the description's list is the one the genesis names"
+    );
+}
+
+/// A features-off control (the qualification's T3) provisions the
+/// version-1 genesis this harness wrote before task-d121's C5c: it names
+/// no feature, so `release-at-execution` and the rule stay off, and the
+/// description says so: `true` or `false` on every description written
+/// since. One from before carries neither and reads as unknown, not as
+/// alpha's; its signed genesis says it ran features off. The binary takes it from `--featureless-genesis`
+/// or `COORD_HARNESS_FEATURELESS_GENESIS`, refuses a value that is not
+/// `true` or `false`, and without either writes alpha's genesis.
+#[test]
+fn a_featureless_genesis_names_no_feature_and_says_so() {
+    use coord_types::formats::Feature;
+
+    let named: std::collections::BTreeSet<Feature> = [
+        Feature::EarlyProposal,
+        Feature::ReleaseAtExecution,
+        Feature::AnswerOnRelease,
+        Feature::BatchedRound,
+        Feature::DecidedNothing,
+        Feature::SessionRetirement,
+    ]
+    .into_iter()
+    .collect();
+    let dir = tempfile::tempdir().expect("a run directory");
+    let out = provision(&Plan {
+        featureless_genesis: true,
+        ..Plan::loopback(dir.path().to_path_buf(), 3, 0)
+    })
+    .expect("provisioned");
+    let manifest =
+        coord_harness::domain::verified_genesis(&out.manifest).expect("a signed manifest");
+    assert_eq!(manifest.protocol_version, 1);
+    assert!(
+        manifest
+            .genesis_features()
+            .expect("features this build supports")
+            .is_empty()
+    );
+    let read = Provisioned::read(dir.path()).expect("the description");
+    assert_eq!(read.featureless_genesis, Some(true));
+    assert!(
+        read.genesis_features()
+            .expect("the signed genesis")
+            .is_empty()
+    );
+    let (alpha_dir, _) = provisioned(3);
+    let read = Provisioned::read(alpha_dir.path()).expect("the description");
+    assert_eq!(read.featureless_genesis, Some(false));
+    assert_eq!(read.genesis_features().expect("the signed genesis"), named);
+
+    // A description from before C5c: its genesis was the version-1 one
+    // naming no feature, as the featureless one is, and it carries no
+    // `featureless_genesis`. Reading it says neither that it was alpha's
+    // nor that it wasn't; its signed genesis says it ran features off.
+    let description = dir.path().join("harness.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&description).expect("the description"))
+            .expect("JSON");
+    legacy
+        .as_object_mut()
+        .expect("an object")
+        .remove("featureless_genesis")
+        .expect("written since C5c");
+    std::fs::write(&description, serde_json::to_vec(&legacy).expect("JSON")).expect("written");
+    let read = Provisioned::read(dir.path()).expect("a description from before C5c");
+    assert_eq!(read.featureless_genesis, None);
+    assert!(
+        read.genesis_features()
+            .expect("the signed genesis")
+            .is_empty()
+    );
+
+    let binary = env!("CARGO_BIN_EXE_coord-harness");
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().expect("a run directory");
+        let output = std::process::Command::new(binary)
+            .arg("provision")
+            .arg("--dir")
+            .arg(dir.path())
+            .arg("--voters")
+            .arg("3")
+            .args(args)
+            .env_remove("COORD_HARNESS_FEATURELESS_GENESIS")
+            .envs(env.iter().copied())
+            .output()
+            .expect("ran");
+        let features = output.status.success().then(|| {
+            coord_harness::domain::verified_genesis(&dir.path().join("genesis.json"))
+                .expect("a signed manifest")
+                .genesis_features()
+                .expect("features this build supports")
+        });
+        (
+            features,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let none = std::collections::BTreeSet::new();
+    assert_eq!(run(&[], &[]).0, Some(named.clone()));
+    assert_eq!(run(&["--featureless-genesis"], &[]).0, Some(none.clone()));
+    let on = [("COORD_HARNESS_FEATURELESS_GENESIS", "true")];
+    assert_eq!(run(&[], &on).0, Some(none));
+    let off = [("COORD_HARNESS_FEATURELESS_GENESIS", "false")];
+    assert_eq!(run(&[], &off).0, Some(named.clone()));
+    let empty = [("COORD_HARNESS_FEATURELESS_GENESIS", "")];
+    assert_eq!(run(&[], &empty).0, Some(named));
+    let (refused, stderr) = run(&[], &[("COORD_HARNESS_FEATURELESS_GENESIS", "1")]);
+    assert_eq!(refused, None);
+    assert!(
+        stderr.contains("COORD_HARNESS_FEATURELESS_GENESIS"),
+        "{stderr}"
+    );
+}
+
 /// The two authorities of the storage edge are different authorities.
 ///
 /// The API server's client CA is not the domain's peer CA, and a harness
@@ -201,6 +358,7 @@ root = "state"
 [journal]
 root = "journal"
 shards = 1
+profile = "journaled-replay-v1"
 
 [identity]
 trust_bundle = "{node}/roots.pem"
@@ -272,7 +430,8 @@ const LOOPBACK_FILES: &[&str] = &[
 ];
 
 /// Provisioning without a host list writes what it always wrote
-/// (task-d04).
+/// (task-d04), with one line added since: the journal profile, written
+/// whichever it is once replay became the default (task-j06).
 ///
 /// Keys and free ports are fresh on every run, so "byte for byte" is
 /// byte for byte around them: the same files and no others, each node's
@@ -330,7 +489,12 @@ fn provisioning_without_hosts_writes_what_it_always_wrote() {
         ["DNS:kine.tuplesky.harness", "IP:127.0.0.1"]
     );
 
-    // The description has the fields it had, and no new ones.
+    // The description has the fields it had, and no new ones but
+    // `featureless_genesis`, which every description written since
+    // task-d121's C5c carries: without it, one from before (whose genesis
+    // named no feature) would read as alpha's; and `journal_profile`,
+    // written whichever profile since replay became the default
+    // (task-j06): one without it ran strict.
     let description: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("harness.json")).expect("read"))
             .expect("json");
@@ -349,8 +513,10 @@ fn provisioning_without_hosts_writes_what_it_always_wrote() {
             "cluster",
             "domain",
             "edge",
+            "featureless_genesis",
             "issuer",
             "issuer_claim",
+            "journal_profile",
             "manifest",
             "namespace",
             "principal",
@@ -826,11 +992,10 @@ fn decode_pem(pem: &str) -> Vec<u8> {
     out
 }
 
-/// task-j06: the journal profile is part of what is provisioned. The
-/// strict default writes the `[journal]` this harness has always written;
-/// the replay profile and its cadence are written into every voter's,
-/// and the description records the profile so a run is labelled by what
-/// it ran. A cadence without the replay profile, and a cadence of zero,
+/// task-j06: the journal profile is part of what is provisioned. Either
+/// profile is written into every voter's `[journal]`, the default
+/// (replay) included, with replay's cadence where given, and the
+/// description records the profile so a run is labelled by what it ran. A cadence without the replay profile, and a cadence of zero,
 /// are refused before anything is written.
 #[test]
 fn the_journal_profile_is_written_into_every_voter_and_recorded() {
@@ -845,11 +1010,29 @@ fn the_journal_profile_is_written_into_every_voter_and_recorded() {
 
     let dir = tempfile::tempdir().expect("a run directory");
     let out = provision(&Plan::loopback(dir.path().to_path_buf(), 3, 0)).expect("provisioned");
+    // The default is the daemon's, replay, and is written all the same.
+    assert_eq!(out.journal_profile, JournalProfile::Replay);
+    for node in &out.voters {
+        assert_eq!(
+            journal_section(&node.config),
+            "[journal]\nroot = \"journal\"\nshards = 1\nprofile = \"journaled-replay-v1\"\n"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("a run directory");
+    let out = provision(&Plan {
+        journal: JournalPlan {
+            profile: JournalProfile::Strict,
+            ..JournalPlan::default()
+        },
+        ..Plan::loopback(dir.path().to_path_buf(), 3, 0)
+    })
+    .expect("provisioned");
     assert_eq!(out.journal_profile, JournalProfile::Strict);
     for node in &out.voters {
         assert_eq!(
             journal_section(&node.config),
-            "[journal]\nroot = \"journal\"\nshards = 1\n"
+            "[journal]\nroot = \"journal\"\nshards = 1\nprofile = \"journaled-strict-v1\"\n"
         );
     }
 
@@ -884,10 +1067,12 @@ fn the_journal_profile_is_written_into_every_voter_and_recorded() {
 
     for journal in [
         JournalPlan {
+            profile: JournalProfile::Strict,
             projection_durable_ms: Some(50),
             ..JournalPlan::default()
         },
         JournalPlan {
+            profile: JournalProfile::Strict,
             projection_commit_ms: Some(5),
             ..JournalPlan::default()
         },
@@ -911,9 +1096,9 @@ fn the_journal_profile_is_written_into_every_voter_and_recorded() {
         assert!(!dir.path().join("harness.json").exists());
     }
 
-    // A strict description does not name the profile, as one written
-    // before it was recorded did not, and reads back strict; a replay
-    // one names it.
+    // Every description names its profile now. One written while strict
+    // was the default named only a replay run, so one without the name
+    // reads back strict.
     let description = |dir: &std::path::Path| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(dir.join("harness.json")).expect("read"))
             .expect("json")
@@ -926,7 +1111,17 @@ fn the_journal_profile_is_written_into_every_voter_and_recorded() {
     assert_eq!(description(&replayed)["journal_profile"], "replay");
     let dir = tempfile::tempdir().expect("a run directory");
     provision(&Plan::loopback(dir.path().to_path_buf(), 1, 0)).expect("provisioned");
-    assert!(description(dir.path()).get("journal_profile").is_none());
+    assert_eq!(description(dir.path())["journal_profile"], "replay");
+    let mut older = description(dir.path());
+    older
+        .as_object_mut()
+        .expect("an object")
+        .remove("journal_profile");
+    std::fs::write(
+        dir.path().join("harness.json"),
+        serde_json::to_vec(&older).expect("json"),
+    )
+    .expect("write");
     assert_eq!(
         Provisioned::read(dir.path())
             .expect("the description")
@@ -968,10 +1163,18 @@ fn the_binary_takes_the_profile_from_its_flag_or_its_environment() {
         (output.status.success(), config)
     };
     let replay = "profile = \"journaled-replay-v1\"";
+    let strict = "profile = \"journaled-strict-v1\"";
 
     let (ok, config) = run(&[], &[]);
     assert!(ok);
-    assert!(!config.expect("config").contains("profile ="));
+    assert!(
+        config.expect("config").contains(replay),
+        "the default is replay"
+    );
+
+    let (ok, config) = run(&[], &[("COORD_HARNESS_JOURNAL_PROFILE", "strict")]);
+    assert!(ok);
+    assert!(config.expect("config").contains(strict));
 
     let (ok, config) = run(&["--journal-profile", "replay"], &[]);
     assert!(ok);
@@ -994,7 +1197,7 @@ fn the_binary_takes_the_profile_from_its_flag_or_its_environment() {
         &[("COORD_HARNESS_JOURNAL_PROFILE", "replay")],
     );
     assert!(ok);
-    assert!(!config.expect("config").contains("profile ="));
+    assert!(config.expect("config").contains(strict));
 
     // A cadence variable that does not parse is refused, flag or not.
     let (ok, config) = run(
@@ -1208,4 +1411,121 @@ fn the_admission_rate_is_written_into_every_voter_and_recorded() {
         assert!(!ok, "a rate of zero was accepted");
         assert!(config.is_none());
     }
+}
+
+/// task-d127: the projection's page cache is part of what is provisioned,
+/// so a pair can set it on one side. Without it nothing is written and
+/// the daemon's default stands; with it every voter's `[state]` carries it,
+/// and the description records it. The binary takes it from
+/// `--state-cache-bytes` or `COORD_HARNESS_STATE_CACHE_BYTES`; the
+/// binary and `provision` itself both refuse zero.
+#[test]
+fn the_projection_cache_is_written_into_every_voter_and_recorded() {
+    let dir = tempfile::tempdir().expect("a run directory");
+    let out = provision(&Plan {
+        state_cache_bytes: Some(16 << 20),
+        ..Plan::loopback(dir.path().to_path_buf(), 3, 0)
+    })
+    .expect("provisioned");
+    for node in &out.voters {
+        let config = std::fs::read_to_string(&node.config).expect("config");
+        let state = &config[config.find("\n[state]\n").expect("a state section")..];
+        let state = &state[..state[1..].find("\n[").expect("a next section") + 1];
+        assert!(state.contains("\ncache_bytes = 16777216\n"), "{state}");
+    }
+    assert_eq!(
+        Provisioned::read(dir.path())
+            .expect("the description")
+            .state_cache_bytes,
+        Some(16 << 20)
+    );
+    let zero = tempfile::tempdir().expect("a run directory");
+    let refused = provision(&Plan {
+        state_cache_bytes: Some(0),
+        ..Plan::loopback(zero.path().to_path_buf(), 3, 0)
+    })
+    .expect_err("a plan with a cache of zero was provisioned");
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        std::fs::read_dir(zero.path())
+            .expect("the directory")
+            .next()
+            .is_none(),
+        "a refused plan wrote into its directory"
+    );
+
+    let binary = env!("CARGO_BIN_EXE_coord-harness");
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().expect("a run directory");
+        let output = std::process::Command::new(binary)
+            .arg("provision")
+            .arg("--dir")
+            .arg(dir.path())
+            .arg("--voters")
+            .arg("3")
+            .args(args)
+            .env_remove("COORD_HARNESS_STATE_CACHE_BYTES")
+            .envs(env.iter().copied())
+            .output()
+            .expect("ran");
+        let config = std::fs::read_to_string(dir.path().join("n1/coordd.toml")).ok();
+        (output.status.success(), config)
+    };
+    let (ok, config) = run(&["--state-cache-bytes", "33554432"], &[]);
+    assert!(ok);
+    assert!(config.expect("config").contains("cache_bytes = 33554432\n"));
+    let (ok, config) = run(&[], &[("COORD_HARNESS_STATE_CACHE_BYTES", "8388608")]);
+    assert!(ok);
+    assert!(config.expect("config").contains("cache_bytes = 8388608\n"));
+    let (ok, config) = run(&[], &[]);
+    assert!(ok);
+    assert!(!config.expect("config").contains("cache_bytes"));
+    let (ok, config) = run(&[], &[("COORD_HARNESS_STATE_CACHE_BYTES", "0")]);
+    assert!(!ok, "a cache of zero was accepted");
+    assert!(config.is_none());
+}
+
+/// A domain provisioned to restore a backup is a cluster of its own, whose
+/// genesis names the backup and the cluster it came from, and every voter
+/// has the attestation that `coordd restore` asks for.
+#[test]
+fn a_domain_that_restores_a_backup_is_its_clusters_successor() {
+    let dir = tempfile::tempdir().expect("dir");
+    let backup = dir.path().join("backup");
+    std::fs::create_dir_all(&backup).expect("dir");
+    let (source, root) = ([0x11u8; 16], [0xabu8; 32]);
+    std::fs::write(
+        backup.join("backup.json"),
+        serde_json::json!({ "source": source, "root": root, "taken_at": 1 }).to_string(),
+    )
+    .expect("write");
+    let provisioned = provision(&Plan {
+        restores: Some(backup),
+        ..Plan::loopback(dir.path().join("successor"), 3, 0)
+    })
+    .expect("provisioned");
+
+    assert_eq!(provisioned.cluster, "11111111111111111111111111111112");
+    let genesis = coord_harness::domain::verified_genesis(&provisioned.manifest).expect("verified");
+    let marker = genesis.restores.expect("names the backup");
+    assert_eq!(marker.abandoned, "11".repeat(16));
+    assert_eq!(marker.backup, "ab".repeat(32));
+    for voter in &provisioned.voters {
+        let fencing = voter.directory.join(coord_harness::domain::FENCING);
+        let fencing: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fencing).expect("read")).expect("json");
+        assert_eq!(fencing["abandoned"], serde_json::json!(source));
+        assert_eq!(fencing["backup"], serde_json::json!(root));
+        assert_ne!(fencing["successor"], fencing["abandoned"]);
+    }
+
+    // A directory that isn't a backup provisions nothing.
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).expect("dir");
+    let refused = provision(&Plan {
+        restores: Some(empty),
+        ..Plan::loopback(dir.path().join("none"), 3, 0)
+    });
+    assert!(refused.is_err());
+    assert!(!dir.path().join("none").exists());
 }

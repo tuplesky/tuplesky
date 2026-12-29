@@ -23,6 +23,9 @@ serde = { workspace = true, features = ["std"] }
 postcard.workspace = true
 
 [dev-dependencies]
+coord-checkpoint-faultkit.workspace = true
+coord-journal-faultkit.workspace = true
+coord-journal-raft-engine.workspace = true
 coord-redb-faultkit.workspace = true
 coord-state.workspace = true
 coord-store-testkit.workspace = true

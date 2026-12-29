@@ -74,7 +74,7 @@ pub fn verified_genesis(
     coord_membership::verify_genesis(
         &coord_membership::SignedGenesis(token.trim().to_owned()),
         &admin,
-        coord_membership::PROTOCOL_VERSION,
+        coord_membership::SUPPORTED_PROTOCOL_VERSIONS,
     )
     .map_err(|e| std::io::Error::other(format!("genesis: {e:?}")))
 }
@@ -199,20 +199,33 @@ pub struct Provisioned {
     /// The Kubernetes storage edge.
     pub edge: Edge,
     /// The journal profile every voter was provisioned with (task-j06),
-    /// so a run is labelled by what it ran. Written only when it is not
-    /// the strict default, so a strict description is what it always
-    /// was; one without it was strict.
-    #[serde(default, skip_serializing_if = "JournalProfile::is_strict")]
+    /// so a run is labelled by what it ran. Always written since replay
+    /// became the default; a description without it was written while
+    /// strict was the default, and names only a replay run, so one without
+    /// it was strict.
+    #[serde(default = "JournalProfile::strict")]
     pub journal_profile: JournalProfile,
     /// `checkpoint_after_records` every voter was provisioned with, where
     /// not the daemon's default (task-d55). Written only when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_after_records: Option<u64>,
+    /// `[state] cache_bytes` every voter was provisioned with, where not
+    /// the daemon's default (task-d127). Written only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_cache_bytes: Option<u64>,
     /// `max_admitted_per_second` every voter's frontend was provisioned
     /// with, where not the daemon's default (task-d26). Written only when
     /// set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_admitted_per_second: Option<u32>,
+    /// Whether the genesis names no feature ([`Plan::featureless_genesis`]),
+    /// so a features-off run is labelled as one. Every description
+    /// written since task-d121's C5c carries it, `true` or `false`. One
+    /// from before carries none, and its genesis named no feature either,
+    /// so `None` is not the default genesis: [`Provisioned::genesis_features`] reads
+    /// the answer from the signed genesis, whichever wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub featureless_genesis: Option<bool>,
 }
 
 impl Provisioned {
@@ -225,6 +238,20 @@ impl Provisioned {
     /// The frontend a caller reaches by default: the first voter.
     pub fn frontend(&self) -> &str {
         &self.voters[0].api
+    }
+
+    /// The features the domain's signed genesis turns on at `init`: what
+    /// every voter ran with from its first command, for a description
+    /// from before `featureless_genesis` was written as much as after.
+    /// Empty is a features-off domain; the harness's names
+    /// `early-proposal`, `release-at-execution`, `answer-on-release`,
+    /// `batched-round` and `decided-nothing`.
+    pub fn genesis_features(
+        &self,
+    ) -> std::io::Result<std::collections::BTreeSet<coord_types::formats::Feature>> {
+        verified_genesis(&self.manifest)?
+            .genesis_features()
+            .map_err(|e| std::io::Error::other(format!("genesis features: {e:?}")))
     }
 }
 
@@ -266,6 +293,65 @@ pub struct Plan {
     /// daemon's default of 1,000 (task-d26): new requests each frontend
     /// admits a second, the rest refused `BACKPRESSURE`.
     pub max_admitted_per_second: Option<u32>,
+    /// `[state] cache_bytes` for every voter, where not the daemon's
+    /// default (task-d127): the projection engine's page cache.
+    pub state_cache_bytes: Option<u64>,
+    /// Write a genesis that names no feature, at protocol version 1, as
+    /// this harness did before task-d121's C5c: a features-off control
+    /// (the qualification's T3), where `release-at-execution`, the rule
+    /// and the batching features (`early-proposal`, `answer-on-release`,
+    /// `batched-round`) all stay off. The default genesis never sets it.
+    pub featureless_genesis: bool,
+    /// The directory of a backup that this domain restores (task-d159).
+    /// The domain is then the successor of the cluster it was taken from:
+    /// a cluster of its own whose genesis names the backup, and whose
+    /// voters are made with `coordd restore` instead of `init`. The
+    /// attestation that asks for is written as [`FENCING`], in the run
+    /// directory and in each voter's.
+    pub restores: Option<PathBuf>,
+}
+
+/// The fencing attestation of a domain provisioned to restore a backup.
+/// This one only says that a test stopped the old cluster.
+pub const FENCING: &str = "fencing.json";
+
+/// The parts of a backup's `backup.json` that a successor names, written
+/// there as arrays of bytes.
+#[derive(Deserialize)]
+struct BackupIndex {
+    source: [u8; 16],
+    root: [u8; 32],
+}
+
+impl BackupIndex {
+    fn read(backup: &Path) -> std::io::Result<Self> {
+        let bytes = std::fs::read(backup.join("backup.json"))?;
+        serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+    }
+
+    /// The identity of the cluster that restores this backup: the next
+    /// after the old one's, so that no restore goes on under a name that
+    /// was used before it.
+    fn successor(&self) -> ClusterId {
+        ClusterId(
+            u128::from_be_bytes(self.source)
+                .wrapping_add(1)
+                .to_be_bytes(),
+        )
+    }
+
+    fn attestation(&self) -> std::io::Result<serde_json::Value> {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?;
+        Ok(serde_json::json!({
+            "abandoned": self.source,
+            "successor": self.successor().0,
+            "backup": self.root,
+            "action": "a test stopped every voter of the old cluster",
+            "at": at.as_secs(),
+        }))
+    }
 }
 
 /// The `[limits]` a voter's configuration carries when the plan sets one
@@ -295,9 +381,9 @@ fn limits_section(
 }
 
 /// The journal profile a provisioned domain's voters run, written into
-/// each voter's `[journal]` (task-j06). The default is the strict
-/// profile, and writes nothing: the configuration is byte for byte what
-/// this harness has always written.
+/// each voter's `[journal]` (task-j06). The default is the daemon's,
+/// replay, and the profile is written whichever it is, so a voter's
+/// configuration says what it runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JournalPlan {
     /// The profile.
@@ -323,12 +409,11 @@ pub struct JournalPlan {
 #[serde(rename_all = "kebab-case")]
 pub enum JournalProfile {
     /// `journaled-strict-v1`: every projection commit is durable.
-    #[default]
     Strict,
     /// `journaled-replay-v1`: projection commits are working commits,
     /// made durable on a cadence and replayed from the journal after a
-    /// crash. Not a default and not a supported production profile
-    /// until task-j05.
+    /// crash. The daemon's default since task-j06's gate.
+    #[default]
     Replay,
 }
 
@@ -341,9 +426,14 @@ impl JournalProfile {
         }
     }
 
-    /// Whether this is the strict default.
+    /// Whether this is the strict profile.
     pub fn is_strict(&self) -> bool {
         *self == JournalProfile::Strict
+    }
+
+    /// The strict profile: what a description that names none ran.
+    pub const fn strict() -> Self {
+        JournalProfile::Strict
     }
 
     /// Parse `strict`, `replay`, or the profile's own name.
@@ -360,12 +450,10 @@ impl JournalProfile {
 
 impl JournalPlan {
     /// The lines this plan adds under `[journal]`, each ending in a
-    /// newline; none for the strict default.
+    /// newline: the profile always, then any cadence or hold it names.
     fn lines(&self) -> String {
         let mut out = String::new();
-        if self.profile != JournalProfile::Strict {
-            out.push_str(&format!("profile = \"{}\"\n", self.profile.config_name()));
-        }
+        out.push_str(&format!("profile = \"{}\"\n", self.profile.config_name()));
         if let Some(n) = self.projection_durable_commits {
             out.push_str(&format!("projection_durable_commits = {n}\n"));
         }
@@ -400,6 +488,9 @@ impl Plan {
             journal: JournalPlan::default(),
             checkpoint_after_records: None,
             max_admitted_per_second: None,
+            state_cache_bytes: None,
+            featureless_genesis: false,
+            restores: None,
         }
     }
 }
@@ -567,13 +658,23 @@ fn bind_address(host: &str, port: u16, listen_any: bool) -> SocketAddr {
     }
 }
 
-/// Ask the operating system for a port nothing is using, then let go of
-/// it. A harness that hardcoded ports would fail on a busy runner for a
-/// reason that has nothing to do with what it measures.
-fn free_udp() -> std::io::Result<u16> {
-    Ok(UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port())
+/// Ask the operating system for `count` ports nothing is using, then let
+/// go of them. A harness that hardcoded ports would fail on a busy runner
+/// for a reason that has nothing to do with what it measures.
+///
+/// Every port is held until the last one is picked. Let go of one at a
+/// time, about one domain of three voters in 2,000 was given the same
+/// port twice, and one of its voters could never bind its listener.
+fn free_udp(count: usize) -> std::io::Result<Vec<u16>> {
+    let held = (0..count)
+        .map(|_| UdpSocket::bind("127.0.0.1:0"))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    held.iter()
+        .map(|socket| Ok(socket.local_addr()?.port()))
+        .collect()
 }
 
+/// As [`free_udp`], for one TCP port.
 fn free_tcp() -> std::io::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
@@ -624,6 +725,11 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
     if cadence.contains(&Some(0)) {
         return Err(invalid("a projection cadence of zero".into()));
     }
+    // The daemon's cache must hold at least a byte; the binary refuses
+    // zero, and so does a library caller's plan, before anything is written.
+    if plan.state_cache_bytes == Some(0) {
+        return Err(invalid("a projection cache of zero bytes".into()));
+    }
     // What a certificate is reached at, settled before anything is
     // written: a host a certificate cannot name is refused here rather
     // than as a handshake failure on another machine.
@@ -658,9 +764,16 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
         .as_ref()
         .map(|a| reach(&a.host))
         .transpose()?;
+    let restores = plan
+        .restores
+        .as_deref()
+        .map(BackupIndex::read)
+        .transpose()?;
     std::fs::create_dir_all(dir)?;
 
-    let cluster = ClusterId([0x11; 16]);
+    let cluster = restores
+        .as_ref()
+        .map_or(ClusterId([0x11; 16]), BackupIndex::successor);
     let domain = DomainId([0x22; 16]);
     let namespace = [0x5e; 16];
     let principal = [0x0a; 16];
@@ -748,18 +861,48 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
     // is this provisioning's own and signs this one manifest: only its
     // public half is written, beside the manifest, where every node's
     // configuration names it.
+    //
+    // A domain starts with task-d121's rule on: the manifest names
+    // `release-at-execution` and `decided-nothing`, and every voter
+    // records both active at `init`. Neither can be switched on once a
+    // payload is lost with every holder, since activating one needs
+    // every voter. It also starts with the batching features on
+    // (`early-proposal`, `answer-on-release`, `batched-round`): alpha
+    // shipped them for an operator to activate, and a domain without
+    // them pays about 1.6 times the servers' CPU an operation at the
+    // bar's load ([`GENESIS_FEATURES`]). A manifest that names features
+    // carries the version that means it does. A featureless genesis, the
+    // features-off control's, is the version-1 manifest written before.
+    let mut manifest = serde_json::json!({
+        "cluster": hex(&cluster.0),
+        "domain": hex(&domain.0),
+        "epoch": 1,
+        "voters": voters,
+        "issuer_roots": [coord_sts::keys::b64url(&[0xca; 8])],
+        "wif_rules": [{ "issuer": "harness" }],
+        "admin": hex(&principal),
+        "protocol_version": 1,
+    });
+    if !plan.featureless_genesis {
+        let features = GENESIS_FEATURES.map(coord_types::formats::Feature::name);
+        manifest["protocol_version"] = coord_membership::genesis::FEATURES_PROTOCOL_VERSION.into();
+        manifest["features"] = features.into();
+    }
+    if let Some(backup) = &restores {
+        let marker = coord_membership::RestoreMarker::new(
+            ClusterId(backup.source),
+            &coord_types::identity::Digest32(backup.root),
+        );
+        manifest["protocol_version"] = coord_membership::RESTORE_PROTOCOL_VERSION.into();
+        manifest["restores"] = serde_json::to_value(marker).map_err(std::io::Error::other)?;
+        let attestation = backup.attestation()?;
+        write_json(&dir.join(FENCING), &attestation)?;
+        for (_, _, directory) in &nodes {
+            write_json(&directory.join(FENCING), &attestation)?;
+        }
+    }
     let manifest: coord_membership::genesis::GenesisManifest =
-        serde_json::from_value(serde_json::json!({
-            "cluster": hex(&cluster.0),
-            "domain": hex(&domain.0),
-            "epoch": 1,
-            "voters": voters,
-            "issuer_roots": [coord_sts::keys::b64url(&[0xca; 8])],
-            "wif_rules": [{ "issuer": "harness" }],
-            "admin": hex(&principal),
-            "protocol_version": 1,
-        }))
-        .map_err(std::io::Error::other)?;
+        serde_json::from_value(manifest).map_err(std::io::Error::other)?;
     let admin = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(std::io::Error::other)?;
     let signed = coord_membership::sign_genesis_pem(
@@ -787,8 +930,9 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
     let mut api = Vec::new();
     let mut peer = Vec::new();
     if plan.hosts.is_empty() {
-        for _ in 0..plan.voters {
-            let (a, p) = (free_udp()?, free_udp()?);
+        let ports = free_udp(2 * usize::from(plan.voters))?;
+        for pair in ports.chunks_exact(2) {
+            let (a, p) = (pair[0], pair[1]);
             // Listed where it listens.
             api.push((format!("127.0.0.1:{a}"), format!("127.0.0.1:{a}")));
             peer.push((format!("127.0.0.1:{p}"), format!("127.0.0.1:{p}")));
@@ -900,7 +1044,9 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
         edge,
         journal_profile: plan.journal.profile,
         checkpoint_after_records: plan.checkpoint_after_records,
+        state_cache_bytes: plan.state_cache_bytes,
         max_admitted_per_second: plan.max_admitted_per_second,
+        featureless_genesis: Some(plan.featureless_genesis),
     };
     std::fs::write(
         dir.join("harness.json"),
@@ -1056,7 +1202,7 @@ max_live_subscriptions = 4096
 
 [state]
 root = "state"
-
+{state_cache}
 [journal]
 root = "journal"
 shards = 1
@@ -1080,6 +1226,10 @@ namespace = "{namespace}"
 {limits}"#,
         preamble = layout.preamble(),
         journal = plan.journal.lines(),
+        state_cache = plan
+            .state_cache_bytes
+            .map(|n| format!("cache_bytes = {n}\n"))
+            .unwrap_or_default(),
         limits = limits_section(plan.checkpoint_after_records, plan.max_admitted_per_second),
         manifest = layout.shared("genesis.json"),
         admin_key = layout.shared(ADMIN_KEY),
@@ -1220,4 +1370,32 @@ fn provision_edge(
         foreign_key,
         foreign_ca: foreign_root,
     })
+}
+
+/// The features a provisioned domain's genesis names, in the order a live
+/// activation would take them: each after the one it rests on
+/// (`Feature::requires`).
+pub const GENESIS_FEATURES: [coord_types::formats::Feature; 6] = [
+    coord_types::formats::Feature::EarlyProposal,
+    coord_types::formats::Feature::ReleaseAtExecution,
+    coord_types::formats::Feature::AnswerOnRelease,
+    coord_types::formats::Feature::BatchedRound,
+    coord_types::formats::Feature::DecidedNothing,
+    coord_types::formats::Feature::SessionRetirement,
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::free_udp;
+
+    /// Enough ports at a time that picking them one by one repeats one.
+    #[test]
+    fn free_ports_picked_together_are_distinct() {
+        for _ in 0..5 {
+            let ports = free_udp(200).expect("ports");
+            assert_eq!(ports.iter().collect::<BTreeSet<_>>().len(), 200);
+        }
+    }
 }

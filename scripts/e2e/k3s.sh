@@ -37,6 +37,14 @@ sudo cp "$CLIENT_CERT" /etc/tuplesky/edge-client.pem
 sudo cp "$CLIENT_KEY" /etc/tuplesky/edge-client.key
 sudo chmod 0600 /etc/tuplesky/edge-client.key
 
+# The artifact holds k3s's whole journal, but when k3s stops during its
+# own start the reason belongs in the job's log too, where it is read.
+say_why() {
+  echo "k3s.sh: k3s did not come up; the last of its journal:" >&2
+  sudo journalctl -u k3s --no-pager -n 120 >&2 || true
+}
+trap say_why ERR
+
 echo "k3s.sh: installing $K3S_VERSION against $ENDPOINT"
 curl -sfL https://get.k3s.io | \
   INSTALL_K3S_VERSION="$K3S_VERSION" \
@@ -57,6 +65,8 @@ until kubectl get --raw='/readyz' >/dev/null 2>&1; do
   if [ "$(date +%s)" -ge "$deadline" ]; then
     echo "k3s.sh: the API server never became ready" >&2
     sudo journalctl -u k3s --no-pager -n 200 > "$RUN_DIR/k3s.log" 2>&1 || true
+    trap - ERR
+    say_why
     exit 1
   fi
   sleep 5

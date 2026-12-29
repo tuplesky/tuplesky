@@ -49,7 +49,7 @@ use coord_daemon::mailbox::{Ingress, IngressBudget};
 use coord_daemon::node::{Machine, Node, Outbound};
 use coord_daemon::parked::Parked;
 use coord_daemon::settle::{
-    NEAR_POSITIONS, Settled, conflicts_for, executed_near, offer, records_for,
+    NEAR_POSITIONS, RecordReads, Settled, conflicts_for, executed_near, offer, records_for,
 };
 use coord_daemon::voter::{Origin, Voter};
 use coord_journal_api::stream::ShardId;
@@ -145,6 +145,8 @@ fn membership() -> Membership {
         wif_rules: vec![serde_json::json!({ "issuer": "test" })],
         admin: hex(&[0xa; 16]),
         protocol_version: 1,
+        features: Vec::new(),
+        restores: None,
     };
     Membership::from_genesis(&manifest).expect("membership")
 }
@@ -157,6 +159,7 @@ fn identity(me: u8) -> ConfigurationIdentity {
         voters: (0..3).map(r).collect(),
         replica: r(me),
         incarnation: inc(),
+        store: coord_types::ids::StoreInstanceId(r(me).0),
         role: ReplicaRole::Voter,
     }
 }
@@ -848,6 +851,98 @@ fn without_the_repaired_evidence_the_caller_waits_for_ever() {
 /// corroborated by the release it holds. The bound on repairs is the
 /// cheapest way to reach a refusal on a real cluster; `Forgotten` and
 /// `NothingToReplay` take the same path.
+/// The turn's read of the half-held commands (task-d75) finds what
+/// `records_for` and `conflicts_for` find, and a command it found with no
+/// record is found once the projection has committed its execution: not
+/// looking it up again until the completed frontier moves loses nothing.
+#[test]
+fn the_turns_read_finds_a_record_once_the_projection_has_committed_it() {
+    let mut w = Cluster::new(256);
+    let mut reads = RecordReads::default();
+    let half = vec![(w.command(1), retry_key(1))];
+    // Not executed anywhere yet: no record, twice over.
+    for _ in 0..2 {
+        let read = reads.read(w.voters[0].node().applier(), half.clone());
+        assert!(read.records.is_empty() && read.conflicts.is_empty());
+    }
+    let before = w.voters[0].node().applier().store().reader().completed();
+
+    w.run_to_half_held(1);
+    let applier = w.voters[0].node().applier();
+    assert!(
+        applier.store().reader().completed() > before,
+        "the execution's projection commit moved the frontier"
+    );
+    let read = reads.read(applier, half.clone());
+    assert_eq!(read.records, records_for(applier, half.clone()));
+    assert_eq!(read.records.len(), 1, "found once committed");
+    assert_eq!(read.conflicts, conflicts_for(applier, half.clone()));
+    // A command with a record is read every turn.
+    assert_eq!(reads.read(applier, half).records.len(), 1);
+}
+
+/// task-d121 (#325): a key with no record is read by command id for a
+/// decided nothing's executed row, and only such a row is taken. An
+/// ordinary execution's row, looked up under a key that holds no record
+/// of it, settles nothing: its digest is not the nothing's.
+#[test]
+fn the_turns_read_takes_no_ordinary_execution_as_a_nothing() {
+    let mut w = Cluster::new(256);
+    w.run_to_half_held(1);
+    let applier = w.voters[0].node().applier();
+    let command = w.command(1);
+    assert_eq!(
+        RecordReads::default()
+            .read(applier, [(command, retry_key(1))])
+            .records
+            .len(),
+        1,
+        "executed here, with its record under its own key"
+    );
+    let read = RecordReads::default().read(applier, [(command, retry_key(9))]);
+    assert!(
+        read.records.is_empty() && read.conflicts.is_empty(),
+        "an ordinary execution was settled as a nothing: {read:?}"
+    );
+}
+
+/// What the turn's read remembers is bounded by what is still half held
+/// (Codex review of #168). Over a store that commits nothing, as a
+/// frontend-only node's, the completed frontier never moves, so without
+/// the bound every command half held there for a turn stayed remembered
+/// for the life of the process.
+#[test]
+fn the_turns_read_remembers_only_what_is_still_half_held() {
+    let w = Cluster::new(256);
+    let applier = w.voters[0].node().applier();
+    let completed = applier.store().reader().completed();
+    let mut reads = RecordReads::default();
+    let mut most = 0;
+    for turn in 0..64u64 {
+        // A turn's window: sixteen commands this store has no record of,
+        // each half held for this turn only.
+        let half: Vec<(CommandId, RetryKey)> = (0..16)
+            .map(|i| {
+                let sequence = 1_000 + turn * 16 + i;
+                (w.command(sequence), retry_key(sequence))
+            })
+            .collect();
+        reads.retain(half.iter().map(|(command, _)| *command));
+        let read = reads.read(applier, half);
+        assert!(read.records.is_empty() && read.conflicts.is_empty());
+        most = most.max(reads.remembered());
+    }
+    assert_eq!(
+        applier.store().reader().completed(),
+        completed,
+        "nothing committed: the frontier never moved"
+    );
+    assert_eq!(most, 16, "no more than one turn's commands remembered");
+    // Nothing half held: nothing remembered.
+    reads.retain(std::iter::empty());
+    assert_eq!(reads.remembered(), 0);
+}
+
 #[test]
 fn a_refused_repair_falls_back_to_the_durable_record() {
     let mut w = Cluster::new(256);
@@ -1566,8 +1661,15 @@ fn another_request_under_a_bound_key_ends_with_a_conflict() {
         records_for(w.voters[0].node().applier(), half.clone()).is_empty(),
         "no record of this command"
     );
-    let conflicts = conflicts_for(w.voters[0].node().applier(), half);
+    let conflicts = conflicts_for(w.voters[0].node().applier(), half.clone());
     assert_eq!(conflicts, vec![(retry.command, w.command(1))]);
+    // The turn's read (task-d75) finds the same, every turn.
+    let mut reads = RecordReads::default();
+    for _ in 0..2 {
+        let read = reads.read(w.voters[0].node().applier(), half.clone());
+        assert!(read.records.is_empty());
+        assert_eq!(read.conflicts, conflicts);
+    }
     let (command, bound) = conflicts[0];
     let Progress::Released(release) = w
         .collector
@@ -2941,4 +3043,239 @@ fn a_grouped_leader_announces_its_frontier_once_a_turn() {
     }
     assert_eq!(w.executed(), [4, 4, 4]);
     assert!(frontiers(&w) > 0, "no frontier was announced");
+}
+
+/// A protocol batch of `updates` on `applier`'s store, under a barrier
+/// from the runtime's sequences, which the applier's allocator never
+/// reaches.
+fn protocol_batch<P: Persistence>(
+    applier: &mut Applier<P>,
+    updates: Vec<coord_core::effect::StoreUpdate>,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(coord_core::outbox::RUNTIME_BARRIERS);
+    let store = applier.store_mut();
+    let barrier = coord_core::effect::BarrierId {
+        node_generation: inc(),
+        boot_id: store.boot(),
+        sequence: NEXT.fetch_add(1, Ordering::Relaxed),
+    };
+    store
+        .submit(
+            coord_core::effect::PersistBatch {
+                barrier,
+                base: None,
+                updates,
+            },
+            coord_storage::TransitionKind::Protocol,
+        )
+        .unwrap();
+}
+
+/// An applier over `engine` as it is, opened by a new boot: what a node
+/// reads its records from after a restart.
+fn reopened(engine: ModelEngine, boot: BootId) -> Applier<StoreWorker<ModelEngine>> {
+    let worker = StoreWorker::open(engine, boot, inc(), GroupLimits::default()).unwrap();
+    Applier::new(worker, BarrierAllocator::new(inc(), boot)).unwrap()
+}
+
+/// For a caller held at ACCEPT whose release is lost, the node's
+/// settling read finds the refusal in its own executed nothing, by
+/// command id, with no retry record under the key (task-d121, #328's
+/// item 7; the plan's "How the refusal reaches a caller whose release is
+/// lost"). This tests the read, `RecordReads::read`, which hands the
+/// collector the record it settles from, not the collector. The node
+/// reads it as it runs, after its store is reopened, and after the same
+/// backup is restored to two successor voters: the executed row and its
+/// canonical digest are what it reads, through the index a store rebuilds
+/// when it opens, not memory.
+///
+/// **Negative control:** a command executed as an ordinary refusal
+/// (`AdmissionMismatch`), with no retry record and its release lost. Its
+/// row names the command but holds another digest, so the read finds no
+/// record for it, as it runs, after the reopen, or after the restore.
+///
+/// **Control:** with the read by key alone (`RecordReads::read` not
+/// falling back to `nothing_record`), the nothing reads as absent and the
+/// test fails as the node runs, before any reopen.
+#[test]
+fn a_nothing_executed_here_is_read_for_its_caller_after_a_reopen_and_a_restore() {
+    use coord_checkpoint::export::{CheckpointOrigin, ExportLimits, export_shared};
+    use coord_checkpoint::install::{ChunkSet, InstallLimits};
+    use coord_checkpoint::restore::{
+        Artifact, BackupManifestV1, FencingAttestationV1, plan_restore, restore_shared,
+    };
+    use coord_consensus::commands::NOTHING_ADMISSION;
+    use coord_store_api::engine::{LocalEngine as _, SnapshotSource as _, WriteTxn as _};
+    use coord_store_api::registry::{Collection, meta_fields};
+
+    let mut applier = store(BootId([1; 16]));
+    // `D`, decided as nothing: its record at COMMIT under the marker, and
+    // no payload. Its caller's key, `retry_key(1)`, holds no record.
+    let nothing = CommandId::derive(&retry_key(1), &logical(1)).unwrap();
+    let decided = coord_consensus::CommandRecord {
+        phase: coord_consensus::Phase::Commit,
+        deps: Vec::new(),
+        keys: Vec::new(),
+        payload: Some(NOTHING_ADMISSION),
+        paths: Vec::new(),
+        synced_seq: None,
+        path: coord_consensus::empty_path(),
+    };
+    protocol_batch(
+        &mut applier,
+        vec![coord_consensus::rows::dependency_update(epoch(), &nothing, &decided).unwrap()],
+    );
+    let executed = applier.apply_nothing(nothing).unwrap();
+    assert_eq!(
+        executed.result_digest,
+        coord_storage::retry::decided_nothing_digest()
+    );
+    // An ordinary refusal: an establishing operation with no admission,
+    // refused as `AdmissionMismatch`. It too writes no retry record.
+    let refusal = LogicalRequest::new(NS, CanonicalOperation::ConsumeAdmission);
+    let refused = CommandId::derive(&retry_key(2), &refusal).unwrap();
+    let payload = coord_consensus::PayloadRecordV1 {
+        ack_through: 0,
+        retry_key: retry_key(2),
+        logical: postcard::to_allocvec(&refusal).unwrap(),
+        admission: None,
+    };
+    protocol_batch(
+        &mut applier,
+        vec![coord_consensus::rows::payload_update(&refused, &payload).unwrap()],
+    );
+    let ordinary = applier.apply(refused, &payload).unwrap();
+    assert_eq!(ordinary.revision, None);
+    assert!(
+        matches!(
+            postcard::from_bytes::<coord_state::Response>(&ordinary.response)
+                .unwrap()
+                .outcome,
+            coord_state::Outcome::ErrRejected {
+                reason: coord_state::RejectionReason::AdmissionMismatch
+            }
+        ),
+        "refused as AdmissionMismatch"
+    );
+    assert_ne!(
+        ordinary.result_digest,
+        coord_storage::retry::decided_nothing_digest()
+    );
+    applier.store_mut().flush().unwrap();
+
+    // What the node's settling turn reads for the two half-held entries.
+    let settles = |applier: &Applier<StoreWorker<ModelEngine>>, when: &str| {
+        let read = RecordReads::default()
+            .read(applier, [(nothing, retry_key(1)), (refused, retry_key(2))]);
+        assert!(read.conflicts.is_empty(), "{when}: {read:?}");
+        let [(settled, record)] = read.records.as_slice() else {
+            panic!("{when}: {read:?}");
+        };
+        assert_eq!((*settled, record.command_id), (nothing, nothing), "{when}");
+        assert_eq!(record.position, executed.position, "{when}");
+        assert_eq!(record.revision, None, "{when}");
+        assert_eq!(
+            record.response,
+            coord_storage::retry::decided_nothing_response(),
+            "{when}"
+        );
+        assert_eq!(
+            record.result_digest,
+            coord_storage::retry::decided_nothing_digest(),
+            "{when}"
+        );
+        // The refusal's row is there, naming its command: it is its digest
+        // that settles nothing.
+        let gated = applier.store().reader().snapshot().unwrap();
+        // Neither has a retry record: what settles the nothing is its
+        // executed row (Gemini on #340).
+        for key in [retry_key(1), retry_key(2)] {
+            assert!(
+                coord_storage::retry::lookup(gated.view(), &key)
+                    .unwrap()
+                    .is_none(),
+                "{when}: a retry record under {key:?}"
+            );
+        }
+        let row = coord_storage::protocol::executed_record(&gated, &refused)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{when}: the refusal's row"));
+        assert_eq!(row.position, ordinary.position, "{when}");
+        assert!(
+            coord_daemon::settle::nothing_record(&gated, &refused).is_none(),
+            "{when}"
+        );
+    };
+    settles(&applier, "as it runs");
+
+    // The store reopened.
+    let engine = applier.into_store().into_engine();
+    let applier = reopened(engine, BootId([2; 16]));
+    settles(&applier, "after a reopen");
+
+    // The same backup, restored to two successor voters.
+    let engine = applier.into_store().into_engine();
+    let checkpoint = export_shared(
+        &engine.reader().snapshot().unwrap(),
+        CheckpointOrigin {
+            cluster: CLUSTER,
+            domain: DOMAIN,
+        },
+        &ExportLimits::default(),
+    )
+    .unwrap();
+    let successor = ClusterId([0xc5; 16]);
+    let backup = BackupManifestV1::of(&checkpoint.manifest, 1_700_000_000);
+    let fencing = FencingAttestationV1 {
+        abandoned: backup.source,
+        successor,
+        backup: backup.root,
+        action: "revoked the old cluster's node certificates".into(),
+        at: 1_700_000_600,
+    };
+    let plan = plan_restore(
+        &backup,
+        Artifact::Shared,
+        successor,
+        epoch(),
+        Some(&fencing),
+    )
+    .expect("an attested restore into a new cluster");
+    for me in [0x5e, 0x5f] {
+        let mut target = ModelEngine::new();
+        let mut tx = target.begin_write().unwrap();
+        let meta = Collection::MetaV1.id();
+        tx.put(meta, meta_fields::CLUSTER_ID, successor.as_bytes())
+            .unwrap();
+        tx.put(meta, meta_fields::DOMAIN_ID, DOMAIN.as_bytes())
+            .unwrap();
+        tx.put(
+            meta,
+            meta_fields::REPLICA_ID,
+            ReplicaId([me; 16]).as_bytes(),
+        )
+        .unwrap();
+        tx.commit_durable().unwrap();
+        let mut chunks = ChunkSet::for_manifest(&checkpoint.manifest).unwrap();
+        for chunk in &checkpoint.chunks {
+            chunks
+                .accept(&checkpoint.manifest, chunk.encode().unwrap())
+                .unwrap();
+        }
+        restore_shared(
+            &mut target,
+            &checkpoint.manifest,
+            chunks,
+            &plan,
+            &fencing,
+            &InstallLimits {
+                rows_per_commit: 4,
+                bytes_per_commit: 4096,
+            },
+        )
+        .expect("the restore");
+        let restored = reopened(target, BootId([me; 16]));
+        settles(&restored, &format!("restored to {me:#x}"));
+    }
 }

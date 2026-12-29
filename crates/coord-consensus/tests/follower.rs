@@ -58,6 +58,7 @@ fn config(me: u8) -> FollowerConfig {
             voters: voters.clone(),
             replica: r(me),
             incarnation: ReplicaIncarnation::new(1).unwrap(),
+            store: coord_types::ids::StoreInstanceId(r(me).0),
             role: ReplicaRole::Voter,
         },
         quorum: BallotConfiguration::c2(epoch(), ballot(0, 0), voters, [r(0), r(1)].into())
@@ -231,12 +232,15 @@ fn fast_votes_wait_for_durable_payload_dependencies_and_path() {
         .iter()
         .map(|u| Collection::from_id(u.collection).unwrap())
         .collect();
+    // The dependency row before the payload, as every writer orders them
+    // (task-d121, #328 review): a store refuses a payload put while the
+    // command's latest row is a nothing.
     assert_eq!(
         collections,
-        vec![Collection::PayloadV1, Collection::ProtocolV1]
+        vec![Collection::ProtocolV1, Collection::PayloadV1]
     );
-    assert_eq!(batch.updates[1].key, dependency_key(epoch(), &c1));
-    let row = decode_dependency(batch.updates[1].value.as_ref().unwrap()).unwrap();
+    assert_eq!(batch.updates[0].key, dependency_key(epoch(), &c1));
+    let row = decode_dependency(batch.updates[0].value.as_ref().unwrap()).unwrap();
     assert_eq!(row.phase, Phase::PreAccept);
     assert_eq!(
         fast.pending_sends(),
@@ -322,9 +326,18 @@ fn a_proposal_before_the_payload_is_held_against_an_invisible_placeholder() {
         f.table().conflicts(&[CONSERVATIVE_KEY.to_vec()]).is_empty(),
         "a conflicting command initialized now cannot see the placeholder"
     );
-    // A duplicate proposal converges without change.
+    // A duplicate proposal converges without change, and says what the
+    // held copy waits on: c2's own payload.
     assert!(f.step(peer(0, p2.clone())).is_empty());
     assert_eq!(f.held().len(), 1);
+    assert_eq!(
+        f.take_rejections(),
+        vec![FollowerRejection::HeldWaiting {
+            command: c2,
+            on: c2,
+            phase: None
+        }]
+    );
     // c2's payload arrives: initialized (deps computed without the
     // placeholder), voted, but the leader's order needs c1 at ACCEPT.
     let effects = f.step(e2);
@@ -800,6 +813,7 @@ fn a_higher_promise_in_flight_fences_the_configured_ballot() {
         ProtocolMessage::NewLeader {
             ballot: ballot(1, 2),
             executed: coord_types::ids::ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
         },
     ));
     assert!(matches!(effects.as_slice(), [Effect::Persist(_), ..]));
@@ -994,6 +1008,34 @@ fn persisted(effects: &[Effect]) -> Vec<coord_core::effect::PersistBatch> {
             _ => None,
         })
         .collect()
+}
+
+/// What a step does, apart from how its rows are cut into batches: the
+/// rows it writes, in order, and its other effects, each send without the
+/// barriers it waits on. A frame writes its adoptions in one batch (step
+/// 2b of the batching rule's 10.7) where its entries one at a time write
+/// one an adoption, so only the batches and their barriers differ.
+fn rows_and_rest(effects: &[Effect]) -> (Vec<coord_core::effect::StoreUpdate>, Vec<Effect>) {
+    let rows = persisted(effects)
+        .into_iter()
+        .flat_map(|b| b.updates)
+        .collect();
+    let rest = effects
+        .iter()
+        .filter(|e| !matches!(e, Effect::Persist(_)))
+        .map(|e| match e {
+            Effect::SendWhenDurable {
+                context, to, frame, ..
+            } => Effect::SendWhenDurable {
+                context: *context,
+                requires: Vec::new(),
+                to: *to,
+                frame: frame.clone(),
+            },
+            other => other.clone(),
+        })
+        .collect();
+    (rows, rest)
 }
 
 // ---------------------------------------------------------------------
@@ -1258,6 +1300,7 @@ fn a_proposal_held_across_a_higher_promise_is_not_accepted_after_it() {
         ProtocolMessage::NewLeader {
             ballot: ballot(1, 2),
             executed: coord_types::ids::ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
         },
     ));
     for event in durable_of(&promised, 3) {
@@ -1477,6 +1520,117 @@ fn an_adoption_waits_for_the_payload_row_not_only_its_digest() {
     assert!(reported(&g), "durable now, and reported present");
 }
 
+/// The same for a command that depends on it (task-d139): its
+/// acknowledgement claims the rows of what it names too, so it waits for
+/// the batch that writes the dependency's payload row alone.
+#[test]
+fn an_acknowledgement_waits_for_the_payload_row_of_what_it_depends_on() {
+    let (c1, (rows, mut payloads)) = durable_admission();
+    let payload = payloads.remove(0).1;
+    let mut g = Follower::recover(config(2), None, rows, Vec::new(), ExecutionPosition::ZERO);
+    g.step(boot_event());
+    let first = g.table().record(&c1).unwrap().clone();
+    g.step(peer(
+        0,
+        proposal(c1, vec![], 0, first.paths.clone(), first.path),
+    ));
+    let taken = persisted(&g.step(peer(
+        0,
+        ProtocolMessage::PayloadResponse {
+            command: c1,
+            payload,
+        },
+    )));
+    assert_eq!(taken.len(), 2, "the payload batch and the adoption");
+    let (e2, c2) = admitted(2, 1, 2);
+    let mut others = vec![taken[1].barrier];
+    others.extend(persisted(&g.step(e2)).iter().map(|b| b.barrier));
+    let second = g.table().record(&c2).unwrap().clone();
+    assert_eq!(second.deps, vec![c1]);
+    let adopted = persisted(&g.step(peer(
+        0,
+        proposal(c2, vec![c1], 1, second.paths.clone(), second.path),
+    )));
+    assert_eq!(adopted.len(), 1, "adopted");
+    others.push(adopted[0].barrier);
+    let mut durable = |barrier, seq| {
+        sends(&g.step(Event::Storage(StorageEvent::JournalDurable {
+            barrier_id: barrier,
+            journal_seq: LocalJournalSeq::new(seq).unwrap(),
+        })))
+    };
+    for (barrier, seq) in others.into_iter().zip(1..) {
+        let sent = durable(barrier, seq);
+        assert!(
+            sent.is_empty(),
+            "the payload row of what it depends on is still volatile: {sent:?}"
+        );
+    }
+    let sent = durable(taken[0].barrier, 4);
+    for c in [c1, c2] {
+        assert!(
+            sent.iter()
+                .any(|(_, m)| matches!(m, ProtocolMessage::SlowAck(a) if a.command == c)),
+            "{sent:?}"
+        );
+    }
+}
+
+/// A payload under other attested facts than the record's is no payload of
+/// it (task-d139): held beside the record, it was what this replica executed
+/// and answered peers with, and nobody accepted the command so. It is taken
+/// only in place of the record's facts, for a proposal that names its own.
+#[test]
+fn a_payload_under_other_facts_is_not_taken_for_a_record_that_lacks_one() {
+    let (c1, (rows, mut payloads)) = durable_admission();
+    let payload = payloads.remove(0).1;
+    let mut other = payload.clone();
+    other.ack_through += 1;
+    let sent = |payload: &PayloadRecordV1| {
+        peer(
+            0,
+            ProtocolMessage::PayloadResponse {
+                command: c1,
+                payload: payload.clone(),
+            },
+        )
+    };
+    let restored = || {
+        let mut g = Follower::recover(
+            config(2),
+            None,
+            rows.clone(),
+            Vec::new(),
+            ExecutionPosition::ZERO,
+        );
+        g.step(boot_event());
+        g
+    };
+    let mut g = restored();
+    let effects = g.step(sent(&other));
+    assert!(persisted(&effects).is_empty(), "written: {effects:?}");
+    assert_eq!(g.payload(&c1), None);
+    assert_eq!(persisted(&g.step(sent(&payload))).len(), 1);
+    assert_eq!(g.payload(&c1), Some(&payload));
+    // The leader proposed it under the other facts: the payload replaces the
+    // record's as it comes, and the proposal is adopted over it.
+    let mut g = restored();
+    let record = g.table().record(&c1).unwrap().clone();
+    let ProtocolMessage::Proposal(mut proposed) =
+        proposal(c1, vec![], 0, record.paths.clone(), record.path)
+    else {
+        panic!()
+    };
+    proposed.admission = other.admission_digest();
+    g.step(peer(0, ProtocolMessage::Proposal(proposed)));
+    assert_eq!(g.held().len(), 1);
+    g.step(sent(&other));
+    assert_eq!(g.payload(&c1), Some(&other));
+    let record = g.table().record(&c1).unwrap();
+    assert_eq!(record.payload, Some(other.admission_digest()));
+    assert_eq!(record.phase, Phase::Accept, "adopted");
+}
+
 /// A decided record is answered from its durable record when the leader
 /// proposes it again (task-d07), and only with its payload row durable
 /// here too (task-d90, point 4): without one the answer was a vote no
@@ -1584,6 +1738,84 @@ fn a_failed_payload_batch_is_written_again_by_the_next_adoption() {
             .any(|(to, m)| *to == r(0) && matches!(m, ProtocolMessage::SlowAck(_))),
         "{sent:?}"
     );
+}
+
+/// The same for a member of the fast set whose fast vote for a later
+/// command is durable and was sent, while its adoption of it waits for the
+/// payload row that fails (task-d139). The fast vote is no answer to a
+/// leader that learns from adoptions alone, so the next proposal is adopted
+/// again, whether the journal failed the payload row, everything behind it
+/// too, or the adoptions alone.
+#[test]
+fn a_kept_fast_vote_does_not_stand_in_for_an_adoption_that_failed() {
+    for failed in [0..1, 0..3, 1..3] {
+        let (c1, (rows, mut payloads)) = durable_admission();
+        let payload = payloads.remove(0).1;
+        let mut g = Follower::recover(config(1), None, rows, Vec::new(), ExecutionPosition::ZERO);
+        g.step(boot_event());
+        let mut last = 0;
+        let mut durable = |barrier| {
+            last += 1;
+            Event::Storage(StorageEvent::JournalDurable {
+                barrier_id: barrier,
+                journal_seq: LocalJournalSeq::new(last).unwrap(),
+            })
+        };
+        let (e2, c2) = admitted(2, 1, 2);
+        let own = persisted(&g.step(e2));
+        assert_eq!(own.len(), 1);
+        let sent = sends(&g.step(durable(own[0].barrier)));
+        assert!(
+            sent.iter()
+                .any(|(to, m)| *to == r(0) && matches!(m, ProtocolMessage::FastAck(_))),
+            "{sent:?}"
+        );
+        let first = g.table().record(&c1).unwrap().clone();
+        let second = g.table().record(&c2).unwrap().clone();
+        assert_eq!(second.deps, vec![c1]);
+        let proposals = [
+            proposal(c1, vec![], 0, first.paths.clone(), first.path),
+            proposal(c2, vec![c1], 1, second.paths.clone(), second.path),
+        ];
+        g.step(peer(0, proposals[0].clone()));
+        let mut volatile = persisted(&g.step(peer(
+            0,
+            ProtocolMessage::PayloadResponse {
+                command: c1,
+                payload,
+            },
+        )));
+        volatile.extend(persisted(&g.step(peer(0, proposals[1].clone()))));
+        assert_eq!(volatile.len(), 3, "the payload row and two adoptions");
+        let mut written = Vec::new();
+        for (i, batch) in volatile.iter().enumerate() {
+            if failed.contains(&i) {
+                g.step(Event::Storage(StorageEvent::Failed {
+                    barrier_id: batch.barrier,
+                    error: StorageError::DefinitelyNotCommitted,
+                }));
+            } else {
+                let effects = g.step(durable(batch.barrier));
+                assert!(sends(&effects).is_empty(), "{effects:?}");
+                written.extend(persisted(&effects));
+            }
+        }
+        // The leader proposes both again, lacking this voter's adoptions.
+        for p in proposals {
+            written.extend(persisted(&g.step(peer(0, p))));
+        }
+        let mut sent = Vec::new();
+        for batch in &written {
+            sent.extend(sends(&g.step(durable(batch.barrier))));
+        }
+        for c in [c1, c2] {
+            assert!(
+                sent.iter().any(|(to, m)| *to == r(0)
+                    && matches!(m, ProtocolMessage::SlowAck(a) if a.command == c)),
+                "{failed:?}: {sent:?}"
+            );
+        }
+    }
 }
 
 /// A submission's own batch, which writes its payload row and its
@@ -2331,6 +2563,484 @@ fn a_refused_entry_leaves_the_frames_others_as_they_are() {
     assert_eq!(f.table().phase_of(&c2), Some(Phase::Accept));
 }
 
+/// Seed 275 of `relayed_rows` (row 9, three voters): a payload taken from
+/// a relayed proposal is held in memory, its row left to the adoption's
+/// batch. The proposal waits on a dependency this replica lacks, and the
+/// ballot changes before it is adopted; the new ballot's Sync names the
+/// command at COMMIT. The Sync's installation writes its dependency row,
+/// and its own payload row is written in the same step, in a batch of its
+/// own, before the command is executable. Before, no batch held it, and
+/// the command executed with its payload held only in memory.
+#[test]
+fn a_sync_entry_whose_payload_came_relayed_is_executed_over_its_payload_row() {
+    sync_entry_over_a_relayed_payload(Phase::Commit);
+}
+
+/// The same with the Sync's entry at ACCEPT (#306 review): its payload
+/// row is written at the installation, in a batch of its own, and the
+/// command is not executable while it is at ACCEPT.
+#[test]
+fn a_sync_entry_at_accept_whose_payload_came_relayed_has_its_payload_row_written() {
+    sync_entry_over_a_relayed_payload(Phase::Accept);
+}
+
+/// Seed 275's shape with the Sync's entry for the relayed command at
+/// `phase`.
+fn sync_entry_over_a_relayed_payload(phase: Phase) {
+    let mut seq = 1;
+    let mut f = booted(1);
+    let (_, c0) = relayed_payload(1, 1, 1);
+    let (p1, c1) = relayed_payload(2, 1, 2);
+    let mut leader_view = coord_consensus::CommandTable::new();
+    leader_view
+        .initialize(c0, c0.0, vec![CONSERVATIVE_KEY.to_vec()])
+        .unwrap();
+    let l1 = leader_view
+        .initialize(c1, c1.0, vec![CONSERVATIVE_KEY.to_vec()])
+        .unwrap();
+    assert_eq!(l1.deps, vec![c0]);
+    let payloads = Collection::PayloadV1.id();
+    let payload_rows = |effects: &[Effect]| -> usize {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Persist(b) => Some(b),
+                _ => None,
+            })
+            .flat_map(|b| b.updates.iter())
+            .filter(|u| u.collection == payloads && u.value.is_some())
+            .count()
+    };
+    let taken = f.step(peer(
+        0,
+        relayed(proposal(c1, vec![c0], 1, l1.paths, l1.path), p1),
+    ));
+    assert_eq!(f.relayed_taken(), 1);
+    assert!(f.payload(&c1).is_some(), "held");
+    assert_eq!(payload_rows(&taken), 0, "no row yet: {taken:?}");
+    settle(&mut f, taken, &mut seq);
+    assert_eq!(f.held().len(), 1, "waiting on c0");
+    let promised = f.step(peer(
+        2,
+        ProtocolMessage::NewLeader {
+            ballot: ballot(1, 2),
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        },
+    ));
+    settle(&mut f, promised, &mut seq);
+    let entry = coord_consensus::SyncEntry {
+        command: c1,
+        phase,
+        deps: Vec::new(),
+        path: coord_consensus::empty_path(),
+        paths: Vec::new(),
+        seqnum: 0,
+        admission: Some(admitted_under()),
+    };
+    let synced = f.step(peer(
+        2,
+        ProtocolMessage::Sync(coord_consensus::SyncDecision {
+            ballot: ballot(1, 2),
+            source_ballot: ballot(0, 0),
+            entries: [(c1, entry)].into_iter().collect(),
+            reproposed: BTreeSet::new(),
+            counted: Default::default(),
+            nothing: Default::default(),
+        }),
+    ));
+    let all = settle(&mut f, synced, &mut seq);
+    assert_eq!(
+        f.ballots().synced(),
+        ballot(1, 2),
+        "{:?}",
+        f.take_rejections()
+    );
+    assert_eq!(f.table().phase_of(&c1), Some(phase));
+    assert_eq!(payload_rows(&all), 1, "its own payload row: {all:?}");
+    let with_payload = persisted(&all)
+        .into_iter()
+        .find(|b| b.updates.iter().any(|u| u.collection == payloads))
+        .unwrap();
+    assert_eq!(
+        with_payload.updates.len(),
+        1,
+        "in a batch of its own: {with_payload:?}"
+    );
+    let executable = (phase == Phase::Commit).then_some(c1);
+    assert_eq!(f.next_executable(), executable);
+}
+
+/// A chain of relayed proposals for `seqs`, each depending on the one
+/// before it, as a leader whose table saw them in that order proposes
+/// them.
+fn relayed_chain(seqs: &[u64]) -> (Vec<ProtocolMessage>, Vec<CommandId>) {
+    let mut leader_view = coord_consensus::CommandTable::new();
+    let mut entries = Vec::new();
+    let mut commands: Vec<CommandId> = Vec::new();
+    for (i, seq) in seqs.iter().enumerate() {
+        let (payload, c) = relayed_payload(*seq, *seq as u8, *seq as u8);
+        let l = leader_view
+            .initialize(c, c.0, vec![CONSERVATIVE_KEY.to_vec()])
+            .unwrap();
+        let deps = commands.last().copied().into_iter().collect();
+        entries.push(relayed(
+            proposal(c, deps, i as u64, l.paths, l.path),
+            payload,
+        ));
+        commands.push(c);
+    }
+    (entries, commands)
+}
+
+/// Lever 2, step 1: a frame's entries share its learning passes. The
+/// frame makes one full pass, at its first entry, and passes over the
+/// others, after which nothing could be committed; taken one at a time,
+/// each entry makes its own. The frame leaves the same table, rows and
+/// effects either way, its adoptions in one batch (step 2b).
+#[test]
+fn a_frame_makes_one_full_learning_pass() {
+    let (entries, commands) = relayed_chain(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let n = entries.len() as u64;
+    let mut f = booted(1);
+    let before = f.learn_passes();
+    let framed_effects = f.step(peer(0, framed(entries.clone())));
+    let after = f.learn_passes();
+    let mut g = booted(1);
+    let g_before = g.learn_passes();
+    let mut one_at_a_time = Vec::new();
+    for entry in entries {
+        one_at_a_time.extend(g.step(peer(0, entry)));
+    }
+    let g_after = g.learn_passes();
+    assert_eq!(after.full - before.full, 1, "one full pass for the frame");
+    assert_eq!(
+        after.skipped - before.skipped,
+        n - 1,
+        "the others passed over"
+    );
+    assert_eq!(g_after.full - g_before.full, n, "one full pass an entry");
+    assert_eq!(g_after.skipped, g_before.skipped);
+    assert_eq!(
+        rows_and_rest(&framed_effects),
+        rows_and_rest(&one_at_a_time),
+        "the same rows in order, and the same effects"
+    );
+    assert_eq!(
+        persisted(&framed_effects).len(),
+        1,
+        "one batch for the frame"
+    );
+    assert_eq!(persisted(&one_at_a_time).len() as u64, n);
+    for c in &commands {
+        assert_eq!(f.table().record(c), g.table().record(c));
+        assert_eq!(f.table().phase_of(c), Some(Phase::Accept));
+    }
+    assert_eq!(f.take_rejections(), g.take_rejections());
+}
+
+/// Lever 2, step 1: a pass a frame's entry needs is made. The follower
+/// took c1's submission and its own fast vote is durable, so the leader's
+/// proposal of c1 decides it here: the entry's pass commits it, before
+/// the next entry, which depends on it, is taken -- as taking the entries
+/// one at a time does. The entry after it can commit nothing, and its
+/// pass is passed over.
+#[test]
+fn a_frame_commits_what_an_entry_decides_before_its_next_entry() {
+    let (e1, c1) = admitted(1, 1, 1);
+    let mut leader_view = coord_consensus::CommandTable::new();
+    let l1 = leader_view
+        .initialize(c1, c1.0, vec![CONSERVATIVE_KEY.to_vec()])
+        .unwrap();
+    let (p0, c0) = relayed_payload(2, 2, 2);
+    let l0 = leader_view
+        .initialize(c0, c0.0, vec![CONSERVATIVE_KEY.to_vec()])
+        .unwrap();
+    let (p2, c2) = relayed_payload(3, 3, 3);
+    let l2 = leader_view
+        .initialize(c2, c2.0, vec![CONSERVATIVE_KEY.to_vec()])
+        .unwrap();
+    let (p1, same) = relayed_payload(1, 1, 1);
+    assert_eq!(same, c1);
+    let entries = vec![
+        relayed(proposal(c0, vec![], 0, l0.paths, l0.path), p0),
+        relayed(proposal(c1, vec![], 1, l1.paths, l1.path), p1),
+        relayed(proposal(c2, vec![c1], 2, l2.paths, l2.path), p2),
+    ];
+    let mut f = booted(1);
+    let mut g = booted(1);
+    for m in [&mut f, &mut g] {
+        let votes = m.step(e1.clone());
+        for event in durable_of(&votes, 1) {
+            m.step(event);
+        }
+    }
+    let before = f.learn_passes();
+    let framed_effects = f.step(peer(0, framed(entries.clone())));
+    let after = f.learn_passes();
+    let mut one_at_a_time = Vec::new();
+    for entry in entries {
+        one_at_a_time.extend(g.step(peer(0, entry)));
+    }
+    assert_eq!(f.table().phase_of(&c1), Some(Phase::Commit), "decided here");
+    assert_eq!(f.table().phase_of(&c0), Some(Phase::Accept));
+    assert_eq!(f.table().phase_of(&c2), Some(Phase::Accept));
+    assert_eq!(
+        (after.full - before.full, after.skipped - before.skipped),
+        (2, 1),
+        "the frame's first pass, c1's, and c2's passed over"
+    );
+    assert_eq!(
+        rows_and_rest(&framed_effects),
+        rows_and_rest(&one_at_a_time),
+        "the same rows in order, and the same effects"
+    );
+    for c in [c0, c1, c2] {
+        assert_eq!(f.table().record(&c), g.table().record(&c));
+    }
+    assert_eq!(f.take_rejections(), g.take_rejections());
+}
+
+/// The storage events of `events`, as a node hands a step of them over.
+fn storage_of(events: Vec<Event>) -> Vec<StorageEvent> {
+    events
+        .into_iter()
+        .map(|e| match e {
+            Event::Storage(s) => s,
+            other => panic!("not a storage event: {other:?}"),
+        })
+        .collect()
+}
+
+/// The leader's commit frontier at ballot 0, through `through`.
+fn committed_through(through: u64) -> Event {
+    peer(
+        0,
+        ProtocolMessage::Committed {
+            ballot: ballot(0, 0),
+            through,
+        },
+    )
+}
+
+/// Two followers that took the same relayed chain entry by entry, and
+/// the storage events of the batches it wrote: one an adoption. (A frame
+/// writes its adoptions in one batch since step 2b, which would make the
+/// step one event; `a_frames_one_batch_made_durable_learns_each_adoption`
+/// takes that case.)
+fn took_chain(seqs: &[u64]) -> (Follower, Follower, Vec<StorageEvent>, Vec<CommandId>) {
+    let (entries, commands) = relayed_chain(seqs);
+    let mut f = booted(1);
+    let mut g = booted(1);
+    let mut adopted = Vec::new();
+    for entry in entries {
+        let effects = f.step(peer(0, entry.clone()));
+        assert_eq!(g.step(peer(0, entry)), effects);
+        adopted.extend(effects);
+    }
+    let events = storage_of(durable_of(&adopted, 1));
+    assert!(events.len() >= commands.len(), "a batch a command at least");
+    (f, g, events, commands)
+}
+
+/// Lever 2, step 1: a step of storage events shares its learning passes.
+/// The frame's adoptions made durable in one step make one full pass, at
+/// the first event, and pass the others over, as none commits anything
+/// before the leader's frontier; one event at a time, each makes its
+/// own. Either way the same effects and records, and once the frontier
+/// comes, the same commits.
+#[test]
+fn a_step_of_storage_events_makes_one_full_learning_pass() {
+    let (mut f, mut g, events, commands) = took_chain(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let n = events.len() as u64;
+    let before = f.learn_passes();
+    let stepped = f.step_storage(events.clone());
+    let after = f.learn_passes();
+    let g_before = g.learn_passes();
+    let mut one_at_a_time = Vec::new();
+    for event in events {
+        one_at_a_time.extend(g.step(Event::Storage(event)));
+    }
+    let g_after = g.learn_passes();
+    assert_eq!(
+        (
+            after.full - before.full,
+            after.skipped_storage - before.skipped_storage
+        ),
+        (1, n - 1),
+        "one full pass for the step, the others passed over"
+    );
+    assert_eq!(
+        (
+            g_after.full - g_before.full,
+            g_after.skipped_storage - g_before.skipped_storage
+        ),
+        (n, 0),
+        "one full pass an event"
+    );
+    assert_eq!(stepped, one_at_a_time, "the same effects, in order");
+    for c in &commands {
+        assert_eq!(f.table().record(c), g.table().record(c));
+        assert_eq!(f.table().phase_of(c), Some(Phase::Accept));
+    }
+    let through = commands.len() as u64 - 1;
+    assert_eq!(
+        f.step(committed_through(through)),
+        g.step(committed_through(through))
+    );
+    for c in &commands {
+        assert_eq!(f.table().phase_of(c), Some(Phase::Commit));
+        assert_eq!(g.table().phase_of(c), Some(Phase::Commit));
+    }
+    assert_eq!(f.take_rejections(), g.take_rejections());
+}
+
+/// Lever 2, step 1: a pass a storage event needs is made. With the
+/// leader's frontier already past the chain, each adoption made durable
+/// commits its command, which the next one depends on: no pass is passed
+/// over, and the step commits the chain as one event at a time does.
+#[test]
+fn a_step_of_storage_events_commits_what_each_event_makes_learnable() {
+    let (mut f, mut g, events, commands) = took_chain(&[1, 2, 3, 4]);
+    let through = commands.len() as u64 - 1;
+    assert_eq!(
+        f.step(committed_through(through)),
+        g.step(committed_through(through))
+    );
+    for c in &commands {
+        assert_eq!(
+            f.table().phase_of(c),
+            Some(Phase::Accept),
+            "not durable yet"
+        );
+    }
+    let before = f.learn_passes();
+    let stepped = f.step_storage(events.clone());
+    let after = f.learn_passes();
+    let mut one_at_a_time = Vec::new();
+    for event in events {
+        one_at_a_time.extend(g.step(Event::Storage(event)));
+    }
+    assert_eq!(
+        after.skipped_storage, before.skipped_storage,
+        "none passed over"
+    );
+    assert_eq!(stepped, one_at_a_time, "the same effects, in order");
+    for c in &commands {
+        assert_eq!(f.table().phase_of(c), Some(Phase::Commit));
+        assert_eq!(f.table().record(c), g.table().record(c));
+    }
+    assert_eq!(f.take_rejections(), g.take_rejections());
+}
+
+/// Lever 2, step 1: a storage event other than a vote or adoption batch
+/// made durable -- here the second batch failing -- makes its own pass
+/// and the next one full. The step leaves the same effects, records and
+/// refusals as one event at a time.
+#[test]
+fn a_failure_in_a_step_of_storage_events_makes_the_passes_around_it_full() {
+    let (mut f, mut g, mut events, commands) = took_chain(&[1, 2, 3, 4]);
+    let failed = events[1].barrier().expect("a batch");
+    events[1] = StorageEvent::Failed {
+        barrier_id: failed,
+        error: StorageError::NoSpace,
+    };
+    let n = events.len() as u64;
+    let before = f.learn_passes();
+    let stepped = f.step_storage(events.clone());
+    let after = f.learn_passes();
+    let mut one_at_a_time = Vec::new();
+    for event in events {
+        one_at_a_time.extend(g.step(Event::Storage(event)));
+    }
+    let full = after.full - before.full;
+    let skipped = after.skipped_storage - before.skipped_storage;
+    assert_eq!(full + skipped, n, "a pass an event");
+    assert!(
+        full >= 3,
+        "the first, the failure's and the next are full: {full}"
+    );
+    assert_eq!(stepped, one_at_a_time, "the same effects, in order");
+    for c in &commands {
+        assert_eq!(f.table().record(c), g.table().record(c));
+    }
+    assert_eq!(f.take_rejections(), g.take_rejections());
+}
+
+/// Lever 2, step 1, with step 2b: a frame's adoptions are one batch, so
+/// one storage event makes them all durable. That event marks each of
+/// them durable, indexes each by its sequence number for the leader's
+/// frontier, and touches each for learning, as their batches one at a
+/// time do. A chain comes in two frames, so a step holds two events, the
+/// second frame's batch after the first's:
+/// - the frontier coming after the step commits the whole chain, through
+///   the index;
+/// - the frontier coming before it, the step commits the whole chain: the
+///   second event's pass is made, as each of its adoptions was touched.
+///
+/// The debug build checks the index and every pass passed over against
+/// the walks they replace.
+#[test]
+fn a_frames_one_batch_made_durable_learns_each_adoption() {
+    for frontier_first in [false, true] {
+        let (entries, commands) = relayed_chain(&[1, 2, 3, 4, 5, 6]);
+        let through = commands.len() as u64 - 1;
+        let mut f = booted(1);
+        let mut g = booted(1);
+        let mut framed_effects = f.step(peer(0, framed(entries[..3].to_vec())));
+        framed_effects.extend(f.step(peer(0, framed(entries[3..].to_vec()))));
+        let mut one_at_a_time = Vec::new();
+        for entry in entries {
+            one_at_a_time.extend(g.step(peer(0, entry)));
+        }
+        let framed_events = storage_of(durable_of(&framed_effects, 1));
+        let single_events = storage_of(durable_of(&one_at_a_time, 1));
+        assert_eq!(framed_events.len(), 2, "one batch a frame");
+        assert_eq!(single_events.len(), commands.len());
+        if frontier_first {
+            f.step(committed_through(through));
+            g.step(committed_through(through));
+        }
+        let before = f.learn_passes();
+        let stepped = f.step_storage(framed_events);
+        let after = f.learn_passes();
+        let mut single_stepped = Vec::new();
+        for event in single_events {
+            single_stepped.extend(g.step(Event::Storage(event)));
+        }
+        assert_eq!(
+            sends(&stepped),
+            sends(&single_stepped),
+            "the same acknowledgements"
+        );
+        if frontier_first {
+            assert_eq!(
+                (
+                    after.full - before.full,
+                    after.skipped_storage - before.skipped_storage
+                ),
+                (2, 0),
+                "the second frame's batch commits, so its pass is made"
+            );
+        } else {
+            for c in &commands {
+                assert_eq!(f.table().phase_of(c), Some(Phase::Accept));
+            }
+            f.step(committed_through(through));
+            g.step(committed_through(through));
+        }
+        for c in &commands {
+            assert_eq!(
+                f.table().phase_of(c),
+                Some(Phase::Commit),
+                "frontier first: {frontier_first}"
+            );
+            assert_eq!(f.table().record(c), g.table().record(c));
+        }
+        assert_eq!(f.take_rejections(), g.take_rejections());
+    }
+}
+
 /// task-d102: a proposal held for want of its payload -- a plain copy
 /// arrived first -- is adopted when a relayed copy brings the payload,
 /// though that copy is a duplicate of one held. Found by the frames sweep
@@ -2349,6 +3059,14 @@ fn a_held_proposal_is_adopted_when_a_relayed_copy_brings_its_payload() {
     let effects = f.step(peer(0, relayed(plain, payload)));
     assert_eq!(f.relayed_taken(), 1);
     assert!(f.held().is_empty(), "adopted once the payload came");
+    // The copy cleared what the hold waited on: no missed wake-up is
+    // reported for it (Astra on #416).
+    assert!(
+        !f.take_rejections()
+            .iter()
+            .any(|r| matches!(r, FollowerRejection::HeldUnexamined(_))),
+        "a healthy delivery reported as a missed wake-up"
+    );
     assert_eq!(f.table().phase_of(&c1), Some(Phase::Accept));
     assert!(
         effects.iter().any(|e| matches!(e, Effect::Persist(_))),
@@ -3173,6 +3891,8 @@ fn empty_sync(from: u8, ballot: Ballot) -> Event {
             source_ballot: self::ballot(0, 0),
             entries: std::collections::BTreeMap::new(),
             reproposed: BTreeSet::new(),
+            counted: Default::default(),
+            nothing: Default::default(),
         }),
     )
 }
@@ -3191,6 +3911,7 @@ fn a_new_ballot_drops_the_payloads_kept_with_the_old_ballots_proposals() {
         ProtocolMessage::NewLeader {
             ballot: ballot(1, 2),
             executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
         },
     ));
     settle(&mut f, promised, &mut seq);
@@ -3237,7 +3958,7 @@ fn a_catch_up_page_that_installs_a_kept_command_drops_its_kept_copy() {
                 .unwrap();
             coord_consensus::CatchUpEntry {
                 command: *c,
-                payload: p.clone(),
+                payload: Some(p.clone()),
                 decided: Some(CommandRecord {
                     phase: Phase::Commit,
                     deps: l.deps,
@@ -3294,11 +4015,15 @@ fn a_sync_that_releases_a_kept_command_undecided_drops_its_kept_copy() {
     let mut seq = 1;
     let (mut f, order, payloads) = filled_by_relay(capacity, over, None, &mut seq);
     commit_adopted(&mut f, &order[..fit], &mut seq);
+    // r2 executed as far as what this replica executes behind the promise:
+    // a candidate more than a table behind it at the report's cut would be
+    // refused there, and no report cut, nothing released (task-d119).
     let promise = f.step(peer(
         2,
         ProtocolMessage::NewLeader {
             ballot: ballot(1, 2),
-            executed: ExecutionPosition::ZERO,
+            executed: ExecutionPosition::new(fit as u64).unwrap(),
+            store: coord_types::ids::StoreInstanceId([0; 16]),
         },
     ));
     // Executed behind the promise: room comes, and nothing kept is taken.
@@ -3329,6 +4054,7 @@ fn a_sync_that_releases_a_kept_command_undecided_drops_its_kept_copy() {
         ProtocolMessage::NewLeader {
             ballot: ballot(2, 0),
             executed: ExecutionPosition::new(fit as u64).unwrap(),
+            store: coord_types::ids::StoreInstanceId([0; 16]),
         },
     ));
     settle(&mut f, promised, &mut seq);
@@ -3378,6 +4104,7 @@ fn kept_payloads_are_taken_when_a_promise_row_fails_with_nothing_left_to_execute
         ProtocolMessage::NewLeader {
             ballot: ballot(1, 2),
             executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
         },
     ));
     let barrier = effects_barrier(&promise);
@@ -3401,4 +4128,32 @@ fn kept_payloads_are_taken_when_a_promise_row_fails_with_nothing_left_to_execute
     assert_eq!(rest, order[fit..]);
     assert!(asked.is_empty(), "{asked:?}");
     assert_eq!(f.kept_relayed(), (0, 0));
+}
+
+/// The possible-fast rule is argued for one conflict key per domain
+/// (design Section 4.9): requests on different logical keys still
+/// conflict, under `CONSERVATIVE_KEY` alone. A machine that derived finer
+/// keys fails here first, and the rule must be argued per key before that
+/// changes.
+#[test]
+fn every_command_a_follower_initializes_conflicts_under_the_one_conservative_key() {
+    let mut f = booted(1);
+    let (e1, c1) = admitted(1, 1, 1);
+    let (e2, c2) = admitted(2, 2, 1);
+    f.step(e1);
+    f.step(e2);
+    for c in [c1, c2] {
+        let record = f.table().record(&c).expect("initialized");
+        assert_eq!(record.keys, vec![CONSERVATIVE_KEY.to_vec()], "{c:?}");
+        assert!(
+            record
+                .paths
+                .iter()
+                .all(|(k, _)| k.as_slice() == CONSERVATIVE_KEY)
+        );
+    }
+    assert!(
+        f.table().record(&c2).unwrap().deps.contains(&c1),
+        "requests on two logical keys conflict"
+    );
 }

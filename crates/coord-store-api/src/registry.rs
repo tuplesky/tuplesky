@@ -177,7 +177,16 @@ impl Collection {
 /// `4`: `kv_history_v1` is not written. A key's versions are its event
 /// rows in `events_v1`, found through a key index held in memory
 /// (task-d105). A store holding a history row is of format 3 or before.
-pub const STORE_FORMAT_VERSION: u32 = 4;
+///
+/// `5` (task-d117, step 2): the journaled store writes no `protocol_v1` row
+/// and no `pending_payload_v1` row to its projection. They are kept in an
+/// in-memory recovery map, carried by the local image and rebuilt from it
+/// and the journal above it. The reference store keeps its rows in either.
+///
+/// `6` (task-d117, step 3): nor any `retry_v1` or `retry_floor_v1` row.
+/// The retry window is kept in the same recovery map, carried by both
+/// images and rebuilt as the protocol rows are.
+pub const STORE_FORMAT_VERSION: u32 = 6;
 
 /// ASCII field names used as keys inside `meta_v1`.
 pub mod meta_fields {
@@ -211,6 +220,24 @@ pub mod meta_fields {
     /// another manifest quarantines rather than reinitializing
     /// (design Section 10.5).
     pub const GENESIS_DIGEST: &[u8] = b"genesis_digest";
+    /// This store's random identity (`StoreInstanceId`, task-d121),
+    /// written in the same transaction as [`GENESIS_DIGEST`] and never
+    /// again. Peers refuse a voter back under another one until membership
+    /// names a new generation. A checkpoint image carries it with the
+    /// other metadata, so a node reinstalled from its own image keeps it.
+    pub const STORE_INSTANCE: &[u8] = b"store_instance";
+    /// The journal sequence of the last record whose lowering could not
+    /// keep each key's tails in the recovery map (task-d116): eight bytes,
+    /// big-endian. An attach whose map was last rebuilt below it rebuilds
+    /// them from `decided_v1`. Node-private, as the rest of `meta_v1`.
+    pub const TAILS_STALE_AT: &[u8] = b"tails_stale_at";
+    /// The journal sequence through which a build that keeps each key's
+    /// tails lowered this projection (task-d116): eight bytes,
+    /// big-endian, written with the applied stamp at each of its commits.
+    /// A commit by an older build moves the stamp past it, and its stale
+    /// records left no `tails_stale_at`, so the next attach rebuilds the
+    /// tails. Node-private, as the rest of `meta_v1`.
+    pub const TAILS_THROUGH: &[u8] = b"tails_through";
 }
 
 #[cfg(test)]

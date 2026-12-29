@@ -6,12 +6,11 @@
 //! capability identifier and admitted only for roles that may use it.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use coord_types::wire_v1::{HelloV1, PeerRole};
 use quinn::VarInt;
 
-use crate::config::AckFrequency;
+use crate::config::{Congestion, Limits};
 
 /// One traffic lane of a peer link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -132,10 +131,20 @@ impl LaneLimits {
         queue_depth: 64,
         max_groups: 64,
     };
-    /// Watch: few long streams, one revision batch at a time.
+    /// Watch: long streams, one revision batch at a time.
+    ///
+    /// Every watch holds one stream of the connection for as long as it
+    /// lasts, and a cancel takes one more for its moment. A Kubernetes API
+    /// server watches each resource type, custom resources included, and
+    /// its storage edge carries all of them on one watch connection: k3s
+    /// alone opens about seventy. Sixteen left a server that came up with
+    /// thirteen of them served and the rest waiting for stream credit that
+    /// never came (kubernetes-certification run 49162094924). A stream
+    /// costs the frontend only its state until its watch sends; what the
+    /// watch queues is bounded per watch by the hub, not by this count.
     pub const WATCH: LaneLimits = LaneLimits {
         max_uni_streams: 0,
-        max_bidi_streams: 16,
+        max_bidi_streams: 1024,
         stream_receive_window: 8 * 1024 * 1024 + 64 * 1024,
         receive_window: 16 * 1024 * 1024,
         send_window: 16 * 1024 * 1024,
@@ -167,7 +176,11 @@ impl LaneLimits {
     /// The most restrictive limits across lanes: what an accepted
     /// connection starts with before `Hello` names its lane. QUIC stream
     /// and window credit can only be raised once advertised, so the
-    /// acceptor advertises the floor and raises to the lane afterwards.
+    /// acceptor advertises the floor and raises to the lane afterwards:
+    /// stream counts here, and the connection's receive window to its share
+    /// of the node's ([`crate::BudgetLimits::window_bytes`]). The per-stream receive
+    /// window stays the floor's (#312 finding 4; see
+    /// [`apply_to_connection`]).
     pub fn floor(lanes: &[LaneLimits; 4]) -> LaneLimits {
         let mut out = lanes[0];
         for l in &lanes[1..] {
@@ -177,8 +190,12 @@ impl LaneLimits {
             out.receive_window = out.receive_window.min(l.receive_window);
             out.send_window = out.send_window.min(l.send_window);
         }
-        // The control stream itself needs one bidirectional stream.
-        out.max_bidi_streams = out.max_bidi_streams.max(1);
+        // The control stream needs one bidirectional stream, and a
+        // connection without a certificate stays at the floor until its
+        // `BindAck`, so its bind stream needs another (task-d122, #334
+        // review): a lane configured with fewer must not leave anonymous
+        // callers unable to bind.
+        out.max_bidi_streams = out.max_bidi_streams.max(2);
         out
     }
 
@@ -191,32 +208,44 @@ impl LaneLimits {
     ];
 }
 
-/// The QUIC transport configuration of a lane: explicit CUBIC, the
-/// lane's stream limits and windows, keep-alive and idle timeout, and the
+/// The QUIC transport configuration of a lane: the lane's stream limits
+/// and windows, and the endpoint's keep-alive and idle timeout, loss
+/// thresholds, congestion controller, initial round trip, and the
 /// acknowledgement cadence asked of the peer, if any (task-d70).
 pub fn transport_config(
-    limits: &LaneLimits,
-    idle_timeout: Duration,
-    keep_alive: Duration,
-    ack_frequency: Option<AckFrequency>,
+    lane: &LaneLimits,
+    limits: &Limits,
 ) -> Result<Arc<quinn::TransportConfig>, String> {
+    let reordering = limits.reordering;
+    let congestion: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> =
+        match limits.congestion {
+            Congestion::Cubic => Arc::new(quinn::congestion::CubicConfig::default()),
+            Congestion::Bbr => Arc::new(quinn::congestion::BbrConfig::default()),
+            Congestion::NewReno => Arc::new(quinn::congestion::NewRenoConfig::default()),
+        };
     let mut transport = quinn::TransportConfig::default();
     transport
-        .max_concurrent_uni_streams(VarInt::from_u32(limits.max_uni_streams))
-        .max_concurrent_bidi_streams(VarInt::from_u32(limits.max_bidi_streams))
-        .stream_receive_window(varint(limits.stream_receive_window)?)
-        .receive_window(varint(limits.receive_window)?)
-        .send_window(limits.send_window)
+        .max_concurrent_uni_streams(VarInt::from_u32(lane.max_uni_streams))
+        .max_concurrent_bidi_streams(VarInt::from_u32(lane.max_bidi_streams))
+        .stream_receive_window(varint(lane.stream_receive_window)?)
+        .receive_window(varint(lane.receive_window)?)
+        .send_window(lane.send_window)
         .max_idle_timeout(Some(
-            quinn::IdleTimeout::try_from(idle_timeout).map_err(|e| e.to_string())?,
+            quinn::IdleTimeout::try_from(limits.idle_timeout).map_err(|e| e.to_string())?,
         ))
-        .keep_alive_interval(Some(keep_alive))
-        .congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
-    if let Some(ack) = ack_frequency {
+        .keep_alive_interval(Some(limits.keep_alive))
+        .congestion_controller_factory(congestion)
+        .packet_threshold(reordering.packets)
+        .time_threshold(reordering.time_threshold());
+    if let Some(rtt) = limits.initial_rtt {
+        transport.initial_rtt(rtt);
+    }
+    if let Some(ack) = limits.ack_frequency {
         let mut config = quinn::AckFrequencyConfig::default();
         config
             .ack_eliciting_threshold(VarInt::from_u32(ack.threshold))
-            .max_ack_delay(ack.max_delay);
+            .max_ack_delay(ack.max_delay)
+            .reordering_threshold(VarInt::from_u32(reordering.peer_threshold()));
         transport.ack_frequency_config(Some(config));
     }
     Ok(Arc::new(transport))
@@ -228,10 +257,20 @@ fn varint(v: u64) -> Result<VarInt, String> {
 
 /// Apply a lane's limits to an accepted connection (the acceptor learns
 /// the lane from `Hello`, after the handshake).
+///
+/// The connection's receive window is raised apart, once the connection is
+/// registered, to its share of the node's (task-d171;
+/// [`crate::BudgetLimits::window_bytes`]).
+///
+/// The send window is raised too (#312 finding 4): an accepted
+/// connection starts at the handshake floor's, the least of every
+/// lane's, and without this a watch or bulk connection's sends stayed
+/// capped at the control lane's 4 MiB in flight for its life.
+/// The per-stream receive window is a transport parameter sent in the
+/// handshake, before the lane is known, so it stays the floor's; quinn
+/// has no way to raise it afterwards.
 pub fn apply_to_connection(conn: &quinn::Connection, limits: &LaneLimits) {
     conn.set_max_concurrent_uni_streams(VarInt::from_u32(limits.max_uni_streams));
     conn.set_max_concurrent_bi_streams(VarInt::from_u32(limits.max_bidi_streams));
-    if let Ok(w) = VarInt::from_u64(limits.receive_window) {
-        conn.set_receive_window(w);
-    }
+    conn.set_send_window(limits.send_window);
 }

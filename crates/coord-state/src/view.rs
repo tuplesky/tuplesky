@@ -9,7 +9,7 @@ use coord_types::ids::{
     KvRevision, LeaseAuthorityEpoch, LeaseGeneration, LeaseId, NamespaceId, PrincipalId, SessionId,
     TrustRuleId,
 };
-use coord_types::logical_v1::{BranchOp, CanonicalOperation};
+use coord_types::logical_v1::{BranchOp, CanonicalOperation, KeyRange, RangeOp, limits};
 
 use crate::lease::LeaseRecord;
 use crate::policy::{Authorization, GrantRecord, SessionRecord, TrustRule};
@@ -83,6 +83,30 @@ pub struct ReadView {
     pub grants: BTreeMap<Digest32, GrantRecord>,
     /// Trust rules an internal command touches.
     pub trust_rules: BTreeMap<TrustRuleId, TrustRule>,
+    /// Interval reads the builder loaded only in part: the rows their
+    /// pages return, and a count of the rest (see [`paged_ranges`]). An
+    /// interval read without one has its whole interval loaded.
+    #[serde(default)]
+    pub windows: Vec<RangeWindow>,
+}
+
+/// An interval read loaded only as far as its page reaches (#390).
+///
+/// Every live key of the range below `rest` is in the view (`current`, or
+/// the historical snapshot at `revision`); `rest` and the keys after it
+/// are counted, not loaded. A window exists only when the range holds more
+/// live keys than its page needs, so `count` is always more than the rows
+/// loaded for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeWindow {
+    /// The revision the range reads (`None`: the current state).
+    pub revision: Option<KvRevision>,
+    /// The range, as the request names it.
+    pub range: KeyRange,
+    /// The first live key of the range the view does not carry.
+    pub rest: Vec<u8>,
+    /// Live keys in the whole range, at the view's base or at `revision`.
+    pub count: u64,
 }
 
 impl ReadView {
@@ -108,13 +132,74 @@ impl ReadView {
             sessions: BTreeMap::new(),
             grants: BTreeMap::new(),
             trust_rules: BTreeMap::new(),
+            windows: Vec::new(),
         }
+    }
+
+    /// The window the builder loaded for a read of `range` at `revision`,
+    /// if it loaded the range only in part.
+    pub fn window(&self, revision: Option<KvRevision>, range: &KeyRange) -> Option<&RangeWindow> {
+        self.windows
+            .iter()
+            .find(|w| w.revision == revision && &w.range == range)
     }
 
     /// The snapshot for `revision`, if the view carries it.
     pub fn historical_at(&self, revision: KvRevision) -> Option<&HistoricalView> {
         self.historical.iter().find(|h| h.revision == revision)
     }
+}
+
+/// How many rows a range read's page returns: none for a count, the
+/// schema's largest page for a limit of zero (`RangeOp` contract), its
+/// limit otherwise.
+pub fn page_rows(r: &RangeOp) -> u32 {
+    if r.count_only {
+        0
+    } else if r.limit == 0 {
+        limits::MAX_PAGE_LIMIT
+    } else {
+        r.limit
+    }
+}
+
+/// The interval reads of `op` whose view may hold only their page, with
+/// the rows that page needs (the most any read of that range and revision
+/// asks for). The builder loads at least that many of each range's live
+/// keys, in key order, and counts the rest; the planner answers from them
+/// and the count (#390).
+///
+/// None when `op` deletes a range: a delete earlier in a transaction can
+/// remove keys a later read's page would hold, and its page would then
+/// reach past the rows loaded for it. Such a request loads every range
+/// whole, as a delete must. Nothing else in a request removes a key; a
+/// put only adds one, and a put's key is always loaded.
+pub fn paged_ranges(op: &CanonicalOperation) -> BTreeMap<(Option<KvRevision>, KeyRange), u32> {
+    let mut out: BTreeMap<(Option<KvRevision>, KeyRange), u32> = BTreeMap::new();
+    let mut add = |r: &RangeOp| {
+        if r.range.range_end.is_none() {
+            return;
+        }
+        let rows = page_rows(r);
+        let entry = out.entry((r.revision, r.range.clone())).or_insert(rows);
+        *entry = (*entry).max(rows);
+    };
+    match op {
+        CanonicalOperation::Range(r) => add(r),
+        CanonicalOperation::Txn(t) => {
+            let branches = || t.success.iter().chain(&t.failure);
+            if branches().any(|b| matches!(b, BranchOp::DeleteRange(_))) {
+                return BTreeMap::new();
+            }
+            for b in branches() {
+                if let BranchOp::Range(r) = b {
+                    add(r);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Every explicit revision `op` reads, top level or inside either transaction

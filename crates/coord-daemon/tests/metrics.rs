@@ -7,12 +7,12 @@
 use std::time::Duration;
 
 use coord_daemon::metrics::{
-    Answered, Cost, Cpu, Datagrams, Distribution, Durability, FastPath, Flushes, Frontiers, Gate,
-    HandOffs, Headroom, History, Interval, Jobs, JournalGroups, Lane, LaneReading, Latency,
-    MAX_REPORTED_PATHS, MAX_REPORTED_SHARDS, Measure, MetricsSnapshot, Offers, OldestWait, Path,
-    PipelineWaits, Plane, ProposalBytes, Reads, Recorder, Relay, Release, ReleaseDistributions,
-    Resends, Scheduling, ShardIndex, ShardReading, Stage, StageReading, Table, Traffic,
-    Unavailable, UnorderedPreAcceptances, Wait,
+    Answered, Cost, Cpu, Datagrams, Distribution, Durability, FastPath, FlushCauses, Flushes,
+    Frontiers, Gate, HandOffs, Headroom, History, Interval, Jobs, JournalGroups, Lane, LaneReading,
+    Latency, MAX_REPORTED_PATHS, MAX_REPORTED_SHARDS, Measure, MetricsSnapshot, Offers, OldestWait,
+    Path, PipelineWaits, Plane, ProposalBytes, Reads, Recorder, Relay, Release,
+    ReleaseDistributions, Resends, Scheduling, ShardIndex, ShardReading, Stage, StageReading,
+    Table, Traffic, Unavailable, UnorderedPreAcceptances, Wait,
 };
 use coord_daemon::role::RoleSet;
 
@@ -469,6 +469,7 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
                 denied: 2,
                 deferred: 1,
                 remembered: 40,
+                holds: 30,
             },
             traffic: Measure::Observed(Traffic {
                 sent_frames: 9000,
@@ -492,6 +493,14 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
                     acks_sent: 1900,
                     acks_received: 2000,
                 },
+                api_frames: coord_daemon::metrics::ApiFrames {
+                    submissions: 2300,
+                    fast_acks: 2250,
+                    slow_acks: 40,
+                    releases: 1150,
+                    requests: 1200,
+                    ..Default::default()
+                },
             }),
             journal_groups: JournalGroups {
                 protocol: 3100,
@@ -508,6 +517,13 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
                 sweeps: 3,
                 entries: 9100,
                 largest_map: 1700,
+            },
+            gc: coord_daemon::metrics::Gc {
+                batches: 12,
+                rows_deleted: 9000,
+                floor: 4100,
+                collected: 4000,
+                done: 4000,
             },
             flushes: Flushes {
                 flushes: 900,
@@ -560,6 +576,21 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
                 executed_bytes: 2_520_000,
             },
             table_full: 31,
+            reproposed_commit_dependency_refusals: 2,
+            domain_rate_limited: 9,
+            reserve_per_second: Some(1200),
+            reserves_started: 3,
+            reserves_expired: 1,
+            reserve_limited: 44,
+            progress_reports: 120,
+            progress_reports_refused: 2,
+            replace_marked: 1,
+            flush_causes: FlushCauses {
+                idle: 5000,
+                events: 40,
+                queued: 2,
+                appending: 900,
+            },
         }),
         // A replica is named by four bytes, as the log lines name it: not
         // an identity-shaped run.
@@ -647,6 +678,70 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
     let older: MetricsSnapshot = serde_json::from_value(older).expect("an older line parses");
     assert_eq!(older.offers, Offers::default());
     assert_eq!(older.paths_unreported, 0);
+
+    // A reading from a build before the gate's holds (task-d93) parses,
+    // with them zero.
+    let mut older: serde_json::Value = serde_json::from_str(&rendered).expect("a value");
+    let gate = older["cost"]
+        .as_object_mut()
+        .and_then(|m| m.values_mut().next())
+        .and_then(|v| v["gate"].as_object_mut())
+        .expect("an observed cost's gate");
+    assert!(gate.remove("holds").is_some(), "the holds are on the line");
+    let older: MetricsSnapshot = serde_json::from_value(older).expect("an older line parses");
+    let Measure::Observed(cost) = older.cost else {
+        panic!("the cost is still observed");
+    };
+    assert_eq!(cost.gate.holds, 0);
+    assert_eq!(cost.gate.remembered, 40, "the rest of the gate stands");
+
+    // A reading from a build before task-d125's refusals were exported,
+    // or task-d170's, or task-d172's reserve, parses, with them zero.
+    let mut older: serde_json::Value = serde_json::from_str(&rendered).expect("a value");
+    let fields = older["cost"]
+        .as_object_mut()
+        .and_then(|m| m.values_mut().next())
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("an observed cost");
+    assert_eq!(
+        fields.remove("reproposed_commit_dependency_refusals"),
+        Some(serde_json::Value::from(2)),
+        "the refusals are on the line"
+    );
+    // Nor task-d170's domain rate refusals.
+    assert_eq!(
+        fields.remove("domain_rate_limited"),
+        Some(serde_json::Value::from(9)),
+        "the domain rate's refusals are on the line"
+    );
+    // Nor task-d172's catch-up reserve.
+    for (field, value) in [
+        ("reserve_per_second", serde_json::Value::from(1200)),
+        ("reserves_started", serde_json::Value::from(3)),
+        ("reserves_expired", serde_json::Value::from(1)),
+        ("reserve_limited", serde_json::Value::from(44)),
+        ("progress_reports", serde_json::Value::from(120)),
+        ("progress_reports_refused", serde_json::Value::from(2)),
+        ("replace_marked", serde_json::Value::from(1)),
+    ] {
+        assert_eq!(fields.remove(field), Some(value), "{field} is on the line");
+    }
+    let older: MetricsSnapshot = serde_json::from_value(older).expect("an older line parses");
+    let Measure::Observed(cost) = older.cost else {
+        panic!("the cost is still observed");
+    };
+    assert_eq!(cost.reproposed_commit_dependency_refusals, 0);
+    assert_eq!(cost.domain_rate_limited, 0);
+    assert_eq!(cost.reserve_per_second, None);
+    assert_eq!(
+        (
+            cost.reserves_started,
+            cost.reserves_expired,
+            cost.reserve_limited
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(cost.table_full, 31, "the rest of the cost stands");
 }
 
 /// A snapshot reports at most [`MAX_REPORTED_PATHS`] paths, in the order
@@ -813,6 +908,19 @@ fn every_stage_is_accounted_for_under_every_role() {
             );
         }
     }
+}
+
+/// A traffic reading from before task-d88's R3 has no frames by kind,
+/// and parses with them zero.
+#[test]
+fn a_traffic_reading_without_api_frames_reads_them_as_zero() {
+    let older = r#"{"sent_frames":1,"sent_bytes":2,"sent_streams":1,"sent_lost":0,
+        "received_frames":1,"received_bytes":2,"received_streams":1}"#;
+    let traffic: Traffic = serde_json::from_str(older).expect("an older reading parses");
+    assert_eq!(
+        traffic.api_frames,
+        coord_daemon::metrics::ApiFrames::default()
+    );
 }
 
 /// A `cpu` reading written before the thread's scheduling was reported

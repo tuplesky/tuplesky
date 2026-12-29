@@ -21,6 +21,10 @@
 //! identities share a bucket. The key changes no output: nothing iterates
 //! these maps. The protocol simulator and the tests run on the fixed
 //! default key.
+//!
+//! Verus takes this module on trust (task-d139): a proof reads these
+//! collections only through [`index`](crate::index).
+#![cfg_attr(verus_keep_ghost, verus::trusted)]
 
 use core::hash::{BuildHasher, Hasher};
 use core::sync::atomic::{AtomicU64, Ordering};

@@ -59,6 +59,7 @@ fn config() -> LeaderConfig {
             voters: voters.clone(),
             replica: r(0),
             incarnation: ReplicaIncarnation::new(1).unwrap(),
+            store: coord_types::ids::StoreInstanceId(r(0).0),
             role: ReplicaRole::Voter,
         },
         quorum: BallotConfiguration::c2(epoch(), ballot(0, 0), voters, [r(0), r(1)].into())
@@ -709,6 +710,7 @@ fn a_higher_promise_stops_proposing_and_fences_unreleased_proposals() {
         ProtocolMessage::NewLeader {
             ballot: ballot(1, 2),
             executed: coord_types::ids::ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
         },
     ));
     assert_eq!(effects.len(), 1);
@@ -1128,6 +1130,41 @@ fn the_seal_report_waits_for_an_acceptance_batch_still_in_flight() {
     assert_eq!(released.iter().filter(|e| is_seal_report(e)).count(), 1);
 }
 
+/// task-d170: `Leader::entered` counts the commands a client's
+/// submission entered the table as, not the service's own commands, nor
+/// a submission presented again (Astra on #474).
+#[test]
+fn entered_counts_clients_new_commands_alone() {
+    let mut leader = booted();
+    let mut logical = LogicalRequest::new(
+        NamespaceId([5; 16]),
+        CanonicalOperation::EstablishLeaseAuthority {
+            epoch: LeaseAuthorityEpoch::new(1).unwrap(),
+        },
+    );
+    logical.canonicalize();
+    let key = RetryKey {
+        session_id: SessionId([0; 16]),
+        client_instance_id: ClientInstanceId([0; 16]),
+        ..retry_key(1)
+    };
+    let service = MessageV1::Request(RequestV1::new(key, &logical, 0, 0).unwrap())
+        .encode()
+        .unwrap();
+    assert!(!leader.propose_service(&service).is_empty());
+    assert_eq!(
+        leader.entered(),
+        0,
+        "the service's command isn't a submission"
+    );
+    let (event, command) = admitted(2, 1, 1);
+    leader.step(event.clone());
+    assert!(leader.proposal(&command).is_some());
+    assert_eq!(leader.entered(), 1);
+    leader.step(event);
+    assert_eq!(leader.entered(), 1, "presented again, it isn't new");
+}
+
 /// A service command whose proposal never reached the other voters is
 /// proposed to them again when its scheduler presents it again.
 ///
@@ -1185,6 +1222,12 @@ fn a_service_command_presented_again_is_proposed_to_the_voters_again() {
                 authority_epoch: LeaseAuthorityEpoch::new(1).unwrap(),
             },
             2,
+        ),
+        (
+            CanonicalOperation::RetireSession {
+                session: SessionId([7; 16]),
+            },
+            1,
         ),
     ] {
         let mut leader = booted();
@@ -1327,4 +1370,32 @@ fn without_frames_a_proposal_leaves_as_it_is_made() {
     assert_eq!(proposals, 2);
     let sent = leader.sent_bytes();
     assert_eq!((sent.proposals, sent.frames, sent.payload_bytes), (2, 0, 0));
+}
+
+/// The possible-fast rule is argued for one conflict key per domain
+/// (design Section 4.9): requests on different logical keys still
+/// conflict, under `CONSERVATIVE_KEY` alone. A machine that derived finer
+/// keys fails here first, and the rule must be argued per key before that
+/// changes.
+#[test]
+fn every_command_conflicts_under_the_one_conservative_key() {
+    let mut leader = booted();
+    let (e1, c1) = admitted(1, 1, 1);
+    let (e2, c2) = admitted(2, 2, 1);
+    leader.step(e1);
+    leader.step(e2);
+    for c in [c1, c2] {
+        let record = leader.table().record(&c).expect("initialized");
+        assert_eq!(record.keys, vec![CONSERVATIVE_KEY.to_vec()], "{c:?}");
+        assert!(
+            record
+                .paths
+                .iter()
+                .all(|(k, _)| k.as_slice() == CONSERVATIVE_KEY)
+        );
+    }
+    assert!(
+        leader.table().record(&c2).unwrap().deps.contains(&c1),
+        "requests on two logical keys conflict"
+    );
 }

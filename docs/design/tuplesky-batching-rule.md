@@ -1417,7 +1417,7 @@ Each step has its own PRs and pair.
 - **What recovery reads:** the same records as today. A crash keeps a prefix of a frame's batches. The adoptions in the batches it loses come back with the leader's re-send (task-d07), as a lost batch does today.
 - **Mixed versions:** nothing changes on the wire or in a record.
 - **Settings that count journal records, not commands (review of #288).** Three settings count a voter's journal records:
-  - checkpoint publication (`checkpoint_after_records`): 4,096 strict, and 65,536 with 30 s under replay;
+  - checkpoint publication (`checkpoint_after_records`): 65,536 under strict (4,096 before task-d51), and 65,536 with 30 s under replay;
   - `projection_durable_records` (4,096): what a crash makes the next start replay;
   - `projection_commit_records` (32): the projection commit hold (task-d86).
   - **What step 2 changes.** Under B1 a follower writes 1.11 records a command at 120 callers, not 2.00. So each of those intervals spans 1.8 times as many commands at a follower. With 1b as well it would be 0.18 records a command, and about 11 times as many.
@@ -1565,7 +1565,7 @@ Each step has its own PRs and pair.
   - conflicting fast and frame commands;
   - a follower frames behind, waiting for the re-send;
   - **a voter that rejoins across the boundary (R7),** its execution frontier below a and its donor's above:
-    - the donor's pages (task-d25) for frame commands come from its frame records for the payloads, and from the order for the dependencies (a page entry's `decided` is `None`, as for a command the donor keeps no row for);
+    - the donor's pages (task-d25) for frame commands come from its frame records for the payloads, and from the order for the dependencies. A page entry's `decided` must carry the record the order gives: since seed 73 a window ends before an entry with no decided record within its epoch, and the follower asks another donor, so an entry served with `decided` `None`, as this step first had it, is never installed;
     - a reinstall from a checkpoint above a replays frame records;
   - **a new leader that lacks a selected frame (R7)** fetches it before re-proposing it;
   - the replacement cut of step 4, with no per-command records beside the frame records (R3);

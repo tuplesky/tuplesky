@@ -23,6 +23,7 @@ use coord_journal_api::frontier::{
 use coord_journal_api::record::RecordOrigin;
 use coord_journal_api::stream::StorageStreamId;
 use coord_storage::lowering::{DurableMeta, ExecutionFrontier};
+use coord_storage::recovery_map::WithRecovery;
 use coord_store_api::engine::{LocalEngine, OrderedRead, ScanRequest, SnapshotSource, WriteTxn};
 use coord_store_api::envelope::AppliedStamp;
 use coord_store_api::registry::{Collection, meta_fields};
@@ -62,6 +63,19 @@ fn rows() -> Vec<(Collection, Vec<u8>, Vec<u8>)> {
             Collection::MetaV1,
             meta_fields::REPLICA_ID.to_vec(),
             REPLICA.as_bytes().to_vec(),
+        ),
+        // The genesis pin, and the store identity written with it
+        // (task-d121): a node reinstalled from its own image must come
+        // back as the store its peers saw, or they refuse it.
+        (
+            Collection::MetaV1,
+            meta_fields::GENESIS_DIGEST.to_vec(),
+            vec![0x5a; 32],
+        ),
+        (
+            Collection::MetaV1,
+            meta_fields::STORE_INSTANCE.to_vec(),
+            vec![0x3c; 16],
         ),
         // A promise this node made. Losing it would let the node vote
         // again in a ballot it already fenced itself out of.
@@ -261,6 +275,37 @@ fn a_written_image_loads_exactly_and_a_directory_selects_nothing() {
     assert_eq!(store.load(&pointer).expect("loads"), checkpoint);
 }
 
+/// A rewrite of an image already in place whose comparison cannot read
+/// the new copy fails and leaves the published image as it is: a read
+/// error is not a difference, and the image a durable pointer may name is
+/// never removed for one (#366 review).
+#[test]
+fn a_rewrite_that_cannot_compare_keeps_the_published_image() {
+    use coord_checkpoint_faultkit as ckit;
+    let (fs, kit) = ckit::FaultFs::new(ckit::FaultPlan::default());
+    let root = Path::new("/node/checkpoints");
+    let store = LocalCheckpointStore::open_on(root, fs).expect("store");
+    let checkpoint = exported(&engine());
+    let pointer = store.write(&checkpoint).expect("written");
+    let pending = root.join(format!(".pending-{}", hex(&pointer.checkpoint_id)));
+    kit.fail_reads_under(&pending);
+    match store.write(&checkpoint) {
+        Err(StoreError::Io(_)) => {}
+        other => panic!("expected the comparison's read error, got {other:?}"),
+    }
+    assert_eq!(store.load(&pointer).expect("still loads"), checkpoint);
+    let (after, _) = kit.crash_image(ckit::Tail::None);
+    let reopened = LocalCheckpointStore::open_on(root, after).expect("store");
+    assert_eq!(
+        reopened.load(&pointer).expect("loads after a crash"),
+        checkpoint
+    );
+}
+
+fn hex(digest: &Digest32) -> String {
+    digest.0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// A pointer that names an image format from before the raise is refused
 /// where its image is loaded, as a quarantine naming the format: the
 /// journal that holds it opens, and the baseline it selects stops the
@@ -400,18 +445,40 @@ fn an_installed_image_is_the_storage_that_was_pinned() {
         &InstallLocalLimits::default(),
     )
     .expect("installed");
-    assert_eq!(rows_written, checkpoint.manifest.rows());
+    // The protocol rows and pending payloads are the recovery map's, which
+    // the attach rebuilds from the image: the projection takes the rest
+    // (task-d117, step 2).
+    let image = checkpoint.recovery_image().expect("pinned at C");
+    assert_eq!(
+        rows_written,
+        checkpoint.manifest.rows() - image.map.len() as u64
+    );
 
-    // The promise and the unresolved vote are there.
+    // The promise is the map's, and the unresolved vote the projection's.
+    assert_eq!(
+        image.map.row(Collection::ProtocolV1.id(), b"promise"),
+        Some(&b"ballot-7"[..])
+    );
     let view = target.reader().snapshot().unwrap();
     assert_eq!(
         view.get(Collection::ProtocolV1.id(), b"promise").unwrap(),
-        Some(b"ballot-7".to_vec())
+        None
     );
     assert_eq!(
         view.get(Collection::PayloadV1.id(), b"command-unexecuted")
             .unwrap(),
         Some(b"payload".to_vec())
+    );
+    // So are the genesis pin and the store identity (task-d121).
+    assert_eq!(
+        view.get(Collection::MetaV1.id(), meta_fields::GENESIS_DIGEST)
+            .unwrap(),
+        Some(vec![0x5a; 32])
+    );
+    assert_eq!(
+        view.get(Collection::MetaV1.id(), meta_fields::STORE_INSTANCE)
+            .unwrap(),
+        Some(vec![0x3c; 16])
     );
     // The stamp came back with the rest, so the generation is already at
     // C and an ordinary attach replays (C, J] onto it.
@@ -420,9 +487,9 @@ fn an_installed_image_is_the_storage_that_was_pinned() {
     assert_eq!(meta.frontier, pinned_meta().frontier);
     drop(view);
 
-    // Re-exporting the installed generation reproduces the image
-    // exactly: same rows, same summaries, same root.
-    let view = target.reader().snapshot().unwrap();
+    // Re-exporting the installed generation with the image's map
+    // reproduces the image exactly: same rows, same summaries, same root.
+    let view = WithRecovery::new(target.reader().snapshot().unwrap(), image.map);
     let again = export_local(&view, origin(3), seq(41), &LocalLimits::default()).expect("exported");
     assert_eq!(again.manifest.root, checkpoint.manifest.root);
     assert_eq!(again, checkpoint);
@@ -571,4 +638,145 @@ fn the_emptiness_check_sees_a_row() {
         .scan_page(Collection::ProtocolV1.id(), &ScanRequest::all(1, 1 << 20))
         .unwrap();
     assert!(!page.rows.is_empty());
+}
+
+/// A chunk's encoding is the one serde's derive gives a byte vector,
+/// a sequence of `u8` (task-d92): writing the key and value as bytes
+/// changes how they are copied, not one byte of what is written, so an
+/// image written before the change and one written after are the same
+/// files at the same represented position.
+#[test]
+fn a_chunk_encodes_as_it_did_with_bytes_as_a_sequence() {
+    use coord_checkpoint::manifest::ChunkV1;
+
+    #[derive(serde::Serialize)]
+    struct PlainRow {
+        collection: u16,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    }
+    #[derive(serde::Serialize)]
+    struct PlainChunk {
+        ordinal: u32,
+        rows: Vec<PlainRow>,
+    }
+
+    // Lengths on each side of a varint's width, and an empty value.
+    let lengths = [0usize, 1, 127, 128, 300, 16_383, 16_384, 70_000];
+    let rows: Vec<RowV1> = lengths
+        .iter()
+        .enumerate()
+        .map(|(i, n)| RowV1 {
+            collection: [0u16, 1, 127, 128, 300, 16_384, u16::MAX, 7][i],
+            key: (0..*n % 1000).map(|b| b as u8).collect(),
+            value: (0..*n).map(|b| (b * 7) as u8).collect(),
+        })
+        .collect();
+    for ordinal in [0u32, 1, 127, 128, u32::MAX] {
+        let chunk = ChunkV1 {
+            ordinal,
+            rows: rows.clone(),
+        };
+        let plain = PlainChunk {
+            ordinal,
+            rows: rows
+                .iter()
+                .map(|r| PlainRow {
+                    collection: r.collection,
+                    key: r.key.clone(),
+                    value: r.value.clone(),
+                })
+                .collect(),
+        };
+        let encoded = chunk.encode().expect("encodes");
+        assert_eq!(encoded, postcard::to_allocvec(&plain).unwrap());
+        assert_eq!(ChunkV1::decode(&encoded).expect("decodes"), chunk);
+    }
+}
+
+/// An image that does not verify is not written: the store refuses it
+/// as before, and the pending directory its chunks went to is gone
+/// (task-d92 writes each chunk as it verifies).
+#[test]
+fn an_image_that_does_not_verify_leaves_nothing_on_disk() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = LocalCheckpointStore::open(dir.path()).expect("store");
+    let engine = engine();
+    let good = exported(&engine);
+
+    // The rows disagree with the summary only once every chunk is read.
+    let mut tampered = good.clone();
+    tampered.manifest.collections[0].rows += 1;
+    tampered.manifest.root = tampered.manifest.compute_root();
+    assert!(matches!(
+        store.write(&tampered),
+        Err(StoreError::Invalid(LocalError::Rows))
+    ));
+    // A chunk that does not hash to its descriptor.
+    let mut tampered = good.clone();
+    tampered.chunks[0].rows[0].value = b"other".to_vec();
+    assert!(matches!(
+        store.write(&tampered),
+        Err(StoreError::Invalid(LocalError::ChunkDigest { ordinal: 0 }))
+    ));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert!(store.images().unwrap().is_empty());
+
+    // And the good image still writes and loads exactly.
+    let pointer = store.write(&good).expect("written");
+    assert_eq!(store.load(&pointer).expect("loads"), good);
+}
+
+/// Two streamed exports at one position, with different chunk sizes and
+/// so different images, where the second runs whole while the first is
+/// between its chunks (task-d126, #378 review): each writes into its own
+/// pending directory, and every pointer either returns loads, as the
+/// image its own export described.
+#[test]
+fn two_streamed_exports_at_one_position_do_not_share_their_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = LocalCheckpointStore::open(dir.path()).expect("store");
+    let engine = engine();
+    let view = engine.reader().snapshot().unwrap();
+    let one_row_chunks = LocalLimits {
+        chunk_target_bytes: 1,
+        ..LocalLimits::default()
+    };
+    let mut inner = None;
+    let outer = store
+        .write_streamed(&view, origin(3), seq(41), &one_row_chunks, || {
+            if inner.is_none() {
+                inner = Some(
+                    store
+                        .write_streamed(&view, origin(3), seq(41), &LocalLimits::default(), || {
+                            Ok(())
+                        })
+                        .expect("the inner export is written"),
+                );
+            }
+            Ok(())
+        })
+        .expect("the outer export is written");
+    let inner = inner.expect("ran after the outer's first chunk");
+    assert_ne!(
+        outer.pointer.checkpoint_id, inner.pointer.checkpoint_id,
+        "two chunkings are two images"
+    );
+    let outer_image = store.load(&outer.pointer).expect("the outer image loads");
+    let inner_image = store.load(&inner.pointer).expect("the inner image loads");
+    assert!(
+        outer_image.chunks.len() > 1,
+        "the outer image is many chunks"
+    );
+    assert_eq!(inner_image.chunks.len(), 1);
+    assert_eq!(
+        inner_image,
+        exported(&engine),
+        "the inner image is the buffered export's"
+    );
+    let mut images = store.images().unwrap();
+    images.sort();
+    let mut expected = vec![outer.pointer.checkpoint_id, inner.pointer.checkpoint_id];
+    expected.sort();
+    assert_eq!(images, expected, "and nothing else is left");
 }

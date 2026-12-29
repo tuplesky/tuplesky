@@ -93,6 +93,13 @@ type Config struct {
 	// AccountingMaxPages bounds the scan; beyond it DbSize fails rather
 	// than reporting a partial number.
 	AccountingMaxPages int
+	// StartWait bounds how long Start keeps binding again while the
+	// frontend answers that it can't bind yet (default 60s).
+	StartWait time.Duration
+	// ListPageLimit is the most items one native read of a List asks for
+	// (default and ceiling: the schema's page bound). A List wanting more
+	// is read in pages of this size at one revision.
+	ListPageLimit uint32
 	// Observer receives one Event per native invocation.
 	Observer func(Event)
 	// SyncTimeout bounds WaitForSyncTo: a watch that has not processed
@@ -159,6 +166,15 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.AccountingMaxPages <= 0 {
 		cfg.AccountingMaxPages = 64
 	}
+	if cfg.StartWait <= 0 {
+		cfg.StartWait = 60 * time.Second
+	}
+	if cfg.ListPageLimit == 0 {
+		cfg.ListPageLimit = wire.MaxPageLimit
+	}
+	if cfg.ListPageLimit > wire.MaxPageLimit {
+		return nil, fmt.Errorf("list page limit above %d", wire.MaxPageLimit)
+	}
 	if cfg.SyncTimeout == 0 {
 		cfg.SyncTimeout = 30 * time.Second
 	}
@@ -187,9 +203,44 @@ var _ server.Backend = (*Backend)(nil)
 // Start connects and binds the frontend session, validates it against
 // the configuration and creates the health key idempotently. A second
 // Start keeps the instance (no new identity) and finds the key present.
+//
+// A frontend that can't bind yet says so, and says nothing about the
+// credential: a voter answers that way until its barrier has been fresh
+// once since it started (#320), which can be a moment after the domain
+// itself is serving. Start binds again, backing off, and the whole loop
+// -- every bind attempt and every wait -- runs under one deadline,
+// StartWait, so no attempt outlives it. Every other refusal ends it at
+// once; when the caller's own context ends, its error is the answer.
+// The health write after the binding runs under the caller's context.
 func (b *Backend) Start(ctx context.Context) error {
-	if err := b.cfg.Client.Connect(ctx); err != nil {
-		return mapClientError(err)
+	bindCtx, cancel := context.WithTimeout(ctx, b.cfg.StartWait)
+	defer cancel()
+	backoff := 100 * time.Millisecond
+	for {
+		err := b.cfg.Client.Connect(bindCtx)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return mapClientError(ctx.Err())
+		}
+		if bindCtx.Err() != nil {
+			// StartWait ran out, during this attempt or before it: the
+			// frontend has still not bound.
+			return mapClientError(client.ErrBindUnavailable)
+		}
+		if !errors.Is(err, client.ErrBindUnavailable) {
+			return mapClientError(err)
+		}
+		select {
+		case <-time.After(backoff):
+		case <-bindCtx.Done():
+			if ctx.Err() != nil {
+				return mapClientError(ctx.Err())
+			}
+			return mapClientError(err)
+		}
+		backoff = min(2*backoff, 2*time.Second)
 	}
 	b.mu.Lock()
 	err := b.adoptBindingLocked()
@@ -628,37 +679,72 @@ func interval(key, end string) (wire.KeyRange, error) {
 	return wire.KeyRange{Key: []byte(key), RangeEnd: []byte(end)}, nil
 }
 
-// List is one revisioned interval read with the bridge's limit.
+// List is one revisioned interval read with the bridge's limit, where 0
+// is no limit, as in etcd. Kine asks for one item more than its caller's
+// limit to learn whether more follow, so an API server's page of 10,000
+// arrives here as 10,001: above the schema's page bound. A List that
+// wants more than one native page is read in pages at the first page's
+// revision (the requested one, or the one the first page was read at),
+// so the items are one snapshot. The native page's own bound is never
+// returned as the end of the list: a page that says more follow is
+// followed.
 func (b *Backend) List(ctx context.Context, key, end string, limit, revision int64, keysOnly bool) (int64, []*server.KeyValue, error) {
 	rng, err := interval(key, end)
 	if err != nil {
 		return 0, nil, err
 	}
-	if limit < 0 || limit > wire.MaxPageLimit {
-		return 0, nil, status.Errorf(codes.InvalidArgument, "limit out of range 0..=%d", wire.MaxPageLimit)
+	if limit < 0 {
+		return 0, nil, status.Error(codes.InvalidArgument, "negative limit")
 	}
 	at, err := revisionOption(revision)
 	if err != nil {
 		return 0, nil, err
 	}
-	res, err := b.invoke(ctx, "List", func(wire.RetryKey) wire.LogicalOp {
-		return wire.RangeOp{Range: rng, Revision: at, Limit: uint32(limit), KeysOnly: keysOnly}
-	})
-	if err != nil {
-		return 0, nil, err
+	var header int64
+	var kvs []*server.KeyValue
+	for {
+		page := b.cfg.ListPageLimit
+		if limit > 0 {
+			if left := limit - int64(len(kvs)); left < int64(page) {
+				page = uint32(left)
+			}
+		}
+		snapshot := at
+		pageRange := rng
+		res, err := b.invoke(ctx, "List", func(wire.RetryKey) wire.LogicalOp {
+			return wire.RangeOp{Range: pageRange, Revision: snapshot, Limit: page, KeysOnly: keysOnly}
+		})
+		if err != nil {
+			return 0, nil, err
+		}
+		rev, err := toInt64(res.Revision)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := readErr(res); err != nil {
+			return rev, nil, err
+		}
+		if at == nil {
+			// Later pages hold this logical revision (Section 6.3).
+			r := res.Revision
+			at = &r
+		}
+		if kvs == nil {
+			header = rev
+			kvs = make([]*server.KeyValue, 0, len(res.Items))
+		}
+		for _, item := range res.Items {
+			kvs = append(kvs, rangeValue(item))
+		}
+		if !res.More || len(res.Items) == 0 || (limit > 0 && int64(len(kvs)) >= limit) {
+			return header, kvs, nil
+		}
+		next, ok := after(res.Items[len(res.Items)-1].Key)
+		if !ok || string(next) >= end {
+			return header, kvs, nil
+		}
+		rng.Key = next
 	}
-	rev, err := toInt64(res.Revision)
-	if err != nil {
-		return 0, nil, err
-	}
-	if err := readErr(res); err != nil {
-		return rev, nil, err
-	}
-	kvs := make([]*server.KeyValue, 0, len(res.Items))
-	for _, item := range res.Items {
-		kvs = append(kvs, rangeValue(item))
-	}
-	return rev, kvs, nil
 }
 
 // Count is one revisioned count-only read.
@@ -704,6 +790,19 @@ func (b *Backend) CurrentRevision(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return toInt64(res.Revision)
+}
+
+// after is the least key that sorts after `key`, for the next page of a
+// scan to start at. A key shorter than the bound is followed by itself
+// with a zero byte; a key at the bound has no longer successor, so its
+// successor is the end of its own prefix -- no valid key sorts between.
+// False when no key sorts after it.
+func after(key []byte) ([]byte, bool) {
+	if len(key) < wire.MaxKeyBytes {
+		return append(append([]byte(nil), key...), 0), true
+	}
+	next, ok := prefixEnd(string(key))
+	return []byte(next), ok
 }
 
 // prefixEnd is the exclusive end of a prefix interval (etcd convention).
@@ -753,7 +852,11 @@ func (b *Backend) DbSize(ctx context.Context) (int64, error) {
 		if !res.More || len(res.Items) == 0 {
 			return total, nil
 		}
-		start = string(res.Items[len(res.Items)-1].Key) + "\x00"
+		next, ok := after(res.Items[len(res.Items)-1].Key)
+		if !ok || string(next) >= end {
+			return total, nil
+		}
+		start = string(next)
 	}
 	return 0, status.Errorf(codes.ResourceExhausted, "accounting scan exceeded %d pages", b.cfg.AccountingMaxPages)
 }

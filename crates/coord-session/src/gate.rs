@@ -154,6 +154,15 @@ pub fn carries_previous(response: &Response) -> bool {
 pub enum PolicyError {
     /// Replicated policy cannot be read now: deny.
     Unavailable,
+    /// This node's copy of replicated policy may be behind the domain's
+    /// (#312, #320: no freshness ask its leader confirmed, and its store
+    /// reached, was sent within its allowance), so it decides nothing
+    /// from it now. That is "not now",
+    /// not "no": output is held as pending, a bind is refused as
+    /// unavailable and a watch closes as source-lost, each of which the
+    /// caller retries -- here once the node is fresh again, or at
+    /// another node. Nothing is disclosed on it.
+    Stale,
 }
 
 /// A source of fresh barriers.
@@ -164,6 +173,18 @@ pub trait PolicySource {
         namespace: NamespaceId,
         session: &SessionId,
     ) -> Result<AuthorizationBarrier, PolicyError>;
+
+    /// Whether this node's policy is fresh enough to decide from at all,
+    /// whatever the session. A source that is never stale says yes; one
+    /// whose every barrier is [`PolicyError::Stale`] says no.
+    ///
+    /// A binding asks before it reads the credential (#320 follow-up), so
+    /// a stale node refuses every binding the same way, a good token and
+    /// a bad one alike: the refusal says the node can't bind now, and
+    /// nothing about the token.
+    fn fresh(&self) -> bool {
+        true
+    }
 }
 
 /// Barriers read from a store's durable snapshot.

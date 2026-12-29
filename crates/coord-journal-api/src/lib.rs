@@ -38,14 +38,28 @@
 #![forbid(unsafe_code)]
 #![no_std]
 #![warn(missing_docs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+
+// task-j05 step 7's negative control removes a guard so the suite can show
+// it catches the removal. A build without debug assertions refuses it:
+// every build of the workspace's release profile, though not a profile
+// that turns them on.
+#[cfg(all(
+    not(debug_assertions),
+    feature = "negative-control-late-completion-after-reconcile"
+))]
+compile_error!("negative-control features are for tests only; a release build refuses them");
 extern crate alloc;
 
 pub mod engine;
 pub mod failure;
 pub mod frontier;
 pub mod group;
+#[cfg(kani)]
+mod harnesses;
 pub mod head;
 pub mod record;
+pub mod replay;
 pub mod stream;
 
 pub use engine::{JournalEngine, ReadBudget, RecordPage};
@@ -59,6 +73,7 @@ pub use record::{
     GroupOutcomeV1, JournalRecordV1, LifecycleRecordV1, RecordBody, RecordDraft, RecordError,
     RecordExpectation, RecordOrigin, TransitionContext,
 };
+pub use replay::{Place, Replay};
 pub use stream::{
     ShardId, StorageStreamId, StreamAllocator, StreamError, StreamHighWater, StreamKey,
     StreamMappingV1, StreamState,

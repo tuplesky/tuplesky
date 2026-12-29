@@ -321,7 +321,14 @@ impl WatchHub {
     /// namespaces; each event is filtered by its own.
     ///
     /// On `QueueFull` nothing is recorded: the caller drains the queue and
-    /// retries the same revision.
+    /// retries the same revision, or ends the replay there
+    /// ([`WatchHub::replay_short`]).
+    ///
+    /// A revision with nothing replayed queued before it is always taken,
+    /// so a replay always gets past the one it starts at. One larger than
+    /// the whole queue is then alone in it. Live batches that leave it no
+    /// room can't be drained before it, so they are dropped, and the watch
+    /// closes as a slow consumer after what is replayed.
     pub fn replay_stored(
         &self,
         id: WatchId,
@@ -354,7 +361,14 @@ impl WatchHub {
             return Ok(());
         }
         if watcher.queued_events + matching.len() > watcher.spec.queue_capacity {
-            return Err(ReplayError::QueueFull);
+            if !watcher.replay.is_empty() {
+                return Err(ReplayError::QueueFull);
+            }
+            if !watcher.live.is_empty() {
+                watcher.live.clear();
+                watcher.queued_events = 0;
+                watcher.closed.get_or_insert(CloseReason::SlowConsumer);
+            }
         }
         // The cursor advances only once the batch is accepted, so a paced
         // retry of the same revision is in order, not `OutOfOrder`.
@@ -379,6 +393,23 @@ impl WatchHub {
             .processed_through
             .max(watcher.frontier)
             .max(watcher.live_processed);
+        Ok(())
+    }
+
+    /// The caller stops replaying before the frontier, because the queue
+    /// is full. The watch closes as a slow consumer once what was replayed
+    /// is delivered, and the consumer resumes after the last of it.
+    /// Nothing live is delivered: it lies above the part not replayed.
+    pub fn replay_short(&self, id: WatchId) -> Result<(), ReplayError> {
+        let mut state = lock(&self.inner);
+        let watcher = state
+            .watchers
+            .get_mut(&id)
+            .ok_or(ReplayError::UnknownWatch)?;
+        if watcher.replay_complete {
+            return Err(ReplayError::ReplayFinished);
+        }
+        watcher.closed.get_or_insert(CloseReason::SlowConsumer);
         Ok(())
     }
 
@@ -501,6 +532,11 @@ pub enum ReplayError {
 
 /// Replay the events of `from..=through` from a snapshot into the watch.
 /// Returns `Compacted` when `from` is below the snapshot's retention floor.
+///
+/// History that the watch's queue can't hold is replayed as far as it
+/// fits, and the watch then closes at the last revision it delivered
+/// ([`WatchHub::replay_short`]). A consumer any distance behind so catches
+/// up by resuming, each time by a queue's worth.
 pub fn replay_from_view<V: OrderedRead>(
     hub: &WatchHub,
     view: &V,
@@ -520,7 +556,10 @@ pub fn replay_from_view<V: OrderedRead>(
             // watch's namespace only selects, it never relabels.
             let stored: Vec<(NamespaceId, KvEvent)> =
                 events.into_iter().map(|e| (e.namespace, e.event)).collect();
-            hub.replay_stored(id, rev, &stored)?;
+            match hub.replay_stored(id, rev, &stored) {
+                Err(ReplayError::QueueFull) => return Ok(hub.replay_short(id)?),
+                fed => fed?,
+            }
         } else {
             // A revision without events (never produced) still counts as
             // processed so progress can pass it.

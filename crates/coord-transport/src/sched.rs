@@ -18,6 +18,9 @@ pub struct Queued {
     pub frame: Vec<u8>,
     /// When it was queued.
     pub enqueued: Instant,
+    /// Its bytes held against the queued budgets until it is admitted in
+    /// flight (#312 finding 5), where the queue has them.
+    pub resident: Option<crate::budget::Resident>,
 }
 
 /// Why a frame was refused at the queue.
@@ -68,6 +71,9 @@ impl FairQueue {
 
     /// Queue a frame for its group, or hand it back with why not, so a
     /// caller that means to offer it again need not have kept a copy.
+    // The frame comes back whole, its budget hold with it, so that a
+    // refusal costs no allocation: boxing it would cost one a frame.
+    #[allow(clippy::result_large_err)]
     pub fn push_or_return(&mut self, queued: Queued) -> Result<(), (QueueError, Queued)> {
         match self.groups.get_mut(&queued.group) {
             Some(q) => {
@@ -212,6 +218,18 @@ pub struct PeerTraffic {
     /// incarnation (task-d39), above zero means an issuer signed what it
     /// never should.
     pub refused_voter_names: u64,
+    /// Connection attempts answered with a QUIC Retry, since their
+    /// address was not yet validated (#390; [`crate::Limits::retry`]).
+    pub retries: u64,
+    /// Connections without a client certificate closed because their
+    /// address already held [`crate::Limits::max_unbound_per_address`]
+    /// places (#390).
+    pub refused_per_address: u64,
+    /// Clients' frames refused at their headers, their streams reset,
+    /// because they had to wait for their turn and the node had no window
+    /// left for them to wait in (task-d171;
+    /// [`crate::BudgetLimits::window_bytes`]).
+    pub refused_no_room: u64,
 }
 
 /// What QUIC sent and received on one class of connections (task-d70).

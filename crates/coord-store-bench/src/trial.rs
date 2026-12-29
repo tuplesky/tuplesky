@@ -232,6 +232,7 @@ fn execute<E: LocalEngine>(
     let budget = GcBudget {
         max_examined: spec.workload.gc_budget_rows as usize * 4,
         max_deletes: spec.workload.gc_budget_rows as usize,
+        max_revisions: spec.workload.gc_budget_rows as usize * 4,
     };
 
     let t = Instant::now();

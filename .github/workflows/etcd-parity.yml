@@ -1,0 +1,106 @@
+# TupleSky against etcd over TLS with the clients on a CPU of their own
+# (milestone 2, #481; task-d174). `docs/operations/etcd-parity.md` says how
+# to read it.
+#
+# Dispatched for a reading. A pull request that touches the comparison runs a
+# short one, to show that it still runs: its ratios come from seconds, not a
+# minute, and are not a reading. Neither gates on a ratio; a run that does not
+# count (the client was the limit, a caller idled, a server died) is red.
+name: etcd-parity
+
+on:
+  workflow_dispatch:
+    inputs:
+      pairs:
+        description: "Pairs at each load and caller count, alternating which side goes first"
+        default: "3"
+      seconds:
+        description: "Measured seconds a run"
+        default: "60"
+      callers:
+        description: "Caller counts, comma-separated"
+        default: "1,30,120"
+      loads:
+        description: "Loads, comma-separated: mixed, writes"
+        default: "mixed,writes"
+      profile:
+        description: "TupleSky's journal profile"
+        type: choice
+        options: [replay, strict]
+        default: replay
+  pull_request:
+    paths:
+      - .github/workflows/etcd-parity.yml
+      - scripts/ci/etcd_parity.py
+      - adapters/kine/bench/**
+      - adapters/kine/cmd/kine-bench/**
+      - crates/coord-wan-bench/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: etcd-parity-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  ETCD_VERSION: "3.7.5"
+  ETCD_SHA256: c94423a71b2fd7ce4f291968ae7d7bc76194ee16b99d2d8a83001f25f64712b4
+
+jobs:
+  compare:
+    name: TupleSky and etcd, clients apart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: adapters/kine/go.mod
+          cache-dependency-path: adapters/kine/go.sum
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: etcd-parity
+      - name: Build the daemon, the harness and both clients
+        run: |
+          cargo build --locked --release -p coordd -p coord-harness -p coord-wan-bench
+          (cd adapters/kine && go build -o ../../target/release/kine-bench ./cmd/kine-bench)
+      - name: Fetch the pinned etcd
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/etcd.tgz" \
+            "https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION/etcd-v$ETCD_VERSION-linux-amd64.tar.gz"
+          echo "$ETCD_SHA256  $RUNNER_TEMP/etcd.tgz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/etcd"
+          tar -xzf "$RUNNER_TEMP/etcd.tgz" -C "$RUNNER_TEMP/etcd" --strip-components=1
+      - name: The runner's CPUs and the disk under the state
+        run: |
+          lscpu | head -n 25
+          python3 scripts/ci/disk_probe.py "$RUNNER_TEMP"
+      - name: Compare
+        env:
+          PAIRS: ${{ inputs.pairs || '1' }}
+          SECONDS_A_RUN: ${{ inputs.seconds || '10' }}
+          CALLERS: ${{ inputs.callers || '1,30,120' }}
+          LOADS: ${{ inputs.loads || 'mixed,writes' }}
+          PROFILE: ${{ inputs.profile || 'replay' }}
+        run: |
+          python3 scripts/ci/etcd_parity.py run "$RUNNER_TEMP/etcd-parity" \
+            --etcd-bin "$RUNNER_TEMP/etcd" --state "$RUNNER_TEMP/etcd-parity-state" \
+            --pairs "$PAIRS" --seconds "$SECONDS_A_RUN" --callers "$CALLERS" \
+            --loads "$LOADS" --profile "$PROFILE"
+      - name: Keep the readings and the servers' logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: etcd-parity
+          path: ${{ runner.temp }}/etcd-parity
+          if-no-files-found: warn

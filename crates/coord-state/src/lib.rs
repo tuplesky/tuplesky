@@ -78,14 +78,16 @@ pub use plan::{
     Response,
 };
 pub use planner::{
-    PlanError, authorize_retained, plan, plan_internal, rejection_plan, rejection_plan_at,
-    service_command,
+    PlanError, authorize_retained, decided_nothing_plan, plan, plan_internal, rejection_plan,
+    rejection_plan_at, service_command,
 };
 pub use policy::{
     Action, AdmissionReceiptV1, Authorization, GrantKind, GrantRecord, GrantState, KeyInterval,
     PolicyRule, SessionRecord, TrustRule,
 };
-pub use view::{HistoricalView, KvEntry, ReadView, historical_revisions};
+pub use view::{
+    HistoricalView, KvEntry, RangeWindow, ReadView, historical_revisions, page_rows, paged_ranges,
+};
 
 /// Crate role marker used by the dependency-policy check.
 pub const CRATE_ROLE: &str = "core";

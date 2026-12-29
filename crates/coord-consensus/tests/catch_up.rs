@@ -67,6 +67,7 @@ fn identity(me: u8) -> ConfigurationIdentity {
         voters: (0..VOTERS).map(r).collect(),
         replica: r(me),
         incarnation: ReplicaIncarnation::new(1).unwrap(),
+        store: coord_types::ids::StoreInstanceId(r(me).0),
         role: ReplicaRole::Voter,
     }
 }
@@ -578,7 +579,7 @@ impl Cluster {
                     .map(|(_, _, v)| coord_consensus::decode_dependency(v).unwrap());
                 CatchUpEntry {
                     command: *c,
-                    payload,
+                    payload: Some(payload),
                     decided,
                     position: ExecutionPosition::new(i as u64 + 1).unwrap(),
                     revision: None,
@@ -638,6 +639,40 @@ impl Cluster {
         }
     }
 
+    /// Step node `i` with `frame` from `from`, and return its effects
+    /// unhandled.
+    fn step_peer(&mut self, i: usize, from: ReplicaId, frame: Vec<u8>) -> Vec<Effect> {
+        self.nodes[i].step(Event::Peer(AuthenticatedPeerMessage::new(
+            PeerProvenance::from_transport(
+                from,
+                ReplicaIncarnation::new(1).unwrap(),
+                coord_types::wire_v1::PeerRole::Voter,
+                1,
+            ),
+            frame,
+        )))
+    }
+
+    /// Execute at most `n` of node `i`'s executable commands, each over
+    /// its payload row, durable or in a batch submitted, when its payload
+    /// is held: what `coordd`'s lowering requires (#243 review, rule (b)).
+    fn execute_checked(&mut self, i: usize, n: usize) {
+        for _ in 0..n {
+            let Some(c) = self.follower(i).next_executable() else {
+                return;
+            };
+            assert!(
+                self.follower(i).payload(&c).is_none()
+                    || self.nodes[i]
+                        .storage
+                        .holds_or_writes(Collection::PayloadV1.id().0, &c.0.0),
+                "r{i} ran {c:?} with its payload held and no payload row durable or in a \
+                 batch submitted"
+            );
+            self.execute_at_most(i, 1);
+        }
+    }
+
     fn deliver_page(&mut self, to: usize, from: u8, page: &ProtocolMessage) {
         self.deliver(to, r(from), page.encode());
     }
@@ -648,8 +683,15 @@ impl Cluster {
 /// still holds, so r4 is left with proposals it cannot adopt and
 /// submissions it cannot learn, and its table fills.
 fn left_behind(seed: u64) -> (Cluster, usize) {
+    left_behind_with(seed, |_| {})
+}
+
+/// [`left_behind`], with `before` done to the cluster before r4 is cut
+/// off.
+fn left_behind_with(seed: u64, before: impl FnOnce(&mut Cluster)) -> (Cluster, usize) {
     let capacity = 8;
     let mut cluster = Cluster::new(seed, capacity);
+    before(&mut cluster);
     cluster.down = vec![4];
     for seq in 1..=40 {
         cluster.admit(seq);
@@ -914,38 +956,52 @@ fn a_restart_in_the_middle_of_a_page_resumes_without_executing_twice() {
     assert_eq!(*executed, cluster.nodes[0].executed);
 }
 
-/// A command the donor keeps no decided record of is executed at the
-/// donor's position and goes to history: this voter keeps no dependency
-/// row of it, and its table no record (task-d08).
+/// A page whose first command has no decided record installs nothing
+/// (seed 73): the donor kept no record of the command's decision, and
+/// within an epoch every voter that executed it holds one, so the window
+/// stops there and the next ask goes to another donor. Installed with no
+/// dependencies of its own, as it was, the command ran at the donor's
+/// position and left this voter's report, which took a vote from the
+/// selections that needed it (row 3, seed 0) and its place in this
+/// voter's order from the ones that read its absence (seed 73). A donor
+/// that kept the record brings it, decided.
 #[test]
-fn a_command_the_donor_keeps_no_row_of_goes_to_history() {
+fn a_page_whose_first_command_has_no_decided_record_installs_nothing() {
     let (mut cluster, _) = left_behind(11);
+    cluster.serve = false;
     let after = cluster.follower(4).executed_through();
     let mut page = cluster.page(0, ballot0(), after);
     let ProtocolMessage::CatchUpPage { entries, .. } = &mut page else {
         unreachable!()
     };
-    let bare = entries[0].command;
-    entries[0].decided = None;
-    entries.truncate(1);
+    let first = entries[0].command;
+    let decided = entries[0].decided.take().expect("the donor's record");
+    let batches = cluster.batches[4];
+    let before = paths(&cluster);
     cluster.deliver_page(4, 0, &page);
     cluster.settle();
-    let f = cluster.follower(4);
-    assert_eq!(f.catch_up_divergence(), None);
-    // At the donor's position; the short page is followed by the rest.
+    assert_eq!(cluster.batches[4], batches, "a window was written");
     assert_eq!(
-        cluster.nodes[4].executed.get(after.get() as usize),
-        Some(&bare)
+        paths(&cluster).stopped_undecided,
+        before.stopped_undecided + 1
     );
-    assert_eq!(f.table().phase_of(&bare), Some(Phase::Executed));
-    assert!(
-        f.table().record(&bare).is_none(),
-        "the record went to history"
+    let f = cluster.follower(4);
+    assert!(f.table().phase_of(&first) < Some(Phase::Commit));
+    assert_eq!(f.executed_through(), after);
+    cluster.serve = true;
+    cluster.catching = vec![4];
+    cluster.settle_ticking(8);
+    assert_eq!(cluster.nodes[4].executed, cluster.nodes[0].executed);
+    assert_eq!(
+        cluster
+            .dependency_rows(4)
+            .into_iter()
+            .find(|(c, _)| *c == first)
+            .map(|(_, r)| r.deps),
+        Some(decided.deps),
+        "r4's row of it is not the donor's decision"
     );
-    assert!(
-        cluster.dependency_rows(4).iter().all(|(c, _)| *c != bare),
-        "r4 kept a dependency row the donor did not have"
-    );
+    assert_eq!(cluster.follower(4).catch_up_divergence(), None);
 }
 
 /// A pulled command whose installation batch fails is installed again,
@@ -999,6 +1055,185 @@ fn a_store_that_refuses_every_batch_fails_one_window_a_page() {
     );
 }
 
+/// A window whose batch failed runs nothing until its rows are written
+/// again (protocol_sim row 21 with storage steps, three voters, seed
+/// 260). Its commands stay committed in the table from the installation.
+/// Put back on the queue, as the window was, `next_executable` read the
+/// learner's order, whose next command was the window's front: committed
+/// over executed dependencies, with no payload row durable or in a batch
+/// submitted, an execution `coordd`'s lowering refuses (rule (b)).
+/// Nothing marked it stale. At seed 260 the front was decided, over a
+/// durable dependency row of the same decision, so the failure left its
+/// record current, and its one payload row, the window's, is not tracked
+/// in `payload_unwritten`.
+#[test]
+fn a_window_whose_batch_failed_runs_nothing_until_its_rows_are_written_again() {
+    let mut runnable = 0;
+    for seed in [3, 5, 7, 11, 13] {
+        let (mut cluster, _) = left_behind(seed);
+        cluster.serve = false;
+        let after = cluster.follower(4).executed_through();
+        let page = cluster.page(0, ballot0(), after);
+        let entries = entries_of(&page).to_vec();
+        let front = entries[0].command;
+        cluster.failing = Some((4, 1));
+        cluster.deliver_page(4, 0, &page);
+        assert_eq!(cluster.failed, 1, "seed {seed}");
+        let f = cluster.follower(4);
+        assert_eq!(
+            f.table().phase_of(&front),
+            Some(Phase::Commit),
+            "seed {seed}"
+        );
+        assert!(
+            !cluster.nodes[4]
+                .storage
+                .holds_or_writes(Collection::PayloadV1.id().0, &front.0.0),
+            "seed {seed}: the failed batch wrote the front's payload row"
+        );
+        // What the learner would run but for the gate: the front, over
+        // executed dependencies.
+        if f.table().record(&front).is_some_and(|r| {
+            r.deps
+                .iter()
+                .all(|d| matches!(f.table().phase_of(d), None | Some(Phase::Executed)))
+        }) {
+            runnable += 1;
+        }
+        assert_eq!(
+            f.next_executable(),
+            None,
+            "seed {seed}: ran a command of a window whose rows failed"
+        );
+        // The next event that is not a failure writes the window's rows
+        // again, and it runs first, each command over its payload row.
+        cluster.tick();
+        let (from, frame) = cluster.nodes[4].inbox.pop_front().expect("announced");
+        cluster.deliver(4, from, frame);
+        cluster.execute_checked(4, entries.len());
+        let from = after.get() as usize;
+        let ran = cluster.nodes[4].executed.len() - from;
+        assert!(ran > 0, "seed {seed}: the window never ran again");
+        assert_eq!(
+            cluster.nodes[4].executed[from..],
+            cluster.nodes[0].executed[from..from + ran],
+            "seed {seed}"
+        );
+        cluster.serve = true;
+        cluster.catching = vec![4];
+        cluster.settle_ticking(8);
+        assert_eq!(
+            cluster.nodes[4].executed, cluster.nodes[0].executed,
+            "seed {seed}"
+        );
+        assert_eq!(
+            cluster.follower(4).catch_up_divergence(),
+            None,
+            "seed {seed}"
+        );
+    }
+    assert!(runnable > 0, "no seed left the learner a front to run");
+}
+
+/// A campaign is not started while a window whose batch failed waits for
+/// its rows, as one is not while any window is in hand: the role change
+/// a won campaign is drops the window, and its comparison with the donor
+/// (task-d25). Put back on the queue, the window was not in hand.
+#[test]
+fn no_campaign_starts_while_a_failed_window_waits_for_its_rows() {
+    let (mut cluster, _) = left_behind(3);
+    cluster.serve = false;
+    let after = cluster.follower(4).executed_through();
+    let page = cluster.page(0, ballot0(), after);
+    cluster.failing = Some((4, 1));
+    cluster.deliver_page(4, 0, &page);
+    assert_eq!(cluster.failed, 1);
+    let _ = cluster.nodes[4].follower_mut().take_rejections();
+    let b1 = Ballot {
+        number: 1,
+        leader: r(4),
+        ..ballot0()
+    };
+    let effects = cluster.nodes[4].follower_mut().campaign(b1);
+    assert!(effects.is_empty(), "a campaign started: {effects:?}");
+    assert!(
+        cluster.nodes[4]
+            .follower_mut()
+            .take_rejections()
+            .contains(&FollowerRejection::CatchingUp)
+    );
+}
+
+/// A window whose batch failed, with a Sync of a new ballot activated at
+/// the next event, has its rows written again and runs over them. Put
+/// back on the queue and installed again, as it was, it was stopped there
+/// as a page of a ballot left (task-d08), and its commands stayed
+/// committed in the table, from the first installation, with no rows:
+/// the learner's order ran them with no payload row (rule (b)).
+#[test]
+fn a_failed_window_runs_over_its_rows_after_a_new_ballot_is_activated() {
+    for seed in [3, 5, 7, 11, 13] {
+        let (mut cluster, _) = left_behind(seed);
+        cluster.serve = false;
+        let b1 = Ballot {
+            number: 1,
+            ..ballot0()
+        };
+        cluster.deliver(
+            4,
+            r(0),
+            ProtocolMessage::NewLeader {
+                ballot: b1,
+                executed: ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            }
+            .encode(),
+        );
+        let after = cluster.follower(4).executed_through();
+        let page = cluster.page(0, ballot0(), after);
+        let front = entries_of(&page)[0].command;
+        // The window's batch is written; the Sync's marker after it.
+        let installed = cluster.step_peer(4, r(0), page.encode());
+        let window = persisted(installed);
+        let decision = coord_consensus::SyncDecision {
+            ballot: b1,
+            source_ballot: ballot0(),
+            entries: Default::default(),
+            reproposed: Default::default(),
+            counted: Default::default(),
+            nothing: Default::default(),
+        };
+        let synced = cluster.step_peer(4, r(0), ProtocolMessage::Sync(decision).encode());
+        let marker = persisted(synced);
+        // The window's batch fails, and the marker is durable next: the
+        // first event after the failure that is not one activates the
+        // ballot, and then installs the window again.
+        let more = cluster.nodes[4].step(Event::Storage(StorageEvent::Failed {
+            barrier_id: window.barrier,
+            error: StorageError::DefinitelyNotCommitted,
+        }));
+        cluster.handle(4, more);
+        cluster.handle(4, vec![Effect::Persist(marker)]);
+        let f = cluster.follower(4);
+        assert_eq!(f.quorum().ballot(), b1, "seed {seed}");
+        assert_eq!(
+            f.table().phase_of(&front),
+            Some(Phase::Commit),
+            "seed {seed}"
+        );
+        let before = cluster.nodes[4].executed.len();
+        cluster.execute_checked(4, usize::MAX);
+        assert_eq!(
+            cluster.nodes[4].executed.get(before),
+            Some(&front),
+            "seed {seed}: the window did not run"
+        );
+        let f = cluster.follower(4);
+        assert_eq!(f.catch_up_paths().stopped_ballot, 0, "seed {seed}");
+        assert_eq!(f.catch_up_divergence(), None, "seed {seed}");
+    }
+}
+
 /// A page cut short of what the donor executed -- by the byte bound as
 /// much as the command bound -- is followed by the next ask as soon as it
 /// is executed, without waiting for the pacer (task-d08).
@@ -1029,6 +1264,17 @@ impl Cluster {
         self.handle(i, effects);
         self.settle();
     }
+}
+
+/// The one batch `effects` persist.
+fn persisted(effects: Vec<Effect>) -> coord_core::effect::PersistBatch {
+    let mut batches = effects.into_iter().filter_map(|e| match e {
+        Effect::Persist(batch) => Some(batch),
+        _ => None,
+    });
+    let batch = batches.next().expect("a batch");
+    assert!(batches.next().is_none(), "one batch");
+    batch
 }
 
 fn entries_of(page: &ProtocolMessage) -> &[CatchUpEntry] {
@@ -1078,19 +1324,23 @@ fn a_page_installs_as_one_window_in_one_batch() {
     }
 }
 
-/// A command the donor kept no dependency row of has nothing to chain
-/// it to the window before it, so it is a window of its own (task-d25).
+/// A window ends before a command with no decided record, which then
+/// stops the next window as its first (seed 73): the commands before it
+/// run, and it waits for a donor that kept the record. It was a window
+/// of its own, with no dependencies.
 #[test]
-fn a_command_the_donor_kept_no_row_of_is_a_window_of_its_own() {
+fn a_window_ends_before_a_command_with_no_decided_record() {
     let (mut cluster, _) = left_behind(31);
+    cluster.serve = false;
     let after = cluster.follower(4).executed_through();
     let mut page = cluster.page(0, ballot0(), after);
     let ProtocolMessage::CatchUpPage { entries, .. } = &mut page else {
         unreachable!()
     };
-    entries[3].decided = None;
+    let decided = entries[3].decided.take().expect("the donor's record");
     let entries = entries.clone();
     let batches = cluster.batches[4];
+    let before = paths(&cluster);
     cluster.deliver_page(4, 0, &page);
     assert_eq!(cluster.batches[4] - batches, 1);
     let f = cluster.follower(4);
@@ -1099,12 +1349,30 @@ fn a_command_the_donor_kept_no_row_of_is_a_window_of_its_own() {
     }
     assert!(f.table().phase_of(&entries[3].command) < Some(Phase::Commit));
     cluster.settle();
-    // Three windows: the three before it, it, and the rest.
-    assert_eq!(cluster.batches[4] - batches, 3);
-    let from = after.get() as usize;
+    // The three before it ran, and the window it then started stopped.
+    assert_eq!(cluster.batches[4] - batches, 1);
     assert_eq!(
-        cluster.nodes[4].executed[from..from + entries.len()],
-        cluster.nodes[0].executed[from..from + entries.len()]
+        paths(&cluster).stopped_undecided,
+        before.stopped_undecided + 1
+    );
+    let from = after.get() as usize;
+    assert_eq!(cluster.nodes[4].executed.len(), from + 3);
+    assert_eq!(
+        cluster.nodes[4].executed[from..],
+        cluster.nodes[0].executed[from..from + 3]
+    );
+    cluster.serve = true;
+    cluster.catching = vec![4];
+    cluster.settle_ticking(8);
+    assert_eq!(cluster.nodes[4].executed, cluster.nodes[0].executed);
+    assert_eq!(
+        cluster
+            .dependency_rows(4)
+            .into_iter()
+            .find(|(c, _)| *c == entries[3].command)
+            .map(|(_, r)| r.deps),
+        Some(decided.deps),
+        "r4's row of it is not the donor's decision"
     );
     assert_eq!(cluster.follower(4).catch_up_divergence(), None);
 }
@@ -1285,6 +1553,7 @@ fn a_pulled_decision_is_reported_over_the_selection_the_voter_held() {
         ProtocolMessage::NewLeader {
             ballot: b1,
             executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
         }
         .encode(),
     );
@@ -1306,6 +1575,8 @@ fn a_pulled_decision_is_reported_over_the_selection_the_voter_held() {
         .into_iter()
         .collect(),
         reproposed: Default::default(),
+        counted: Default::default(),
+        nothing: Default::default(),
     };
     cluster.deliver(4, r(0), ProtocolMessage::Sync(decision).encode());
     assert_eq!(cluster.follower(4).quorum().ballot(), b1);
@@ -1466,6 +1737,62 @@ fn every_silent_end_of_an_ask_or_a_page_is_counted() {
             now.stopped_stale
         ),
         (0, 0, 0, 0, 0, 0, 0, 0),
+        "{now:?}"
+    );
+}
+
+/// #312 finding 3: a donor with nothing past the ask answers with no
+/// command and its own frontier, where it was silent. Answering the
+/// latest ask, at where it asked from or below, that counts as `level`:
+/// the evidence `coordd`'s pacer ends a probe on. It changes nothing
+/// else -- no page taken, no chain, nothing in hand -- and one answering
+/// an earlier ask is ignored as any page not where the voter asked from.
+/// A page with no command and a frontier past the ask is still `empty`.
+#[test]
+fn a_donors_word_that_it_has_nothing_past_the_ask_is_counted_as_level() {
+    let (mut cluster, _) = left_behind(5);
+    cluster.serve = false;
+    let after = cluster.follower(4).executed_through();
+    cluster.ask(4);
+    let before = paths(&cluster);
+    let counts = cluster.follower(4).catch_up_counts();
+    let level =
+        |after: ExecutionPosition, through: ExecutionPosition| ProtocolMessage::CatchUpPage {
+            ballot: ballot0(),
+            after,
+            through,
+            entries: Vec::new(),
+        };
+    // At the ask, from the leader and from another voter.
+    cluster.deliver_page(4, 0, &level(after, after));
+    cluster.deliver_page(4, 1, &level(after, after));
+    // Answering where r4 did not ask from.
+    let elsewhere = after.checked_next().unwrap();
+    cluster.deliver_page(4, 0, &level(elsewhere, elsewhere));
+    // From a stranger.
+    cluster.deliver_page(4, 9, &level(after, after));
+    let now = paths(&cluster);
+    assert_eq!(
+        (
+            now.level - before.level,
+            now.ignored_after - before.ignored_after,
+            now.dropped_sender - before.dropped_sender,
+            now.empty - before.empty
+        ),
+        (2, 1, 1, 0),
+        "{now:?}"
+    );
+    assert_eq!(cluster.follower(4).catch_up_counts(), counts);
+    assert!(!cluster.follower(4).catching_up());
+    assert!(!cluster.follower(4).catch_up_chain_open());
+    assert_eq!(cluster.follower(4).executed_through(), after);
+    // No command, but a frontier past the ask: not level.
+    let ahead = ExecutionPosition::new(after.get() + 5).unwrap();
+    cluster.deliver_page(4, 0, &level(after, ahead));
+    let now = paths(&cluster);
+    assert_eq!(
+        (now.level - before.level, now.empty - before.empty),
+        (2, 1),
         "{now:?}"
     );
 }
@@ -2052,11 +2379,11 @@ fn a_page_past_the_bounds_is_taken_to_them_and_the_chain_goes_on() {
 
 /// A window is at most one page when the page in hand ends a window early
 /// and the page asked ahead queues behind its rest (task-d25 review's
-/// case): the first page's window ends at its tenth command, which the
-/// donor kept no row of. Without the limit in `install_catch_up`, the
-/// third window took the first page's last 115 and the whole second page,
-/// 240, past what the table's reserve is sized for
-/// (`RECOVERY_RESERVE_PARTS`).
+/// case): the first page's window ends at its tenth command, decided
+/// beside the ninth rather than after it, so no window chains it to the
+/// ninth. Without the limit in `install_catch_up`, the second window took
+/// the first page's last 116 and the whole second page, 241, past what
+/// the table's reserve is sized for (`RECOVERY_RESERVE_PARTS`).
 #[test]
 fn a_window_is_one_page_when_the_first_ends_early() {
     let mut cluster = left_far_behind(5, 2 * MAX_CATCH_UP_COMMANDS as u64 + 40);
@@ -2069,7 +2396,9 @@ fn a_window_is_one_page_when_the_first_ends_early() {
         unreachable!()
     };
     assert_eq!(entries.len(), MAX_CATCH_UP_COMMANDS);
-    entries[9].decided = None;
+    let beside = entries[8].decided.as_ref().expect("decided").deps.clone();
+    assert!(!beside.contains(&entries[8].command));
+    entries[9].decided.as_mut().expect("decided").deps = beside;
     cluster.deliver_page(4, 0, &first);
     assert_eq!(cluster.follower(4).table_waits().1, 9, "the first window");
     let next = start.get() + MAX_CATCH_UP_COMMANDS as u64;
@@ -2096,7 +2425,7 @@ fn a_window_is_one_page_when_the_first_ends_early() {
     }
     assert_eq!(
         windows,
-        vec![9, 1, MAX_CATCH_UP_COMMANDS, MAX_CATCH_UP_COMMANDS - 10],
+        vec![9, MAX_CATCH_UP_COMMANDS, MAX_CATCH_UP_COMMANDS - 9],
         "windows over two pages in hand"
     );
     cluster.serve = true;
@@ -2315,4 +2644,326 @@ fn a_command_past_the_byte_bound_alone_is_taken_by_itself() {
     cluster.serve = true;
     cluster.ask(4);
     assert_eq!(cluster.nodes[4].executed, cluster.nodes[0].executed);
+}
+
+fn ballot(number: u64, leader: u8) -> Ballot {
+    Ballot {
+        number,
+        leader: r(leader),
+        ..ballot0()
+    }
+}
+
+/// The rewrite stages in the ledger each decided record it writes, as
+/// the installation did (#302 review). The failure dropped their staged
+/// rows, leaving the records ahead of them; staged again, they are
+/// current when `carry_stale` looks in the same step, so the event after
+/// the failure writes the window's rows in one batch and nothing writes
+/// them twice. Once that batch is durable, each is reported at COMMIT
+/// with the donor's dependencies.
+#[test]
+fn a_window_whose_batch_failed_is_written_again_in_one_batch() {
+    for seed in [3, 5, 7, 11, 13] {
+        let (mut cluster, _) = left_behind(seed);
+        cluster.serve = false;
+        let after = cluster.follower(4).executed_through();
+        let page = cluster.page(0, ballot0(), after);
+        cluster.failing = Some((4, 1));
+        cluster.deliver_page(4, 0, &page);
+        assert_eq!(cluster.failed, 1, "seed {seed}");
+        let window: Vec<&CatchUpEntry> = entries_of(&page)
+            .iter()
+            .filter(|e| cluster.follower(4).table().phase_of(&e.command) == Some(Phase::Commit))
+            .collect();
+        assert!(
+            window.len() > 1,
+            "seed {seed}: a window of one shows little"
+        );
+        cluster.tick();
+        let (from, frame) = cluster.nodes[4].inbox.pop_front().expect("announced");
+        let effects = cluster.step_peer(4, from, frame);
+        let written: Vec<usize> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Persist(batch) => Some(batch.updates.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            written,
+            [2 * window.len()],
+            "seed {seed}: batches written at the event after the failure, by rows"
+        );
+        cluster.handle(4, effects);
+        let report = cluster.follower(4).report(ballot(1, 1));
+        for e in &window {
+            let decided = e.decided.as_ref().expect("the donor's row");
+            assert_eq!(
+                report
+                    .entries
+                    .iter()
+                    .find(|r| r.command == e.command)
+                    .map(|r| (r.phase, &r.deps)),
+                Some((Phase::Commit, &decided.deps)),
+                "seed {seed}"
+            );
+        }
+    }
+}
+
+/// task-d121, C2b: a command decided as nothing comes in a page with no
+/// payload, on its decided record alone. Installed, it is committed here
+/// as nothing, its dependency row written with no payload row. An entry
+/// with no payload whose decided record is under facts is not whole, and
+/// installs nothing: nothing but a decided nothing says a command has no
+/// payload.
+#[test]
+fn a_pulled_nothing_installs_without_a_payload_on_its_decided_record_only() {
+    let (mut cluster, _) = left_behind(11);
+    cluster.serve = false;
+    let after = cluster.follower(4).executed_through();
+    let mut page = cluster.page(0, ballot0(), after);
+    let ProtocolMessage::CatchUpPage { entries, .. } = &mut page else {
+        unreachable!()
+    };
+    entries.truncate(1);
+    let first = entries[0].command;
+    entries[0].payload = None;
+    cluster.deliver_page(4, 0, &page);
+    cluster.settle();
+    assert!(
+        cluster.follower(4).table().phase_of(&first) < Some(Phase::Commit),
+        "installed with no payload under facts"
+    );
+    assert_eq!(cluster.follower(4).executed_through(), after);
+
+    let ProtocolMessage::CatchUpPage { entries, .. } = &mut page else {
+        unreachable!()
+    };
+    entries[0]
+        .decided
+        .as_mut()
+        .expect("the donor's record")
+        .payload = Some(coord_consensus::NOTHING_ADMISSION);
+    // New here: installed decided, it is none this replica pre-accepted, so
+    // no key's path log takes it, before it executes as after (task-d67).
+    let head = |cluster: &Cluster| {
+        cluster
+            .follower(4)
+            .table()
+            .path_head(coord_consensus::CONSERVATIVE_KEY)
+    };
+    assert!(cluster.follower(4).table().record(&first).is_none());
+    let local = head(&cluster);
+    cluster.deliver_page(4, 0, &page);
+    assert_eq!(
+        cluster.follower(4).table().phase_of(&first),
+        Some(Phase::Commit),
+        "installed, and not executed yet"
+    );
+    assert_eq!(head(&cluster), local, "a path log took a pulled nothing");
+    cluster.settle();
+    let f = cluster.follower(4);
+    assert!(
+        f.table().phase_of(&first) >= Some(Phase::Commit),
+        "{:?}",
+        f.table().record(&first)
+    );
+    assert!(
+        cluster
+            .dependency_rows(4)
+            .iter()
+            .any(|(c, r)| *c == first && r.is_nothing()),
+        "the nothing's row is durable"
+    );
+    assert!(
+        !cluster.nodes[4]
+            .storage
+            .durable_rows()
+            .iter()
+            .any(|(k, key, _)| *k == Collection::PayloadV1.id().0 && key == first.as_bytes()),
+        "a payload row was written for a nothing"
+    );
+}
+
+/// The stall of a restarted pair of voters (#390, CI jobs 151670833912
+/// and 151672497799): the leader's first proposal of its ballot reaches a
+/// voter that lacks the command it follows, and is held. A page then
+/// brings that command, and nothing else arrives: no payload, no Sync, no
+/// other proposal. The voter adopts what it held with the page, not at the
+/// leader's next copy of the proposal. The page ends before the held
+/// command, and no other follower's acknowledgement is heard, as in a
+/// pair, whose leader can't execute the command without this adoption.
+#[test]
+fn a_page_that_brings_what_a_held_proposal_waits_on_adopts_it() {
+    for (seed, missed) in [(1, 1), (2, 3), (3, 20)] {
+        let mut cluster = Cluster::new(seed, 8);
+        cluster.serve = false;
+        cluster.deaf = vec![4];
+        for seq in 1..=3 {
+            cluster.admit(seq);
+            cluster.settle();
+        }
+        let start = cluster.follower(4).executed_through();
+        cluster.down = vec![4];
+        for seq in 4..4 + missed {
+            cluster.admit(seq);
+            cluster.settle();
+        }
+        cluster.down.clear();
+        let page = cluster.page(0, ballot0(), start);
+        let command = cluster.admit(4 + missed);
+        cluster.settle();
+        assert!(
+            cluster.follower(4).held().contains_key(&command),
+            "seed {seed}: r4 waits on nothing: the test shows nothing"
+        );
+        cluster.nodes[4].follower_mut().take_rejections();
+        cluster.ask(4);
+        cluster.deliver_page(4, 0, &page);
+        // Without a tick, so the leader sends nothing again.
+        cluster.settle();
+        let refused = cluster.nodes[4].follower_mut().take_rejections();
+        let f = cluster.follower(4);
+        assert!(
+            f.held().is_empty(),
+            "seed {seed}: still held, with what it waited on here: {refused:?}"
+        );
+        assert!(f.table().phase_of(&command) >= Some(Phase::Accept));
+        assert!(
+            !refused.contains(&FollowerRejection::HeldUnexamined(command)),
+            "seed {seed}: adopted only at another copy of the proposal"
+        );
+    }
+}
+
+/// The same where the second window of a chain brings it, which an
+/// execution installs. The execution itself adopts nothing: the step that
+/// makes the window durable does.
+#[test]
+fn a_window_an_execution_installs_adopts_what_waited_on_it_once_durable() {
+    let mut cluster = Cluster::new(5, 8);
+    cluster.serve = false;
+    cluster.page_limit = 10;
+    cluster.deaf = vec![4];
+    cluster.down = vec![4];
+    for seq in 1..=20 {
+        cluster.admit(seq);
+        cluster.settle();
+    }
+    cluster.down.clear();
+    let pages = [
+        cluster.page(0, ballot0(), at(0)),
+        cluster.page(0, ballot0(), at(10)),
+    ];
+    let command = cluster.admit(21);
+    cluster.settle();
+    assert!(
+        cluster.follower(4).held().contains_key(&command),
+        "r4 waits on nothing: the test shows nothing"
+    );
+    cluster.ask(4);
+    for page in &pages {
+        cluster.deliver_page(4, 0, page);
+    }
+    assert!(cluster.follower(4).held().contains_key(&command));
+    cluster.execute_at_most(4, 9);
+    let last = cluster.follower(4).next_executable().unwrap();
+    let outcome = AppliedOutcome {
+        position: at(10),
+        revision: None,
+        result_digest: Digest32(last.0.0),
+        response: last.0.0.to_vec(),
+    };
+    let effects = cluster.nodes[4]
+        .follower_mut()
+        .applied(last, &outcome)
+        .unwrap();
+    cluster.nodes[4].executed.push(last);
+    let f = cluster.follower(4);
+    assert!(f.catching_up(), "the second window was not installed");
+    assert!(
+        f.held().contains_key(&command),
+        "an execution adopted a proposal"
+    );
+    cluster.handle(4, effects);
+    let refused = cluster.nodes[4].follower_mut().take_rejections();
+    let f = cluster.follower(4);
+    assert!(
+        f.held().is_empty(),
+        "still held, with what it waited on here: {refused:?}"
+    );
+    assert!(f.table().phase_of(&command) >= Some(Phase::Accept));
+}
+
+/// The same for an entry of the voter's Sync that waits on another entry,
+/// whose payload the voter lacks and a page brings: it is installed with
+/// the page, not at the next payload or Sync.
+#[test]
+fn a_page_that_brings_what_a_sync_entry_waits_on_installs_it() {
+    let mut cluster = Cluster::new(73, 32);
+    cluster.serve = false;
+    // r4 lacks a, and holds x.
+    let a = cluster.admit_to(1, &[0, 1, 2, 3], 9);
+    cluster.unproposed = vec![4];
+    cluster.deaf = vec![4];
+    let x = cluster.admit(2);
+    cluster.down = vec![4];
+    cluster.settle();
+    cluster.nodes[4].inbox.clear();
+    cluster.down.clear();
+    let b1 = Ballot {
+        number: 1,
+        ..ballot0()
+    };
+    let campaign = ProtocolMessage::NewLeader {
+        ballot: b1,
+        executed: ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    let row = |c: CommandId| {
+        let rows = cluster.dependency_rows(0);
+        rows.into_iter().find(|(held, _)| *held == c).unwrap().1
+    };
+    let entry = |c: CommandId, phase: Phase, deps: Vec<CommandId>| {
+        let entry = coord_consensus::SyncEntry {
+            command: c,
+            phase,
+            deps,
+            path: Digest32([7; 32]),
+            paths: Vec::new(),
+            seqnum: 0,
+            admission: row(c).payload,
+        };
+        (c, entry)
+    };
+    let decision = coord_consensus::SyncDecision {
+        ballot: b1,
+        source_ballot: ballot0(),
+        entries: [
+            entry(a, Phase::Commit, Vec::new()),
+            entry(x, Phase::Accept, vec![a]),
+        ]
+        .into_iter()
+        .collect(),
+        reproposed: Default::default(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    cluster.deliver(4, r(0), campaign.encode());
+    cluster.deliver(4, r(0), ProtocolMessage::Sync(decision).encode());
+    assert_eq!(cluster.follower(4).quorum().ballot(), b1);
+    assert!(
+        cluster.follower(4).table().phase_of(&x) < Some(Phase::Accept),
+        "x waits on nothing: the test shows nothing"
+    );
+    cluster.page_limit = 1;
+    let page = cluster.page(0, b1, ExecutionPosition::ZERO);
+    assert_eq!(entries_of(&page)[0].command, a);
+    cluster.deliver_page(4, 0, &page);
+    assert_eq!(
+        cluster.follower(4).table().phase_of(&x),
+        Some(Phase::Accept),
+        "x still waits, with a here"
+    );
 }

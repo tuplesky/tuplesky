@@ -27,17 +27,23 @@
 //! No raft-rs, `Ready`, terms, Raft conflict truncation, custom physical
 //! WAL or observer replication exists here, and engine purge suggestions
 //! never delete logical history: [`journal::RaftEngineJournal::maintain`]
-//! only reports them.
+//! only reports them. Its purge deletes only files that hold nothing a
+//! stream retains, and syncs the directory before it returns (task-d141).
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod codec;
+pub mod failpoint;
+pub mod guard;
 pub mod journal;
 pub mod metadata;
 
 pub use codec::{RecordCodec, RecordExt};
+pub use failpoint::{FailpointFs, INJECTED_SYNC_FAILURE, JournalIo, JournalIoHook};
+pub use guard::{GuardedWriter, SECTOR_BYTES, TailGuard, TailRefused, tail_refusal};
 pub use journal::{
-    JournalIdentity, JournalOptions, OpenError, RaftEngineJournal, RecoveryPolicy, WriteStats,
+    DirSync, JournalIdentity, JournalOptions, OpenError, RaftEngineJournal, RecoveryPolicy,
+    WriteStats,
 };
 pub use metadata::{JOURNAL_FORMAT_V1, JournalIdentityV1, METADATA_REGION};
 

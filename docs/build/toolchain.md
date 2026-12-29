@@ -17,6 +17,12 @@ candidates. Every deviation from a candidate is listed under
 | cargo-deny | 0.18.9 (sha256 in manifest) | `tools/manifest.toml` |
 | cargo-nextest | 0.9.99 (sha256 in manifest) | `tools/manifest.toml` |
 | mermaid-cli | 11.17.0 (npm lockfile integrity) | `tools/mermaid/package-lock.json` |
+| Verus | 0.2026.12.20.7c69201 (sha256 in manifest), proofs only | `tools/manifest.toml` |
+| Z3 | 4.16.0, the build Verus's archive carries (sha256 of the file in manifest), proofs only | `tools/manifest.toml` |
+| Rust toolchain for Verus | `1.100.1`, installed by rustup in the proof job; checks proofs and builds nothing that ships | `toolchain` of the `verus` entry in `tools/manifest.toml` |
+| verusfmt | 0.7.5 (sha256 in manifest), x86_64 only | `tools/manifest.toml` |
+| Kani | 0.68.0, with the CBMC 6.11.0 its archive carries (sha256 in manifest), harnesses only | `tools/manifest.toml` |
+| Rust toolchain for Kani | `nightly-2026-08-21`, installed by rustup in the Kani jobs; checks harnesses and builds nothing that ships | `toolchain` of the `kani` entry in `tools/manifest.toml` |
 
 Builds use `--locked` everywhere. `Cargo.lock` and `adapters/kine/go.sum` are
 committed; `cargo xtask check-deps` fails when either is missing, when a
@@ -36,20 +42,20 @@ claimed as qualification (Section 22.2).
 
 | Crate | Pin | Features | Notes |
 |---|---|---|---|
-| serde | =1.0.229 | derive, alloc (no default) | |
+| serde | =1.0.230 | derive, alloc (no default) | |
 | postcard | =1.1.3 | alloc (no default) | wire and journal codecs |
 | bytes | =1.12.1 | default | |
 | blake3 | =1.8.7 | default | domain-separated identity hashing |
-| redb | =4.2.0 | std (no default) | production state engine (coord-storage-redb) |
+| redb | =4.5.0 | std (no default) | production state engine (coord-storage-redb) |
 | fjall | =3.1.10 | lz4 (no default; audited) | experimental state engine (task-s03); linked only by the test-only coord-storage-fjall crate, listed as an external test-only crate in the dependency policy so no production, core or tool crate can reach it |
 | raft-engine | git `097c499a19fbb38754c73aa2f31532329df7c0c6` | none (no default) | shared journal candidate; see audit below |
-| redb | =4.2.0 | std (no default) | production state engine; not yet linked by a crate |
+| redb | =4.5.0 | std (no default) | production state engine; not yet linked by a crate |
 | raft-engine | git `097c499a19fbb38754c73aa2f31532329df7c0c6` | none (no default) | shared journal engine (`coord-journal-raft-engine`, task-j02) and the smoke tool; see audit below |
 | thiserror | =2.0.20 | no default | |
 | anyhow | =1.0.104 | default | binaries/tooling only |
 | clap | =4.6.6 | std, derive, help, usage, error-context | tooling and binaries |
 | toml | =1.1.6 | parse, serde | strict configuration |
-| serde_json | =1.0.151 | default | tooling, replay bundles |
+| serde_json | =1.0.157 | default | tooling, replay bundles |
 | rand_chacha / rand_core | =0.10.0 | no default | deterministic tests only; forbidden in `core` crates |
 | proptest | =1.11.0 | std | dev-dependency only |
 | loom | =0.7.2 | default | linked only under `cfg(loom)` (never set in production builds); the policy filters metadata by platform |
@@ -96,6 +102,10 @@ and progress plumbing.
   production artifacts.
 * openssl, openssl-sys, native-tls and hyper-tls are forbidden anywhere in
   the resolved graph.
+* So are Verus's crates (`vstd`, `verus_builtin` and its macros): the proofs
+  reach them through Verus itself, under `cfg(verus_keep_ghost)`, which no
+  build sets (task-d137). No exception in the policy or in `deny.toml` was
+  needed.
 * Boundary constructors that cast plain data into a sealed capability
   (`VerifierToken::for_boundary`, `PeerProvenance::from_transport`) may appear
   in library sources only of the reviewed boundary crates (`coord-collector`,
@@ -186,6 +196,7 @@ Observed transitive facts (from the task-01 audit, still true at task-j02):
 | rustls-webpki 0.103.15 | Locked at 0.103.16 (`cargo update -p rustls-webpki --precise 0.103.16`) | RUSTSEC-2026-0382 (certificate paths through distrusted emSign intermediates) is patched in 0.103.16; a dependency of rustls only, so the lockfile carries it, and no other selection changes |
 | webpki-roots 1.0.9 | Locked at 1.0.10 (`cargo update -p webpki-roots --precise 1.0.10`) | RUSTSEC-2026-0381 (the bundled `emSign ECC Root CA - G3`, which trusts those intermediates) is fixed in 1.0.10, which removes the root; a dependency of reqwest's `rustls-tls-webpki-roots-no-provider` only, so the lockfile carries it, and no other selection changes |
 | tokio 1.53.1 | Pinned at `=1.53.3` (`cargo update -p tokio --precise 1.53.3`) | RUSTSEC-2026-0386 (`AsyncFd::new` and related safe constructors accept any raw fd, which can become a use-after-free in the I/O driver when the fd number is reused) is patched in 1.53.3 for the 1.53 line; the workspace never constructs an `AsyncFd`, and no other selection changes |
+| openidconnect 4.0.1 | Pinned at `=4.1.0` (`cargo update -p openidconnect`) | RUSTSEC-2026-0620 (scalar multiplication on the AVX-512 backend of `curve25519-dalek` 4.1.3, reached through `ed25519-dalek` 2.2.0) is patched in `curve25519-dalek` 5.1.0. openidconnect 4.1.0 moves to `ed25519-dalek` 3.0.0, which resolves 5.1.0, and to p256 and p384 0.14, which move `crypto-bigint` from 0.5.5 to 0.7.11 and so also clear RUSTSEC-2026-0387, whose exception is removed. Every crate it adds declares a minimum Rust of 1.88 or lower |
 | `toml` requirement `=1.1.6` | Kept | Resolves to `1.1.6+spec-1.1.0` |
 | Workspace license `FSL-1.1-ALv2` | `deny.toml` ignores private (`publish = false`) crates | Not an SPDX identifier; not a third-party dependency |
 
@@ -199,8 +210,9 @@ to be resolved or re-justified before a production release.
 | Advisory | Crate | Nature | Why no upgrade | Why unreachable here |
 |---|---|---|---|---|
 | RUSTSEC-2024-0437 | protobuf 2.28.0 | stack overflow (denial of service) when skipping unknown group fields in untrusted input; patched in 3.7.2+ | the pinned raft-engine revision requires protobuf 2 directly and through prometheus 0.13; the 2.x line is unmaintained | raft-engine is linked by `crates/coord-journal-raft-engine` (task-j02) and `tools/raft-engine-smoke`; both use the bounded postcard `ValueCodec`, never `ProtobufCodec`, so no protobuf message is ever parsed, and the engine decodes only its own on-disk log files, never network input; protobuf is not on the native wire (Section 16.4) |
-| RUSTSEC-2023-0071 | rsa 0.9.10 | Marvin attack: timing side channel in RSA private-key operations that can leak the key to a network observer | no patched release exists (tracked upstream since 2023); openidconnect 4.0.1 requires the crate unconditionally | only openidconnect (coord-login) uses it, for public-key verification of upstream identity-provider signatures; no RSA private key is created, held or used in the workspace, and the broker signs with ES256 through aws-lc-rs
-| RUSTSEC-2026-0387 | crypto-bigint 0.5.5 | timing variability: operations meant to be constant-time branch on secret values | only the 0.7 line is patched (0.7.6 and later); elliptic-curve 0.13, which p256 0.13 and p384 0.13 build on, requires the 0.5 line, and openidconnect 4.0.1 (the latest) requires those | only openidconnect (coord-login) reaches it, through p256 and p384, to verify upstream identity-provider ID token signatures, which are public values; no elliptic-curve secret is created or used through it, and the broker signs ES256 through aws-lc-rs |
+| RUSTSEC-2023-0071 | rsa 0.9.10 | Marvin attack: timing side channel in RSA private-key operations that can leak the key to a network observer | no patched release exists (tracked upstream since 2023); openidconnect 4.1.0 requires the crate unconditionally | only openidconnect (coord-login) uses it, for public-key verification of upstream identity-provider signatures; no RSA private key is created, held or used in the workspace, and the broker signs with ES256 through aws-lc-rs
+| RUSTSEC-2026-0441 | pin-utils 0.1.0 | unmaintained: the upstream repository was archived on 2026-10-01; no known vulnerability | nix 0.26.4 requires it, and raft-engine 0.4.2 (the journal's engine) pins that nix | no workspace crate uses it; it is reached only through raft-engine's nix. Resolved by a raft-engine release on a newer nix |
+| RUSTSEC-2026-0543 | chrono 0.4.45 | unmaintained: every version is affected; no known vulnerability | 0.4.45 is the latest release; oauth2 5.0.0 and openidconnect 4.1.0, the latest of each, still require chrono 0.4 | no workspace crate uses it; oauth2 (coordctl, coord-login) and openidconnect (coord-login) use it for token timestamps (`exp`, `iat`, `auth_time`). Expires at the first oauth2 and openidconnect releases off chrono (onto jiff or time); re-checked by 2027-02-17 at the latest |
 
 ## Reproducing
 

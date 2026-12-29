@@ -113,6 +113,8 @@ fn membership() -> Membership {
         wif_rules: vec![serde_json::json!({ "issuer": "test" })],
         admin: hex(&[0xa; 16]),
         protocol_version: 1,
+        features: Vec::new(),
+        restores: None,
     };
     Membership::from_genesis(&manifest).expect("membership")
 }
@@ -125,6 +127,7 @@ fn identity(me: u8) -> ConfigurationIdentity {
         voters: (0..3).map(r).collect(),
         replica: r(me),
         incarnation: inc(),
+        store: coord_types::ids::StoreInstanceId(r(me).0),
         role: ReplicaRole::Voter,
     }
 }
@@ -437,6 +440,186 @@ fn the_same_submission_twice_is_still_one_command() {
     );
 }
 
+/// task-d170: a leader with a domain rate proposes a second's worth of
+/// new commands, then drops a submission of a command it doesn't hold,
+/// as it drops one its full table has no room for, and counts it. A
+/// retry of a command it holds still reaches its machine and takes no
+/// token. With no rate set, nothing is dropped.
+#[test]
+fn a_leader_drops_new_commands_past_the_domain_rate_and_not_retries() {
+    let boot = BootId([7; 16]);
+    let mut voter = leader(boot, IngressBudget::default());
+    voter.set_domain_rate(Some(2));
+    let serve = |voter: &mut Voter<StoreWorker<ModelEngine>>, sequence: u64| {
+        voter.route().offer(&submission(sequence)).expect("room");
+        voter.serve_local(8).expect("served").0
+    };
+    for sequence in [1, 2] {
+        let out = serve(&mut voter, sequence);
+        assert!(!out.peer.is_empty(), "{sequence} was proposed: {out:?}");
+    }
+    let dropped = serve(&mut voter, 3);
+    assert!(dropped.peer.is_empty(), "past the rate: {dropped:?}");
+    assert!(!voter.node().machine().holds_payload(&command_of(3)));
+    let rate = voter.domain_rate().expect("a rate is set");
+    assert_eq!((rate.per_second(), rate.refused()), (2, 1));
+    // A retry of one it holds reaches the machine: no new proposal, and
+    // not counted as refused.
+    assert_eq!(voter.node().machine().entered(), 2);
+    serve(&mut voter, 1);
+    assert_eq!(voter.domain_rate().map(|r| r.refused()), Some(1));
+    assert_eq!(voter.node().machine().entered(), 2, "no new proposal");
+    assert!(voter.node().machine().holds_payload(&command_of(1)));
+    // No rate: the third goes through.
+    voter.set_domain_rate(None);
+    let out = serve(&mut voter, 3);
+    assert!(!out.peer.is_empty(), "with no rate: {out:?}");
+    assert!(voter.node().machine().holds_payload(&command_of(3)));
+}
+
+/// The catch-up reserve (task-d172): a voter that reports itself behind
+/// the leader for long enough holds the domain to its share of that
+/// voter's catch-up rate, over the configured domain rate, and the leader
+/// drops new commands past it and counts them apart. A report for another
+/// ballot, or from the leader itself, is not read. Once the voter is back,
+/// the reserve lifts.
+#[test]
+fn a_lagging_voter_slows_the_leader_until_it_is_back() {
+    use coord_collector::ProgressV1;
+    use coord_daemon::reserve::{ReserveChange, ReserveLimits};
+    use coord_types::ids::ExecutionPosition;
+    use std::time::{Duration, Instant};
+
+    let boot = BootId([7; 16]);
+    let mut voter = leader(boot, IngressBudget::default());
+    voter.set_domain_rate(Some(40));
+    // A lag of none: any command short of the leader counts.
+    voter.set_reserve(Some(ReserveLimits {
+        lag: 0,
+        ..ReserveLimits::with_table(0)
+    }));
+    let serve = |voter: &mut Voter<StoreWorker<ModelEngine>>, sequence: u64| {
+        voter.route().offer(&submission(sequence)).expect("room");
+        voter.serve_local(8).expect("served").0
+    };
+    let ahead = voter.node().machine().executed_through().get();
+    assert!(ahead > 0, "the bootstrap executed something");
+    let report = |ballot: Ballot, replica: ReplicaId, executed: u64| ProgressV1 {
+        replica,
+        ballot,
+        executed: ExecutionPosition::new(executed).unwrap(),
+    };
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    // Another ballot's report, or the leader's own, is not read.
+    let later = Ballot {
+        number: 1,
+        ..ballot()
+    };
+    for s in (0..=60).step_by(5) {
+        voter.on_progress(&report(later, r(1), 0), at(s));
+        voter.on_progress(&report(ballot(), r(0), 0), at(s));
+    }
+    assert!(voter.take_reserve_changes().is_empty());
+    assert_eq!(voter.progress_counts(), (0, 0), "neither was read");
+    assert_eq!(voter.reserve().map(|r| r.started()), Some(0));
+    // Replica 1 is behind, executing nothing, for 30 s.
+    for s in (0..=30).step_by(5) {
+        voter.on_progress(&report(ballot(), r(1), 0), at(s));
+    }
+    assert_eq!(
+        voter.take_reserve_changes(),
+        vec![ReserveChange::Started {
+            voter: r(1),
+            behind: ahead
+        }]
+    );
+    // Nothing caught up: the floor, a quarter of the domain rate.
+    assert_eq!(voter.reserve_reading(at(30)), (Some(10), 0));
+    // The reserve's bucket starts full, at a second of its rate: what
+    // passes it is proposed, and what comes after is dropped and counted.
+    let mut proposed = 0;
+    for sequence in 1..=20 {
+        if !serve(&mut voter, sequence).peer.is_empty() {
+            proposed += 1;
+        }
+    }
+    assert!(
+        (10..20).contains(&proposed),
+        "{proposed} proposed under a reserve of 10 a second"
+    );
+    let (_, limited) = voter.reserve_reading(at(30));
+    assert_eq!(limited, 20 - proposed, "drops at the reserve are its own");
+    assert_eq!(voter.domain_rate().map(|r| r.refused()), Some(0));
+    // Back: the reserve lifts, and the domain runs at its own rate.
+    let executed = voter.node().machine().executed_through().get();
+    voter.on_progress(&report(ballot(), r(1), executed), at(35));
+    assert_eq!(
+        voter.take_reserve_changes(),
+        vec![ReserveChange::Closed { voter: r(1) }]
+    );
+    assert_eq!(voter.reserve_reading(at(35)).0, None);
+    // Another voter behind under a new reserve, then silent: the reading
+    // lifts by the leader's clock with no report or submission (#476
+    // review), and the tick forgets the voter.
+    for s in (40..=70).step_by(5) {
+        voter.on_progress(&report(ballot(), r(2), 0), at(s));
+    }
+    assert_eq!(voter.reserve_reading(at(70)).0, Some(10));
+    assert_eq!(voter.reserve_reading(at(81)).0, None, "no report for 11 s");
+    voter.tick_reserve(at(81));
+    assert!(
+        voter
+            .reserve()
+            .is_some_and(|r| r.lagging(at(70)).is_empty())
+    );
+}
+
+/// A voter whose reserve runs out is marked for replacement (task-d173),
+/// and the leader's reading names it, ended by the leader's clock with no
+/// report; a voter that does not lead names nothing.
+#[test]
+fn a_leader_marks_a_voter_whose_reserve_ran_out() {
+    use coord_collector::ProgressV1;
+    use coord_daemon::reserve::{ReserveChange, ReserveLimits};
+    use coord_types::ids::ExecutionPosition;
+    use std::time::{Duration, Instant};
+
+    let boot = BootId([7; 16]);
+    let mut voter = leader(boot, IngressBudget::default());
+    voter.set_domain_rate(Some(40));
+    voter.set_reserve(Some(ReserveLimits {
+        lag: 0,
+        ..ReserveLimits::with_table(0)
+    }));
+    let report = ProgressV1 {
+        replica: r(1),
+        ballot: ballot(),
+        executed: ExecutionPosition::new(0).unwrap(),
+    };
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    for s in (0..=625).step_by(5) {
+        voter.on_progress(&report, at(s));
+    }
+    voter.tick_reserve(at(631));
+    let changes = voter.take_reserve_changes();
+    assert!(
+        matches!(
+            changes.as_slice(),
+            [ReserveChange::Started { .. }, ReserveChange::Expired { .. }]
+        ),
+        "{changes:?}"
+    );
+    let reading = voter.catch_up_reading(at(631)).expect("it leads");
+    assert_eq!(reading.rate, None, "the reserve ended");
+    assert_eq!(
+        reading.replace.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+        vec![r(1)]
+    );
+    assert!(follower(boot).catch_up_reading(at(631)).is_none());
+}
+
 /// A voter remembers which collector submitted each command, so its
 /// evidence can go back to the one that is waiting for it.
 ///
@@ -562,6 +745,12 @@ struct Stamped {
     /// How many batches the queue holds, as the journaled store bounds
     /// it: past this, a submission is refused as full.
     room: Option<usize>,
+    /// Take an execution group's batches without making them durable, as
+    /// a queue a lowering left behind holds them (#349 follow-up).
+    hold_applications: bool,
+    /// Refuse what is held at the next fence, as the journaled store
+    /// refuses queued work stamped below its new promise.
+    refuse_held_at_fence: bool,
 }
 
 impl coord_storage::Persistence for Stamped {
@@ -614,7 +803,13 @@ impl coord_storage::Persistence for Stamped {
         {
             return Err(coord_storage::Refused::QueueFull);
         }
-        if self.hold {
+        if self.hold
+            || (self.hold_applications
+                && matches!(
+                    kind,
+                    coord_storage::journaled::TransitionKind::Application { .. }
+                ))
+        {
             self.held.push(batch.barrier);
             return Ok(());
         }
@@ -639,12 +834,31 @@ impl coord_storage::Persistence for Stamped {
     fn follow_ballot(&mut self, ballot: Ballot) {
         self.ballot = Some(ballot);
     }
+    /// Held back, an execution group's batches never reach the reference
+    /// store, so a group can be opened over it: nothing of it is planned
+    /// against a base that store would have to count.
+    fn chains_applications(&self) -> bool {
+        self.hold_applications
+    }
     fn fence(
         &mut self,
         promised: Ballot,
     ) -> Result<Vec<coord_core::event::StorageEvent>, coord_store_api::engine::EngineError> {
         self.fences.push(promised);
-        coord_storage::Persistence::fence(&mut self.inner, promised)
+        let mut refused = Vec::new();
+        if self.refuse_held_at_fence {
+            refused.extend(self.held.drain(..).map(|barrier_id| {
+                coord_core::event::StorageEvent::Failed {
+                    barrier_id,
+                    error: coord_core::event::StorageError::DefinitelyNotCommitted,
+                }
+            }));
+        }
+        refused.extend(coord_storage::Persistence::fence(
+            &mut self.inner,
+            promised,
+        )?);
+        Ok(refused)
     }
 }
 
@@ -680,6 +894,8 @@ fn stamped_at(me: u8, at: Option<coord_types::ids::ExecutionPosition>) -> Voter<
             hold: false,
             held: Vec::new(),
             room: None,
+            hold_applications: false,
+            refuse_held_at_fence: false,
         },
         alloc,
     )
@@ -733,6 +949,7 @@ fn new_leader(voter: &mut Voter<Stamped>, from: u8, ballot: Ballot) -> coord_dae
             coord_consensus::ProtocolMessage::NewLeader {
                 ballot,
                 executed: coord_types::ids::ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId(r(from).0),
             }
             .encode(),
         )
@@ -841,6 +1058,7 @@ fn a_frame_on_a_non_voter_link_moves_nothing_though_it_names_a_voter() {
     let campaign = coord_consensus::ProtocolMessage::NewLeader {
         ballot: candidate,
         executed: coord_types::ids::ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId(r(1).0),
     }
     .encode();
     let ask = coord_consensus::ProtocolMessage::CatchUpRequest {
@@ -1048,6 +1266,7 @@ fn a_transition_refused_as_fenced_fails_its_barrier_and_the_voter_serves_on() {
             coord_consensus::ProtocolMessage::NewLeader {
                 ballot: candidate,
                 executed: coord_types::ids::ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId(r(1).0),
             }
             .encode(),
         )
@@ -1226,6 +1445,8 @@ fn the_store_records_under_the_ballot_the_voter_is_at() {
             hold: false,
             held: Vec::new(),
             room: None,
+            hold_applications: false,
+            refuse_held_at_fence: false,
         },
         alloc,
     )
@@ -1309,6 +1530,8 @@ fn a_step_that_asks_for_more_than_the_queue_holds_is_carried_out() {
             })
             .collect(),
         reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
     };
     voter
         .on_peer(
@@ -1438,4 +1661,1597 @@ fn both_of_a_commands_batches_fail_then_a_later_vote_names_it() {
             e.deps
         );
     }
+}
+
+/// Give `voter` the peer store check (task-d121, C1).
+fn keep_peer_stores(voter: &mut Voter<Stamped>) {
+    voter
+        .node_mut()
+        .keep_peer_stores(coord_daemon::peer_store::PeerStores::new(
+            inc(),
+            BootId([7; 16]),
+        ));
+}
+
+/// The store `voter`'s store durably records for `about` under
+/// `incarnation`, read by key as a restart reads it.
+fn durable_row(
+    voter: &Voter<Stamped>,
+    about: ReplicaId,
+    incarnation: ReplicaIncarnation,
+) -> Option<coord_types::ids::StoreInstanceId> {
+    let gated = coord_storage::Persistence::reader(voter.node().applier().store())
+        .snapshot()
+        .expect("a view");
+    coord_checkpoint::peer_store::read_peer_store(gated.view(), &about, incarnation)
+        .expect("the row reads")
+        .map(|row| row.store)
+}
+
+/// The frames in `out` for `to`, undecoded, as the link carries them.
+fn frames_to(out: &coord_daemon::Outbound, to: ReplicaId) -> Vec<Vec<u8>> {
+    out.peer
+        .iter()
+        .filter(|(peer, _)| peer.replica == to)
+        .map(|(_, bytes)| bytes.clone())
+        .collect()
+}
+
+/// A follower's answer to `candidate`'s `NewLeader`: its promise and its
+/// report pages, as its own machine sends them.
+fn answer(candidate: Ballot) -> Vec<Vec<u8>> {
+    let mut peer = stamped(2);
+    let frames = frames_to(&new_leader(&mut peer, 1, candidate), r(1));
+    let decoded: Vec<_> = frames
+        .iter()
+        .filter_map(|f| coord_consensus::ProtocolMessage::decode(f).ok())
+        .collect();
+    assert!(
+        decoded
+            .iter()
+            .any(|m| matches!(m, coord_consensus::ProtocolMessage::Promise { .. })),
+        "the peer promised: {decoded:?}"
+    );
+    assert!(
+        decoded
+            .iter()
+            .any(|m| matches!(m, coord_consensus::ProtocolMessage::ReportPage(_))),
+        "the peer reported: {decoded:?}"
+    );
+    frames
+}
+
+fn is_sync(m: &coord_consensus::ProtocolMessage) -> bool {
+    matches!(m, coord_consensus::ProtocolMessage::Sync(_))
+}
+
+/// A peer's first promise and report under an incarnation wait for the
+/// row recording its store to be durable, and only then reach the
+/// candidate's machine (task-d121, C1). The row is what a restart reads.
+#[test]
+fn a_peers_first_promise_and_report_wait_for_its_store_row() {
+    let mut candidate = stamped(1);
+    keep_peer_stores(&mut candidate);
+    let (campaigned, _) = candidate
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    let frames = answer(campaigned);
+    // From here a batch waits for the turn's flush, as in `coordd`.
+    candidate.node_mut().lower_in_groups();
+    let mut sent = Vec::new();
+    for frame in frames.clone() {
+        let out = candidate
+            .on_peer(PeerProvenance::from_local_voter(r(2), inc()), frame)
+            .expect("stepped");
+        sent.extend(messages(&out));
+    }
+    assert_eq!(
+        candidate.held_peers(),
+        frames.len(),
+        "all held behind the row"
+    );
+    let counts = candidate.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.recorded, 1, "one row for the peer");
+    assert_eq!(counts.held, frames.len() as u64 - 1);
+    assert_eq!(counts.refused, 0);
+    assert!(
+        !sent.iter().any(|(_, m)| is_sync(m)),
+        "won on a row not durable"
+    );
+    for _ in 0..4 {
+        sent.extend(messages(&candidate.flush().expect("flushed")));
+        sent.extend(messages(&candidate.finish().expect("finished")));
+    }
+    assert_eq!(
+        candidate.held_peers(),
+        0,
+        "handed on once the row is durable"
+    );
+    let counted = sent
+        .iter()
+        .find_map(|(_, m)| match m {
+            coord_consensus::ProtocolMessage::Sync(d) => Some(d.counted.clone()),
+            _ => None,
+        })
+        .expect("the campaign counted the peer");
+    // The Sync names the store of every voter it counted, the
+    // candidate's own among them.
+    assert_eq!(
+        counted,
+        [1, 2]
+            .into_iter()
+            .map(|i| (
+                r(i),
+                coord_consensus::CountedStore {
+                    incarnation: inc(),
+                    store: coord_types::ids::StoreInstanceId(r(i).0),
+                }
+            ))
+            .collect(),
+    );
+    assert_eq!(
+        durable_row(&candidate, r(2), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(2).0)),
+        "a restart reads the peer's store"
+    );
+}
+
+/// A promise and report from another store than the one recorded for the
+/// peer are refused, logged and counted, and the campaign never counts
+/// them: a voter wiped and initialized again under its identity (task-d121,
+/// C1). The same voter back under a new incarnation is not refused.
+#[test]
+fn a_promise_and_report_from_another_store_are_refused() {
+    let mut candidate = stamped(1);
+    // The peer's store as this voter first heard it, before the wipe.
+    {
+        let row = coord_checkpoint::peer_store::PeerStoreV1 {
+            voter: r(2),
+            incarnation: inc(),
+            store: coord_types::ids::StoreInstanceId([0xee; 16]),
+        };
+        let store = &mut candidate.node_mut().applier_mut().store_mut().inner;
+        store
+            .submit(coord_core::effect::PersistBatch {
+                barrier: BarrierAllocator::new(inc(), BootId([7; 16]))
+                    .for_runtime()
+                    .allocate(),
+                base: None,
+                updates: vec![row.update().expect("encoded")],
+            })
+            .expect("taken");
+        store.flush().expect("flushed");
+    }
+    keep_peer_stores(&mut candidate);
+    let (campaigned, _) = candidate
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    let frames = answer(campaigned);
+    let mut sent = Vec::new();
+    for frame in frames.clone() {
+        let out = candidate
+            .on_peer(PeerProvenance::from_local_voter(r(2), inc()), frame)
+            .expect("stepped");
+        sent.extend(messages(&out));
+    }
+    sent.extend(messages(&candidate.flush().expect("flushed")));
+    assert_eq!(candidate.held_peers(), 0);
+    let counts = candidate.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.refused, frames.len() as u64, "every frame refused");
+    assert_eq!(counts.recorded, 0);
+    assert!(
+        !sent.iter().any(|(_, m)| is_sync(m)),
+        "counted a wiped voter"
+    );
+    let rejections = candidate.take_rejections();
+    assert!(
+        rejections.iter().any(|r| r.contains("wiped")),
+        "the refusal is logged: {rejections:?}"
+    );
+    // Back through membership as a new generation: recorded, not refused.
+    let next = inc().checked_next().expect("an incarnation");
+    candidate
+        .on_peer(
+            PeerProvenance::from_local_voter(r(2), next),
+            frames[0].clone(),
+        )
+        .expect("stepped");
+    let counts = candidate.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.recorded, 1, "a new generation is recorded");
+    assert_eq!(counts.refused, frames.len() as u64);
+}
+
+/// A row whose batch fails is forgotten: what it held is dropped, and the
+/// peer's next promise is recorded again (task-d121, C1).
+#[test]
+fn a_store_row_that_fails_is_recorded_again() {
+    let mut candidate = stamped(1);
+    keep_peer_stores(&mut candidate);
+    let (campaigned, _) = candidate
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    let frames = answer(campaigned);
+    candidate.node_mut().applier_mut().store_mut().hold = true;
+    candidate
+        .on_peer(
+            PeerProvenance::from_local_voter(r(2), inc()),
+            frames[0].clone(),
+        )
+        .expect("stepped");
+    assert_eq!(candidate.held_peers(), 1);
+    let store = candidate.node_mut().applier_mut().store_mut();
+    store.hold = false;
+    let barrier = *store.held.last().expect("the row was taken");
+    assert!(barrier.sequence >= coord_core::outbox::PEER_STORE_BARRIERS);
+    let at = candidate.ballot();
+    candidate
+        .node_mut()
+        .on_storage(
+            coord_core::event::StorageEvent::Failed {
+                barrier_id: barrier,
+                error: coord_core::event::StorageError::DefinitelyNotCommitted,
+            },
+            &at,
+        )
+        .expect("a failed row is a storage fact");
+    candidate.flush().expect("flushed");
+    assert_eq!(
+        candidate.held_peers(),
+        0,
+        "what the failed row held is dropped"
+    );
+    let counts = candidate.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.failed, 1);
+    assert_eq!(durable_row(&candidate, r(2), inc()), None);
+    let mut sent = Vec::new();
+    for frame in frames {
+        let out = candidate
+            .on_peer(PeerProvenance::from_local_voter(r(2), inc()), frame)
+            .expect("stepped");
+        sent.extend(messages(&out));
+    }
+    sent.extend(messages(&candidate.flush().expect("flushed")));
+    let counts = candidate.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.recorded, 2, "recorded again");
+    assert_eq!(candidate.held_peers(), 0);
+    assert!(
+        sent.iter().any(|(_, m)| is_sync(m)),
+        "the campaign counted the peer: {sent:?}"
+    );
+}
+
+/// Write a row recording `store` for voter `about` into `voter`'s store,
+/// as an earlier promise would have.
+fn write_store_row(voter: &mut Voter<Stamped>, about: ReplicaId, store: [u8; 16]) {
+    write_rows(
+        voter,
+        vec![coord_checkpoint::peer_store::PeerStoreV1 {
+            voter: about,
+            incarnation: inc(),
+            store: coord_types::ids::StoreInstanceId(store),
+        }],
+    );
+}
+
+/// Write `rows` into `voter`'s store, a hundred to a batch.
+fn write_rows(voter: &mut Voter<Stamped>, rows: Vec<coord_checkpoint::peer_store::PeerStoreV1>) {
+    let mut barriers = BarrierAllocator::new(inc(), BootId([7; 16])).for_runtime();
+    let inner = &mut voter.node_mut().applier_mut().store_mut().inner;
+    for chunk in rows.chunks(100) {
+        inner
+            .submit(coord_core::effect::PersistBatch {
+                barrier: barriers.allocate(),
+                base: None,
+                updates: chunk
+                    .iter()
+                    .map(|row| row.update().expect("encoded"))
+                    .collect(),
+            })
+            .expect("taken");
+    }
+    inner.flush().expect("flushed");
+}
+
+/// Candidate 1 campaigns and `peer` (replica 2) promises; the Sync frames
+/// the candidate sends the peer once it wins, and the ballot.
+fn won_with(peer: &mut Voter<Stamped>) -> (Ballot, Vec<Vec<u8>>) {
+    let mut candidate = stamped(1);
+    keep_peer_stores(&mut candidate);
+    let (campaigned, _) = candidate
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    let mut to_peer = Vec::new();
+    for frame in frames_to(&new_leader(peer, 1, campaigned), r(1)) {
+        let out = candidate
+            .on_peer(PeerProvenance::from_local_voter(r(2), inc()), frame)
+            .expect("stepped");
+        to_peer.extend(frames_to(&out, r(2)));
+    }
+    for _ in 0..4 {
+        to_peer.extend(frames_to(&candidate.flush().expect("flushed"), r(2)));
+        to_peer.extend(frames_to(&candidate.finish().expect("finished"), r(2)));
+    }
+    let syncs: Vec<_> = to_peer
+        .into_iter()
+        .filter(|f| matches!(coord_consensus::ProtocolMessage::decode(f), Ok(m) if is_sync(&m)))
+        .collect();
+    assert!(!syncs.is_empty(), "the candidate won");
+    (campaigned, syncs)
+}
+
+/// Deliver the Sync `frames` from candidate 1 to `voter`, and settle.
+fn install(voter: &mut Voter<Stamped>, frames: Vec<Vec<u8>>) {
+    for frame in frames {
+        voter
+            .on_peer(PeerProvenance::from_local_voter(r(1), inc()), frame)
+            .expect("stepped");
+    }
+    for _ in 0..4 {
+        voter.flush().expect("flushed");
+        voter.finish().expect("finished");
+    }
+}
+
+/// The candidate's `NewLeader` names its own store (task-d121, C4).
+#[test]
+fn a_new_leader_names_its_candidates_store() {
+    let mut candidate = stamped(1);
+    let (campaigned, out) = candidate
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    let mut sent = messages(&out);
+    for _ in 0..4 {
+        sent.extend(messages(&candidate.flush().expect("flushed")));
+        sent.extend(messages(&candidate.finish().expect("finished")));
+    }
+    let stores: Vec<_> = sent
+        .iter()
+        .filter_map(|(_, m)| match m {
+            coord_consensus::ProtocolMessage::NewLeader { ballot, store, .. }
+                if *ballot == campaigned =>
+            {
+                Some(*store)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!stores.is_empty(), "the candidate asked: {sent:?}");
+    assert!(
+        stores
+            .iter()
+            .all(|s| *s == coord_types::ids::StoreInstanceId(r(1).0)),
+        "{stores:?}"
+    );
+}
+
+/// A candidate wiped and initialized again under its identity asks for
+/// promises naming its new store (task-d121, C4): a voter that recorded
+/// its old store refuses to promise, logs and counts it, and doesn't
+/// take up the ballot. The same ask from the store it recorded is
+/// promised. This is the plan's wiped-candidate schedule at the voter
+/// the campaign needs: `f2` learned `f1`'s store, and `f1` comes back
+/// empty and campaigns.
+#[test]
+fn a_wiped_candidate_is_refused_a_promise() {
+    let mut peer = stamped(2);
+    keep_peer_stores(&mut peer);
+    let (campaigned, syncs) = won_with(&mut peer);
+    install(&mut peer, syncs);
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0))
+    );
+    let _ = peer.take_rejections();
+    let again = Ballot {
+        number: campaigned.number + 1,
+        ..campaigned
+    };
+    let ask = |store: [u8; 16]| {
+        coord_consensus::ProtocolMessage::NewLeader {
+            ballot: again,
+            executed: coord_types::ids::ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId(store),
+        }
+        .encode()
+    };
+    let promised = |out: &[(ReplicaId, coord_consensus::ProtocolMessage)]| {
+        out.iter().any(|(to, m)| {
+            *to == r(1)
+                && matches!(m, coord_consensus::ProtocolMessage::Promise { ballot, .. } if *ballot == again)
+        })
+    };
+    let mut sent = messages(
+        &peer
+            .on_peer(
+                PeerProvenance::from_local_voter(r(1), inc()),
+                ask([0xee; 16]),
+            )
+            .expect("stepped"),
+    );
+    for _ in 0..4 {
+        sent.extend(messages(&peer.flush().expect("flushed")));
+        sent.extend(messages(&peer.finish().expect("finished")));
+    }
+    assert!(!promised(&sent), "a wiped candidate was promised: {sent:?}");
+    assert_eq!(peer.ballot(), campaigned, "the ballot was not taken up");
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.refused_candidates, 1);
+    assert_eq!(counts.refused, 0, "no promise or report was refused");
+    let rejections = peer.take_rejections();
+    assert!(
+        rejections
+            .iter()
+            .any(|r| r.contains("a NewLeader") && r.contains("wiped")),
+        "{rejections:?}"
+    );
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0)),
+        "the row is kept"
+    );
+    // The same ask from the store recorded is promised.
+    let mut sent = messages(
+        &peer
+            .on_peer(PeerProvenance::from_local_voter(r(1), inc()), ask(r(1).0))
+            .expect("stepped"),
+    );
+    for _ in 0..4 {
+        sent.extend(messages(&peer.flush().expect("flushed")));
+        sent.extend(messages(&peer.finish().expect("finished")));
+    }
+    assert!(promised(&sent), "the recorded store was refused: {sent:?}");
+}
+
+/// The check's limit (task-d121, C5b; #312, lead): a voter with no row
+/// for the candidate promises a wiped candidate as before, whatever
+/// store its `NewLeader` names. The check covers a candidate only where
+/// its identity reached a voter the campaign needs, from its own
+/// promises or from a Sync that counted them, and claims nothing more.
+#[test]
+fn a_wiped_candidate_no_voter_recorded_is_promised() {
+    let mut peer = stamped(2);
+    keep_peer_stores(&mut peer);
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        None,
+        "no row for the candidate"
+    );
+    let (campaigned, _) = stamped(1)
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    let ask = coord_consensus::ProtocolMessage::NewLeader {
+        ballot: campaigned,
+        executed: coord_types::ids::ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId([0xee; 16]),
+    }
+    .encode();
+    let mut sent = messages(
+        &peer
+            .on_peer(PeerProvenance::from_local_voter(r(1), inc()), ask)
+            .expect("stepped"),
+    );
+    for _ in 0..4 {
+        sent.extend(messages(&peer.flush().expect("flushed")));
+        sent.extend(messages(&peer.finish().expect("finished")));
+    }
+    assert!(
+        sent.iter().any(|(to, m)| *to == r(1)
+            && matches!(m, coord_consensus::ProtocolMessage::Promise { ballot, .. } if *ballot == campaigned)),
+        "a voter with no row refused: {sent:?}"
+    );
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.refused_candidates, 0);
+}
+
+/// A Sync whose leader this voter recorded under another store than the
+/// one the Sync counts as its own is refused before the machine sees it
+/// (task-d121, C4), as that leader's `NewLeader` is; it was installed, and
+/// the disagreement only logged, before. The same Sync as its leader
+/// sent it is installed.
+#[test]
+fn a_sync_whose_leader_was_wiped_is_refused() {
+    let mut peer = stamped(2);
+    // The peer recorded the candidate's store earlier: from its promise,
+    // or from a Sync that counted it.
+    write_store_row(&mut peer, r(1), r(1).0);
+    keep_peer_stores(&mut peer);
+    let (campaigned, syncs) = won_with(&mut peer);
+    let wiped = syncs
+        .iter()
+        .map(
+            |frame| match coord_consensus::ProtocolMessage::decode(frame) {
+                Ok(coord_consensus::ProtocolMessage::Sync(mut decision)) => {
+                    decision
+                        .counted
+                        .get_mut(&r(1))
+                        .expect("the Sync counts its leader")
+                        .store = coord_types::ids::StoreInstanceId([0xee; 16]);
+                    coord_consensus::ProtocolMessage::Sync(decision).encode()
+                }
+                _ => frame.clone(),
+            },
+        )
+        .collect();
+    install(&mut peer, wiped);
+    assert!(
+        !peer.node().machine().synchronized_at(&campaigned),
+        "a wiped leader's Sync was installed"
+    );
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert!(counts.refused_syncs >= 1, "{counts:?}");
+    assert_eq!(counts.disagreed, 0, "refused, not installed and logged");
+    let rejections = peer.take_rejections();
+    assert!(
+        rejections
+            .iter()
+            .any(|r| r.contains("a Sync counting the store of its leader") && r.contains("refused")),
+        "{rejections:?}"
+    );
+    // The Sync as its leader sent it is installed.
+    install(&mut peer, syncs);
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+}
+
+/// A Sync held to install later is checked again when this voter records
+/// its leader's store (task-d121, C4; #332 review). Here it is held ahead of
+/// the voter's promise. It arrived before any row named its leader, and a
+/// Sync installed since counted another store for that leader. It is refused,
+/// logged and counted, and the promise that would have installed it installs
+/// nothing.
+#[test]
+fn a_held_sync_is_refused_once_its_leader_is_recorded_under_another_store() {
+    let mut peer = stamped(2);
+    keep_peer_stores(&mut peer);
+    let (campaigned, syncs) = won_with(&mut peer);
+    let decision = syncs
+        .iter()
+        .find_map(|f| match coord_consensus::ProtocolMessage::decode(f) {
+            Ok(coord_consensus::ProtocolMessage::Sync(d)) => Some(d),
+            _ => None,
+        })
+        .expect("a Sync");
+    let recorded = coord_types::ids::StoreInstanceId([0x0e; 16]);
+    // r0's Sync of a higher ballot, counting its own store as another one,
+    // arrives ahead of its NewLeader. No row names r0, so it is held.
+    let higher = Ballot {
+        number: campaigned.number + 1,
+        leader: r(0),
+        ..campaigned
+    };
+    let mut held = decision;
+    held.ballot = higher;
+    held.counted.insert(
+        r(0),
+        coord_consensus::CountedStore {
+            incarnation: inc(),
+            store: coord_types::ids::StoreInstanceId([0x0f; 16]),
+        },
+    );
+    peer.on_peer(
+        PeerProvenance::from_local_voter(r(0), inc()),
+        coord_consensus::ProtocolMessage::Sync(held).encode(),
+    )
+    .expect("stepped");
+    assert_eq!(
+        peer.node()
+            .peer_stores()
+            .expect("kept")
+            .counts
+            .refused_syncs,
+        0,
+        "held, not refused, as it arrived"
+    );
+    // Candidate 1's Sync counts r0 under `recorded`: installed, it records it.
+    let counting = syncs
+        .iter()
+        .map(
+            |frame| match coord_consensus::ProtocolMessage::decode(frame) {
+                Ok(coord_consensus::ProtocolMessage::Sync(mut decision)) => {
+                    decision.counted.insert(
+                        r(0),
+                        coord_consensus::CountedStore {
+                            incarnation: inc(),
+                            store: recorded,
+                        },
+                    );
+                    coord_consensus::ProtocolMessage::Sync(decision).encode()
+                }
+                _ => frame.clone(),
+            },
+        )
+        .collect();
+    install(&mut peer, counting);
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+    assert_eq!(durable_row(&peer, r(0), inc()), Some(recorded));
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.refused_syncs, 1, "{counts:?}");
+    let rejections = peer.take_rejections();
+    assert!(
+        rejections
+            .iter()
+            .any(|r| r.contains("a Sync counting the store of its leader") && r.contains("refused")),
+        "{rejections:?}"
+    );
+    // r0's NewLeader naming the store recorded is promised, and the promise
+    // installs nothing.
+    let mut sent = messages(
+        &peer
+            .on_peer(
+                PeerProvenance::from_local_voter(r(0), inc()),
+                coord_consensus::ProtocolMessage::NewLeader {
+                    ballot: higher,
+                    executed: coord_types::ids::ExecutionPosition::ZERO,
+                    store: recorded,
+                }
+                .encode(),
+            )
+            .expect("stepped"),
+    );
+    for _ in 0..4 {
+        sent.extend(messages(&peer.flush().expect("flushed")));
+        sent.extend(messages(&peer.finish().expect("finished")));
+    }
+    assert!(
+        sent.iter().any(|(to, m)| *to == r(0)
+            && matches!(m, coord_consensus::ProtocolMessage::Promise { ballot, .. } if *ballot == higher)),
+        "r0 was promised: {sent:?}"
+    );
+    assert!(
+        !peer.node().machine().synchronized_at(&higher),
+        "the held Sync was installed"
+    );
+}
+
+/// A leader's saved Sync of a higher ballot is checked again when the
+/// leader steps down, before the follower it becomes replays it (task-d121,
+/// C4; #332 review). The Sync arrived before any row named its leader, and
+/// a row recorded since names another store for that leader. The leader
+/// promises the candidate's `NewLeader` under the recorded store, and the
+/// saved Sync is refused, logged and counted, not installed.
+#[test]
+fn a_leaders_saved_sync_is_refused_at_handoff_once_its_leader_is_recorded_under_another_store() {
+    let mut peer = stamped(2);
+    let (campaigned, syncs) = won_with(&mut peer);
+    let recorded = coord_types::ids::StoreInstanceId(r(1).0);
+    let mut voter = stamped(0);
+    keep_peer_stores(&mut voter);
+    assert!(voter.leads());
+    // Candidate 1's Sync, counting its own store as another one, reaches
+    // the leader ahead of its NewLeader. No row names r1: it is saved.
+    for frame in syncs {
+        let frame = match coord_consensus::ProtocolMessage::decode(&frame) {
+            Ok(coord_consensus::ProtocolMessage::Sync(mut decision)) => {
+                decision.counted.insert(
+                    r(1),
+                    coord_consensus::CountedStore {
+                        incarnation: inc(),
+                        store: coord_types::ids::StoreInstanceId([0x0f; 16]),
+                    },
+                );
+                coord_consensus::ProtocolMessage::Sync(decision).encode()
+            }
+            _ => frame,
+        };
+        voter
+            .on_peer(PeerProvenance::from_local_voter(r(1), inc()), frame)
+            .expect("stepped");
+    }
+    assert!(voter.leads(), "a Sync alone does not depose");
+    match voter.node().machine() {
+        Machine::Leader(l) => assert!(l.pending_sync().is_some(), "the Sync is saved"),
+        Machine::Follower(_) => panic!("still the leader"),
+    }
+    assert_eq!(
+        voter
+            .node()
+            .peer_stores()
+            .expect("kept")
+            .counts
+            .refused_syncs,
+        0,
+        "saved, not refused, as it arrived"
+    );
+    // A row recorded since names r1 under `recorded`.
+    write_store_row(&mut voter, r(1), recorded.0);
+    // r1's NewLeader names the store recorded: promised, and the leader
+    // steps down.
+    let mut sent = messages(&new_leader(&mut voter, 1, campaigned));
+    for _ in 0..4 {
+        sent.extend(messages(&voter.flush().expect("flushed")));
+        sent.extend(messages(&voter.finish().expect("finished")));
+    }
+    assert!(!voter.leads(), "the deposed leader still leads");
+    assert!(
+        sent.iter().any(|(to, m)| *to == r(1)
+            && matches!(m, coord_consensus::ProtocolMessage::Promise { ballot, .. } if *ballot == campaigned)),
+        "r1 was promised: {sent:?}"
+    );
+    let counts = voter.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.refused_candidates, 0, "{counts:?}");
+    assert_eq!(counts.refused_syncs, 1, "{counts:?}");
+    let rejections = voter.take_rejections();
+    assert!(
+        rejections
+            .iter()
+            .any(|r| r.contains("a Sync counting the store of its leader") && r.contains("refused")),
+        "{rejections:?}"
+    );
+    assert!(
+        !voter.node().machine().synchronized_at(&campaigned),
+        "the saved Sync was installed"
+    );
+}
+
+/// A Sync's counted entry that names no voter of the epoch is skipped
+/// unread (#326 review): a Sync costs at most one row per voter.
+#[test]
+fn a_counted_store_of_no_voter_is_not_learned() {
+    let mut peer = stamped(2);
+    keep_peer_stores(&mut peer);
+    let (campaigned, syncs) = won_with(&mut peer);
+    let stranger = r(9);
+    let syncs = syncs
+        .into_iter()
+        .map(
+            |frame| match coord_consensus::ProtocolMessage::decode(&frame) {
+                Ok(coord_consensus::ProtocolMessage::Sync(mut decision)) => {
+                    decision.counted.insert(
+                        stranger,
+                        coord_consensus::recovery::CountedStore {
+                            incarnation: inc(),
+                            store: coord_types::ids::StoreInstanceId([0x99; 16]),
+                        },
+                    );
+                    coord_consensus::ProtocolMessage::Sync(decision).encode()
+                }
+                _ => frame,
+            },
+        )
+        .collect();
+    install(&mut peer, syncs);
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.learned, 1, "the candidate's store alone");
+    assert_eq!(durable_row(&peer, stranger, inc()), None);
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0))
+    );
+}
+
+/// A voter that installs a Sync records the store of each voter it
+/// counted that it has no row for (task-d121, C1): here the candidate's,
+/// whose promise it never received.
+#[test]
+fn a_voter_that_installs_a_sync_learns_the_stores_it_counted() {
+    let mut peer = stamped(2);
+    keep_peer_stores(&mut peer);
+    let (campaigned, syncs) = won_with(&mut peer);
+    install(&mut peer, syncs);
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.learned, 1, "the candidate's store, not its own");
+    assert_eq!(counts.disagreed, 0);
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0)),
+        "a restart reads the candidate's store"
+    );
+    assert_eq!(durable_row(&peer, r(2), inc()), None, "no row for itself");
+}
+
+/// A voter that lowers in groups, as `coordd` does, installs a Sync only
+/// once a later flush makes its batch durable. It still learns the stores
+/// the Sync counted, then (Codex on #326).
+#[test]
+fn a_voter_that_installs_a_sync_in_groups_learns_the_stores_it_counted() {
+    let mut peer = stamped(2);
+    peer.node_mut().lower_in_groups();
+    keep_peer_stores(&mut peer);
+    let (campaigned, syncs) = won_with(&mut peer);
+    for frame in syncs {
+        peer.on_peer(PeerProvenance::from_local_voter(r(1), inc()), frame)
+            .expect("stepped");
+    }
+    assert!(
+        !peer.node().machine().synchronized_at(&campaigned),
+        "the install waits for a flush"
+    );
+    for _ in 0..4 {
+        peer.flush().expect("flushed");
+        peer.finish().expect("finished");
+    }
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.learned, 1, "learned once the install completed");
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0))
+    );
+}
+
+/// Syncs of higher ballots that arrive while one of a lower ballot waits
+/// for its flush, ahead of their NewLeader and never installed, don't
+/// cost the lower one its counted stores, however many arrive (task-d121,
+/// C1; Codex on #326).
+#[test]
+fn higher_syncs_never_installed_leave_the_installed_one_learned() {
+    let mut peer = stamped(2);
+    peer.node_mut().lower_in_groups();
+    keep_peer_stores(&mut peer);
+    let (campaigned, syncs) = won_with(&mut peer);
+    let decision = syncs
+        .iter()
+        .find_map(|f| match coord_consensus::ProtocolMessage::decode(f) {
+            Ok(coord_consensus::ProtocolMessage::Sync(d)) => Some(d),
+            _ => None,
+        })
+        .expect("a Sync");
+    for frame in syncs {
+        peer.on_peer(PeerProvenance::from_local_voter(r(1), inc()), frame)
+            .expect("stepped");
+    }
+    assert!(!peer.node().machine().synchronized_at(&campaigned));
+    // Five higher ballots' Syncs from r0, each counting another store for
+    // r0, none of whose NewLeader ever arrives.
+    for n in 1..=5 {
+        let mut higher = decision.clone();
+        higher.ballot = Ballot {
+            number: campaigned.number + n,
+            leader: r(0),
+            ..campaigned
+        };
+        higher.counted.insert(
+            r(0),
+            coord_consensus::CountedStore {
+                incarnation: inc(),
+                store: coord_types::ids::StoreInstanceId([0x0f; 16]),
+            },
+        );
+        peer.on_peer(
+            PeerProvenance::from_local_voter(r(0), inc()),
+            coord_consensus::ProtocolMessage::Sync(higher).encode(),
+        )
+        .expect("stepped");
+    }
+    for _ in 0..4 {
+        peer.flush().expect("flushed");
+        peer.finish().expect("finished");
+    }
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+    assert_eq!(peer.node().peer_stores().expect("kept").counts.learned, 1);
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0))
+    );
+    assert_eq!(durable_row(&peer, r(0), inc()), None, "never installed");
+}
+
+/// A voter that installed a Sync before it kept its peer stores, as a
+/// voter does that stopped between the install and the rows' batch,
+/// learns the stores it counted from the Sync's durable row at its next
+/// step (task-d121, C1; Codex on #326).
+#[test]
+fn a_voter_resuming_an_installed_sync_learns_the_stores_it_counted() {
+    let mut peer = stamped(2);
+    let (campaigned, syncs) = won_with(&mut peer);
+    install(&mut peer, syncs);
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+    assert_eq!(durable_row(&peer, r(1), inc()), None, "nothing learned");
+    keep_peer_stores(&mut peer);
+    peer.flush().expect("flushed");
+    peer.finish().expect("finished");
+    assert_eq!(peer.node().peer_stores().expect("kept").counts.learned, 1);
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0))
+    );
+}
+
+/// A voter that restarts after its Sync became durable and before the
+/// stores it counted did restores them before it admits a peer's frame
+/// (from Codex's review of C1): the first promise that comes from a
+/// wiped peer's new store is refused, not recorded in place of the store
+/// the Sync counted.
+#[test]
+fn a_resumed_voter_restores_the_counted_stores_before_a_promise() {
+    let mut peer = stamped(2);
+    let (campaigned, syncs) = won_with(&mut peer);
+    install(&mut peer, syncs);
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+    assert_eq!(durable_row(&peer, r(1), inc()), None, "nothing learned");
+    keep_peer_stores(&mut peer);
+    let wiped = coord_types::ids::StoreInstanceId([0xee; 16]);
+    let promise = coord_consensus::ProtocolMessage::Promise {
+        ballot: campaigned,
+        synced: campaigned,
+        replica: r(1),
+        store: wiped,
+    };
+    peer.on_peer(
+        PeerProvenance::from_local_voter(r(1), inc()),
+        promise.encode(),
+    )
+    .expect("stepped");
+    for _ in 0..4 {
+        peer.flush().expect("flushed");
+        peer.finish().expect("finished");
+    }
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.refused, 1, "the wiped store is refused");
+    assert_eq!(counts.recorded, 0);
+    assert_eq!(counts.learned, 1);
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0)),
+        "the store the Sync counted"
+    );
+}
+
+/// The stores a Sync counted are learned from the selection the machine
+/// installed, not from the projection, which a pipelined materializer
+/// can leave behind the journal (from Codex's review of C1): with the
+/// Sync row not visible, a wiped peer's promise is still refused.
+#[test]
+fn a_sync_row_not_yet_visible_still_teaches_the_counted_stores() {
+    let mut peer = stamped(2);
+    let (campaigned, syncs) = won_with(&mut peer);
+    install(&mut peer, syncs);
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+    // The projection without the Sync row, as a materializer behind the
+    // journal leaves it.
+    {
+        let inner = &mut peer.node_mut().applier_mut().store_mut().inner;
+        inner
+            .submit(coord_core::effect::PersistBatch {
+                barrier: BarrierAllocator::new(inc(), BootId([7; 16]))
+                    .for_runtime()
+                    .allocate(),
+                base: None,
+                updates: vec![coord_core::effect::StoreUpdate {
+                    collection: coord_store_api::registry::Collection::ProtocolV1.id(),
+                    key: coord_consensus::sync_key(campaigned.epoch, &campaigned),
+                    value: None,
+                }],
+            })
+            .expect("taken");
+        inner.flush().expect("flushed");
+    }
+    keep_peer_stores(&mut peer);
+    let promise = coord_consensus::ProtocolMessage::Promise {
+        ballot: campaigned,
+        synced: campaigned,
+        replica: r(1),
+        store: coord_types::ids::StoreInstanceId([0xee; 16]),
+    };
+    peer.on_peer(
+        PeerProvenance::from_local_voter(r(1), inc()),
+        promise.encode(),
+    )
+    .expect("stepped");
+    for _ in 0..4 {
+        peer.flush().expect("flushed");
+        peer.finish().expect("finished");
+    }
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.refused, 1, "the wiped store is refused");
+    assert_eq!(counts.recorded, 0);
+    assert_eq!(counts.learned, 1);
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0))
+    );
+}
+
+/// A learned row whose batch fails is learned again before the next peer
+/// frame is checked (from Codex's review of C1): the Sync is still
+/// installed, and a wiped peer's promise is refused.
+#[test]
+fn a_learned_row_that_fails_is_learned_again() {
+    let mut peer = stamped(2);
+    let (campaigned, syncs) = won_with(&mut peer);
+    install(&mut peer, syncs);
+    assert!(peer.node().machine().synchronized_at(&campaigned));
+    keep_peer_stores(&mut peer);
+    peer.node_mut().applier_mut().store_mut().hold = true;
+    peer.flush().expect("flushed");
+    assert_eq!(peer.node().peer_stores().expect("kept").counts.learned, 1);
+    let store = peer.node_mut().applier_mut().store_mut();
+    store.hold = false;
+    let barrier = *store.held.last().expect("the learned row was taken");
+    let at = peer.ballot();
+    peer.node_mut()
+        .on_storage(
+            coord_core::event::StorageEvent::Failed {
+                barrier_id: barrier,
+                error: coord_core::event::StorageError::DefinitelyNotCommitted,
+            },
+            &at,
+        )
+        .expect("a failed row is a storage fact");
+    peer.flush().expect("flushed");
+    let promise = coord_consensus::ProtocolMessage::Promise {
+        ballot: campaigned,
+        synced: campaigned,
+        replica: r(1),
+        store: coord_types::ids::StoreInstanceId([0xee; 16]),
+    };
+    peer.on_peer(
+        PeerProvenance::from_local_voter(r(1), inc()),
+        promise.encode(),
+    )
+    .expect("stepped");
+    for _ in 0..4 {
+        peer.flush().expect("flushed");
+        peer.finish().expect("finished");
+    }
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.failed, 1);
+    assert_eq!(counts.refused, 1, "the wiped store is refused");
+    assert_eq!(counts.recorded, 0);
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0)),
+        "learned again"
+    );
+}
+
+/// A Sync whose row becomes durable after a higher promise's is kept as
+/// the synchronized selection without being activated, and the stores it
+/// counted are learned all the same (from Astra's review of C1): the
+/// active quorum stays where it was, and nothing else would record them.
+#[test]
+fn a_superseded_sync_still_teaches_the_counted_stores() {
+    let mut peer = stamped(2);
+    keep_peer_stores(&mut peer);
+    let (campaigned, syncs) = won_with(&mut peer);
+    peer.node_mut().applier_mut().store_mut().hold = true;
+    for frame in syncs {
+        peer.on_peer(PeerProvenance::from_local_voter(r(1), inc()), frame)
+            .expect("stepped");
+    }
+    let higher = Ballot {
+        epoch: campaigned.epoch,
+        number: campaigned.number + 1,
+        leader: r(0),
+    };
+    new_leader(&mut peer, 0, higher);
+    let mut held = core::mem::take(&mut peer.node_mut().applier_mut().store_mut().held);
+    assert!(
+        held.len() >= 2,
+        "the Sync row and the promise row: {held:?}"
+    );
+    peer.node_mut().applier_mut().store_mut().hold = false;
+    // The higher promise's row lands first, then the Sync's.
+    let promise = held.pop().expect("the promise row");
+    held.insert(0, promise);
+    let at = peer.ballot();
+    for (seq, barrier) in held.into_iter().enumerate() {
+        peer.node_mut()
+            .on_storage(
+                coord_core::event::StorageEvent::JournalDurable {
+                    barrier_id: barrier,
+                    journal_seq: coord_types::ids::LocalJournalSeq::new(seq as u64 + 1000)
+                        .expect("a sequence"),
+                },
+                &at,
+            )
+            .expect("a storage fact");
+    }
+    for _ in 0..4 {
+        peer.flush().expect("flushed");
+        peer.finish().expect("finished");
+    }
+    assert!(
+        !peer.node().machine().synchronized_at(&campaigned),
+        "superseded, not activated"
+    );
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.learned, 1, "the Sync's leader's store");
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0))
+    );
+}
+
+/// A Sync that counted another store for a voter than the one this voter
+/// recorded is installed all the same, and the row is kept; the
+/// disagreement is logged and counted (task-d121, C1).
+#[test]
+fn a_sync_that_counted_another_store_is_installed_and_the_row_kept() {
+    let mut peer = stamped(2);
+    // A voter other than the Sync's leader: a disagreement over the
+    // leader's own store refuses the Sync (C4,
+    // `a_sync_whose_leader_was_wiped_is_refused`).
+    write_store_row(&mut peer, r(0), [0xee; 16]);
+    keep_peer_stores(&mut peer);
+    let (campaigned, syncs) = won_with(&mut peer);
+    let syncs = syncs
+        .into_iter()
+        .map(
+            |frame| match coord_consensus::ProtocolMessage::decode(&frame) {
+                Ok(coord_consensus::ProtocolMessage::Sync(mut decision)) => {
+                    decision.counted.insert(
+                        r(0),
+                        coord_consensus::recovery::CountedStore {
+                            incarnation: inc(),
+                            store: coord_types::ids::StoreInstanceId(r(0).0),
+                        },
+                    );
+                    coord_consensus::ProtocolMessage::Sync(decision).encode()
+                }
+                _ => frame,
+            },
+        )
+        .collect();
+    install(&mut peer, syncs);
+    assert!(
+        peer.node().machine().synchronized_at(&campaigned),
+        "installed"
+    );
+    let counts = peer.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.disagreed, 1);
+    assert_eq!(counts.learned, 1, "the leader's own store");
+    assert_eq!(counts.refused_syncs, 0);
+    let rejections = peer.take_rejections();
+    assert!(
+        rejections
+            .iter()
+            .any(|r| r.contains("counted store") && r.contains("installed")),
+        "the disagreement is logged: {rejections:?}"
+    );
+    assert_eq!(
+        durable_row(&peer, r(0), inc()),
+        Some(coord_types::ids::StoreInstanceId([0xee; 16])),
+        "the row is never overwritten"
+    );
+}
+
+/// A peer whose history holds more rows than any whole read of them
+/// allowed is served: each row is read by its key (from Astra's review of
+/// C1, where 1,025 rows kept a voter from reopening).
+#[test]
+fn a_peer_history_of_any_length_is_served() {
+    let mut candidate = stamped(1);
+    let last = 1_100u64;
+    write_rows(
+        &mut candidate,
+        (1..=last)
+            .map(|i| coord_checkpoint::peer_store::PeerStoreV1 {
+                voter: r(2),
+                incarnation: ReplicaIncarnation::new(i).unwrap(),
+                store: coord_types::ids::StoreInstanceId(r(2).0),
+            })
+            .collect(),
+    );
+    keep_peer_stores(&mut candidate);
+    let (campaigned, _) = candidate
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    let frames = answer(campaigned);
+    let mut sent = Vec::new();
+    for frame in frames.clone() {
+        let out = candidate
+            .on_peer(
+                PeerProvenance::from_local_voter(r(2), ReplicaIncarnation::new(last).unwrap()),
+                frame,
+            )
+            .expect("stepped");
+        sent.extend(messages(&out));
+    }
+    let counts = candidate.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.matched, frames.len() as u64, "the row read by key");
+    assert_eq!(counts.recorded, 0);
+    assert!(
+        sent.iter().any(|(_, m)| is_sync(m)),
+        "the campaign counted the peer: {sent:?}"
+    );
+}
+
+/// A peer's retries while its row is in the journal are held once each,
+/// not once per retry (from Astra's review of C1: three copies of one page
+/// were held).
+#[test]
+fn a_retried_page_waits_once_behind_its_store_row() {
+    let mut candidate = stamped(1);
+    keep_peer_stores(&mut candidate);
+    let (campaigned, _) = candidate
+        .campaign()
+        .expect("stepped")
+        .expect("a follower campaigns");
+    let page = answer(campaigned)
+        .into_iter()
+        .find(|f| {
+            matches!(
+                coord_consensus::ProtocolMessage::decode(f),
+                Ok(coord_consensus::ProtocolMessage::ReportPage(_))
+            )
+        })
+        .expect("a page");
+    candidate.node_mut().applier_mut().store_mut().hold = true;
+    for _ in 0..3 {
+        candidate
+            .on_peer(PeerProvenance::from_local_voter(r(2), inc()), page.clone())
+            .expect("stepped");
+    }
+    assert_eq!(candidate.held_peers(), 1, "one copy held");
+    let counts = candidate.node().peer_stores().expect("kept").counts;
+    assert_eq!(counts.recorded, 1);
+    assert_eq!(counts.duplicates, 2);
+}
+
+/// A committed nothing executes at a voter as its canonical refusal
+/// (task-d121, C2b): the runtime waits for no payload, the command takes
+/// the next position, and its executed row holds the one digest a decided
+/// nothing's row holds, with no payload row at its position. Here the
+/// nothing reaches the follower as a Sync entry at COMMIT.
+#[test]
+fn a_committed_nothing_executes_as_its_canonical_refusal() {
+    use coord_store_api::engine::OrderedRead as _;
+    use coord_store_api::registry::Collection;
+    let mut voter = stamped(2);
+    let before = voter.node().machine().executed_through();
+    let candidate = Ballot {
+        epoch: epoch(),
+        number: 1,
+        leader: r(1),
+    };
+    new_leader(&mut voter, 1, candidate);
+    let nothing = coord_types::CommandId(Digest32([0x4e; 32]));
+    let decision = coord_consensus::SyncDecision {
+        ballot: candidate,
+        source_ballot: ballot(),
+        entries: [(
+            nothing,
+            coord_consensus::SyncEntry {
+                command: nothing,
+                phase: coord_consensus::Phase::Commit,
+                deps: Vec::new(),
+                path: coord_consensus::empty_path(),
+                paths: Vec::new(),
+                seqnum: 0,
+                admission: Some(coord_consensus::commands::NOTHING_ADMISSION),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    install(
+        &mut voter,
+        vec![coord_consensus::ProtocolMessage::Sync(decision).encode()],
+    );
+    let after = voter.node().machine().executed_through();
+    assert_eq!(
+        after.get(),
+        before.get() + 1,
+        "the nothing took one position"
+    );
+    let gated = voter
+        .node()
+        .applier()
+        .store()
+        .inner
+        .reader()
+        .snapshot()
+        .unwrap();
+    let at = coord_storage::codecs::position_key(after);
+    let bytes = gated
+        .view()
+        .get(Collection::ExecutionV1.id(), &at)
+        .unwrap()
+        .expect("executed");
+    let execution = coord_storage::codecs::decode_execution(&bytes).unwrap();
+    assert_eq!(execution.command, nothing);
+    assert_eq!(execution.executed.revision, None);
+    assert_eq!(
+        execution.executed.result_digest,
+        coord_storage::retry::decided_nothing_digest()
+    );
+    assert!(
+        gated
+            .view()
+            .get(Collection::PayloadV1.id(), &at)
+            .unwrap()
+            .is_none()
+    );
+    // Its collector settles it from this row by command id (#325): an
+    // executed nothing writes no record under its key.
+    let key = |sequence: u64| RetryKey {
+        cluster_id: ClusterId([1; 16]),
+        domain_id: DomainId([2; 16]),
+        session_id: SessionId([3; 16]),
+        client_instance_id: ClientInstanceId([4; 16]),
+        request_sequence: RequestSequence::new(sequence).unwrap(),
+    };
+    let mut reads = coord_daemon::settle::RecordReads::default();
+    let read = reads.read(voter.node().applier(), [(nothing, key(900))]);
+    assert!(read.conflicts.is_empty());
+    let [(settled, record)] = read.records.as_slice() else {
+        panic!("{:?}", read.records);
+    };
+    assert_eq!(*settled, nothing);
+    assert_eq!(record.command_id, nothing);
+    assert_eq!(record.position, after);
+    assert_eq!(record.revision, None);
+    assert_eq!(
+        record.response,
+        coord_storage::retry::decided_nothing_response()
+    );
+    assert_eq!(
+        record.result_digest,
+        coord_storage::retry::decided_nothing_digest()
+    );
+    // A nothing writes no record under its key, so a later command may
+    // take it (Astra on #328). Its own execution still answers it, and
+    // only it: another command without one, under that key, is that
+    // record's conflict.
+    let later = coord_types::CommandId(Digest32([0x77; 32]));
+    let response = vec![0x01];
+    {
+        let mut barriers = BarrierAllocator::new(inc(), BootId([7; 16])).for_runtime();
+        let inner = &mut voter.node_mut().applier_mut().store_mut().inner;
+        let base = inner.application_base();
+        inner
+            .submit(coord_core::effect::PersistBatch {
+                barrier: barriers.allocate(),
+                base: Some(base),
+                updates: vec![coord_core::StoreUpdate {
+                    collection: Collection::RetryV1.id(),
+                    key: coord_storage::codecs::retry_key(&key(900)),
+                    value: Some(
+                        coord_storage::codecs::encode_retry(
+                            &coord_storage::codecs::RetryRecordV1 {
+                                command_id: later,
+                                position: after,
+                                revision: None,
+                                result_digest: coord_storage::retry::result_digest(&response),
+                                response,
+                            },
+                        )
+                        .unwrap(),
+                    ),
+                }],
+            })
+            .expect("taken");
+        inner.flush().expect("flushed");
+    }
+    let read = coord_daemon::settle::RecordReads::default().read(
+        voter.node().applier(),
+        [
+            (nothing, key(900)),
+            (coord_types::CommandId(Digest32([0x55; 32])), key(900)),
+        ],
+    );
+    let [(settled, record)] = read.records.as_slice() else {
+        panic!("{read:?}");
+    };
+    assert_eq!((*settled, record.command_id), (nothing, nothing));
+    assert_eq!(
+        read.conflicts,
+        vec![(coord_types::CommandId(Digest32([0x55; 32])), later)]
+    );
+    // The executed-row read the retired-command tripwire and a campaign's
+    // execution check go through finds the nothing's decided record. In
+    // C2a it found none, the donor serving no command without a payload
+    // row, so the tripwire passed it and a campaign saw an execution
+    // without its row (#327 review).
+    let rows =
+        coord_daemon::catch_up::executed_rows(voter.node().applier(), epoch(), vec![nothing]);
+    let [(read, Some(decided))] = rows.as_slice() else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(*read, nothing);
+    assert!(decided.is_nothing());
+}
+
+/// A committed nothing is owed a flush (Astra on #328): a voter lowering
+/// in groups is flushed by the runtime only while
+/// [`Voter::owes_flush`] says so, and a decided nothing whose turn has
+/// come is something to apply though no payload is held for it. Driven
+/// here as the runtime drives it, with no flush it does not owe.
+#[test]
+fn a_committed_nothing_is_owed_the_flush_that_executes_it() {
+    let mut voter = stamped(2);
+    voter.node_mut().lower_in_groups();
+    let before = voter.node().machine().executed_through();
+    let candidate = Ballot {
+        epoch: epoch(),
+        number: 1,
+        leader: r(1),
+    };
+    new_leader(&mut voter, 1, candidate);
+    let nothing = coord_types::CommandId(Digest32([0x4e; 32]));
+    let decision = coord_consensus::SyncDecision {
+        ballot: candidate,
+        source_ballot: ballot(),
+        entries: [(
+            nothing,
+            coord_consensus::SyncEntry {
+                command: nothing,
+                phase: coord_consensus::Phase::Commit,
+                deps: Vec::new(),
+                path: coord_consensus::empty_path(),
+                paths: Vec::new(),
+                seqnum: 0,
+                admission: Some(coord_consensus::commands::NOTHING_ADMISSION),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    voter
+        .on_peer(
+            PeerProvenance::from_local_voter(r(1), inc()),
+            coord_consensus::ProtocolMessage::Sync(decision).encode(),
+        )
+        .expect("stepped");
+    let mut turns = 0;
+    while voter.owes_flush() {
+        turns += 1;
+        assert!(turns <= 16, "a flush owed for ever");
+        voter.flush().expect("flushed");
+        voter.finish().expect("finished");
+    }
+    assert_eq!(
+        voter.node().machine().next_executable(),
+        None,
+        "nothing left to apply once no flush is owed"
+    );
+    assert_eq!(
+        voter.node().machine().executed_through().get(),
+        before.get() + 1,
+        "the nothing took one position"
+    );
+}
+
+/// An execution group's batch the fence refuses is the applier's, not
+/// the machine's (#349 follow-up): the group is lost, the applier
+/// refuses every later use, and the voter stops, to restart from its
+/// journal, as a group a lowering meets definitely not journaled does.
+///
+/// `Voter::fence` journals what is queued first, so the store here
+/// holds the group's batch back, as a lowering's uncertain head would,
+/// and refuses it at the fence. Handed to the machine, as every refusal
+/// was, the barrier was one it never made: the voter served on, and the
+/// applier still counted the group as on its way to the journal.
+#[test]
+fn an_execution_group_the_fence_refuses_stops_the_voter() {
+    let mut voter = stamped(2);
+    let applier = voter.node_mut().applier_mut();
+    applier.store_mut().hold_applications = true;
+    assert!(applier.begin_group());
+    applier
+        .apply_nothing(coord_types::CommandId(Digest32([0x4e; 32])))
+        .expect("applied in the group");
+    assert_eq!(applier.store().held.len(), 1, "the group's batch is held");
+    assert!(!voter.node().applier().lost());
+    voter
+        .node_mut()
+        .applier_mut()
+        .store_mut()
+        .refuse_held_at_fence = true;
+    let higher = Ballot {
+        epoch: epoch(),
+        number: 1,
+        leader: r(1),
+    };
+    let stopped = voter.on_peer(
+        PeerProvenance::from_local_voter(r(1), inc()),
+        coord_consensus::ProtocolMessage::NewLeader {
+            ballot: higher,
+            executed: coord_types::ids::ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId(r(1).0),
+        }
+        .encode(),
+    );
+    assert_eq!(
+        voter.node().applier().store().fences.last(),
+        Some(&higher),
+        "the store was fenced at the new promise"
+    );
+    match stopped {
+        Err(coord_daemon::DriveError::Engine(said)) => {
+            assert!(said.contains("execution group"), "{said}");
+        }
+        other => panic!("the voter served on past a lost group: {other:?}"),
+    }
+    assert!(voter.node().applier().lost(), "the applier kept the group");
+    assert!(matches!(
+        voter.node_mut().applier_mut().settle(),
+        Err(coord_storage::ApplyError::AfterGroupLost)
+    ));
+}
+
+/// A Sync whose row becomes durable in the flush that also installs a
+/// higher Sync, cached ahead of its `NewLeader`, is never the selection
+/// this voter is synchronized to when it learns, and the stores it
+/// counted are learned all the same (Astra's five-voter case on #326,
+/// again on #327).
+#[test]
+fn a_sync_superseded_in_its_own_flush_still_teaches_the_counted_stores() {
+    let mut peer = stamped(2);
+    keep_peer_stores(&mut peer);
+    let (campaigned, syncs) = won_with(&mut peer);
+    let higher = Ballot {
+        epoch: campaigned.epoch,
+        number: campaigned.number + 1,
+        leader: r(0),
+    };
+    // The next leader's Sync, counting its own store.
+    let later: Vec<Vec<u8>> = syncs
+        .iter()
+        .filter_map(|f| match coord_consensus::ProtocolMessage::decode(f) {
+            Ok(coord_consensus::ProtocolMessage::Sync(mut decision)) => {
+                decision.ballot = higher;
+                decision.counted = std::collections::BTreeMap::from([(
+                    r(0),
+                    coord_consensus::recovery::CountedStore {
+                        incarnation: inc(),
+                        store: coord_types::ids::StoreInstanceId(r(0).0),
+                    },
+                )]);
+                Some(coord_consensus::ProtocolMessage::Sync(decision).encode())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!later.is_empty());
+    peer.node_mut().applier_mut().store_mut().hold = true;
+    for frame in syncs {
+        peer.on_peer(PeerProvenance::from_local_voter(r(1), inc()), frame)
+            .expect("stepped");
+    }
+    for frame in later {
+        peer.on_peer(PeerProvenance::from_local_voter(r(0), inc()), frame)
+            .expect("stepped");
+    }
+    new_leader(&mut peer, 0, higher);
+    let held = core::mem::take(&mut peer.node_mut().applier_mut().store_mut().held);
+    assert!(!held.is_empty(), "the first Sync's row is held");
+    peer.node_mut().applier_mut().store_mut().hold = false;
+    let at = peer.ballot();
+    for (seq, barrier) in held.into_iter().enumerate() {
+        peer.node_mut()
+            .on_storage(
+                coord_core::event::StorageEvent::JournalDurable {
+                    barrier_id: barrier,
+                    journal_seq: coord_types::ids::LocalJournalSeq::new(seq as u64 + 1000)
+                        .expect("a sequence"),
+                },
+                &at,
+            )
+            .expect("a storage fact");
+    }
+    for _ in 0..4 {
+        peer.flush().expect("flushed");
+        peer.finish().expect("finished");
+    }
+    assert!(
+        peer.node().machine().synchronized_at(&higher),
+        "the higher Sync is the selection"
+    );
+    assert_eq!(
+        durable_row(&peer, r(1), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(1).0)),
+        "the superseded Sync's store"
+    );
+    assert_eq!(
+        durable_row(&peer, r(0), inc()),
+        Some(coord_types::ids::StoreInstanceId(r(0).0)),
+        "the installed Sync's store"
+    );
 }

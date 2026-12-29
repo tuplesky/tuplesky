@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/k3s-io/kine/pkg/server"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -217,5 +218,149 @@ func TestOnlyAKeyThatExistsIsRecoveredByReading(t *testing.T) {
 		if remembered := caller.revision("k") > 0; remembered != (c.want == Established) {
 			t.Errorf("%s: revision remembered = %v", c.name, remembered)
 		}
+	}
+}
+
+// countingArm answers every operation at once and counts them.
+type countingArm struct{ Arm }
+
+func (countingArm) Name() string { return "counting" }
+func (countingArm) Caller(int) (Caller, error) {
+	return countingCaller{}, nil
+}
+func (countingArm) Stages(uint64) Stages { return Stages{} }
+
+type countingCaller struct{}
+
+func (countingCaller) Do(context.Context, Operation) Answer {
+	time.Sleep(time.Millisecond)
+	return Answer{Outcome: Established}
+}
+func (countingCaller) Close() {}
+
+// A run asked for a time ends at that time, short of its operation cap,
+// and one asked for a count alone offers exactly that count.
+func TestAMeasuredTimeEndsTheRunBeforeItsCap(t *testing.T) {
+	spec := Spec{
+		Durability: "none", MeasuredOps: 1 << 30, WarmupOps: 4, Callers: 2,
+		MeasuredFor: 100 * time.Millisecond, Deadline: time.Second,
+		Workload: Workload{Prefix: "/", Keyspace: 4, HotKeys: 1, ValueBytes: 1, Mix: Mix{Put: 1}},
+	}
+	before := time.Now().UnixNano()
+	report, window, err := Run(context.Background(), countingArm{}, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wall := time.Duration(report.Achieved.WallNs); wall < 90*time.Millisecond || wall > 5*time.Second {
+		t.Fatalf("the window was open %s", wall)
+	}
+	if report.Achieved.Completed == 0 || report.Achieved.Completed != report.Achieved.Offered {
+		t.Fatalf("completed %d of %d offered", report.Achieved.Completed, report.Achieved.Offered)
+	}
+	if window.ClosedUnixNs-window.OpenedUnixNs != int64(report.Achieved.WallNs) ||
+		window.OpenedUnixNs < before || window.ClosedUnixNs > time.Now().UnixNano() {
+		t.Fatalf("the window is %+v of a run of %d ns", window, report.Achieved.WallNs)
+	}
+	if window.Service.Count != report.Achieved.Completed {
+		t.Fatalf("%d service times for %d operations", window.Service.Count, report.Achieved.Completed)
+	}
+	spec.MeasuredFor, spec.MeasuredOps = 0, 20
+	report, _, err = Run(context.Background(), countingArm{}, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Achieved.Completed != 20 {
+		t.Fatalf("a run of 20 operations completed %d", report.Achieved.Completed)
+	}
+}
+
+// An open loop whose next arrival lies past the window neither waits for it
+// nor ends early: the window is as long as it was asked to be.
+func TestAnArrivalPastTheWindowIsNotWaitedFor(t *testing.T) {
+	started := time.Now()
+	report, _, err := Run(context.Background(), countingArm{}, Spec{
+		Durability: "none", MeasuredOps: 2, Callers: 1, ArrivalNs: uint64(time.Minute),
+		MeasuredFor: 100 * time.Millisecond, Deadline: time.Second,
+		Workload: Workload{Prefix: "/", Keyspace: 4, HotKeys: 1, ValueBytes: 1, Mix: Mix{Put: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Fatalf("the run took %s", elapsed)
+	}
+	if wall := time.Duration(report.Achieved.WallNs); wall != 100*time.Millisecond || report.Achieved.Offered != 1 {
+		t.Fatalf("offered %d over %s", report.Achieved.Offered, wall)
+	}
+}
+
+// recordingKV keeps what the etcd arm asks for.
+type recordingKV struct {
+	clientv3.KV
+	puts, gets int
+	txn        *recordingTxn
+}
+
+func (k *recordingKV) Put(context.Context, string, string, ...clientv3.OpOption) (*clientv3.PutResponse, error) {
+	k.puts++
+	return &clientv3.PutResponse{}, nil
+}
+
+func (k *recordingKV) Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	k.gets++
+	return &clientv3.GetResponse{}, nil
+}
+
+func (k *recordingKV) Txn(context.Context) clientv3.Txn {
+	k.txn = &recordingTxn{}
+	return k.txn
+}
+
+type recordingTxn struct {
+	compares    []clientv3.Cmp
+	then, other []clientv3.Op
+}
+
+func (t *recordingTxn) If(cs ...clientv3.Cmp) clientv3.Txn   { t.compares = cs; return t }
+func (t *recordingTxn) Then(ops ...clientv3.Op) clientv3.Txn { t.then = ops; return t }
+func (t *recordingTxn) Else(ops ...clientv3.Op) clientv3.Txn { t.other = ops; return t }
+func (t *recordingTxn) Commit() (*clientv3.TxnResponse, error) {
+	return &clientv3.TxnResponse{}, nil
+}
+
+// The etcd arm sends the native client's shapes: an unconditional put,
+// and a transaction that writes the key on both branches. A guarded put
+// here would compare two different workloads.
+func TestTheEtcdArmSendsTheNativeShapes(t *testing.T) {
+	kv := &recordingKV{}
+	caller := etcdCaller{kv: kv}
+	for _, kind := range []Kind{KindPut, KindGet, KindCompareAndSwap} {
+		answer := caller.Do(context.Background(), Operation{Kind: kind, Key: "k", Value: []byte("v")})
+		if answer.Outcome != Established {
+			t.Fatalf("%s: %q", kind, answer.Outcome)
+		}
+	}
+	if kv.puts != 1 || kv.gets != 1 || kv.txn == nil {
+		t.Fatalf("%d puts, %d gets, transaction %v", kv.puts, kv.gets, kv.txn)
+	}
+	if len(kv.txn.compares) != 1 || len(kv.txn.then) != 1 || len(kv.txn.other) != 1 {
+		t.Fatalf("the transaction was %+v", kv.txn)
+	}
+	for _, branch := range []clientv3.Op{kv.txn.then[0], kv.txn.other[0]} {
+		if !branch.IsPut() || string(branch.KeyBytes()) != "k" || string(branch.ValueBytes()) != "v" {
+			t.Fatalf("a branch was %+v", branch)
+		}
+	}
+}
+
+// Callers reach every member in turn, as the native client's do.
+func TestEtcdCallersAreSpreadOverTheMembers(t *testing.T) {
+	arm := &EtcdArm{endpoints: []string{"a", "b", "c"}}
+	seen := map[string]int{}
+	for i := 0; i < 6; i++ {
+		seen[arm.endpoint(i)]++
+	}
+	if len(seen) != 3 || seen["a"] != 2 || seen["b"] != 2 || seen["c"] != 2 {
+		t.Fatalf("callers reached %v", seen)
 	}
 }

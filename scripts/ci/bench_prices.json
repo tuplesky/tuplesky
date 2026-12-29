@@ -1,0 +1,20 @@
+{
+  "description": "On-demand Linux prices the real-host benchmark's plan prices a run at (bench_aws.py plan; docs/operations/aws-benchmark.md). The plan refuses an instance type or region not listed here, and multiplies the total by margin, so a stale entry errs high. Update with the date and source when a price changes or a type is added.",
+  "as_of": "2026-12-14",
+  "sources": [
+    "https://cloudprice.net/aws/ec2/instances/c6id.2xlarge (us-east-1)",
+    "https://instances.vantage.sh/aws/ec2/c6i.4xlarge (us-east-1)",
+    "https://www.doit.com/compute/spot/eu-west-1/c6i.4xlarge (eu-west-1)",
+    "us-west-2 is priced as us-east-1; eu-west-1's c6id.2xlarge is us-east-1's times eu-west-1's c6i ratio (0.7296 / 0.68), until read from AWS"
+  ],
+  "margin": 1.25,
+  "instance_usd_per_hour": {
+    "us-east-1": {"c6id.2xlarge": 0.4032, "c6i.4xlarge": 0.68},
+    "us-west-2": {"c6id.2xlarge": 0.4032, "c6i.4xlarge": 0.68},
+    "eu-west-1": {"c6id.2xlarge": 0.4327, "c6i.4xlarge": 0.7296}
+  },
+  "public_ipv4_usd_per_hour": 0.005,
+  "gp3_usd_per_gb_month": 0.0960,
+  "inter_region_usd_per_gb": 0.02,
+  "internet_out_usd_per_gb": 0.09
+}

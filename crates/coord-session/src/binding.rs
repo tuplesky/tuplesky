@@ -2,6 +2,8 @@
 //! 11.5, 19.4): what the service token established, its validity, and
 //! the rule that a rebind refreshes validity but never identity.
 
+use std::sync::{Arc, RwLock};
+
 use coord_authn::ClockHealth;
 use coord_collector::Caller;
 use coord_core::capability::{
@@ -32,6 +34,45 @@ pub struct BindingConfig {
     pub cluster: ClusterId,
     /// Domain the sessions it establishes live in.
     pub domain: DomainId,
+}
+
+/// One [`BindingConfig`] shared by everything that verifies a bind
+/// against it: a frontend, and the pre-bind gate its transport checks
+/// a certificate-less connection's first bind with (task-d122). A key
+/// rotation replaces the keys once, here, and every holder verifies
+/// against the new ones from its next check (#334 review): with two
+/// copies, a rotation that replaced one would leave the gate passing
+/// tokens the frontend refuses, or refusing ones it would take.
+#[derive(Clone, Debug)]
+pub struct SharedBindingConfig(Arc<RwLock<Arc<BindingConfig>>>);
+
+impl SharedBindingConfig {
+    /// Share `config`.
+    pub fn new(config: BindingConfig) -> Self {
+        SharedBindingConfig(Arc::new(RwLock::new(Arc::new(config))))
+    }
+
+    /// The configuration as it is now. A check reads it once and keeps
+    /// that copy throughout, so a rotation never lands in its middle.
+    pub fn load(&self) -> Arc<BindingConfig> {
+        // A holder that panicked can't leave a configuration half
+        // written: each write replaces the whole value.
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the STS keys (rotation) for every holder.
+    pub fn set_jwks(&self, jwks: Value) {
+        let mut config = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = BindingConfig::clone(&config);
+        next.jwks = jwks;
+        *config = Arc::new(next);
+    }
 }
 
 impl BindingConfig {
@@ -198,10 +239,20 @@ pub enum BindError {
     /// immutable and its retirement permanent, so this binding admits
     /// nothing.
     SessionDisagrees,
-    /// Replicated policy could not be read, or the establishment this
-    /// binding needed did not happen. Nothing is bound; the caller may
-    /// present the credential again.
+    /// The domain decided this credential's establishment and created no
+    /// session: its trust rule is disabled or has moved on, or the command
+    /// was refused. Presenting the credential again gets the same answer.
+    NotEstablished,
+    /// Whether the session exists is not known yet: replicated policy
+    /// could not be read, or its establishment is still undecided. The
+    /// credential verified and nothing is bound; the caller keeps it and
+    /// presents it again.
     Unavailable,
+    /// This node's policy may be behind the domain's (#312, #320), so it
+    /// binds nothing now. The node said so before it read the credential,
+    /// so this says nothing about the credential: the caller keeps it and
+    /// binds again, here once the node is fresh or at another node.
+    Stale,
 }
 
 fn hex_bytes<const N: usize>(hex: &str) -> Option<[u8; N]> {
@@ -214,6 +265,23 @@ fn hex_bytes<const N: usize>(hex: &str) -> Option<[u8; N]> {
         out[i] = u8::from_str_radix(s, 16).ok()?;
     }
     Some(out)
+}
+
+/// What a node checks of a connection's first bind before its frontend
+/// sees it (task-d122): that the frame decodes and its token verifies
+/// against `config` at `clock`, as [`verify_bind`] verifies it.
+///
+/// Whether the session exists, how the token compares with a binding the
+/// connection already holds, and whether the node's policy is fresh are
+/// the frontend's, after: this is only what an unauthenticated caller can
+/// make a node do, kept to one token check off the frontend's loop.
+pub fn check_bind(
+    config: &BindingConfig,
+    frame: &coord_types::wire_v1::Frame,
+    clock: &ClockHealth,
+) -> Result<(), BindError> {
+    let bind = crate::wire::decode_bind(frame).map_err(|_| BindError::Malformed)?;
+    verify_bind(config, bind.token.as_slice(), clock, None).map(|_| ())
 }
 
 /// Verify `token` at `clock` and produce the binding; with `existing`, a

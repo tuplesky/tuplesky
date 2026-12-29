@@ -12,6 +12,8 @@ use coord_store_api::registry::Collection;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ConfigurationEpoch};
 use coord_types::{CommandId, RetryKey};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 use crate::commands::CommandRecord;
 use crate::recovery::SyncDecision;
@@ -53,6 +55,22 @@ pub struct PromiseRecordV1 {
     pub promised: Ballot,
     /// Highest synchronized ballot.
     pub synced: Ballot,
+}
+
+/// The update that writes a row, which fits its envelope.
+///
+/// A row that doesn't is refused as it is encoded. No machine makes one:
+/// a payload is at most the largest request with its admission, a
+/// dependency or a proposal row names no more commands than a table and a
+/// selection hold, and a promise is of one size
+/// (`the_largest_rows_fit_their_envelopes`). Were one made all the same,
+/// the replica could neither write it nor go on without it, so it stops.
+///
+/// # Panics
+///
+/// If the row doesn't fit.
+pub(crate) fn fitting(update: Result<StoreUpdate, EngineError>) -> StoreUpdate {
+    update.expect("a row over its bound")
 }
 
 /// `protocol_v1` key of the epoch's promise row.
@@ -201,6 +219,7 @@ pub struct PayloadRecordV1 {
     pub ack_through: u64,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl PayloadRecordV1 {
     /// The digest that binds this command's admission into what the
     /// command is.
@@ -210,6 +229,9 @@ impl PayloadRecordV1 {
     /// a credential rotation does not change it. This is what replicas
     /// compare to be sure they accepted the *same* command, and it is
     /// what a payload transfer is checked against.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == crate::trusted::admitted_under(self.admission, self.ack_through),
+    ))]
     pub fn admission_digest(&self) -> Digest32 {
         admission_digest(self.admission.as_ref(), self.ack_through)
     }
@@ -310,6 +332,20 @@ pub fn payload_delete(command: &CommandId) -> StoreUpdate {
     }
 }
 
+/// The deletion of `command`'s payload row, for every batch that writes
+/// the dependency row of a nothing (task-d121). A nothing has no payload,
+/// and the record under facts it replaced below COMMIT may have left its
+/// payload row on disk. Every such batch carries the deletion, not only
+/// the first: that batch can fail, and the one that writes the row again
+/// (a Sync's installation resumed, a stale record's, a carried one's)
+/// left the payload row beside the nothing, which a restart recovers
+/// (#327 review). The leader's batches carry it too: a voter that took a
+/// nothing as a follower and won keeps its record (#327 review, A1).
+/// Deleting a row that is not there changes nothing.
+pub fn nothing_purge(command: &CommandId, record: &CommandRecord) -> Option<StoreUpdate> {
+    record.is_nothing().then(|| payload_delete(command))
+}
+
 /// The leader's recoverable proposal state for a command.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProposalRecordV1 {
@@ -377,8 +413,42 @@ pub fn sync_key(epoch: ConfigurationEpoch, ballot: &Ballot) -> Vec<u8> {
 /// its entries; version 2 (task-28) added the combined digest, the
 /// per-key digests and the leader sequence number they were synchronized
 /// at; version 3 (task-d14) adds the admission digest each entry was
-/// accepted under.
-pub const SYNC_SCHEMA_VERSION: u16 = 3;
+/// accepted under; version 4 (task-d121) adds the store of each voter the
+/// selection counted; version 5 (task-d121, C2) adds the re-proposals
+/// carried as nothing.
+pub const SYNC_SCHEMA_VERSION: u16 = 5;
+
+/// A version 4 Sync row's selection: version 5's without the nothing
+/// re-proposals (task-d121, C2).
+#[derive(Deserialize)]
+struct SyncDecisionV4 {
+    ballot: Ballot,
+    source_ballot: Ballot,
+    entries: alloc::collections::BTreeMap<coord_types::CommandId, crate::recovery::SyncEntry>,
+    reproposed: alloc::collections::BTreeSet<coord_types::CommandId>,
+    counted:
+        alloc::collections::BTreeMap<coord_types::ids::ReplicaId, crate::recovery::CountedStore>,
+}
+
+#[derive(Deserialize)]
+struct SyncRecordV4 {
+    decision: SyncDecisionV4,
+}
+
+/// A version 3 Sync row's selection: version 4's without the counted
+/// stores (task-d121).
+#[derive(Deserialize)]
+struct SyncDecisionV3 {
+    ballot: Ballot,
+    source_ballot: Ballot,
+    entries: alloc::collections::BTreeMap<coord_types::CommandId, crate::recovery::SyncEntry>,
+    reproposed: alloc::collections::BTreeSet<coord_types::CommandId>,
+}
+
+#[derive(Deserialize)]
+struct SyncRecordV3 {
+    decision: SyncDecisionV3,
+}
 
 /// The durable seal of one replica on one configuration (design
 /// Section 10.3.2).
@@ -439,16 +509,49 @@ pub fn encode_sync(record: &SyncRecordV1) -> Result<Vec<u8>, EngineError> {
 
 /// Decode a Sync row.
 ///
-/// Only the current layout is read. A row of an earlier version names no
-/// admission facts, and reading it as a selection without them would let
-/// the replica install and execute its entries under whichever facts it
-/// happens to hold, which is the divergence version 3 exists to prevent
-/// (task-d14). It is refused as corrupt, loudly, and the store has to be
-/// started fresh.
+/// The current layout and versions 4 and 3 are read. A row of a version before 3
+/// names no admission facts, and reading it as a selection without them
+/// would let the replica install and execute its entries under whichever
+/// facts it happens to hold, which is the divergence version 3 exists to
+/// prevent (task-d14). It is refused as corrupt, loudly, and the store has
+/// to be started fresh.
+///
+/// A version 4 row is read with no nothing re-proposals (task-d121, C2):
+/// none was decided before version 5.
+///
+/// A version 3 row is read with no counted stores (task-d121): what it
+/// selected is whole, and the stores only teach the voter that installs
+/// it, which learns them from the next Sync instead.
 pub fn decode_sync(bytes: &[u8]) -> Result<SyncRecordV1, EngineError> {
     let (version, payload) = open(SYNC_KIND, bytes, "sync record")?;
     match version {
         SYNC_SCHEMA_VERSION => decode_exact(&payload, "sync record"),
+        4 => {
+            let SyncRecordV4 { decision } = decode_exact(&payload, "sync record")?;
+            Ok(SyncRecordV1 {
+                decision: SyncDecision {
+                    ballot: decision.ballot,
+                    source_ballot: decision.source_ballot,
+                    entries: decision.entries,
+                    reproposed: decision.reproposed,
+                    counted: decision.counted,
+                    nothing: alloc::collections::BTreeSet::new(),
+                },
+            })
+        }
+        3 => {
+            let SyncRecordV3 { decision } = decode_exact(&payload, "sync record")?;
+            Ok(SyncRecordV1 {
+                decision: SyncDecision {
+                    ballot: decision.ballot,
+                    source_ballot: decision.source_ballot,
+                    entries: decision.entries,
+                    reproposed: decision.reproposed,
+                    counted: alloc::collections::BTreeMap::new(),
+                    nothing: alloc::collections::BTreeSet::new(),
+                },
+            })
+        }
         1 | 2 => Err(EngineError::new(
             ErrorClass::Corrupt,
             "sync record of a layout without admission facts (before task-d14)",
@@ -512,6 +615,8 @@ fn sync_frame_overhead(ballot: Ballot) -> usize {
         source_ballot: ballot,
         entries: alloc::collections::BTreeMap::new(),
         reproposed: alloc::collections::BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
     };
     let body = postcard::to_allocvec(&empty).map_or(0, |b| b.len());
     crate::messages::ProtocolMessage::Sync(empty).encode().len() - body
@@ -532,9 +637,15 @@ pub fn sync_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::MAX_REPORT_ENTRIES;
+    use coord_core::capability::{AttestedAdmission, AttestedEstablishment, CredentialDeadline};
     use coord_store_api::envelope::MAX_ENVELOPE_PAYLOAD;
     use coord_types::ids::{
-        ClientInstanceId, ClusterId, DomainId, ReplicaId, RequestSequence, SessionId,
+        ClientInstanceId, ClusterId, DomainId, KvRevision, LeaseId, NamespaceId, PrincipalId,
+        ReplicaId, ReplicaIncarnation, RequestSequence, SessionId, StoreInstanceId, TrustRuleId,
+    };
+    use coord_types::logical_v1::{
+        BranchOp, CanonicalOperation, KeyRange, LogicalRequest, PutOp, RangeOp, TxnOp, limits,
     };
 
     fn retry_key(seq: u64) -> RetryKey {
@@ -684,5 +795,239 @@ mod tests {
             .encode()
             .is_err()
         );
+    }
+
+    /// Every field, key and table of a row the updates write, and what a
+    /// reader refuses. The proofs take rows as they are given (task-d143):
+    /// that a proposal, a seal and a Sync come back as they were written
+    /// is this test's to show.
+    #[test]
+    fn a_proposal_a_seal_and_a_sync_come_back_as_they_were_written() {
+        let epoch = ConfigurationEpoch::new(7).unwrap();
+        let ballot = |number, leader| Ballot {
+            epoch,
+            number,
+            leader: ReplicaId([leader; 16]),
+        };
+        let command = |i| CommandId::from_canonical(&retry_key(i), &[]);
+        // An epoch's rows: the epoch, the row's tag, and what names the row
+        // among those of its tag.
+        let keyed = |tag: u8, rest: &[&[u8]]| {
+            let mut key = alloc::vec![0, 0, 0, 0, 0, 0, 0, 7, tag];
+            rest.iter().for_each(|part| key.extend_from_slice(part));
+            key
+        };
+        // The value under a key of `protocol_v1`.
+        let written = |update: StoreUpdate, key: Vec<u8>| {
+            assert_eq!(update.collection, Collection::ProtocolV1.id());
+            assert_eq!(update.key, key);
+            update.value.expect("a row")
+        };
+        let corrupt = |refused: EngineError| assert_eq!(refused.class, ErrorClass::Corrupt);
+        // A row of another kind or version, or with bytes after its record.
+        let altered = |row: &[u8], alter: fn(&mut StoreEnvelopeV1)| {
+            let mut envelope = StoreEnvelopeV1::decode(row).unwrap();
+            alter(&mut envelope);
+            envelope.encode().unwrap()
+        };
+        let alterations: [fn(&mut StoreEnvelopeV1); 3] = [
+            |row| row.record_kind = PAYLOAD_KIND,
+            |row| row.schema_version = SYNC_SCHEMA_VERSION + 1,
+            |row| row.payload.push(0),
+        ];
+
+        let proposal = ProposalRecordV1 {
+            ballot: ballot(3, 9),
+            seqnum: 11,
+            deps: alloc::vec![command(2), command(1)],
+            path: Digest32([5; 32]),
+        };
+        let row = written(
+            proposal_update(epoch, &command(4), &proposal).unwrap(),
+            keyed(PROPOSAL_TAG, &[command(4).as_bytes()]),
+        );
+        assert_eq!(decode_proposal(&row).unwrap(), proposal);
+        for alter in alterations {
+            corrupt(decode_proposal(&altered(&row, alter)).unwrap_err());
+        }
+
+        let seal = SealRecordV1 {
+            transition: crate::handoff::Transition {
+                from: epoch,
+                to: ConfigurationEpoch::new(8).unwrap(),
+                subject: Digest32([6; 32]),
+            },
+            at: ballot(4, 8),
+        };
+        let row = written(seal_update(epoch, &seal).unwrap(), keyed(SEAL_TAG, &[]));
+        assert_eq!(decode_seal(&row).unwrap(), seal);
+        for alter in alterations {
+            corrupt(decode_seal(&altered(&row, alter)).unwrap_err());
+        }
+
+        let entry = |i, phase, admission| crate::recovery::SyncEntry {
+            command: command(i),
+            phase,
+            deps: alloc::vec![command(i + 1)],
+            path: Digest32([7; 32]),
+            paths: alloc::vec![(alloc::vec![1, 2], Digest32([8; 32]))],
+            seqnum: i,
+            admission,
+        };
+        let accepted = entry(5, crate::phase::Phase::Accept, None);
+        let committed = entry(6, crate::phase::Phase::Commit, Some(Digest32([9; 32])));
+        let sync = SyncRecordV1 {
+            decision: SyncDecision {
+                ballot: ballot(0x0102, 3),
+                source_ballot: ballot(2, 1),
+                entries: [accepted, committed].map(|e| (e.command, e)).into(),
+                reproposed: [command(8), command(9)].into(),
+                counted: [(
+                    ReplicaId([3; 16]),
+                    crate::recovery::CountedStore {
+                        incarnation: ReplicaIncarnation::new(2).unwrap(),
+                        store: StoreInstanceId([4; 16]),
+                    },
+                )]
+                .into(),
+                nothing: [command(9)].into(),
+            },
+        };
+        let update = sync_update(epoch, &sync).unwrap();
+        // What a candidate binds is the same row.
+        assert_eq!(bounded_sync_update(epoch, &sync.decision).unwrap(), update);
+        let row = written(
+            update,
+            keyed(SYNC_TAG, &[&[0, 0, 0, 0, 0, 0, 1, 2], &[3; 16]]),
+        );
+        assert_eq!(decode_sync(&row).unwrap(), sync);
+        for alter in alterations {
+            corrupt(decode_sync(&altered(&row, alter)).unwrap_err());
+        }
+    }
+
+    /// Transactions of as many operations as one may have, whose keys,
+    /// values and range ends come to exactly the most a request may carry.
+    /// Their lengths take as many bytes as they can: two for a key of 128
+    /// bytes or more, three for a value of 16,384 or more.
+    fn largest_requests() -> [LogicalRequest; 2] {
+        const WORK: usize = limits::MAX_TXN_WORK;
+        const EACH: usize = limits::MAX_REQUEST_BYTES / WORK;
+        let key = |at: usize, len: usize, last: u8| {
+            let mut key = alloc::vec![0xff; len];
+            key[0] = at as u8;
+            key[len - 1] = last;
+            key
+        };
+        // The keys take the room of one value.
+        let puts = (0..WORK).map(|at| {
+            BranchOp::Put(PutOp {
+                key: key(at, 128, 0),
+                value: alloc::vec![7; if at < WORK - 2 { EACH } else { EACH / 2 }],
+                lease: Some(LeaseId([9; 16])),
+                prev_kv: true,
+            })
+        });
+        let ranges = (0..WORK).map(|at| {
+            BranchOp::Range(RangeOp {
+                range: KeyRange::interval(key(at, EACH / 2, 0), key(at, EACH / 2, 1)),
+                revision: Some(KvRevision::new(u64::MAX >> 1).unwrap()),
+                limit: limits::MAX_PAGE_LIMIT,
+                keys_only: true,
+                count_only: true,
+            })
+        });
+        [puts.collect(), ranges.collect()].map(|success| {
+            let txn = TxnOp {
+                compares: Vec::new(),
+                success,
+                failure: Vec::new(),
+            };
+            LogicalRequest::new(NamespaceId([5; 16]), CanonicalOperation::Txn(txn))
+        })
+    }
+
+    /// What [`fitting`] rests on. A payload row holds a request of
+    /// as many bytes and operations as one may have, under every fact an
+    /// admission can attest. The rows that name commands hold ten times as
+    /// many as a selection may carry, and so more than a table and a
+    /// selection hold together.
+    #[test]
+    fn the_largest_rows_fit_their_envelopes() {
+        let epoch = ConfigurationEpoch::new(1).unwrap();
+        let command = CommandId::from_canonical(&retry_key(1), &[1]);
+        let admission = AdmissionFacts {
+            attested: AttestedAdmission {
+                cluster: ClusterId([1; 16]),
+                domain: DomainId([2; 16]),
+                session: SessionId([3; 16]),
+                rule_generation: u64::MAX,
+                scope_ceiling: u32::MAX,
+                receipt_id: Digest32([4; 32]),
+                admitted_at_ticks: u64::MAX,
+            },
+            establishing: Some(AttestedEstablishment {
+                principal: PrincipalId([5; 16]),
+                trust_rule: TrustRuleId([6; 16]),
+                credential_valid_until: CredentialDeadline(u64::MAX),
+            }),
+        };
+        let mut beyond = Vec::new();
+        for request in largest_requests() {
+            assert_eq!(request.cost(), Ok(limits::MAX_REQUEST_BYTES));
+            let logical = request.canonical_bytes().unwrap();
+            // What the encoding adds to the bytes that the cost counts.
+            beyond.push(logical.len() - limits::MAX_REQUEST_BYTES);
+            let record = PayloadRecordV1 {
+                retry_key: retry_key(u64::MAX >> 1),
+                logical,
+                admission: Some(admission),
+                ack_through: u64::MAX,
+            };
+            fitting(payload_update(&command, &record));
+        }
+        assert_eq!(beyond, [3_092, 2_582]);
+
+        let deps: Vec<CommandId> = (0..10 * MAX_REPORT_ENTRIES)
+            .map(|i| CommandId::from_canonical(&retry_key(i as u64 + 1), &[]))
+            .collect();
+        let ballot = Ballot {
+            epoch,
+            number: u64::MAX,
+            leader: ReplicaId([7; 16]),
+        };
+        let path = Digest32([8; 32]);
+        let key = crate::leader::CONSERVATIVE_KEY.to_vec();
+        let record = CommandRecord {
+            phase: crate::phase::Phase::Executed,
+            deps: deps.clone(),
+            keys: alloc::vec![key.clone()],
+            payload: Some(path),
+            paths: alloc::vec![(key, path)],
+            synced_seq: Some(u64::MAX),
+            path,
+        };
+        fitting(dependency_update(epoch, &command, &record));
+        let proposal = ProposalRecordV1 {
+            ballot,
+            seqnum: u64::MAX,
+            deps,
+            path,
+        };
+        fitting(proposal_update(epoch, &command, &proposal));
+        let promise = PromiseRecordV1 {
+            promised: ballot,
+            synced: ballot,
+        };
+        fitting(promise_update(epoch, &promise));
+    }
+
+    /// A payload past the bound is not written cut short: the update isn't
+    /// made at all.
+    #[test]
+    #[should_panic(expected = "a row over its bound")]
+    fn a_row_that_does_not_fit_stops_the_replica() {
+        let command = CommandId::from_canonical(&retry_key(1), &[1]);
+        fitting(payload_update(&command, &payload(MAX_ENVELOPE_PAYLOAD)));
     }
 }

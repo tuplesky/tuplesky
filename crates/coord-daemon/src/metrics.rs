@@ -715,6 +715,9 @@ pub struct Cost {
     /// history sweep forgets (task-d110).
     #[serde(default)]
     pub history: History,
+    /// What the GC driver collected (task-d114).
+    #[serde(default)]
+    pub gc: Gc,
     /// How many events the domain loop took between its flushes, by
     /// plane (task-d102): a batched round's frame is cut at a flush, so
     /// this is what a turn can hold.
@@ -753,6 +756,55 @@ pub struct Cost {
     /// machine saw it is [`Offers::refused`].
     #[serde(default)]
     pub table_full: u64,
+    /// Selections this voter's campaigns refused as `Behind` because they
+    /// only re-proposed a dependency of a COMMIT entry (task-d125), since
+    /// it started: each refusal counted, the ones a campaign then waits on
+    /// among them, so a campaign that gets the missing report and goes on
+    /// counts too. The log's `Behind` line reads the same for task-d05's
+    /// give-up on a dependency no report holds. A count that keeps rising
+    /// while the domain has no leader is task-d125's stall: a command
+    /// decided, executed and forgotten by voters that are gone, so the
+    /// domain leads again only once one of them is back. One rise alone
+    /// doesn't say that.
+    #[serde(default)]
+    pub reproposed_commit_dependency_refusals: u64,
+    /// Submissions this voter dropped while it led because the domain's
+    /// admission rate had no token left (task-d170), since it started:
+    /// each a new command its caller retries. Zero where no rate is set
+    /// ([`crate::config::Limits::max_domain_admitted_per_second`]).
+    #[serde(default)]
+    pub domain_rate_limited: u64,
+    /// The rate the catch-up reserve holds the domain to now, while this
+    /// voter leads and a voter lags (task-d172); `None` where none runs.
+    #[serde(default)]
+    pub reserve_per_second: Option<u32>,
+    /// Catch-up reserves this voter started while it led, since it
+    /// started.
+    #[serde(default)]
+    pub reserves_started: u64,
+    /// Of those, reserves that ran their 10 minutes with the voter still
+    /// behind: the domain went back to full speed one fault short.
+    #[serde(default)]
+    pub reserves_expired: u64,
+    /// Submissions dropped at the reserve's rate, since it started.
+    #[serde(default)]
+    pub reserve_limited: u64,
+    /// Voters' progress reports this voter read while it led the ballot
+    /// they named, since it started: what the reserve is kept from.
+    #[serde(default)]
+    pub progress_reports: u64,
+    /// Progress reports refused: not from the collector beside the voter
+    /// named, or undecodable.
+    #[serde(default)]
+    pub progress_reports_refused: u64,
+    /// Voters this leader has marked for replacement (task-d173): each ran
+    /// its catch-up reserve out and has not caught up since.
+    #[serde(default)]
+    pub replace_marked: u64,
+    /// Why the domain loop lowered when it did (task-d73): beside
+    /// `flushes`, which counts how many events each flush followed.
+    #[serde(default)]
+    pub flush_causes: FlushCauses,
 }
 
 /// What a node's collector sent again, and what its voter refused or could
@@ -964,9 +1016,13 @@ pub struct HandOffs {
     /// Before the loop waits: no event waiting on either plane and nothing
     /// more the voter can do.
     pub idle: u64,
-    /// Before a caller's answer waits for room on its stream.
+    /// Before a caller's answer waits for room on its stream. None since
+    /// #312 finding 2: the loop no longer writes an answer itself, and
+    /// the field stays so the snapshot keeps its shape.
     pub answer: u64,
-    /// Before a watch's stream is opened or written to.
+    /// Before a watch's stream is opened or written to. None since #312
+    /// finding 2: watch output is written off the loop, and the field
+    /// stays so the snapshot keeps its shape.
     pub watch: u64,
 }
 
@@ -1099,6 +1155,52 @@ pub struct History {
     pub largest_map: u64,
 }
 
+/// What the GC driver collected since this boot (task-d114, design
+/// Section 17.5.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gc {
+    /// Batches queued to ride a projection commit.
+    pub batches: u64,
+    /// Rows those batches delete. A batch whose commit did not land is
+    /// counted all the same, and planned again.
+    pub rows_deleted: u64,
+    /// The retention floor the published key index shows.
+    pub floor: u64,
+    /// The effective floor of the newest GC batch whose removals the
+    /// key index has published (`KvIndex::collected`): a read at or above
+    /// it is served from the index. It is not progress: the first batch
+    /// under a floor already sets it to that floor while rows below it
+    /// remain, and a pass that only keeps rows doesn't move it. The
+    /// counters can't say a collection is complete either: a batch is
+    /// counted when it is queued, and on a quiet domain it waits for the
+    /// next record, so a flat `batches` only means no further batch was
+    /// queued. `done` is the completion signal.
+    pub collected: u64,
+    /// The floor under which the driver's last pass found nothing left to
+    /// delete, with no batch out: collection is complete through it. Zero
+    /// until a pass has found that this boot.
+    #[serde(default)]
+    pub done: u64,
+}
+
+/// Why the domain loop lowered what its events left queued (task-d73),
+/// cumulative, one count a flush. A flush with nothing more ready ends a
+/// group as early as it must; one cut by a bound ends it while events
+/// were still waiting, and is the only kind a longer turn could merge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlushCauses {
+    /// No event was ready (the select's flush arm).
+    pub idle: u64,
+    /// The loop had taken its bound of events since the last flush
+    /// (`FLUSH_EVENTS`), with more possibly ready.
+    pub events: u64,
+    /// A full journal group's worth was queued (`FLUSH_QUEUED`).
+    pub queued: u64,
+    /// Of all of them, the flushes taken while an append was out: what
+    /// they queued waits behind it, and joins the next group (task-d54).
+    pub appending: u64,
+}
+
 /// What a voter's journal groups held, by their records (task-d84),
 /// cumulative: which of a turn's writes each synced group carried.
 ///
@@ -1175,6 +1277,46 @@ pub struct Traffic {
     /// never should, and an operator has a certificate to revoke.
     #[serde(default)]
     pub refused_voter_names: u64,
+    /// The frames this node sent and took on its api connections, by
+    /// kind (task-d88's R3).
+    #[serde(default)]
+    pub api_frames: ApiFrames,
+}
+
+/// The api plane's frames at one node, by kind (task-d88's R3).
+///
+/// QUIC packs frames into datagrams as it sees fit, so datagrams cannot
+/// be split by kind; the frames can, and over the voters they show what
+/// the plane's datagrams carry. Every count is of frames this node
+/// handed to its transport, or took from it, on an api connection: a
+/// frame to or from a voter in this process does not cross the plane and
+/// is not counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiFrames {
+    /// Submissions this node's collector sent to a voter elsewhere.
+    pub submissions: u64,
+    /// Reads this node's collector sent to a leader elsewhere (task-d50).
+    pub reads: u64,
+    /// Fast acknowledgements this voter returned to a collector
+    /// elsewhere.
+    pub fast_acks: u64,
+    /// Slow acknowledgements returned the same way.
+    pub slow_acks: u64,
+    /// The leader's replies returned the same way.
+    pub leader_replies: u64,
+    /// Other evidence returned the same way.
+    pub other_evidence: u64,
+    /// Releases returned the same way.
+    pub releases: u64,
+    /// Answers to a read returned the same way (task-d50).
+    pub read_answers: u64,
+    /// Frames of any other kind returned the same way.
+    pub other_returned: u64,
+    /// Frames callers sent: requests, resolutions, binds, watch opens.
+    pub requests: u64,
+    /// Submissions and reads collectors elsewhere sent this voter.
+    pub from_collectors: u64,
 }
 
 /// What QUIC sent and received on one class of connections (task-d70).
@@ -1318,16 +1460,26 @@ pub struct Answered {
 /// A refusal here is `OUTPUT_WITHHELD`, which a client takes as final: an
 /// executed command whose result its session may not see. Counted on the
 /// node, a run shows refusals without a client to report them.
+///
+/// A result whose session this node hasn't projected yet is held until it
+/// has, up to the caller's deadline or the gate's own bound (task-d93).
+/// [`Gate::holds`] counts the holds however each ended; [`Gate::deferred`]
+/// the results still answered `Pending`, at the end of a hold or at once
+/// where nothing holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gate {
     /// Results withheld: the barrier didn't permit them, or the gate had no
     /// record of what the request asked.
     pub denied: u64,
-    /// Results held because this node hadn't yet projected the session
-    /// they were for; the caller is told to ask again.
+    /// Results answered `Pending` because this node hadn't yet projected
+    /// the session they were for; the caller is told to ask again.
     pub deferred: u64,
     /// Request records the gate kept, as the snapshot found them.
     pub remembered: u64,
+    /// Results held for the projection to catch up (task-d93). Zero in a
+    /// reading from a build before the hold.
+    #[serde(default)]
+    pub holds: u64,
 }
 
 /// The distributions of a command's waits from learned to released on

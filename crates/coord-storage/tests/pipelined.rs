@@ -402,3 +402,108 @@ fn a_checkpoint_publication_takes_a_commit_out_back_first() {
     let report = world.store.hand_off().unwrap();
     assert_eq!(materialized(&report.events), barriers);
 }
+
+/// A GC batch's one row (task-d114): a meta row no record writes, so the
+/// projection shows it only if the batch rode a commit that landed.
+fn gc_batch() -> Vec<StoreUpdate> {
+    vec![StoreUpdate {
+        collection: coord_store_api::registry::Collection::MetaV1.id(),
+        key: b"d114_test_batch".to_vec(),
+        value: Some(vec![1]),
+    }]
+}
+
+fn has_gc_row(world: &World) -> bool {
+    let meta = coord_store_api::registry::Collection::MetaV1.id().0;
+    world
+        .engine()
+        .durable_rows()
+        .iter()
+        .any(|(c, k, _)| *c == meta && k.as_slice() == b"d114_test_batch")
+}
+
+#[test]
+fn a_gc_batch_waits_for_a_commit_of_records_and_rides_it() {
+    let (mut world, handle) = World::pipelined();
+    world.journal(2);
+    world.store.hand_off().unwrap();
+    assert!(handle.run());
+    world.store.drain().unwrap();
+    assert_eq!(world.store.unmaterialized(A), 0);
+    assert!(!world.store.maintenance_out(A));
+
+    // Nothing to commit: the batch makes no commit of its own.
+    world.store.queue_maintenance(A, gc_batch()).unwrap();
+    assert!(world.store.maintenance_out(A));
+    world.store.hand_off().unwrap();
+    assert_eq!(handle.waiting(), 0, "a batch alone was lent");
+    world.store.flush().unwrap();
+    assert!(!has_gc_row(&world));
+    assert!(world.store.maintenance_out(A));
+
+    // One batch at a time.
+    assert!(world.store.queue_maintenance(A, gc_batch()).is_err());
+
+    // A record comes: the batch rides its commit, and stays out until the
+    // store takes the outcome back.
+    world.journal(1);
+    world.store.hand_off().unwrap();
+    assert_eq!(handle.waiting(), 1);
+    assert!(world.store.maintenance_out(A));
+    assert!(handle.run());
+    assert!(
+        world.store.maintenance_out(A),
+        "the outcome is not taken back"
+    );
+    world.store.drain().unwrap();
+    assert!(!world.store.maintenance_out(A));
+    assert!(has_gc_row(&world));
+    let kv = coord_store_api::registry::Collection::KvCurrentV1.id().0;
+    let rows: Vec<_> = world
+        .engine()
+        .durable_rows()
+        .into_iter()
+        .filter(|(c, _, _)| *c == kv)
+        .collect();
+    assert_eq!(rows, reference_kv(3), "the records committed as without it");
+}
+
+#[test]
+fn a_gc_batch_on_a_refused_commit_is_lost_and_its_records_are_not() {
+    let (mut world, handle) = World::pipelined();
+    world.store.queue_maintenance(A, gc_batch()).unwrap();
+    world
+        .engine()
+        .script_commit(CommitScript::DefinitelyNotCommitted);
+    world.journal(2);
+    world.store.hand_off().unwrap();
+    assert!(handle.run());
+    world.store.hand_off().unwrap();
+    assert!(
+        !world.store.maintenance_out(A),
+        "a commit's outcome ends its batch"
+    );
+    assert_eq!(world.store.unmaterialized(A), 2);
+
+    // The records go out again without the batch: the driver plans it
+    // again from the cursors the projection holds.
+    world.store.hand_off().unwrap();
+    assert_eq!(handle.waiting(), 1);
+    assert!(handle.run());
+    world.store.drain().unwrap();
+    assert_eq!(world.store.unmaterialized(A), 0);
+    assert!(!has_gc_row(&world));
+    assert_eq!(world.engine().durable_rows(), reference(2));
+}
+
+#[test]
+fn a_gc_batch_rides_a_commit_on_the_stores_own_thread() {
+    let mut world = World::new();
+    world.store.queue_maintenance(A, gc_batch()).unwrap();
+    world.store.flush().unwrap();
+    assert!(world.store.maintenance_out(A), "nothing to ride yet");
+    world.journal(1);
+    world.store.flush().unwrap();
+    assert!(!world.store.maintenance_out(A));
+    assert!(has_gc_row(&world));
+}

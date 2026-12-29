@@ -37,29 +37,36 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod arrive;
 pub mod budget;
 pub mod config;
 pub mod endpoint;
 pub mod frames;
+pub mod gate;
 pub mod identity;
 pub mod lane;
 pub mod sched;
+pub mod udp;
 
-pub use budget::{Budget, BudgetError, BudgetLimits};
+pub use budget::{Budget, BudgetError, BudgetLimits, Resident};
 pub use config::{
-    ALPN_API, ALPN_PEER, AckFrequency, Class, ClientIdentity, Limits, LocalIdentity, TlsProfile,
+    ALPN_API, ALPN_PEER, AckFrequency, Class, ClientIdentity, Congestion, Limits, LocalIdentity,
+    Reordering, TlsProfile,
 };
 pub use endpoint::{
     CloseCode, CloseReason, ConnectionId, Destination, Dialer, PathReading, Refused, RequestError,
-    Responder, SendError, TrafficReader, Transport, TransportError, TransportEvent, WakeHold,
+    Responder, SendError, Subscription, TrafficReader, Transport, TransportError, TransportEvent,
+    WakeHold,
 };
 pub use frames::{
-    CAPABILITY_FRAMES_PER_STREAM, FrameError, FrameStream, KIND_PEER_EVIDENCE,
-    MAX_FRAMES_PER_STREAM, evidence_frame,
+    Admit, CAPABILITY_FRAMES_PER_STREAM, FrameError, KIND_PEER_EVIDENCE, MAX_FRAMES_PER_STREAM,
+    evidence_frame,
 };
+pub use gate::{BIND_REFUSED, BIND_UNAVAILABLE, BindCheck, BindGate};
 pub use identity::{BindError, BoundIdentity, IdentityBinder, role_class};
 pub use lane::{Lane, LaneError, LaneLimits, lane_of_hello, role_lanes};
 pub use sched::{Datagrams, FairQueue, LaneStats, PeerTraffic, QueueError, Queued, WaitStats};
+pub use udp::{BufferGrant, SocketBuffers};
 
 /// Crate role marker used by the dependency-policy check.
 pub const CRATE_ROLE: &str = "production";

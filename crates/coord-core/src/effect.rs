@@ -1,5 +1,4 @@
 //! Owned effects, persistence batches and durable barriers.
-
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -11,8 +10,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::capability::{EstablishedResult, ReleasedResult};
 
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use {
+    coord_types::laws::group_bytes,
+    proof::boot_id::comparisons,
+    proof::barrier_id::comparisons,
+};
+
+} // verus!
 /// Random 16-byte identity of one process boot, allocated by the world.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BootId(pub [u8; 16]);
 
 impl fmt::Debug for BootId {
@@ -23,7 +39,9 @@ impl fmt::Debug for BootId {
 
 /// Identity of a durable barrier: scoped to the node incarnation and boot so a
 /// completion from an earlier boot can never satisfy a barrier of this one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BarrierId {
     /// Node incarnation.
     pub node_generation: ReplicaIncarnation,
@@ -100,7 +118,9 @@ pub struct TimerId {
 }
 
 /// Peer identity for sends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PeerId {
     /// Replica.
     pub replica: ReplicaId,

@@ -102,17 +102,18 @@ What `--hosts` changes, and nothing else does:
   and an endpoint URL naming it. An API server verifies the edge against the
   host of the endpoint it is configured with unless told otherwise.
 
-* **The journal profile** (`--journal-profile replay`, task-j06) writes
-  `profile = "journaled-replay-v1"` into every voter's `[journal]`, with
+* **The journal profile** (`--journal-profile replay|strict`, task-j06)
+  writes `profile = "journaled-replay-v1"` (the default) or
+  `"journaled-strict-v1"` into every voter's `[journal]`, with
   `--projection-durable-commits`, `--projection-durable-records` and
-  `--projection-durable-ms` where given. Without the flag the harness reads
+  `--projection-durable-ms` where given under replay. Without the flag the harness reads
   `COORD_HARNESS_JOURNAL_PROFILE` (and `COORD_HARNESS_PROJECTION_DURABLE_*`),
   which is how a driver running it from its own environment, such as
   Jepsen's control node, selects it. A cadence without the replay profile,
-  a cadence of zero, and a value that does not parse are refused. The
-  profile is off by default and is not a supported production profile until
-  task-j05; `harness.json` records it as `journal_profile` when it is not
-  strict.
+  a cadence of zero, and a value that does not parse are refused. Replay
+  is the default since task-j05's matrix met task-j06's gate;
+  `harness.json` records the profile as `journal_profile`, and a
+  description written before then, without it, reads as strict.
 * **The checkpoint interval** (`--checkpoint-after-records N`, task-d55)
   writes a `[limits]` section into every voter with
   `checkpoint_after_records = N`: how far the journal runs past the last
@@ -343,7 +344,11 @@ again.
   ballot 1`. Voter 1, restarted, is told of the new ballot when the leader
   sees its link return and says `this voter follows ballot 1`. To move
   leadership on purpose, send `SIGUSR1` to the voter that should lead
-  (`kill -USR1 "$(cat /opt/tuplesky/n2/coordd.pid)"`). A frontend running
+  (`kill -USR1 "$(cat /opt/tuplesky/n2/coordd.pid)"`). To check first that
+  it holds what the others hold, run
+  `coordctl state --socket /opt/tuplesky/nN/admin.sock digest` on
+  each voter's host: voters at one `position` must print one `root`, and a
+  voter at a lower one is still catching up. A frontend running
   without a voter beside it keeps counting evidence under the genesis ballot
   and establishes nothing after an election; every voter here runs its own
   frontend, and Kine can be pointed at any of them.
@@ -372,6 +377,10 @@ again.
   loopback client endpoint and parses frontends as IP literals, so it does not
   drive a domain on other hosts; this runbook covers Kine and the
   certification suite.
+
+The throughput comparison with etcd on real hosts is a workflow of its own,
+which stands its hosts up on EC2 and runs the Jepsen job's steps there:
+[aws-benchmark.md](aws-benchmark.md).
 
 ## Rehearsed on one machine
 

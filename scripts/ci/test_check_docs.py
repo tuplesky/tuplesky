@@ -17,22 +17,31 @@ PLAN = """# Plan
 
 | Task | Title | Direct prerequisites |
 |---|---|---|
-| [task-01](#task-01) | First | None |
-| [task-02](#task-02) | Second | task-01 |
+| <a id="task-02"></a>[task-02](../tuplesky-beta-prs-plan.md#task-02) | Second | task-01 |
+
+| Task | Title | Direct prerequisites |
+|---|---|---|
+| <a id="task-01"></a>[task-01](../archive/tuplesky-alpha-prs-plan.md#task-01) | First | None |
+
+See the [design](tuplesky-design.md#s2-1) and [readme](../../README.md).
+"""
+
+ARCHIVE = """# Archive
 
 <a id="task-01"></a>
 ### task-01: First
 
 **Prerequisites:** None.  
 **Design:** Sections 1, 2.1.
+"""
+
+BETA = """# Beta
 
 <a id="task-02"></a>
 ### task-02: Second
 
 **Prerequisites:** task-01.  
 **Design:** Sections 2.1.
-
-See the [design](tuplesky-design.md#s2-1) and [readme](../../README.md).
 """
 
 DESIGN = """# Design
@@ -64,10 +73,15 @@ class Tree:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         (self.root / "docs/design").mkdir(parents=True)
+        (self.root / "docs/archive").mkdir()
         (self.root / "README.md").write_text("# readme\n[plan](docs/design/tuplesky-prs-plan.md#task-02)\n")
         self.plan = self.root / "docs/design/tuplesky-prs-plan.md"
         self.design = self.root / "docs/design/tuplesky-design.md"
+        self.archive = self.root / "docs/archive/tuplesky-alpha-prs-plan.md"
+        self.beta = self.root / "docs/tuplesky-beta-prs-plan.md"
         self.plan.write_text(PLAN)
+        self.archive.write_text(ARCHIVE)
+        self.beta.write_text(BETA)
         self.design.write_text(DESIGN)
 
     def run(self) -> int:
@@ -104,21 +118,32 @@ class DocsChecks(unittest.TestCase):
         self.assertEqual(self.tree.run(), 0)
 
     def test_index_and_spec_prerequisite_mismatch_fails(self):
-        self.tree.plan.write_text(PLAN.replace("| [task-02](#task-02) | Second | task-01 |", "| [task-02](#task-02) | Second | None |"))
+        self.tree.plan.write_text(PLAN.replace("| Second | task-01 |", "| Second | None |"))
+        self.assertEqual(self.tree.run(), 1)
+
+    def test_three_digit_prerequisite_mismatch_fails(self):
+        # Only the three-digit id differs between the row and the entry.
+        self.tree.beta.write_text(
+            BETA.replace("**Prerequisites:** task-01.", "**Prerequisites:** task-01, task-d142.")
+        )
+        self.assertEqual(self.tree.run(), 1)
+
+    def test_unknown_three_digit_task_reference_fails(self):
+        self.tree.design.write_text(DESIGN + "\nSee task-d999.\n")
         self.assertEqual(self.tree.run(), 1)
 
     def test_title_mismatch_fails(self):
-        self.tree.plan.write_text(PLAN.replace("### task-02: Second", "### task-02: Other"))
+        self.tree.beta.write_text(BETA.replace("### task-02: Second", "### task-02: Other"))
         self.assertEqual(self.tree.run(), 1)
 
     def test_missing_prerequisite_task_fails(self):
-        self.tree.plan.write_text(PLAN.replace("**Prerequisites:** task-01.", "**Prerequisites:** task-09.").replace("| Second | task-01 |", "| Second | task-09 |"))
+        self.tree.beta.write_text(BETA.replace("**Prerequisites:** task-01.", "**Prerequisites:** task-09."))
+        self.tree.plan.write_text(PLAN.replace("| Second | task-01 |", "| Second | task-09 |"))
         self.assertEqual(self.tree.run(), 1)
 
     def test_cycle_fails(self):
-        plan = PLAN.replace("| [task-01](#task-01) | First | None |", "| [task-01](#task-01) | First | task-02 |")
-        plan = plan.replace("### task-01: First\n\n**Prerequisites:** None.", "### task-01: First\n\n**Prerequisites:** task-02.")
-        self.tree.plan.write_text(plan)
+        self.tree.plan.write_text(PLAN.replace("| First | None |", "| First | task-02 |"))
+        self.tree.archive.write_text(ARCHIVE.replace("**Prerequisites:** None.", "**Prerequisites:** task-02."))
         self.assertEqual(self.tree.run(), 1)
 
     def test_wrong_task_count_fails(self):
@@ -126,11 +151,41 @@ class DocsChecks(unittest.TestCase):
         self.assertEqual(self.tree.run(), 1)
 
     def test_missing_design_section_fails(self):
-        self.tree.plan.write_text(PLAN.replace("**Design:** Sections 1, 2.1.", "**Design:** Sections 1, 4.2."))
+        self.tree.archive.write_text(ARCHIVE.replace("**Design:** Sections 1, 2.1.", "**Design:** Sections 1, 4.2."))
         self.assertEqual(self.tree.run(), 1)
 
     def test_spec_without_index_row_fails(self):
-        self.tree.plan.write_text(PLAN.replace("| [task-02](#task-02) | Second | task-01 |\n", "").replace("2 implementation", "2 implementation"))
+        row = next(line for line in PLAN.splitlines() if "[task-02]" in line)
+        self.tree.plan.write_text(PLAN.replace(row + "\n", ""))
+        self.assertEqual(self.tree.run(), 1)
+
+    def errors(self) -> list[str]:
+        report = cd.Report()
+        cd.parse_plan(self.tree.plan, [self.tree.beta, self.tree.archive], report)
+        return report.errors
+
+    def test_a_row_that_links_to_the_wrong_file_fails(self):
+        """The anchor exists there, so the link check alone passes it."""
+        self.tree.plan.write_text(PLAN.replace(
+            "(../archive/tuplesky-alpha-prs-plan.md#task-01)", "(../tuplesky-beta-prs-plan.md#task-01)"))
+        self.tree.beta.write_text(BETA + '\n<a id="task-01"></a>\n')
+        self.assertEqual(self.tree.run(), 1)
+        self.assertTrue(any("task-01 links to tuplesky-beta-prs-plan.md" in e for e in self.errors()), self.errors())
+
+    def test_a_row_without_its_own_anchor_fails(self):
+        self.tree.plan.write_text(PLAN.replace('<a id="task-02"></a>', ""))
+        self.assertTrue(any("task-02 is missing from the review index" in e for e in self.errors()), self.errors())
+
+    def test_a_task_specified_in_both_files_fails(self):
+        self.tree.archive.write_text(ARCHIVE + BETA.split("# Beta\n", 1)[1])
+        self.assertTrue(any("duplicate specification for task-02" in e for e in self.errors()), self.errors())
+
+    def test_a_specification_on_the_index_page_fails(self):
+        self.tree.plan.write_text(PLAN + "\n### task-02: Second\n")
+        self.assertTrue(any("specified on the index page" in e for e in self.errors()), self.errors())
+
+    def test_a_missing_specification_file_fails(self):
+        self.tree.beta.unlink()
         self.assertEqual(self.tree.run(), 1)
 
     def test_unescaped_semicolon_in_sequence_message_fails(self):

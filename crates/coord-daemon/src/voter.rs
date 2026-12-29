@@ -35,8 +35,8 @@
 //! from looking like a quorum.
 
 use coord_collector::{
-    IngressError, MonotonicMillis, ReadAnswerV1, ReadOutcomeV1, ReadRefusal, admitted_from_submit,
-    decode_read, read_answer_frame,
+    FreshnessAnswerV1, IngressError, MonotonicMillis, ReadAnswerV1, ReadOutcomeV1, ReadRefusal,
+    admitted_from_submit, decode_freshness, decode_read, freshness_answer_frame, read_answer_frame,
 };
 use coord_core::effect::{BootId, PeerId};
 use coord_core::event::{AuthenticatedPeerMessage, Event, PeerProvenance};
@@ -153,6 +153,44 @@ pub struct Voter<P: Persistence> {
     /// How many snapshots the waiting releases were looked up in
     /// (diagnostic).
     release_again_lookups: u64,
+    /// Promises and reports waiting for their peer's store row to be
+    /// durable (task-d121, C1), under its batch, in the order they came.
+    held_peers: crate::peer_store::HeldFrames,
+    /// The ballot whose installed Sync's counted stores this voter has
+    /// learned (task-d121, C1). They are read from the Sync's durable row
+    /// once the machine is synchronized at its ballot, not taken from a
+    /// received frame: a voter lowering in groups installs a Sync only
+    /// after a later flush, and Syncs it caches or refuses meanwhile are
+    /// none of its business (Codex on #326). At boot this is `None`, so
+    /// the Sync it synchronized to is learned again.
+    learned_sync: Option<Ballot>,
+    /// The domain's admission rate, kept while this voter leads
+    /// (task-d170).
+    domain_rate: Option<crate::domain_rate::DomainRate>,
+    /// The catch-up reserve this voter keeps while it leads (task-d172),
+    /// the ballot it was kept under, and the rate it holds the domain
+    /// to while one runs.
+    reserve: Option<crate::reserve::CatchUpReserve>,
+    reserve_ballot: Option<Ballot>,
+    reserve_rate: Option<crate::domain_rate::DomainRate>,
+    /// Submissions dropped at the reserve's rate since this voter started.
+    reserve_limited: u64,
+    /// What the reserve changed, kept for the log.
+    reserve_changes: Vec<crate::reserve::ReserveChange>,
+    /// Progress reports read while leading, and refused (task-d172).
+    progress_read: u64,
+    progress_refused: u64,
+    /// The stores of Syncs this voter learned from their durable rows
+    /// rather than from its synchronized selection, a superseded Sync's
+    /// (Astra on #326's five-voter case, again on #327), kept until the
+    /// peer-store batches settle: a failed one is learned again.
+    counted_unsettled: Vec<(
+        Ballot,
+        std::collections::BTreeMap<
+            coord_types::ids::ReplicaId,
+            coord_consensus::recovery::CountedStore,
+        >,
+    )>,
 }
 
 /// A marked command's release waiting to be published again (task-d100,
@@ -169,6 +207,17 @@ struct ReleaseAgain {
     /// refused at admission, which records nothing under the key
     /// (#204 review).
     executed_by: coord_types::ids::ExecutionPosition,
+}
+
+/// What a leader's catch-up reserve holds now (task-d172, task-d173).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatchUpReading {
+    /// The rate the reserve holds the domain to, if one runs.
+    pub rate: Option<u32>,
+    /// The voters a reserve runs for, each with its lag.
+    pub lagging: Vec<(ReplicaId, u64)>,
+    /// The voters marked for replacement.
+    pub replace: Vec<(ReplicaId, crate::reserve::Replace)>,
 }
 
 impl<P: Persistence> Voter<P> {
@@ -207,7 +256,172 @@ impl<P: Persistence> Voter<P> {
             release_again: std::collections::BTreeMap::new(),
             release_again_seen_at: None,
             release_again_lookups: 0,
+            held_peers: crate::peer_store::HeldFrames::default(),
+            learned_sync: None,
+            counted_unsettled: Vec::new(),
+            domain_rate: None,
+            reserve: None,
+            reserve_ballot: None,
+            reserve_rate: None,
+            reserve_limited: 0,
+            reserve_changes: Vec::new(),
+            progress_read: 0,
+            progress_refused: 0,
         }
+    }
+
+    /// Keep a catch-up reserve with `limits` while this voter leads
+    /// (task-d172), or none.
+    pub fn set_reserve(&mut self, limits: Option<crate::reserve::ReserveLimits>) {
+        self.reserve = limits.map(crate::reserve::CatchUpReserve::new);
+        self.reserve_rate = None;
+    }
+
+    /// The catch-up reserve this voter keeps when it leads, if any.
+    pub const fn reserve(&self) -> Option<&crate::reserve::CatchUpReserve> {
+        self.reserve.as_ref()
+    }
+
+    /// The rate the reserve holds the domain to at `now`, if this voter
+    /// leads and one runs, and the submissions dropped at it since this
+    /// voter started. Read afresh from the reserve, by the leader's
+    /// clock, never from the bucket the last submission left (#476
+    /// review).
+    pub fn reserve_reading(&self, now: std::time::Instant) -> (Option<u32>, u64) {
+        let ballot = self.leading().map(|l| l.ballot);
+        let rate = self
+            .reserve
+            .as_ref()
+            .filter(|_| ballot.is_some() && self.reserve_ballot == ballot)
+            .and_then(|r| r.rate(self.domain_per_second(), now));
+        (rate, self.reserve_limited)
+    }
+
+    /// The reserve as this voter keeps it now, if it leads the ballot it
+    /// was kept under: the voters a reserve runs for, each with its lag,
+    /// and the voters marked for replacement (task-d173).
+    pub fn catch_up_reading(&self, now: std::time::Instant) -> Option<CatchUpReading> {
+        let ballot = self.leading().map(|l| l.ballot);
+        let reserve = self
+            .reserve
+            .as_ref()
+            .filter(|_| ballot.is_some() && self.reserve_ballot == ballot)?;
+        Some(CatchUpReading {
+            rate: reserve.rate(self.domain_per_second(), now),
+            lagging: reserve.lagging(now),
+            replace: reserve
+                .replace()
+                .iter()
+                .map(|(voter, mark)| (*voter, *mark))
+                .collect(),
+        })
+    }
+
+    fn domain_per_second(&self) -> Option<u32> {
+        self.domain_rate
+            .as_ref()
+            .map(crate::domain_rate::DomainRate::per_second)
+    }
+
+    /// A voter's progress report (task-d172), from its collector: how far
+    /// it has executed. Read only while this voter leads the ballot the
+    /// report names. What it changes in the reserve is kept for
+    /// [`Self::take_reserve_changes`].
+    pub fn on_progress(&mut self, progress: &coord_collector::ProgressV1, now: std::time::Instant) {
+        let Some(leading) = self.leading() else {
+            return;
+        };
+        if progress.ballot != leading.ballot
+            || progress.replica == self.provenance.from()
+            || self.reserve.is_none()
+        {
+            return;
+        }
+        self.progress_read += 1;
+        let entered = self.node.machine().entered();
+        let executed = self.node.machine().executed_through().get();
+        self.follow_reserve(now);
+        let change = self.reserve.as_mut().and_then(|reserve| {
+            reserve.report(
+                progress.replica,
+                progress.executed.get(),
+                executed,
+                entered,
+                now,
+            )
+        });
+        self.reserve_changes.extend(change);
+        self.follow_reserve(now);
+    }
+
+    /// Move the reserve on to `now` by this voter's clock (task-d172): end
+    /// a reserve past its bound and forget a voter that stopped
+    /// reporting, though no report or submission arrives, and drop it
+    /// all once this voter no longer leads. Called on each turn.
+    pub fn tick_reserve(&mut self, now: std::time::Instant) {
+        if self.reserve.is_some() {
+            self.follow_reserve(now);
+        }
+    }
+
+    /// Count a progress report refused before it was read: not from the
+    /// collector beside the voter it names, or undecodable.
+    pub const fn refuse_progress(&mut self) {
+        self.progress_refused += 1;
+    }
+
+    /// Progress reports read while this voter led a ballot they named,
+    /// and refused, since it started (task-d172).
+    pub const fn progress_counts(&self) -> (u64, u64) {
+        (self.progress_read, self.progress_refused)
+    }
+
+    /// What the reserve changed since the last call, for the log: a
+    /// reserve's start, its close and its end at the bound.
+    pub fn take_reserve_changes(&mut self) -> Vec<crate::reserve::ReserveChange> {
+        std::mem::take(&mut self.reserve_changes)
+    }
+
+    /// Bring the reserve to `now`: cleared under a new ballot or once
+    /// this voter no longer leads, past-bound reserves ended, and the
+    /// bucket set to the rate it holds the domain to, or taken away
+    /// where none runs.
+    fn follow_reserve(&mut self, now: std::time::Instant) {
+        let ballot = self.leading().map(|l| l.ballot);
+        // What was kept under another ballot, or before this voter
+        // stepped down, says nothing of this one.
+        if self.reserve_ballot != ballot {
+            if let Some(reserve) = self.reserve.as_mut() {
+                reserve.clear();
+            }
+            self.reserve_ballot = ballot;
+        }
+        if ballot.is_some()
+            && let Some(reserve) = self.reserve.as_mut()
+        {
+            let ended = reserve.tick(now);
+            self.reserve_changes.extend(ended);
+        }
+        let (rate, _) = self.reserve_reading(now);
+        match (rate, self.reserve_rate.as_mut()) {
+            (None, _) => self.reserve_rate = None,
+            (Some(r), Some(bucket)) => bucket.set_per_second(r),
+            (Some(r), None) => self.reserve_rate = Some(crate::domain_rate::DomainRate::new(r)),
+        }
+    }
+
+    /// Bound the new commands this voter proposes while it leads to
+    /// `per_second` (task-d170): the domain's admission rate, which no
+    /// frontend's own bound sets for the domain as a whole. `None` is no
+    /// bound.
+    pub fn set_domain_rate(&mut self, per_second: Option<u32>) {
+        self.domain_rate = per_second.map(crate::domain_rate::DomainRate::new);
+    }
+
+    /// The domain's admission rate this voter keeps when it leads, if one
+    /// is set (task-d170).
+    pub const fn domain_rate(&self) -> Option<&crate::domain_rate::DomainRate> {
+        self.domain_rate.as_ref()
     }
 
     /// The identity this voter's evidence reaches a collector under.
@@ -349,6 +563,7 @@ impl<P: Persistence> Voter<P> {
                 coord_consensus::ProtocolMessage::NewLeader {
                     ballot: self.ballot,
                     executed: self.node.machine().executed_through(),
+                    store: self.node.machine().identity().store,
                 }
                 .encode(),
             ));
@@ -439,10 +654,8 @@ impl<P: Persistence> Voter<P> {
             self.fenced_at
                 .map_or(self.ballot, |fence| highest(fence, self.ballot)),
         );
-        for event in refused {
-            self.fenced += 1;
-            out.absorb(self.node.on_storage(event, &self.ballot)?);
-        }
+        self.fenced += refused.len() as u64;
+        out.absorb(self.node.on_fence_refused(refused, &self.ballot)?);
         Ok(out)
     }
 
@@ -463,13 +676,15 @@ impl<P: Persistence> Voter<P> {
         boot: BootId,
         incarnation: coord_types::ids::ReplicaIncarnation,
     ) -> Result<Outbound, DriveError> {
-        self.node.on_event(
+        let mut out = self.node.on_event(
             Event::Boot {
                 boot_id: boot,
                 incarnation,
             },
             &self.ballot,
-        )
+        )?;
+        out.absorb(self.learn_counted()?);
+        Ok(out)
     }
 
     /// An authenticated frame from a peer.
@@ -498,7 +713,6 @@ impl<P: Persistence> Voter<P> {
         if !provenance.is_voter() {
             return Ok(Outbound::default());
         }
-        let before = self.ballot;
         // What this voter acts on itself is below, and a leader's proposal
         // frame is none of it: the frame goes to the machine undecoded,
         // and the follower decodes it once (cost pass row 11). It is the
@@ -508,6 +722,191 @@ impl<P: Persistence> Voter<P> {
         } else {
             coord_consensus::ProtocolMessage::decode(&frame).ok()
         };
+        // A promise or report names the store it came from (task-d121,
+        // C1): the first from a peer under an incarnation is recorded, and
+        // waits for its row to be durable; one from another store than the
+        // one recorded is refused, and nothing below sees it.
+        let store = match &message {
+            Some(coord_consensus::ProtocolMessage::Promise { store, .. }) => Some(*store),
+            Some(coord_consensus::ProtocolMessage::ReportPage(page)) => Some(page.store),
+            _ => None,
+        };
+        // The stores the installed Sync counted are known before a frame
+        // is checked against them: a voter restarted before it learned
+        // them would otherwise record a wiped peer's new store first.
+        let mut out = self.learn_counted()?;
+        // A candidate's `NewLeader`, and a Sync counting its leader's own
+        // store, are checked against the row this voter holds for that
+        // replica, and record none (C4): one naming another store is a
+        // candidate wiped and initialized again under its identity, and is
+        // refused, so this voter neither promises it nor installs its
+        // selection. Without a row it goes on as before. A Sync that counts
+        // no store for its leader (read from a version 3 row) goes on.
+        let leader_store = match &message {
+            Some(coord_consensus::ProtocolMessage::NewLeader { ballot, store, .. })
+                if ballot.leader == provenance.from() =>
+            {
+                Some((
+                    ballot.leader,
+                    provenance.incarnation(),
+                    *store,
+                    crate::peer_store::Named::Candidate,
+                ))
+            }
+            Some(coord_consensus::ProtocolMessage::Sync(decision)) => {
+                decision.counted.get(&decision.ballot.leader).map(|own| {
+                    (
+                        decision.ballot.leader,
+                        own.incarnation,
+                        own.store,
+                        crate::peer_store::Named::SyncLeader,
+                    )
+                })
+            }
+            _ => None,
+        };
+        if let Some((leader, incarnation, store, named)) = leader_store
+            && self
+                .node
+                .refuses_leader_store(leader, incarnation, store, named)?
+        {
+            return Ok(out);
+        }
+        if let Some(store) = store
+            && let Some((check, persisted)) = self.node.check_peer_store(
+                provenance.from(),
+                provenance.incarnation(),
+                store,
+                &self.ballot,
+            )?
+        {
+            out.absorb(persisted);
+            match check {
+                crate::peer_store::Check::Pass => {}
+                crate::peer_store::Check::Refused { .. } => return Ok(out),
+                crate::peer_store::Check::Wait(barrier)
+                | crate::peer_store::Check::Record { barrier, .. } => {
+                    let held = self.held_peers.hold(barrier, provenance, frame);
+                    self.node.count_unheld(held);
+                    out.absorb(self.release_peers()?);
+                    return Ok(out);
+                }
+            }
+        }
+        out.absorb(self.deliver_peer(provenance, frame, message)?);
+        out.absorb(self.release_peers()?);
+        Ok(out)
+    }
+
+    /// Learn the stores the Sync this voter is synchronized to counted,
+    /// once its selection is held for a ballot it has not learned them for
+    /// (task-d121, C1): it records each one it has no row for. It runs at boot,
+    /// before any peer frame is checked, and after every step that can
+    /// complete an install, and again after a failed row batch. The
+    /// stores come from the selection the machine installed, which is
+    /// ahead of the projection. Without its peer stores kept it tries
+    /// again at the next step.
+    fn learn_counted(&mut self) -> Result<Outbound, DriveError> {
+        if self.node.peer_stores().is_none() {
+            return Ok(Outbound::default());
+        }
+        // Every Sync whose row became durable, a superseded one's too: a
+        // higher Sync installed in the same flush is the selection by the
+        // time this runs, and nothing else names what the lower counted.
+        // Each Sync is learned once, from here or from the selection
+        // below: a disagreement is logged and counted per learning.
+        let mut out = Outbound::default();
+        let synced = self.node.machine().synced_counted().map(|(b, _)| b);
+        for (ballot, counted) in self.node.take_durable_counted() {
+            if self.learned_sync == Some(ballot) {
+                continue;
+            }
+            out.absorb(
+                self.node
+                    .learn_peer_stores(ballot.leader, &counted, &self.ballot)?,
+            );
+            if synced == Some(ballot) {
+                self.learned_sync = Some(ballot);
+            }
+            self.counted_unsettled.push((ballot, counted));
+        }
+        let Some((synced, counted)) = self.node.machine().synced_counted() else {
+            return Ok(out);
+        };
+        if self.learned_sync == Some(synced) {
+            return Ok(out);
+        }
+        let counted = counted.clone();
+        self.learned_sync = Some(synced);
+        if counted.is_empty() {
+            return Ok(out);
+        }
+        out.absorb(
+            self.node
+                .learn_peer_stores(synced.leader, &counted, &self.ballot)?,
+        );
+        Ok(out)
+    }
+
+    /// Hand on the promises and reports held behind their peer's store
+    /// row (task-d121, C1) once its batch is durable, in the order they
+    /// came; drop those whose batch failed; the peer's next one is
+    /// recorded again. Every step that can complete a Sync's install ends
+    /// here, so the stores it counted are learned here too.
+    fn release_peers(&mut self) -> Result<Outbound, DriveError> {
+        let mut out = self.learn_counted()?;
+        if self.held_peers.is_empty()
+            && !self
+                .node
+                .peer_stores()
+                .is_some_and(crate::peer_store::PeerStores::unsettled)
+        {
+            self.counted_unsettled.clear();
+            return Ok(out);
+        }
+        let settled = self.node.settle_peer_stores();
+        if !settled.failed.is_empty() {
+            // A failed batch can be a learned row's: the Sync is still
+            // installed, so its stores are learned again before anything
+            // is checked against them, and so are a superseded Sync's.
+            self.learned_sync = None;
+            for (ballot, counted) in self.counted_unsettled.clone() {
+                out.absorb(
+                    self.node
+                        .learn_peer_stores(ballot.leader, &counted, &self.ballot)?,
+                );
+            }
+            out.absorb(self.learn_counted()?);
+        }
+        if !self
+            .node
+            .peer_stores()
+            .is_some_and(crate::peer_store::PeerStores::unsettled)
+        {
+            self.counted_unsettled.clear();
+        }
+        for (provenance, frame) in self.held_peers.release(&settled) {
+            let message = coord_consensus::ProtocolMessage::decode(&frame).ok();
+            out.absorb(self.deliver_peer(provenance, frame, message)?);
+        }
+        Ok(out)
+    }
+
+    /// Promises and reports held behind their peer's store row
+    /// (task-d121, C1).
+    pub fn held_peers(&self) -> usize {
+        self.held_peers.len()
+    }
+
+    /// A voter's frame past the store check: what this voter acts on
+    /// itself, then the machine.
+    fn deliver_peer(
+        &mut self,
+        provenance: PeerProvenance,
+        frame: Vec<u8>,
+        message: Option<coord_consensus::ProtocolMessage>,
+    ) -> Result<Outbound, DriveError> {
+        let before = self.ballot;
         if let Some(coord_consensus::ProtocolMessage::NewLeader { ballot, .. }) = &message
             && higher(ballot, &self.ballot)
         {
@@ -683,6 +1082,28 @@ impl<P: Persistence> Voter<P> {
         } else {
             command_of(&admitted.frame)
         };
+        // The domain's admission rate (task-d170): a leader with no token
+        // left drops a submission of a command its table doesn't know, as
+        // it drops one its full table has no room for, and the caller
+        // retries it. One it knows is answered as before.
+        let leads = self.node.machine().leads();
+        if leads && (self.domain_rate.is_some() || self.reserve.is_some()) {
+            let now = std::time::Instant::now();
+            self.follow_reserve(now);
+            let configured = self.domain_rate.as_mut().is_none_or(|r| r.allows(now));
+            let reserved = self.reserve_rate.as_mut().is_none_or(|r| r.allows(now));
+            if (!configured || !reserved)
+                && !command_of(&admitted.frame)
+                    .is_some_and(|c| known_to(self.node.machine().table(), &c))
+            {
+                match self.domain_rate.as_mut() {
+                    Some(rate) if !configured => rate.refuse(),
+                    _ => self.reserve_limited += 1,
+                }
+                return Ok(Ok(Outbound::default()));
+            }
+        }
+        let entered_before = self.node.machine().entered();
         // A submission sent as answered on the release alone (task-d100,
         // step A) marks its command as the machine derives it, so the
         // proposal or acknowledgement this step leads to already knows
@@ -699,6 +1120,13 @@ impl<P: Persistence> Voter<P> {
             self.node.mark_next_relayed();
         }
         let out = self.node.on_event(Event::Admitted(admitted), &self.ballot);
+        let proposed = self.node.machine().entered().saturating_sub(entered_before);
+        for rate in [self.domain_rate.as_mut(), self.reserve_rate.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            rate.take(proposed);
+        }
         let command = early.or_else(|| self.node.machine().admitted());
         #[cfg(debug_assertions)]
         debug_assert_eq!(command, expected, "the machine's command is the frame's");
@@ -845,6 +1273,16 @@ impl<P: Persistence> Voter<P> {
         }
     }
 
+    /// Whether this voter leads a ballot in which it has proposed
+    /// nothing yet (#320). Such a leader has no read index, so it refuses
+    /// every read and every freshness ask (`ReadRefusal::NothingProposed`)
+    /// until something is proposed. A read is ordered instead, which
+    /// proposes; an ask is not, so the serve loop has the leader propose
+    /// (it takes lease authority again).
+    pub fn leads_with_nothing_proposed(&self) -> bool {
+        self.leading().is_some_and(|l| l.index.is_none())
+    }
+
     /// A current read a collector sent this voter as the leader it
     /// follows, from `origin` (task-d50; design Section 6.3).
     ///
@@ -872,6 +1310,33 @@ impl<P: Persistence> Voter<P> {
         out
     }
 
+    /// A freshness ask a voter's frontend sent this voter as the leader
+    /// it follows, from `origin` (#320).
+    ///
+    /// Held at the read barrier as a read is, and answered on a read's
+    /// two conditions with the position this leader had executed
+    /// through then; or refused at once. Either way the answer goes back
+    /// in [`Outbound::reads`]. A frame that does not decode as an ask is
+    /// dropped: the frontend that sent it asks again.
+    pub fn on_freshness_ask(
+        &mut self,
+        frame: &coord_types::wire_v1::Frame,
+        origin: Origin,
+        now: MonotonicMillis,
+    ) -> Outbound {
+        let mut out = Outbound::default();
+        let Ok(ask) = decode_freshness(frame) else {
+            return out;
+        };
+        let leading = self.leading();
+        if let Err((origin, answer)) = self.reads.admit_ask(origin, ask, leading, now) {
+            push_freshness(&mut out, origin, &answer);
+            return out;
+        }
+        out.absorb(self.pump_reads(now));
+        out
+    }
+
     /// When the round a read this leader holds waits for may start, if it
     /// waits on [`crate::reads::ROUND_SPACING_MILLIS`]: the serve loop
     /// wakes then, since on an idle domain nothing else arrives to pump
@@ -892,7 +1357,7 @@ impl<P: Persistence> Voter<P> {
         // A materialization may also be what a release published again
         // waited for (task-d100, step A).
         let mut out = self.publish_releases_again();
-        if self.reads.held() == 0 {
+        if !self.reads.holds_any() {
             self.reads_behind_at = None;
             return out;
         }
@@ -919,6 +1384,25 @@ impl<P: Persistence> Voter<P> {
                     ));
                 }
             }
+        }
+        // The freshness asks first (#320): they share the reads' rounds,
+        // and `take_due` drops the rounds that have aged out.
+        let answers = match self.node.machine() {
+            Machine::Leader(leader) => self.reads.take_due_asks(
+                leading,
+                now,
+                |index| leader.executed_below(index),
+                leader.executed_through(),
+            ),
+            Machine::Follower(_) => self.reads.take_due_asks(
+                None,
+                now,
+                |_| false,
+                coord_types::ids::ExecutionPosition::ZERO,
+            ),
+        };
+        for (origin, answer) in answers {
+            push_freshness(&mut out, origin, &answer);
         }
         let (due, refused) = match self.node.machine() {
             Machine::Leader(leader) => self.reads.take_due(
@@ -1133,6 +1617,12 @@ impl<P: Persistence> Voter<P> {
         self.node.request_report_pages(&self.ballot)
     }
 
+    /// End this voter's campaign's wait for the reports it hasn't read
+    /// (task-d120): `coordd`'s bound passed.
+    pub fn end_report_wait(&mut self) -> Result<Outbound, DriveError> {
+        self.node.end_report_wait(&self.ballot)
+    }
+
     /// Ask a peer for the commands it executed after this voter's
     /// frontier, when `pacer` says it is time (task-d08): the leader
     /// first, then the other voters in turn.
@@ -1141,6 +1631,7 @@ impl<P: Persistence> Voter<P> {
         pacer: &mut crate::catch_up::Pacer,
         now: std::time::Instant,
     ) -> Result<Outbound, DriveError> {
+        let answers = self.node.catch_up_answers_since_start();
         let machine = self.node.machine();
         let standing = crate::catch_up::Standing {
             executed: machine.executed_through(),
@@ -1149,6 +1640,8 @@ impl<P: Persistence> Voter<P> {
             busy: machine.catching_up(),
             chain: machine.catch_up_chain_open(),
             pages: machine.catch_up_counts().0,
+            answers,
+            can_ask: machine.can_ask_catch_up(),
             leads: machine.leads(),
         };
         let voters: Vec<ReplicaId> = machine.identity().voters.iter().copied().collect();
@@ -1181,20 +1674,25 @@ impl<P: Persistence> Voter<P> {
         // group's results by [`Voter::finish`] after it.
         let mut out = self.node.stage(&self.ballot)?;
         out.absorb(self.node.flush(&self.ballot)?);
+        out.absorb(self.release_peers()?);
         Ok(out)
     }
 
     /// Materialize the execution group a [`Voter::flush`] staged and hand
     /// out its results (task-d47).
     pub fn finish(&mut self) -> Result<Outbound, DriveError> {
-        self.node.finish(&self.ballot)
+        let mut out = self.node.finish(&self.ballot)?;
+        out.absorb(self.release_peers()?);
+        Ok(out)
     }
 
     /// Take back what a pipelined store's materializer has committed and
     /// hand out what it released (task-d52, [`Node::settle`]). The runtime
     /// calls this when the materializer's waker fires.
     pub fn settle(&mut self) -> Result<Outbound, DriveError> {
-        self.node.settle(&self.ballot)
+        let mut out = self.node.settle(&self.ballot)?;
+        out.absorb(self.release_peers()?);
+        Ok(out)
     }
 
     /// Whether [`Voter::flush`] has anything to do: batches queued, a
@@ -1227,8 +1725,18 @@ impl<P: Persistence> Voter<P> {
 
     /// Apply every command whose turn has come.
     pub fn execute(&mut self) -> Result<Outbound, DriveError> {
-        self.node.execute(&self.ballot)
+        let mut out = self.node.execute(&self.ballot)?;
+        out.absorb(self.release_peers()?);
+        Ok(out)
     }
+}
+
+/// Whether `table` knows `command` as more than a placeholder: entered,
+/// retired, or decided as nothing (task-d170). A submission of it is a
+/// retry, or a relay's ask for evidence, that a leader answers without a
+/// new proposal, so the domain's admission rate lets it through.
+fn known_to(table: &coord_consensus::CommandTable, command: &CommandId) -> bool {
+    table.is_initialized(command) || table.retired(command) || table.decided_nothing(command)
 }
 
 /// The command a request frame is the submission of.
@@ -1319,5 +1827,41 @@ fn highest(a: Ballot, b: Ballot) -> Ballot {
 fn push_answer(out: &mut Outbound, origin: Origin, answer: &ReadAnswerV1) {
     if let Ok(frame) = read_answer_frame(answer) {
         out.reads.push((origin, frame));
+    }
+}
+
+/// Queue a freshness ask's answer for `origin`'s frontend (#320), on
+/// the way a read's answer goes.
+fn push_freshness(out: &mut Outbound, origin: Origin, answer: &FreshnessAnswerV1) {
+    if let Ok(frame) = freshness_answer_frame(answer) {
+        out.reads.push((origin, frame));
+    }
+}
+
+#[cfg(test)]
+mod domain_rate_tests {
+    use coord_consensus::{CommandTable, NOTHING_ADMISSION};
+    use coord_types::CommandId;
+
+    /// task-d170 (Astra on #474): a command decided as nothing, held or
+    /// retired, is known, so a retry of it reaches the machine and gets
+    /// its `DecidedNothing` answer; one never seen is not.
+    #[test]
+    fn a_command_decided_as_nothing_is_known() {
+        let c = CommandId(coord_types::identity::Digest32([3; 32]));
+        let mut table = CommandTable::new();
+        assert!(!super::known_to(&table, &c), "never seen");
+        table
+            .initialize(c, NOTHING_ADMISSION, vec![b"k".to_vec()])
+            .expect("room");
+        assert!(super::known_to(&table, &c), "entered as nothing");
+        table.accept(c, Vec::new()).expect("accepted");
+        table.commit(c).expect("committed");
+        assert!(table.decided_nothing(&c));
+        assert!(super::known_to(&table, &c), "decided as nothing");
+        assert!(!super::known_to(
+            &table,
+            &CommandId(coord_types::identity::Digest32([4; 32]))
+        ));
     }
 }

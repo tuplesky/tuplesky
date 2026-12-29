@@ -1293,6 +1293,58 @@ fn an_applier_that_lost_a_group_refuses_to_be_used() {
     refused(applier.apply(*command, record).map(drop));
 }
 
+/// A group handed off while its append is out may be lost after that. The
+/// call that takes the append back refuses, whichever it is: one that
+/// drains, one that finishes a later group with nothing of its own to
+/// lose, and one that hands the next group off (#461 review).
+#[test]
+fn a_group_lost_in_flight_refuses_the_call_that_meets_it() {
+    type Act = fn(
+        &mut Applier<JournaledDomain<ModelJournal, ModelEngine>>,
+    ) -> Result<(), coord_storage::ApplyError>;
+    let acts: [(&str, Act); 3] = [
+        ("drain", |a| a.drain().map(drop)),
+        ("finish_group", |a| {
+            assert!(a.begin_group());
+            a.finish_group()
+        }),
+        ("hand_off_group", |a| {
+            let (command, record) = &group_workload()[1];
+            assert!(a.begin_group());
+            a.apply(*command, record)?;
+            a.hand_off_group().map(drop)
+        }),
+    ];
+    for (name, act) in acts {
+        let commands = group_workload();
+        let mut applier = journaled();
+        support::stage_all(applier.store_mut(), &commands);
+        let (appender, appends) = coord_storage::ManualAppender::new();
+        let (materializer, _commits) = coord_storage::ManualMaterializer::new();
+        let store = applier.store_mut().store_mut();
+        store
+            .journal_mut()
+            .unwrap()
+            .script_append(AppendScript::DefinitelyNotCommitted);
+        store.pipeline_journal(Box::new(appender)).unwrap();
+        store.pipeline(Box::new(materializer)).unwrap();
+
+        assert!(applier.begin_group());
+        let (command, record) = &commands[0];
+        applier.apply(*command, record).expect("applied");
+        assert!(applier.hand_off_group().expect("handed off").is_some());
+        assert!(appends.run(), "{name}: the group's append was out");
+        assert!(!applier.lost(), "{name}: nobody took it back yet");
+
+        let met = act(&mut applier);
+        assert!(
+            matches!(met, Err(coord_storage::ApplyError::GroupLost)),
+            "{name}: {met:?}"
+        );
+        assert!(applier.lost(), "{name}");
+    }
+}
+
 /// A group's commands are planned over one snapshot of the projection,
 /// pinned by the first of them, where a command outside a group pins one
 /// of its own (task-d115): one read view a batch. The outcomes are the

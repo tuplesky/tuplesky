@@ -7,8 +7,8 @@ use std::ops::Bound;
 
 use coord_state::lease::{LeaseRecord, LeaseStatus};
 use coord_state::policy::Authorization;
-use coord_state::view::{HistoricalView, KvEntry, ReadView};
-use coord_state::{InternalCommand, KvEvent};
+use coord_state::view::{HistoricalView, KvEntry, RangeWindow, ReadView};
+use coord_state::{InternalCommand, KvEvent, SessionRecord};
 use coord_store_api::engine::{Direction, EngineError, ErrorClass, OrderedRead, ScanRequest};
 use coord_store_api::registry::Collection;
 use coord_types::ids::{KvRevision, LeaseId, NamespaceId, PrincipalId, SessionId};
@@ -87,6 +87,10 @@ enum Touch {
     Interval(Vec<u8>, Vec<u8>),
 }
 
+/// The selectors of the current state `op` touches. A read at an explicit
+/// revision reads its historical snapshot alone (`historical_touches`), so
+/// it touches nothing here: loading the range's live rows as well charged
+/// it for keys it never returns (#390).
 fn touches(op: &CanonicalOperation) -> Vec<Touch> {
     fn of_range(r: &KeyRange) -> Touch {
         match &r.range_end {
@@ -96,7 +100,11 @@ fn touches(op: &CanonicalOperation) -> Vec<Touch> {
     }
     let mut out = Vec::new();
     match op {
-        CanonicalOperation::Range(r) => out.push(of_range(&r.range)),
+        CanonicalOperation::Range(r) => {
+            if r.revision.is_none() {
+                out.push(of_range(&r.range));
+            }
+        }
         CanonicalOperation::Put(p) => out.push(Touch::Exact(p.key.clone())),
         CanonicalOperation::KineCreate(c) => out.push(Touch::Exact(c.key.clone())),
         CanonicalOperation::KineUpdate(u) => out.push(Touch::Exact(u.key.clone())),
@@ -108,7 +116,11 @@ fn touches(op: &CanonicalOperation) -> Vec<Touch> {
             }
             for b in t.success.iter().chain(&t.failure) {
                 match b {
-                    BranchOp::Range(r) => out.push(of_range(&r.range)),
+                    BranchOp::Range(r) => {
+                        if r.revision.is_none() {
+                            out.push(of_range(&r.range));
+                        }
+                    }
                     BranchOp::Put(p) => out.push(Touch::Exact(p.key.clone())),
                     BranchOp::DeleteRange(d) => out.push(of_range(&d.range)),
                 }
@@ -145,6 +157,7 @@ fn named_leases(op: &CanonicalOperation) -> Vec<LeaseId> {
         | CanonicalOperation::KineDelete(_)
         | CanonicalOperation::ConsumeAdmission
         | CanonicalOperation::EstablishLeaseAuthority { .. }
+        | CanonicalOperation::RetireSession { .. }
         | CanonicalOperation::Compact { .. } => {}
     }
     out
@@ -270,6 +283,70 @@ fn scan_all<V: OrderedRead>(
             return Ok(out);
         }
         request.resume_after = last;
+    }
+}
+
+/// Scan `[lower, upper)` of `kv_current` in `namespace`, keeping and
+/// charging its first `keep` live rows and counting the rest without
+/// keeping or charging them (#390). Returns the rows kept and, when the
+/// range holds more than that, the first key left out with the count of
+/// every live row.
+///
+/// The count reads every row of the range a page at a time, so it costs
+/// the range's size in reads, but only a page in memory, and nothing it
+/// reads is charged: what is charged is what is kept, and that is the
+/// same on every replica holding the same state.
+#[allow(clippy::type_complexity)]
+fn scan_window<V: OrderedRead>(
+    view: &V,
+    namespace: &NamespaceId,
+    lower: Vec<u8>,
+    upper: Bound<Vec<u8>>,
+    keep: u32,
+    budget: &mut Budget,
+) -> Result<(Vec<(Vec<u8>, KvEntry)>, Option<(Vec<u8>, u64)>), ViewBuildError> {
+    let mut kept = Vec::new();
+    let mut rest: Option<Vec<u8>> = None;
+    let mut count: u64 = 0;
+    let mut request = ScanRequest {
+        lower: Bound::Included(lower),
+        upper,
+        direction: Direction::Forward,
+        resume_after: None,
+        max_rows: NonZeroU32::new(256).expect("nonzero"),
+        max_bytes: NonZeroU32::new(PAGE_BYTES_FLOOR).expect("nonzero"),
+    };
+    loop {
+        // While keeping, the page is the budget's, as `scan_all`'s is;
+        // once only counting, a fixed page that holds any row.
+        request.max_bytes = if rest.is_none() {
+            page_bytes(budget)?
+        } else {
+            NonZeroU32::new(PAGE_BYTES_FLOOR).expect("nonzero")
+        };
+        let page = view.scan_page(Collection::KvCurrentV1.id(), &request)?;
+        for row in &page.rows {
+            let decoded = ordered_key::decode_current(&row.key)
+                .map_err(|_| EngineError::new(ErrorClass::Corrupt, "kv_current key"))?;
+            if decoded.namespace != *namespace {
+                continue;
+            }
+            count += 1;
+            if rest.is_some() {
+                continue;
+            }
+            if kept.len() < keep as usize {
+                budget.charge(1, row.key.len() + row.value.len())?;
+                kept.push((decoded.key, codecs::decode_current(&row.value)?));
+            } else {
+                rest = Some(decoded.key);
+            }
+        }
+        request.resume_after = page.rows.last().map(|r| r.key.clone());
+        if page.exhausted {
+            let window = rest.map(|rest| (rest, count));
+            return Ok((kept, window));
+        }
     }
 }
 
@@ -560,6 +637,71 @@ pub fn active_leases<V: OrderedRead>(
     }
 }
 
+/// `session`'s record, or `None` when there is none.
+pub fn session_record<V: OrderedRead>(
+    view: &V,
+    session: &SessionId,
+) -> Result<Option<SessionRecord>, EngineError> {
+    view.get(Collection::SessionV1.id(), &codecs::session_key(session))?
+        .map(|bytes| codecs::decode_session(&bytes))
+        .transpose()
+}
+
+/// One page of the active sessions, in session order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveSessionPage {
+    /// The sessions, with their records.
+    pub sessions: Vec<(SessionId, SessionRecord)>,
+    /// Where the next page starts after; `None` once every session was
+    /// looked at.
+    pub next: Option<SessionId>,
+}
+
+/// Up to `limit` active sessions after `after`. A retired session keeps
+/// its row, which is passed over.
+pub fn active_sessions_page<V: OrderedRead>(
+    view: &V,
+    after: Option<SessionId>,
+    limit: usize,
+) -> Result<ActiveSessionPage, ViewBuildError> {
+    let mut sessions = Vec::new();
+    let mut last = after;
+    loop {
+        let page = view.scan_page(
+            Collection::SessionV1.id(),
+            &ScanRequest {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                direction: Direction::Forward,
+                resume_after: last.map(|id| codecs::session_key(&id)),
+                max_rows: NonZeroU32::new(256).expect("nonzero"),
+                max_bytes: NonZeroU32::new(1 << 20).expect("nonzero"),
+            },
+        )?;
+        for row in &page.rows {
+            let id = SessionId::from_slice(&row.key)
+                .map_err(|_| EngineError::new(ErrorClass::Corrupt, "session row key"))?;
+            let record = codecs::decode_session(&row.value)?;
+            if record.active {
+                if sessions.len() == limit {
+                    return Ok(ActiveSessionPage {
+                        sessions,
+                        next: last,
+                    });
+                }
+                sessions.push((id, record));
+            }
+            last = Some(id);
+        }
+        if page.exhausted || page.rows.is_empty() {
+            return Ok(ActiveSessionPage {
+                sessions,
+                next: None,
+            });
+        }
+    }
+}
+
 /// Build the owned view a request needs from a gated snapshot.
 ///
 /// Current entries cover every touched key/interval. When the request reads
@@ -593,6 +735,9 @@ pub fn build_read_view<V: OrderedRead>(
     read_view.compact_floor = compact_floor;
     read_view.lease_authority = codecs::read_lease_authority(view)?;
     let touched = touches(&request.operation);
+    // Interval reads that load only their page and count the rest (#390).
+    let paged = coord_state::paged_ranges(&request.operation);
+    let mut windows: BTreeMap<(Option<KvRevision>, KeyRange), RangeWindow> = BTreeMap::new();
     let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
     // An exact key's row, by the bytes it is charged: read with one point
     // read, once however often the request touches the key (a contended
@@ -640,6 +785,30 @@ pub fn build_read_view<V: OrderedRead>(
             continue;
         }
         let (lower, upper) = current_bounds(&namespace, touch);
+        if let Touch::Interval(lo, hi) = touch {
+            let range = KeyRange::interval(lo.clone(), hi.clone());
+            if let Some(&keep) = paged.get(&(None, range.clone())) {
+                let (kept, window) =
+                    scan_window(view, &namespace, lower, upper, keep, &mut budget)?;
+                for (key, entry) in kept {
+                    if seen.insert(key.clone()) {
+                        read_view.current.insert(key, entry);
+                    }
+                }
+                if let Some((rest, count)) = window {
+                    windows.insert(
+                        (None, range),
+                        RangeWindow {
+                            revision: None,
+                            range: KeyRange::interval(lo.clone(), hi.clone()),
+                            rest,
+                            count,
+                        },
+                    );
+                }
+                continue;
+            }
+        }
         for (row_key, value) in scan_all(view, Collection::KvCurrentV1, lower, upper, &mut budget)?
         {
             let decoded = ordered_key::decode_current(&row_key)
@@ -710,18 +879,63 @@ pub fn build_read_view<V: OrderedRead>(
                 Touch::Exact(k) => (k.clone(), Bound::Included(k.as_slice())),
                 Touch::Interval(lo, hi) => (lo.clone(), Bound::Excluded(hi.as_slice())),
             };
-            // Each version is read as it is settled, so the budget stops
-            // the read, not only what it keeps.
+            let page = match &touch {
+                Touch::Interval(lo, hi) => {
+                    let range = KeyRange::interval(lo.clone(), hi.clone());
+                    paged
+                        .get(&(Some(r), range.clone()))
+                        .map(|&keep| (range, keep))
+                }
+                Touch::Exact(_) => None,
+            };
+            let Some((range, keep)) = page else {
+                // Each version is read as it is settled, so the budget
+                // stops the read, not only what it keeps.
+                kv_versions_at(gated, namespace, &lower, upper, r, |key, chosen| {
+                    settle(&mut entries, key, chosen)?;
+                    Ok(true)
+                })?;
+                continue;
+            };
+            // A paged read keeps its page's keys and counts the rest
+            // without keeping or charging them (#390); a key another
+            // range already kept is its own as well, charged once.
+            let mut kept: u32 = 0;
+            let mut count: u64 = 0;
+            let mut rest: Option<Vec<u8>> = None;
             kv_versions_at(gated, namespace, &lower, upper, r, |key, chosen| {
-                settle(&mut entries, key, chosen)?;
+                if chosen.is_none() {
+                    return Ok(true);
+                }
+                count += 1;
+                if rest.is_none() {
+                    if kept < keep {
+                        settle(&mut entries, key, chosen)?;
+                        kept += 1;
+                    } else {
+                        rest = Some(key);
+                    }
+                }
                 Ok(true)
             })?;
+            if let Some(rest) = rest {
+                windows.insert(
+                    (Some(r), range.clone()),
+                    RangeWindow {
+                        revision: Some(r),
+                        range,
+                        rest,
+                        count,
+                    },
+                );
+            }
         }
         read_view.historical.push(HistoricalView {
             revision: r,
             entries,
         });
     }
+    read_view.windows = windows.into_values().collect();
     Ok(read_view)
 }
 
@@ -737,16 +951,21 @@ fn kv_versions_at<V: OrderedRead>(
     at: KvRevision,
     each: impl FnMut(Vec<u8>, Option<KvEntry>) -> Result<bool, ViewBuildError>,
 ) -> Result<(), ViewBuildError> {
-    let empty = crate::kv_index::KvIndex::default();
-    let held;
-    let index = match gated.gate() {
-        Some(gate) => {
-            held = gate.kv_index();
-            &*held
+    match gated.gate() {
+        Some(gate) => crate::kv_index::versions_at(
+            || gate.kv_index(),
+            gated.view(),
+            namespace,
+            lower,
+            upper,
+            at,
+            each,
+        ),
+        None => {
+            let empty = crate::kv_index::KvIndex::default();
+            crate::kv_index::versions_at(|| &empty, gated.view(), namespace, lower, upper, at, each)
         }
-        None => &empty,
-    };
-    crate::kv_index::versions_at(index, gated.view(), namespace, lower, upper, at, each)
+    }
 }
 
 /// The ranges of `op` that read revision `r`.

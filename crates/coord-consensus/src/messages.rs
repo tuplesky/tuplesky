@@ -8,9 +8,12 @@ use alloc::vec::Vec;
 use coord_types::CommandId;
 use coord_types::error::DecodeError;
 use coord_types::identity::Digest32;
-use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition, KvRevision, ReplicaId};
+use coord_types::ids::{
+    Ballot, ConfigurationEpoch, ExecutionPosition, KvRevision, ReplicaId, StoreInstanceId,
+};
 use serde::{Deserialize, Serialize};
 
+pub use crate::catch_up::{MAX_CATCH_UP_BYTES, MAX_CATCH_UP_COMMANDS};
 use crate::commands::CommandRecord;
 use crate::recovery::SyncDecision;
 use crate::rows::PayloadRecordV1;
@@ -41,39 +44,6 @@ pub const MAX_PAYLOAD_TRANSFER: usize = 8;
 /// with every commit frontier, and the answers share the lane with the
 /// proposals and acknowledgements the domain is waiting for.
 pub const MAX_PROPOSAL_ASK: usize = 16;
-
-/// How many commands one [`ProtocolMessage::CatchUpPage`] carries at
-/// most (task-d08).
-///
-/// It bounds what one ask can make a donor read and send on its bulk
-/// lane, and the window a voter installs into its table at once: a
-/// window is at most one page, so the table's recovery reserve holds it
-/// whatever else the voter has in hand (`RECOVERY_RESERVE_PARTS`). 125 is
-/// the largest window that reserve fits at the largest table, 875
-/// admitted and 125 recovering. A voter asks one page ahead of the one it
-/// executes (task-d25), only while it holds one page, and the page asked
-/// ahead waits outside the table until the window before it has run, so a
-/// voter holds at most two pages beside its table: 250 commands, and
-/// twice [`MAX_CATCH_UP_BYTES`] or twice its largest command.
-///
-/// An older build, with a page of 64, takes the first 64 commands of a
-/// longer page as a page cut short: correct, but its next ask then waits
-/// for its pacer, so behind a donor of this build it pulls about 64
-/// commands a second (task-d25 review). No release is tagged with a page
-/// of 64; a release that promises a rolling upgrade from one needs the
-/// size the asker takes said in the ask or behind an activation (the plan's
-/// task-d25 entry). This build and later ones go on at once from a page
-/// cut at their own bounds, so a later, larger page costs them nothing.
-pub const MAX_CATCH_UP_COMMANDS: usize = 125;
-
-/// How many payload bytes one [`ProtocolMessage::CatchUpPage`] carries
-/// at most, beyond its first command (task-d08).
-///
-/// A page always carries at least one command when the donor has one to
-/// give, whatever its size: a command larger than this would otherwise
-/// never be served. One command is bounded by the request frame, well
-/// inside a protocol frame.
-pub const MAX_CATCH_UP_BYTES: usize = 1024 * 1024;
 
 /// Whether an encoded protocol message is payload transfer.
 ///
@@ -132,7 +102,9 @@ pub struct CatchUpEntry {
     /// Command.
     pub command: CommandId,
     /// Its payload, which the receiver rehashes against the identity.
-    pub payload: PayloadRecordV1,
+    /// `None` only for a command decided as nothing (task-d121), which
+    /// has none: its decided record says so, and nothing else does.
+    pub payload: Option<PayloadRecordV1>,
     /// The donor's dependency row of the command: the dependencies it was
     /// decided with. `None` when the donor keeps no row for it.
     pub decided: Option<CommandRecord>,
@@ -145,6 +117,21 @@ pub struct CatchUpEntry {
 }
 
 impl CatchUpEntry {
+    /// The admission the command executed under: its payload's, or the
+    /// nothing's where it has none and its decided record is a nothing
+    /// (task-d121). `None` for an entry that is neither, which is not
+    /// whole.
+    pub fn admission(&self) -> Option<Digest32> {
+        match &self.payload {
+            Some(payload) => Some(payload.admission_digest()),
+            None => self
+                .decided
+                .as_ref()
+                .filter(|r| r.is_nothing())
+                .map(|_| crate::commands::NOTHING_ADMISSION),
+        }
+    }
+
     /// The length of its encoding: what it costs a page against
     /// [`MAX_CATCH_UP_BYTES`].
     pub fn encoded_len(&self) -> usize {
@@ -167,6 +154,13 @@ pub enum ProtocolMessage {
         /// What the candidate executed through (task-d10): a voter more
         /// than a table ahead of it refuses to promise.
         executed: ExecutionPosition,
+        /// The candidate's store (task-d121, C4): a voter that recorded
+        /// another store for the candidate, under the incarnation it
+        /// speaks from, refuses to promise. A candidate wiped and
+        /// initialized again under its identity is not the voter its
+        /// peers counted, and its own empty report would be counted as
+        /// that voter's.
+        store: StoreInstanceId,
     },
     /// A voter's promise (`MNewLeaderAckN` header): it will vote in no
     /// ballot below `ballot`, and its state is that of `synced`. The
@@ -178,6 +172,9 @@ pub enum ProtocolMessage {
         synced: Ballot,
         /// Promising replica.
         replica: ReplicaId,
+        /// The promising replica's store (task-d121): a peer counts the
+        /// promise only under the store it first saw from that replica.
+        store: StoreInstanceId,
     },
     /// The leader's proposal for a command (`MFastAck` from the leader,
     /// carrying its sequence number and the per-key path anchors a
@@ -547,6 +544,12 @@ pub enum SubmissionRefusal {
     /// the collector re-routes at once rather than at a timeout. A
     /// fanned-out submission is still dropped without a word.
     NotLeading,
+    /// The command was decided as nothing (task-d121): committed here,
+    /// executed as its canonical refusal, or retired so. The one refusal
+    /// a collector takes from a single voter as definite: a voter gives
+    /// it only from a decision, never from a nothing below COMMIT, which
+    /// a later ballot can still replace with the command's payload.
+    DecidedNothing,
 }
 
 impl ProtocolMessage {
@@ -747,6 +750,9 @@ mod tests {
         let forgotten = postcard::to_allocvec(&SubmissionRefusal::Forgotten).unwrap();
         let not_leading = postcard::to_allocvec(&SubmissionRefusal::NotLeading).unwrap();
         assert_eq!(not_leading, alloc::vec![forgotten[0] + 1]);
+        // task-d121's refusal is appended after it.
+        let nothing = postcard::to_allocvec(&SubmissionRefusal::DecidedNothing).unwrap();
+        assert_eq!(nothing, alloc::vec![not_leading[0] + 1]);
 
         // task-d102's frame is appended after the relayed proposal, and
         // nothing is past it.

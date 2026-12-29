@@ -19,6 +19,7 @@
 
 mod backup;
 mod cpu;
+mod delivery;
 mod election;
 mod enroll;
 mod genesis;
@@ -27,6 +28,7 @@ mod membership;
 mod peers;
 mod redial;
 mod renewal;
+mod retire;
 mod serve;
 mod store;
 
@@ -41,8 +43,17 @@ use coord_daemon::{Config, Diagnostics, Lifecycle, QuarantineReason, Readiness, 
 /// mimalloc's size-class heaps with thread-local caches serve those
 /// without glibc's bin management (`_int_malloc`, `unlink_chunk`,
 /// `malloc_consolidate`).
+#[cfg(not(feature = "heap-profile"))]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// task-d127's heap profile: jemalloc, whose sampling profiler attributes
+/// live bytes by allocation site (`_RJEM_MALLOC_CONF=prof:true,...`: the
+/// pinned build's symbols are prefixed, so plain `MALLOC_CONF` is ignored;
+/// read with `jeprof`). Only for that reading; the daemon ships mimalloc.
+#[cfg(feature = "heap-profile")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[derive(Parser)]
 #[command(name = "coordd", about = "TupleSky node daemon (reference preview)")]
@@ -131,15 +142,19 @@ enum Command {
 /// by running `init` again: a row the projection already holds with the
 /// value it would write is not written a second time, so finishing
 /// writes exactly the rows that are missing.
+///
+/// `features` are the rows of the features the manifest makes active from
+/// genesis ([`genesis_feature_rows`]), written in the same batch.
 fn write_genesis_policy(
     config: &Config,
     storage: &mut store::Storage,
     incarnation: coord_types::ids::ReplicaIncarnation,
+    features: Vec<coord_core::effect::StoreUpdate>,
 ) -> Result<(), String> {
     use coord_storage::Persistence;
     use coord_store_api::engine::OrderedRead;
 
-    let mut updates = Vec::new();
+    let mut updates = features;
     if let Some(sts) = &config.sts {
         let rule = coord_daemon::config::identity_bytes(&sts.trust_rule)
             .ok_or("sts.trust_rule is not an identity")?;
@@ -225,6 +240,38 @@ fn write_genesis_policy(
     Ok(())
 }
 
+/// The rows of the features `manifest` makes active from genesis
+/// (task-d121, design Section 10.2): the activation record every voter
+/// writes alike, from the manifest's own voters and epoch, and this
+/// replica's support row where it is one of them. None where it names
+/// none.
+fn genesis_feature_rows(
+    manifest: &coord_membership::genesis::GenesisManifest,
+    replica: coord_types::ids::ReplicaId,
+) -> Result<Vec<coord_core::effect::StoreUpdate>, String> {
+    use coord_membership::genesis::GenesisManifest;
+    let features = manifest
+        .genesis_features()
+        .map_err(|e| format!("the genesis manifest's features: {e:?}"))?;
+    let (Some(cluster), Some(domain), Some(epoch)) = (
+        manifest.cluster_id(),
+        manifest.domain_id(),
+        manifest.config_epoch(),
+    ) else {
+        return Err("the genesis manifest does not name its domain".into());
+    };
+    let seeds = manifest
+        .voters
+        .iter()
+        .map(|seed| GenesisManifest::voter(seed).map(|(node, _, _)| node))
+        .collect::<Option<std::collections::BTreeSet<_>>>()
+        .ok_or("the genesis manifest names a voter it cannot parse")?;
+    let voters = coord_consensus::quorum::EpochVoters::new(epoch, seeds)
+        .ok_or("the genesis manifest names no voters")?;
+    coord_checkpoint::feature::genesis_rows(cluster, domain, &voters, replica, &features)
+        .map_err(|e| format!("the genesis features: {e}"))
+}
+
 /// Finish initializing `opened`: attach it, write the genesis policy
 /// that is missing, and pin the genesis manifest -- in that order.
 ///
@@ -248,7 +295,8 @@ fn finish_initialization(
 ) -> Result<std::path::PathBuf, String> {
     let directory = {
         let mut storage = opened.attach().map_err(|e| e.to_string())?;
-        write_genesis_policy(config, &mut storage, placed.incarnation)?;
+        let features = genesis_feature_rows(&placed.manifest, placed.replica)?;
+        write_genesis_policy(config, &mut storage, placed.incarnation, features)?;
         storage.generation
     };
     let mut reopened = store::open_storage(
@@ -267,6 +315,140 @@ fn finish_initialization(
     )
     .map_err(|e| e.to_string())?;
     Ok(directory)
+}
+
+/// `coordd init` under a restored successor's genesis, one that names the
+/// backup it restores (#390).
+///
+/// Such a node's store is made by `coordd restore` and by nothing else.
+/// An `init`ed one would start empty, below the backup's boundary, and a
+/// majority of them with the genesis's first voter among them is a new,
+/// empty cluster that serves a state without the restored keys. So `init`
+/// creates no store here. It only finishes a restore that stopped before
+/// its pin, as it finishes an initialization: the store must be there,
+/// unpinned, and hold a restore receipt from the cluster the genesis
+/// names as abandoned.
+fn init_restored(
+    config: &Config,
+    placed: &membership::Placed,
+    marker: &coord_membership::RestoreMarker,
+) -> ExitCode {
+    let names = format!(
+        "this node's genesis names a restore from cluster {} of backup {}",
+        marker.abandoned, marker.backup
+    );
+    let refused = |why: String| {
+        eprintln!("{why}");
+        ExitCode::from(2)
+    };
+    let opened = store::open_storage(
+        config,
+        store::Intent::Serve,
+        placed.membership.cluster(),
+        placed.membership.domain(),
+        placed.replica,
+        placed.incarnation,
+    );
+    let mut opened = match opened {
+        Ok(opened) => opened,
+        Err(store::StoreError::NotInitialized { .. }) => {
+            return refused(format!(
+                "{names}: its store is made by `coordd restore` with that backup, \
+                 not by `coordd init`, which would make an empty voter below the \
+                 backup's boundary"
+            ));
+        }
+        Err(e) => return refused(e.to_string()),
+    };
+    if genesis::unfinished(&mut opened.generation) != Some(true) {
+        return refused(format!(
+            "{names}, and this node's store is already initialized: there is \
+             nothing for `coordd init` to finish"
+        ));
+    }
+    let receipt = {
+        use coord_store_api::engine::{LocalEngine, SnapshotSource};
+        opened
+            .generation
+            .engine()
+            .reader()
+            .snapshot()
+            .map_err(|e| e.to_string())
+            .and_then(|view| coord_checkpoint::restored_baseline(&view).map_err(|e| e.to_string()))
+    };
+    match receipt {
+        Ok(Some(receipt)) if Some(receipt.source) == marker.abandoned_id() => {}
+        Ok(Some(receipt)) => {
+            return refused(format!(
+                "{names}, and this node's store was restored from cluster {}",
+                coord_membership::genesis::hex_id(receipt.source.as_bytes())
+            ));
+        }
+        Ok(None) => {
+            return refused(format!(
+                "{names}, and this node's store holds no restore: it was not made \
+                 by `coordd restore`"
+            ));
+        }
+        Err(e) => return refused(format!("this node's restore receipt cannot be read: {e}")),
+    }
+    match finish_initialization(config, placed, opened) {
+        Ok(directory) => {
+            println!("initialized {}", directory.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => refused(e),
+    }
+}
+
+/// Whether this node's genesis names the restore being planned: a
+/// successor's genesis names the backup it restores and the cluster its
+/// attestation abandons, and a restore under any other is refused
+/// (#390). Without the marker, `coordd init` would make an empty voter
+/// under the same genesis as the restored ones.
+fn genesis_names(
+    manifest: &coord_membership::GenesisManifest,
+    plan: &coord_checkpoint::RestorePlan,
+) -> Result<(), String> {
+    let expected = coord_membership::RestoreMarker::new(plan.source, &plan.backup);
+    match &manifest.restores {
+        Some(named) if *named == expected => Ok(()),
+        Some(named) => Err(format!(
+            "this restore is refused: this node's genesis names a restore from \
+             cluster {} of backup {}, and this one is from cluster {} of backup {}",
+            named.abandoned, named.backup, expected.abandoned, expected.backup
+        )),
+        None => Err(format!(
+            "this restore is refused: this node's genesis does not name it. A \
+             successor's genesis manifest names the backup it restores, at \
+             protocol version {}, so that `coordd init` refuses to make an empty \
+             voter beside restored ones: \"restores\": {{\"abandoned\": \"{}\", \
+             \"backup\": \"{}\"}}",
+            coord_membership::RESTORE_PROTOCOL_VERSION,
+            expected.abandoned,
+            expected.backup
+        )),
+    }
+}
+
+/// The genesis check a backup's open and attach run on the generation
+/// each would select (Codex review on #212): the backup is taken under
+/// the genesis the store was initialized with.
+fn backup_pin(
+    engine: &mut coord_storage_redb::RedbEngine,
+    config: &Config,
+    placed: &membership::Placed,
+) -> Result<(), store::StoreError> {
+    genesis::check_engine(engine, &placed.manifest, genesis::Intent::Serve)
+        .map(|_| ())
+        .map_err(|e| store::StoreError::Refused {
+            root: config
+                .state
+                .root_path(&config.state_directory)
+                .display()
+                .to_string(),
+            reason: e.to_string(),
+        })
 }
 
 /// How an inspection reports a credential. Bounded words, never keys.
@@ -322,6 +504,13 @@ fn report_backup(manifest: &coord_checkpoint::BackupManifestV1) {
         manifest.boundary.kv_revision.get(),
         manifest.boundary.retention_floor.get(),
         hex16(&manifest.root.0),
+    );
+    // What a successor's genesis manifest names of this backup, whole,
+    // in the manifest's own encoding (#390).
+    let marker = coord_membership::RestoreMarker::new(manifest.source, &manifest.root);
+    println!(
+        "successor genesis restores abandoned={} backup={}",
+        marker.abandoned, marker.backup
     );
 }
 
@@ -398,6 +587,10 @@ fn restore(
             return ExitCode::from(2);
         }
     };
+    if let Err(e) = genesis_names(&placed.manifest, &plan) {
+        eprintln!("{e}");
+        return ExitCode::from(2);
+    }
     println!(
         "restore source={} successor={} configuration={}",
         short(&plan.source.0),
@@ -790,6 +983,9 @@ fn main() -> ExitCode {
     );
 
     if let Some(Command::Init) = cli.command {
+        if let Some(marker) = &placed.manifest.restores {
+            return init_restored(&config, &placed, marker);
+        }
         let opened = store::open_storage(
             &config,
             store::Intent::Initialize,
@@ -853,45 +1049,39 @@ fn main() -> ExitCode {
         // A backup is taken from this node's store as a start opens it:
         // under the genesis it was initialized with, and with the
         // journal's suffix replayed into the projection.
-        let opened = store::open_storage(
+        // The genesis is checked before the generation is selected or
+        // attached, so a refused one changes nothing (Codex review on
+        // #212).
+        let opened = store::open_storage_with(
             &config,
             store::Intent::Serve,
             placed.membership.cluster(),
             placed.membership.domain(),
             placed.replica,
             placed.incarnation,
+            |engine| backup_pin(engine, &config, &placed),
         )
-        .and_then(|mut opened| {
-            genesis::check(
-                &mut opened.generation,
-                &placed.manifest,
-                genesis::Intent::Serve,
-            )
-            .map_err(|e| store::StoreError::Refused {
-                root: config
-                    .state
-                    .root_path(&config.state_directory)
-                    .display()
-                    .to_string(),
-                reason: e.to_string(),
-            })?;
-            opened.attach()
-        });
+        .and_then(|opened| opened.attach_checked(|engine| backup_pin(engine, &config, &placed)));
         return match opened {
             Ok(storage) => {
                 let origin = coord_checkpoint::export::CheckpointOrigin {
                     cluster: placed.membership.cluster(),
                     domain: placed.membership.domain(),
                 };
-                let Some(engine) = storage
-                    .domain
-                    .store()
-                    .projection(placed.membership.domain())
-                else {
-                    eprintln!("this node has no projection of its own domain to back up");
-                    return ExitCode::from(2);
+                // Through the read gate: the retry window is in the
+                // recovery map, which a raw snapshot of the projection
+                // does not read (task-d117, step 3).
+                let gated = {
+                    use coord_storage::Persistence;
+                    match storage.domain.reader().snapshot() {
+                        Ok(gated) => gated,
+                        Err(e) => {
+                            eprintln!("this node's domain could not be read to back up: {e:?}");
+                            return ExitCode::from(2);
+                        }
+                    }
                 };
-                match backup::take(engine, origin, out, now_seconds()) {
+                match backup::take(gated.view(), origin, out, now_seconds()) {
                     Ok(manifest) => {
                         report_backup(&manifest);
                         println!("backup written {}", backup::describe(out).display());
@@ -1020,43 +1210,73 @@ fn main() -> ExitCode {
     // first would accept connections it could not serve, and a caller
     // cannot tell that from one it is merely slow to answer.
     let booting = std::time::Instant::now();
-    let mut opened = match store::open_storage(
+    // The store is this node's only under the manifest it was
+    // initialized with. Anything else -- another set of voters, another
+    // policy, under the same cluster and domain -- is a genesis
+    // quarantine, not a new configuration to adopt. It is settled on the
+    // projection before the journal replays anything into it, and before
+    // a reinstalled generation is selected, so a refused start leaves
+    // the selection and the earlier generations as they were (Codex
+    // review on #212).
+    //
+    // The store's identity (task-d121, C1) is read from the pin on the
+    // generation that is attached: the one the open selects, or the one
+    // it reinstalls for an unreadable projection, or the one the attach
+    // reinstalls for an invalid one. Each runs the check on its own
+    // engine before it is selected, and the last to run names it.
+    let mut pin = genesis::PinCheck::new(
+        &placed.manifest,
+        config
+            .state
+            .root_path(&config.state_directory)
+            .display()
+            .to_string(),
+    );
+    let opened = store::open_storage_with(
         &config,
         store::Intent::Serve,
         placed.membership.cluster(),
         placed.membership.domain(),
         placed.replica,
         placed.incarnation,
-    ) {
+        |engine| pin.check(engine),
+    );
+    let opened = match opened {
         Ok(o) => o,
         Err(e) => {
-            lifecycle.quarantine(QuarantineReason::Disk);
-            eprintln!("{e}");
+            let reason = pin.refused.as_ref().map_or(
+                QuarantineReason::Disk,
+                genesis::GenesisError::quarantine_reason,
+            );
+            lifecycle.quarantine(reason);
+            match &pin.refused {
+                Some(genesis) => eprintln!("{genesis}"),
+                None => eprintln!("{e}"),
+            }
             return ExitCode::from(2);
         }
     };
-    // The store is this node's only under the manifest it was
-    // initialized with. Anything else -- another set of voters, another
-    // policy, under the same cluster and domain -- is a genesis
-    // quarantine, not a new configuration to adopt. It is settled on the
-    // projection before the journal replays anything into it.
-    if let Err(e) = genesis::check(
-        &mut opened.generation,
-        &placed.manifest,
-        genesis::Intent::Serve,
-    ) {
-        lifecycle.quarantine(e.quarantine_reason());
-        eprintln!("{e}");
-        return ExitCode::from(2);
-    }
     let attaching = std::time::Instant::now();
-    let storage = match opened.attach() {
+    let storage = match opened.attach_checked(|engine| pin.check(engine)) {
         Ok(s) => s,
         Err(e) => {
-            lifecycle.quarantine(QuarantineReason::Disk);
-            eprintln!("{e}");
+            let reason = pin.refused.as_ref().map_or(
+                QuarantineReason::Disk,
+                genesis::GenesisError::quarantine_reason,
+            );
+            lifecycle.quarantine(reason);
+            match &pin.refused {
+                Some(genesis) => eprintln!("{genesis}"),
+                None => eprintln!("{e}"),
+            }
             return ExitCode::from(2);
         }
+    };
+    // Every serve path ran the check on the generation it selects.
+    let Some(store_instance) = pin.store_instance else {
+        lifecycle.quarantine(QuarantineReason::Disk);
+        eprintln!("the store's identity was not read from its genesis pin");
+        return ExitCode::from(2);
     };
     // Attaching is where the journal's frontier and the projection's are
     // checked against each other and the journal's suffix is replayed
@@ -1136,14 +1356,26 @@ fn main() -> ExitCode {
     // Where the loop's waits on those two threads are counted.
     let mut waits = None;
     let building = std::time::Instant::now();
+    let mut voter_phases = VoterPhases::default();
     let backing = if roles.votes() {
         match voter(
             &placed,
+            store_instance,
             applier,
             boot,
             config.limits.command_table_capacity,
             early_proposal,
+            &mut voter_phases,
         )
+        .map(|mut v| {
+            v.set_domain_rate(config.limits.max_domain_admitted_per_second);
+            v.set_reserve(config.limits.catch_up_reserve.then(|| {
+                coord_daemon::reserve::ReserveLimits::with_table(
+                    config.limits.command_table_capacity as u64,
+                )
+            }));
+            v
+        })
         .and_then(|v| keep_floor(&placed, &config, v))
         .and_then(|v| pipeline(v, &materialized, &mut waits))
         {
@@ -1161,6 +1393,7 @@ fn main() -> ExitCode {
         boot_line(
             &phases,
             replayed.as_ref(),
+            &voter_phases,
             building.elapsed(),
             booting.elapsed()
         )
@@ -1230,7 +1463,10 @@ fn main() -> ExitCode {
         Vec::new()
     };
     let mut domain = serve::Domain::new(frontend, backing, serve::Budgets::default())
-        .wake_on_materialized(materialized);
+        .wake_on_materialized(materialized)
+        .policy_staleness(std::time::Duration::from_millis(
+            config.limits.max_policy_staleness_millis,
+        ));
     if let Some(replayed) = replayed {
         domain = domain.recovered_in(replayed.took);
     }
@@ -1360,7 +1596,9 @@ fn main() -> ExitCode {
         // node schedules nothing: it proposes no commands, and an
         // expiry is a command like any other.
         if voting {
-            domain = domain.with_expiry(crate::leases::Expiry::new(cluster_id, domain_id));
+            domain = domain
+                .with_expiry(crate::leases::Expiry::new(cluster_id, domain_id))
+                .with_retirements(crate::retire::Retirements::new(cluster_id, domain_id));
         }
         // Every role renews the same way: a collector or an observer asks
         // for exactly the leaf it has, and is refused anything that would
@@ -1542,14 +1780,15 @@ fn early_proposal(active: &std::collections::BTreeSet<coord_types::formats::Feat
 /// storage frontier had already passed.
 fn voter(
     placed: &membership::Placed,
+    store_instance: coord_types::ids::StoreInstanceId,
     applier: coord_storage::Applier<store::Persistence>,
     boot: coord_core::effect::BootId,
     capacity: usize,
     early_proposal: bool,
+    phases: &mut VoterPhases,
 ) -> Result<coord_daemon::Voter<store::Persistence>, String> {
     use coord_consensus::{
-        ConfigurationIdentity, Follower, FollowerConfig, Leader, LeaderConfig, LearningMode,
-        ReplicaRole,
+        ConfigurationIdentity, FollowerConfig, Leader, LeaderConfig, LearningMode, ReplicaRole,
     };
 
     let m = &placed.membership;
@@ -1564,6 +1803,7 @@ fn voter(
         voters: m.voters().map(|v| v.node).collect(),
         replica: placed.replica,
         incarnation: placed.incarnation,
+        store: store_instance,
         role: ReplicaRole::Voter,
     };
     // What this replica already owes, from the authoritative record.
@@ -1574,13 +1814,58 @@ fn voter(
     // contradicting a vote it had already sent. The seam only offers the
     // authoritative answer, so there is no second source to pick by
     // mistake.
-    let recovered = {
+    //
+    // Only what the follower keeps (task-d116): the records not executed,
+    // the last `capacity` executed, each key's tails below them, and every
+    // executed identity.
+    let reading = std::time::Instant::now();
+    let mut recovered = {
         use coord_storage::Persistence;
         applier
             .store()
-            .recovered(m.epoch(), coord_storage::views::ViewBudget::default())
+            .recovered_kept(
+                m.epoch(),
+                coord_storage::views::ViewBudget::default(),
+                capacity,
+            )
             .map_err(|e| format!("this replica cannot read what it owes: {e:?}"))?
     };
+    phases.protocol_read = reading.elapsed();
+    phases.protocol_read_rss = resident_mib();
+    phases.tails = recovered.tails;
+    // A restored store takes no part in the genesis ballot (#313 T10).
+    //
+    // A successor's voters are all restored, and a restored genesis
+    // leader is not a fresh store, so it never leads the genesis ballot:
+    // it comes back following it and campaigns. The only voter that can
+    // lead a successor's genesis ballot is a genesis leader brought up
+    // with `init` by mistake, below the backup's boundary. Followed by
+    // restored voters, it led them with no election and no recovery: the
+    // domain answered a restored key as absent, wrote from revision 1,
+    // and a restored voter stopped on a release it had executed
+    // elsewhere. So a restored store that has promised nothing starts as
+    // if it had promised the ballot after the genesis one. It refuses
+    // the genesis ballot, and the voters it follows are the ones a
+    // campaign elects, from a majority's reports.
+    if recovered.promise.is_none() {
+        use coord_storage::Persistence;
+        let snapshot = applier
+            .store()
+            .reader()
+            .snapshot()
+            .map_err(|e| format!("this replica cannot read its restore receipt: {e:?}"))?;
+        let restored = coord_checkpoint::restored_baseline(&snapshot.view())
+            .map_err(|e| format!("this replica cannot read its restore receipt: {e}"))?;
+        if restored.is_some() {
+            let after = ballot
+                .successor(ballot.leader)
+                .map_err(|e| format!("the genesis ballot has no successor: {e:?}"))?;
+            recovered.promise = Some(coord_consensus::PromiseRecordV1 {
+                promised: after,
+                synced: ballot,
+            });
+        }
+    }
     // The position the next command takes is the store's, not the
     // summary's: it is what the applier validates a batch's base
     // against, and a machine that planned against anything else would
@@ -1590,12 +1875,13 @@ fn voter(
         applier.store().application_base().execution_position
     };
     println!(
-        "recovered promise={:?} records={} payloads={} executed={} history={} frontier={} position={}",
+        "recovered promise={:?} records={} payloads={} executed={} history={} tails={} frontier={} position={}",
         recovered.promise.as_ref().map(|p| p.promised.number),
         recovered.records.len(),
         recovered.payloads.len(),
         recovered.executed.len(),
         recovered.history.len(),
+        recovered.tails,
         recovered.frontier.get(),
         executed_through.get(),
     );
@@ -1647,6 +1933,9 @@ fn voter(
         && recovered.history.is_empty()
         && recovered.syncs.is_empty()
         && recovered.frontier.get() == 0;
+    // Read before the records move into the follower below.
+    let resumable_sync = recovered.resumable_sync(&placed.replica).is_some();
+    let building = std::time::Instant::now();
     let machine = if placed.replica == ballot.leader && promised == ballot && fresh {
         let mut leader = Leader::new_sealed(
             LeaderConfig {
@@ -1666,7 +1955,9 @@ fn voter(
         leader.set_learning(LearningMode::Full);
         coord_daemon::Machine::Leader(Box::new(leader))
     } else {
-        let mut follower = Follower::recover_with_syncs(
+        // The records and payloads move into the follower (task-d116):
+        // nothing reads them after it.
+        let mut follower = coord_storage::protocol::recover_follower(
             FollowerConfig {
                 identity,
                 quorum,
@@ -1674,30 +1965,14 @@ fn voter(
                 frontend: collector,
                 capacity,
             },
-            recovered.promise.clone(),
-            recovered.seal,
-            recovered.records.clone(),
-            recovered.payloads.clone(),
-            recovered.syncs.clone(),
+            std::mem::take(&mut recovered),
             executed_through,
-        )
-        // The executed identities whose dependency rows a trim removed
-        // first: they are older than every surviving one, and they are
-        // the executed answer for what a live record may still name.
-        // Both in execution order, so the last one replayed is the last
-        // command this replica executed (task-d12).
-        .restore_execution(
-            executed_through,
-            recovered
-                .history
-                .iter()
-                .copied()
-                .chain(recovered.executed.iter().map(|(c, _)| *c)),
-        )
-        .restore_payloads(recovered.payloads.clone());
+        );
         follower.set_learning(LearningMode::Full);
         coord_daemon::Machine::Follower(Box::new(follower))
     };
+    phases.follower = building.elapsed();
+    phases.follower_rss = resident_mib();
     let ingress = coord_daemon::Ingress::new(
         m,
         placed.replica,
@@ -1746,6 +2021,11 @@ fn voter(
     // driver reports its active set as changed when opened, so this sets
     // it from the same activation the store holds.
     voter.node_mut().keep_features(features);
+    // Each peer voter's promises and reports are checked against the store
+    // it first spoke from (task-d121, C1). Its row is read by key when the
+    // peer first speaks, so nothing is read here.
+    let peer_stores = coord_daemon::peer_store::PeerStores::new(placed.incarnation, boot);
+    voter.node_mut().keep_peer_stores(peer_stores);
     if cfg!(feature = "early-proposal-without-activation") {
         voter.node_mut().send_early_without_activation();
     }
@@ -1762,7 +2042,7 @@ fn voter(
     // before it stopped. Its selection is published by nobody -- never a
     // different one (task-26) -- and the next campaign's recovery reads
     // what the voters that received it kept.
-    if recovered.resumable_sync(&placed.replica).is_some() && promised != ballot {
+    if resumable_sync && promised != ballot {
         println!(
             "this voter had bound the selection of ballot {} and does not take it up: \
              it campaigns again",
@@ -1916,6 +2196,30 @@ fn short(bytes: &[u8; 16]) -> String {
     bytes[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What `voter()` times of its own steps for the `boot` line (task-d116):
+/// the protocol read, and building the machine from it (for a follower,
+/// `recover_with_syncs` through `restore_payloads`), each with the
+/// resident set at its end, so the read's and the follower's share of
+/// `voter_ms` and of the boot's peak are told apart.
+#[derive(Clone, Copy, Debug, Default)]
+struct VoterPhases {
+    protocol_read: std::time::Duration,
+    protocol_read_rss: Option<u64>,
+    follower: std::time::Duration,
+    follower_rss: Option<u64>,
+    /// Keys' tails below the window the read handed over.
+    tails: usize,
+}
+
+/// This process's resident set in MiB, from `/proc/self/status` (Linux);
+/// `None` where there is none.
+fn resident_mib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib / 1024)
+}
+
 /// The startup report's `boot` line: how long each step before the
 /// runtime starts took, in milliseconds, with the sizes of what the
 /// attach indexed (#245; the lead on #185 asked what grows with history
@@ -1924,28 +2228,46 @@ fn short(bytes: &[u8; 16]) -> String {
 fn boot_line(
     phases: &store::BootPhases,
     replayed: Option<&coord_storage::Replayed>,
+    voter_phases: &VoterPhases,
     voter: std::time::Duration,
     total: std::time::Duration,
 ) -> String {
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-    let (intake, entries, keys, versions, replay) = replayed.map_or((0.0, 0, 0.0, 0, 0.0), |r| {
-        (
-            ms(r.intake_index),
-            r.intake_entries,
-            ms(r.key_index),
-            r.key_versions,
-            ms(r.took),
-        )
-    });
+    let (intake, entries, keys, versions, recovery, rows, replay) =
+        replayed.map_or((0.0, 0, 0.0, 0, 0.0, 0, 0.0), |r| {
+            (
+                ms(r.intake_index),
+                r.intake_entries,
+                ms(r.key_index),
+                r.key_versions,
+                ms(r.recovery_replay),
+                r.recovery_rows,
+                ms(r.took),
+            )
+        });
+    // Each key's tails, rebuilt only when the map's were not kept
+    // (task-d116): `tails_rebuilt` is absent otherwise.
+    let tails = replayed
+        .and_then(|r| r.tails_rebuilt.map(|n| (n, r.tails_rebuild)))
+        .map_or_else(String::new, |(n, took)| {
+            format!(" tails_rebuild_ms={:.1} tails_rebuilt={n}", ms(took))
+        });
     format!(
         "boot journal_open_ms={:.1} projection_open_ms={:.1} baseline_ms={:.1} guard_scan_ms={:.1} \
 attach_ms={:.1} intake_index_ms={intake:.1} intake_entries={entries} key_index_ms={keys:.1} \
-key_versions={versions} replay_ms={replay:.1} voter_ms={:.1} total_ms={:.1}",
+key_versions={versions} recovery_replay_ms={recovery:.1} recovery_rows={rows} \
+replay_ms={replay:.1}{tails} protocol_read_ms={:.1} protocol_read_rss_mib={} follower_ms={:.1} \
+follower_rss_mib={} restore_tails={} voter_ms={:.1} total_ms={:.1}",
         ms(phases.journal_open),
         ms(phases.projection_open),
         ms(phases.baseline),
         ms(phases.guard_scan),
         ms(phases.attach),
+        ms(voter_phases.protocol_read),
+        voter_phases.protocol_read_rss.unwrap_or(0),
+        ms(voter_phases.follower),
+        voter_phases.follower_rss.unwrap_or(0),
+        voter_phases.tails,
         ms(voter),
         ms(total),
     )

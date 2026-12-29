@@ -39,6 +39,11 @@
 //! after activation is a restore (task-59), with everything that costs.
 
 use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+pub mod proof;
 
 /// The versions of one format this build can read, and the one it
 /// writes.
@@ -295,7 +300,9 @@ pub const fn admit(format: Format, version: u32) -> Result<(), FormatError> {
 /// replicated behaviour or writes durable state an older voter could
 /// not fully interpret -- not for a local optimization, and not for
 /// anything a single node decides alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
 pub enum Feature {
     /// Quorum-certified checkpoint floors and the readiness promises
@@ -370,11 +377,38 @@ pub enum Feature {
     /// `BatchedRound`'s prepare marker, as `EarlyProposalPrepared` is
     /// `EarlyProposal`'s.
     BatchedRoundPrepared = 0x000B,
+    /// A selection decides as nothing a command whose payload no report
+    /// holds, when every voter that held it is gone for good (task-d121,
+    /// design Section 4.9). Only deciding a new nothing is gated: carrying
+    /// one, installing one and executing one as its canonical refusal are
+    /// not, since a nothing can reach a voter whose own row for this isn't
+    /// durable yet. The rule rests on `ReleaseAtExecution`'s premise, that
+    /// every vote rests on a payload row durable at the voter, so it is on
+    /// only where both are active (`SelectionRules::decide_nothing`). A
+    /// stalled domain has no leader to activate it, so a domain that wants
+    /// it names it in its genesis manifest.
+    DecidedNothing = 0x000C,
+    /// `DecidedNothing`'s prepare marker, as `EarlyProposalPrepared` is
+    /// `EarlyProposal`'s.
+    DecidedNothingPrepared = 0x000D,
+    /// An operator's `coordctl session revoke` (task-d157): the leader
+    /// orders `CanonicalOperation::RetireSession`, which a build from
+    /// before it can't decode, so it could neither acknowledge nor execute
+    /// the command. It gates only the proposing: a voter that has one
+    /// ordered executes it.
+    SessionRetirement = 0x000E,
+    /// `SessionRetirement`'s prepare marker, as `EarlyProposalPrepared` is
+    /// `EarlyProposal`'s.
+    SessionRetirementPrepared = 0x000F,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Feature {
     /// Every feature, in identifier order.
-    pub const ALL: [Feature; 11] = [
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures Feature::ALL@ == proof::every_feature(),
+    ))]
+    pub const ALL: [Feature; 15] = [
         Feature::CheckpointFloor,
         Feature::SealedHandoff,
         Feature::LocalCheckpoint,
@@ -386,8 +420,14 @@ impl Feature {
         Feature::AnswerOnReleasePrepared,
         Feature::BatchedRound,
         Feature::BatchedRoundPrepared,
+        Feature::DecidedNothing,
+        Feature::DecidedNothingPrepared,
+        Feature::SessionRetirement,
+        Feature::SessionRetirementPrepared,
     ];
+}
 
+impl Feature {
     /// The frozen identifier.
     pub const fn id(self) -> u16 {
         self as u16
@@ -407,6 +447,10 @@ impl Feature {
             Feature::AnswerOnReleasePrepared => "answer-on-release-prepared",
             Feature::BatchedRound => "batched-round",
             Feature::BatchedRoundPrepared => "batched-round-prepared",
+            Feature::DecidedNothing => "decided-nothing",
+            Feature::DecidedNothingPrepared => "decided-nothing-prepared",
+            Feature::SessionRetirement => "session-retirement",
+            Feature::SessionRetirementPrepared => "session-retirement-prepared",
         }
     }
 
@@ -420,6 +464,8 @@ impl Feature {
             Feature::ReleaseAtExecution => Some(Feature::ReleaseAtExecutionPrepared),
             Feature::AnswerOnRelease => Some(Feature::AnswerOnReleasePrepared),
             Feature::BatchedRound => Some(Feature::BatchedRoundPrepared),
+            Feature::DecidedNothing => Some(Feature::DecidedNothingPrepared),
+            Feature::SessionRetirement => Some(Feature::SessionRetirementPrepared),
             _ => None,
         }
     }
@@ -432,6 +478,26 @@ impl Feature {
             Feature::ReleaseAtExecutionPrepared => Some(Feature::ReleaseAtExecution),
             Feature::AnswerOnReleasePrepared => Some(Feature::AnswerOnRelease),
             Feature::BatchedRoundPrepared => Some(Feature::BatchedRound),
+            Feature::DecidedNothingPrepared => Some(Feature::DecidedNothing),
+            Feature::SessionRetirementPrepared => Some(Feature::SessionRetirement),
+            _ => None,
+        }
+    }
+
+    /// The feature this one rests on, which must be active wherever this
+    /// one is turned on, or `None`. The one table both ways a feature is
+    /// turned on read: a genesis manifest naming this one without it is
+    /// refused, and so is an activation of this one while it isn't active.
+    ///
+    /// - `DecidedNothing` rests on `ReleaseAtExecution`, the premise it
+    ///   shares with `leave_out_unheld` (task-d121).
+    /// - `BatchedRound` comes after `AnswerOnRelease`: a relayed command
+    ///   is marked and answered on the leader's release alone (task-d100's
+    ///   step B, design Section 4.3's B3).
+    pub const fn requires(self) -> Option<Feature> {
+        match self {
+            Feature::DecidedNothing => Some(Feature::ReleaseAtExecution),
+            Feature::BatchedRound => Some(Feature::AnswerOnRelease),
             _ => None,
         }
     }
@@ -467,7 +533,7 @@ impl Supported {
     /// The features this build supports, in identifier order, prepare
     /// markers included: a marker is supported exactly when the feature
     /// it marks is, and `admit` reads one as a requirement on this set.
-    pub const fn features() -> [Feature; 11] {
+    pub const fn features() -> [Feature; 15] {
         Feature::ALL
     }
 

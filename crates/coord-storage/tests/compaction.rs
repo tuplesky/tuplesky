@@ -385,6 +385,7 @@ fn gc_is_incremental_crash_resumable_and_identical_across_engines() {
     let tiny = GcBudget {
         max_examined: 2,
         max_deletes: 2,
+        max_revisions: 2,
     };
     let steps = model.gc(tiny);
     assert!(steps >= 3, "tiny budget needs several steps: {steps}");
@@ -469,6 +470,7 @@ fn gc_budgets_hold_inside_hot_keys_and_wide_revisions() {
     let tiny = GcBudget {
         max_examined: 3,
         max_deletes: 2,
+        max_revisions: 3,
     };
     let mut steps = 0;
     loop {
@@ -532,4 +534,59 @@ fn gc_collects_maximum_size_history_rows() {
     d.run(&compact(3));
     d.gc(GcBudget::default());
     assert_eq!(d.history_revisions_of(b"big"), vec![3]);
+}
+
+/// A floor raised over a run of revisions whose rows are all kept (each its
+/// key's only version, a put) deletes nothing, so the deletion budget never
+/// stops the events pass; the revision budget does (task-d114).
+#[test]
+fn gc_reads_a_bounded_run_of_revisions_whose_rows_are_all_kept() {
+    const KEYS: u64 = 2_000;
+    let mut d = Domain::new(ModelEngine::new());
+    for i in 0..KEYS {
+        d.run(&put(format!("k{i:05}").as_bytes(), b"v"));
+    }
+    d.run(&compact(KEYS));
+    let before = d.history_rows();
+    let budget = GcBudget {
+        max_revisions: 64,
+        ..GcBudget::default()
+    };
+    let mut steps = 0;
+    let mut read = 0;
+    loop {
+        let gated = d.worker.reader().snapshot().unwrap();
+        let step = gated
+            .with_kv_index(|index| plan_gc(gated.view(), index, &d.holds, budget))
+            .unwrap()
+            .unwrap();
+        drop(gated);
+        assert!(
+            step.revisions <= budget.max_revisions,
+            "read {}",
+            step.revisions
+        );
+        assert_eq!(step.deleted, 0, "every row is its key's newest put");
+        read += step.revisions;
+        steps += 1;
+        if !step.updates.is_empty() {
+            d.worker
+                .submit(PersistBatch {
+                    barrier: d.alloc.allocate(),
+                    base: None,
+                    updates: step.updates,
+                })
+                .unwrap();
+            assert_eq!(d.worker.flush().unwrap().committed, 1);
+        }
+        if step.done {
+            break;
+        }
+        assert!(steps < 10_000, "gc must terminate");
+    }
+    // The floor's own revision is never collected: the pass reads the
+    // revisions below it, once each.
+    assert_eq!(read as u64, KEYS - 1);
+    assert!(steps as u64 >= (KEYS - 1) / 64, "{steps} steps");
+    assert_eq!(d.history_rows().len(), before.len());
 }

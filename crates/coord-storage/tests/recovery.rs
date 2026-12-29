@@ -99,6 +99,7 @@ fn identity(me: u8) -> ConfigurationIdentity {
         voters: (0..3).map(r).collect(),
         replica: r(me),
         incarnation: inc(),
+        store: coord_types::ids::StoreInstanceId(r(me).0),
         role: ReplicaRole::Voter,
     }
 }
@@ -205,7 +206,11 @@ impl Node {
     fn applier(&mut self) -> &mut Applier<StoreWorker<RedbEngine>> {
         self.applier.as_mut().unwrap()
     }
-    fn view(&self) -> coord_storage::GatedView<coord_storage_redb::RedbView> {
+    fn view(
+        &self,
+    ) -> coord_storage::GatedView<
+        coord_storage::recovery_map::WithRecovery<coord_storage_redb::RedbView>,
+    > {
         self.applier
             .as_ref()
             .unwrap()

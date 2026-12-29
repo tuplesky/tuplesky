@@ -20,8 +20,9 @@ use coord_checkpoint::local::LocalLimits;
 use coord_checkpoint::{BaselineError, LocalBaseline, LocalCheckpointStore, Publication, Written};
 use coord_collector::ingress::is_collector;
 use coord_collector::wire::{
-    KIND_EVIDENCE, KIND_READ, KIND_READ_ANSWER, KIND_RELEASE, KIND_SUBMIT, decode_evidence,
-    decode_read_answer, decode_release,
+    KIND_EVIDENCE, KIND_FRESHNESS, KIND_FRESHNESS_ANSWER, KIND_READ, KIND_READ_ANSWER,
+    KIND_RELEASE, KIND_SUBMIT, decode_evidence, decode_freshness_answer, decode_read_answer,
+    decode_release,
 };
 use coord_collector::{
     Admission, AdmissionLimits, Collector, CollectorConfig, Dispatcher, MonotonicMillis,
@@ -36,8 +37,8 @@ use coord_daemon::voter::Voter;
 use coord_daemon::{Config, fanout};
 use coord_membership::membership::Membership;
 use coord_session::{
-    AuthorizationBarrier, BindingConfig, BoundFrontend, Delivered, PolicyError, PolicySource,
-    StorePolicySource, ViewPolicySource,
+    AuthorizationBarrier, BindError, BindingConfig, BoundFrontend, Delivered, Ingress, PolicyError,
+    PolicySource, StorePolicySource, ViewPolicySource,
 };
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, Persistence};
@@ -89,6 +90,17 @@ struct Held {
     read: bool,
 }
 
+/// A caller's frame naming a past invocation, held for a cut (#312
+/// finding 1, task-d145): handled as if it arrived again once this
+/// voter's store has reached an answer to a freshness ask sent after it
+/// arrived, or once the allowance from its arrival has run, when the
+/// policy it is handled under is stale and discloses nothing.
+struct Fenced {
+    arrival: std::time::Instant,
+    connection: u64,
+    event: TransportEvent,
+}
+
 impl Frontend {
     /// `responder`'s request is answered now: from its arrival to here
     /// goes into the writes' or the reads' distribution (task-d97, #191
@@ -126,7 +138,8 @@ pub struct Frontend {
     /// voter over the wire.
     local: Option<LocalRoute>,
     /// The output stream of every live watch, by the connection and the
-    /// client's own identifier for the subscription.
+    /// client's own identifier for the subscription, each written by a
+    /// worker of its own off the domain loop (#312 finding 2).
     ///
     /// A watch is the one shape whose stream outlives the frame that
     /// opened it: the caller opens it once and the events, the progress
@@ -134,7 +147,7 @@ pub struct Frontend {
     /// stream for as long as the subscription lasts. So the responder is
     /// kept here rather than in `pending`, which holds a stream until
     /// one result arrives and then lets it go.
-    watches: BTreeMap<(u64, u64), Responder>,
+    watches: crate::delivery::Deliveries,
     /// What the loop has done, for the readiness report. Counts, not
     /// contents: a diagnostic that carried a caller's data would be a
     /// disclosure by another name.
@@ -200,6 +213,8 @@ pub struct Counts {
     pub returned_again: u64,
     /// Watches opened.
     pub watches: u64,
+    /// The api plane's frames by kind (task-d88's R3).
+    pub api_frames: coord_daemon::metrics::ApiFrames,
     /// Frames written onto a watch's own stream: events, progress and
     /// closes. A watch that was opened and never pumped is the
     /// difference between this and `watches`.
@@ -352,7 +367,7 @@ impl Frontend {
             pending: Pending::new(),
             answered: coord_daemon::metrics::Answered::default(),
             local,
-            watches: BTreeMap::new(),
+            watches: crate::delivery::Deliveries::default(),
             counts: Counts::default(),
         })
     }
@@ -977,6 +992,8 @@ pub struct Domain<P: Persistence> {
     /// under the replay-backed profile, and when one was last asked for
     /// (task-j06). `None` under the strict profile.
     durable_projection: Option<(std::time::Duration, std::time::Instant)>,
+    /// The GC driver (task-d114, design Section 17.5.1).
+    gc: coord_storage::compaction::GcDriver,
     /// The other voters, where this process votes. `None` for a process
     /// that does not, and for a domain with nobody else in it.
     plane: Option<PeerPlane>,
@@ -989,10 +1006,20 @@ pub struct Domain<P: Persistence> {
     links: CollectorLinks,
     /// Operators' requests over this node's admin socket (task-d99).
     admin: Option<tokio::sync::mpsc::Receiver<AdminRequest>>,
+    /// Alive while a state digest an operator asked for is computed off
+    /// this thread, at most one at a time (task-d152). Its worker drops it
+    /// before it answers, so whoever has an answer can ask again.
+    digesting: std::sync::Weak<()>,
+    /// When the voters marked for replacement were last named in the log
+    /// (task-d173): once a minute while any is.
+    replace_said: Option<std::time::Instant>,
     /// Lease and private-TTL expiry, where this process votes. A node
     /// that runs no voter schedules nothing: an expiry is a command,
     /// and proposing one is a leader's.
     expiry: Option<crate::leases::Expiry>,
+    /// Sessions operators asked this node to end while it leads
+    /// (task-d157), where this process votes.
+    retirements: Option<crate::retire::Retirements>,
     /// When this node last asked for a payload it lacks, and how many
     /// payload transfers a peer had answered it with by then. A time
     /// and not a turn count: a domain with nothing else happening takes
@@ -1025,6 +1052,10 @@ pub struct Domain<P: Persistence> {
     /// When this voter's campaign last asked for the report pages it
     /// lacks (task-d28).
     pages_asked: Option<std::time::Instant>,
+    /// The ballot of this voter's campaign waiting for the reports it
+    /// hasn't read before giving up as `Behind`, and since when
+    /// (task-d120).
+    report_wait: Option<(coord_types::ids::Ballot, std::time::Instant)>,
     /// Evidence this voter has produced for commands whose submitter it
     /// does not know yet, oldest first.
     parked: coord_daemon::parked::Parked,
@@ -1035,6 +1066,9 @@ pub struct Domain<P: Persistence> {
     /// left off, so a command that cannot settle here does not keep the
     /// ones behind it from being looked at.
     settle_cursor: usize,
+    /// The store's records for those commands, read once a turn and not
+    /// again for what had none at the same projection (task-d75).
+    settle_reads: coord_daemon::settle::RecordReads,
     /// A command whose late release contradicted the answer this node
     /// already gave from its own record (task-d12), with what was
     /// compared (task-d17). The serve loop stops on it as it stops on a
@@ -1085,6 +1119,8 @@ pub struct Domain<P: Persistence> {
     /// The loop's hand-offs to the runtime, by what made each (#256
     /// review).
     hand_offs: coord_daemon::metrics::HandOffs,
+    /// Why the loop flushed (task-d73).
+    flush_causes: coord_daemon::metrics::FlushCauses,
     budgets: Budgets,
     /// This run's stage accounting (task-61), shared with the voter's
     /// node so the journal and materialization points record into the
@@ -1110,6 +1146,10 @@ pub struct Domain<P: Persistence> {
     /// What reads the leader read barrier did not serve came to, waiting
     /// for a turn that can send it (task-d50).
     read_orders: Vec<coord_collector::Action>,
+    /// Connections whose held bind ended with no session, waiting for a
+    /// turn to close them with the reason a refused bind gets (#323
+    /// review).
+    unbound_closes: Vec<(u64, BindError)>,
     /// Whether a connection opened or closed on either plane since the
     /// loop last looked at its links, and when it last did (task-d115).
     links_moved: bool,
@@ -1118,6 +1158,18 @@ pub struct Domain<P: Persistence> {
     /// and when the first was (task-d115, lever 8).
     answering: Vec<(Responder, Vec<u8>)>,
     answering_since: Option<std::time::Instant>,
+    /// The task that writes the answers each hand-off carries
+    /// ([`drive_answers`], task-d129): started at the first hand-off, and
+    /// ended once this domain is dropped and it has written what it holds.
+    answer_writer: Option<tokio::sync::mpsc::UnboundedSender<Answers>>,
+    /// Frames naming a past invocation, waiting for a cut taken after
+    /// they arrived (#312 finding 1, task-d145).
+    fenced: Vec<Fenced>,
+    /// Watches opened on a voter and not yet past their cut, by when each
+    /// was asked for (#312 finding 1, task-d145): nothing is delivered on
+    /// one, replay or live, until its cut. With each, the revision it
+    /// resumes after, which its close names if the cut never comes.
+    watch_cuts: BTreeMap<(u64, u64), (std::time::Instant, Option<coord_types::ids::KvRevision>)>,
     /// Dials out after the first ones, one task each (task-d03). A dial is
     /// mostly waiting -- an absent voter costs a whole handshake timeout
     /// -- so it runs beside the loop rather than inside it, and ends with
@@ -1132,6 +1184,10 @@ pub struct Domain<P: Persistence> {
     renewals: Vec<Renewing>,
     /// When this voter campaigns (task-d01); `None` where no voter runs.
     election: Option<crate::election::Election>,
+    /// The freshness asks this voter has out, and the send time of the
+    /// last one its leader confirmed and its store reached, which bounds
+    /// how long its frontend answers from its own policy (#312, #320).
+    recency: Recency,
     /// The ballot and role this voter last said it had, so the line is
     /// said when either changes and not on every turn.
     role_said: Option<(coord_types::ids::Ballot, bool)>,
@@ -1231,7 +1287,8 @@ impl CatchUpCounts {
 asked_ahead={} taken_ahead={} declined_unbooted={} declined_busy={} declined_stopped={} declined_unsynced={} \
 declined_donor={} dropped_ballot={} dropped_unsynced={} dropped_sender={} \
 ignored_busy={} ignored_stopped={} ignored_campaign={} ignored_after={} taken_stale={} \
-stale_unasked={} empty={} cut_short={} stopped_ballot={} stopped_stale={} served={served} \
+stale_unasked={} empty={} level={} cut_short={} stopped_ballot={} stopped_stale={} stopped_undecided={} \
+served={served} \
 serve_us={} serve_longest_us={} unserved_sender={} \
 unserved_ballot={} unserved_stopped={} unserved_nothing_after={} unserved_no_order={} \
 unserved_order_above={} unserved_no_snapshot={} unserved_first_row={}",
@@ -1253,9 +1310,11 @@ unserved_order_above={} unserved_no_snapshot={} unserved_first_row={}",
             p.taken_stale,
             p.stale_unasked,
             p.empty,
+            p.level,
             p.cut_short,
             p.stopped_ballot,
             p.stopped_stale,
+            p.stopped_undecided,
             serve_total.as_micros(),
             serve_longest.as_micros(),
             u.sender,
@@ -1280,12 +1339,21 @@ fn refused_at_admission(closed: bool, refused_before: u64, refused_now: u64) -> 
 
 /// The admission line (task-d26): the frontend's rate, `none` where it
 /// has none, and its refusals by why.
-fn admission_text(per_second: Option<u32>, r: coord_collector::AdmissionRefusals) -> String {
-    let per_second = per_second.map_or_else(|| "none".to_owned(), |n| n.to_string());
+fn admission_text(
+    per_second: Option<u32>,
+    r: coord_collector::AdmissionRefusals,
+    domain_per_second: Option<u32>,
+) -> String {
+    let rate = |n: Option<u32>| n.map_or_else(|| "none".to_owned(), |n| n.to_string());
     format!(
-        "admission: per_second={per_second} rate_limited={} session_busy={} other={} \
-         collection_bound={}",
-        r.rate_limited, r.session_busy, r.other, r.collection_bound
+        "admission: per_second={} rate_limited={} session_busy={} other={} \
+         collection_bound={} domain_per_second={}",
+        rate(per_second),
+        r.rate_limited,
+        r.session_busy,
+        r.other,
+        r.collection_bound,
+        rate(domain_per_second)
     )
 }
 
@@ -1552,10 +1620,9 @@ const REDIAL_CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis
 /// (task-d115, lever 8).
 ///
 /// It hands off when no event is waiting, which on a busy leader is
-/// about once a turn, before every flush, and before a pass waits on a
-/// caller's stream (an inline answer that has no room, a watch's push).
-/// This bounds a loop that never runs out of events: what it held waits a
-/// millisecond at most.
+/// about once a turn, and before every flush. A pass never waits on a
+/// caller's stream (#312 finding 2). This bounds a loop that never runs
+/// out of events: what it held waits a millisecond at most.
 const HAND_OFF_WITHIN: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// How often a leader sends its voters, again, the proposals they have
@@ -1754,19 +1821,59 @@ fn hand_off_due(
         .is_some_and(|since| now.saturating_duration_since(since) >= HAND_OFF_WITHIN)
 }
 
-/// Run `work` to its end, calling `before_waiting` first if it cannot end
-/// on its first poll (#256 review): what the domain loop holds for the
-/// runtime goes before the loop waits on anything, not after.
-async fn unless_ready<F: std::future::Future>(work: F, before_waiting: impl FnOnce()) -> F::Output {
-    let mut work = std::pin::pin!(work);
-    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(work.as_mut().poll(cx))).await;
-    match first {
-        std::task::Poll::Ready(out) => out,
-        std::task::Poll::Pending => {
-            before_waiting();
-            work.await
+/// The answers one hand-off carries: each caller's responder and frame.
+type Answers = Vec<(Responder, Vec<u8>)>;
+
+/// Write every answer the loop hands off, on one task (task-d129).
+///
+/// Each answer is its own future, polled once as it arrives: most are
+/// written there, since an answer is one frame on the stream its caller
+/// asked on. One that has to wait, for budget or for the stream's flow
+/// control, is kept and polled again when this task is woken, beside the
+/// others; it holds up no other answer, and ends by its responder's
+/// deadline at the latest, as it did as a task of its own. The task ends
+/// once its domain has dropped the sender and it has written what it
+/// holds.
+async fn drive_answers(mut answers: tokio::sync::mpsc::UnboundedReceiver<Answers>) {
+    type Writing = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+    let mut writing: Vec<Writing> = Vec::new();
+    let mut open = true;
+    std::future::poll_fn(|cx| {
+        writing.retain_mut(|w| w.as_mut().poll(cx).is_pending());
+        while open {
+            match answers.poll_recv(cx) {
+                std::task::Poll::Ready(Some(batch)) => {
+                    for (responder, frame) in batch {
+                        let mut w: Writing = Box::pin(async move {
+                            let _ = responder.respond(frame).await;
+                        });
+                        if w.as_mut().poll(cx).is_pending() {
+                            writing.push(w);
+                        }
+                    }
+                }
+                std::task::Poll::Ready(None) => open = false,
+                std::task::Poll::Pending => break,
+            }
         }
-    }
+        if open || !writing.is_empty() {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+}
+
+/// Why the loop lowered (task-d73's reading).
+#[derive(Clone, Copy, Debug)]
+enum Flush {
+    /// Nothing more was ready.
+    Idle,
+    /// `FLUSH_EVENTS` events since the last flush.
+    Events,
+    /// `FLUSH_QUEUED` batches queued.
+    Queued,
 }
 
 /// Whether the loop lowers before it takes another event: a full journal
@@ -1939,6 +2046,10 @@ fn spawn_reclaim(
 /// longest seen on the Jepsen runner was 2.5 s, at 365,000 records.
 const EXPORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a state digest may hold its snapshot (task-d152), for the
+/// reason [`EXPORT_DEADLINE`] bounds an image's.
+const DIGEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl<P: Persistence + LocalBaseline> Domain<P> {
     /// Compose `frontend` over `backing`.
     pub fn new(frontend: Frontend, mut backing: Backing<P>, budgets: Budgets) -> Self {
@@ -1959,11 +2070,15 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             frontend,
             housekeeping: None,
             durable_projection: None,
+            gc: coord_storage::compaction::GcDriver::default(),
             plane: None,
             api_traffic: None,
             links: CollectorLinks::new(Vec::new()),
             admin: None,
+            digesting: std::sync::Weak::new(),
+            replace_said: None,
             expiry: None,
+            retirements: None,
             asked: None,
             payload_asks_seen: 0,
             resent: None,
@@ -1971,6 +2086,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             features_started: false,
             resend_time: Default::default(),
             pages_asked: None,
+            report_wait: None,
             parked: coord_daemon::parked::Parked::new(PARKED_HOLD, PARKED_EVIDENCE),
             unreturned: coord_daemon::unreturned::Unreturned::new(
                 UNRETURNED_FRAMES,
@@ -1979,6 +2095,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             )
             .per_connection(UNRETURNED_CONNECTION_FRAMES, UNRETURNED_CONNECTION_BYTES),
             settle_cursor: 0,
+            settle_reads: Default::default(),
             answered_otherwise: None,
             admission_halt: None,
             cycle_halt: None,
@@ -1994,6 +2111,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             dialling: BTreeMap::new(),
             renewals: Vec::new(),
             election,
+            recency: Recency::new(std::time::Duration::from_millis(
+                coord_daemon::config::DEFAULT_MAX_POLICY_STALENESS_MILLIS,
+            )),
             role_said: None,
             fenced_said: 0,
             floor_said: coord_daemon::floor::FloorCounts::default(),
@@ -2003,6 +2123,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             since_flush_api: 0,
             flushes: coord_daemon::metrics::Flushes::default(),
             hand_offs: coord_daemon::metrics::HandOffs::default(),
+            flush_causes: coord_daemon::metrics::FlushCauses::default(),
             budgets,
             recorder,
             pacing: Pacing::default(),
@@ -2010,11 +2131,87 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             materialized: None,
             pipeline_waits: None,
             read_orders: Vec::new(),
+            unbound_closes: Vec::new(),
             links_moved: false,
             links_checked: None,
             answering: Vec::new(),
             answering_since: None,
+            answer_writer: None,
+            fenced: Vec::new(),
+            watch_cuts: BTreeMap::new(),
         }
+    }
+
+    /// Answer from this voter's own policy for at most `allowance` after
+    /// the send time of the last freshness ask whose answer its store
+    /// reached (#312, #320; `[limits] max_policy_staleness_millis`).
+    #[must_use]
+    pub fn policy_staleness(mut self, allowance: std::time::Duration) -> Self {
+        self.recency = Recency::new(allowance);
+        self
+    }
+
+    /// [`Self::policy_fresh_at`] now; the serving paths read the clock
+    /// once through [`Self::policy_open`] instead.
+    #[cfg(test)]
+    fn policy_fresh(&self) -> bool {
+        self.policy_fresh_at(std::time::Instant::now())
+    }
+
+    /// Whether this node's policy may still be read for an answer at
+    /// `now` (#312, #320): a voter's while it is within its allowance of
+    /// the last confirmed freshness ask its store reached.
+    ///
+    /// A process with no voter (`Backing::Serving`) follows no ballot,
+    /// so no leader confirms anything to it, and its policy is never
+    /// fresh: it answers nothing from its policy (#320, the owner's
+    /// uniform rule). Its callers are refused as unavailable and retry
+    /// at a voter.
+    fn policy_fresh_at(&self, now: std::time::Instant) -> bool {
+        self.election.is_some() && self.recency.fresh(now)
+    }
+
+    /// Until when [`Self::policy_fresh_at`] holds as far as this loop
+    /// knows now, for the transport's pre-bind gate (task-d122); `None`
+    /// where it does not hold now. Looking at the projection again
+    /// ([`Self::policy_open`]) may move it later, never earlier, so the
+    /// gate errs only towards saying a bind is unavailable, which the
+    /// caller retries.
+    fn policy_fresh_until(&self) -> Option<std::time::Instant> {
+        self.election.as_ref()?;
+        self.recency.fresh_until()
+    }
+
+    /// Whether this node's policy may be read for an answer now, looking
+    /// again first at how far the committed projection has reached if
+    /// the policy is stale (#320). An answer the store had not reached
+    /// when it came may be reached by now: the projection commits on
+    /// the materializer's thread, between the loop's turns. So each
+    /// place that builds a barrier asks here, right before it builds
+    /// one: an answer and a held answer's release (task-d93), a frame's
+    /// admission, a retained answer and a watch's batch. Asks go out on
+    /// the turn, which the loop wakes for (`Recency::next_ask_at`).
+    ///
+    /// One clock read serves both the look and the check (#320 review):
+    /// read twice, a short allowance could lapse between them and close
+    /// a voter that had just looked.
+    fn policy_open(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        self.refresh_recency(now);
+        self.policy_fresh_at(now)
+    }
+
+    /// Take the committed projection's position at `now` if the policy
+    /// is stale there: an answer it has reached since the turn stamps.
+    fn refresh_recency(&mut self, now: std::time::Instant) {
+        if self.recency.fresh(now) {
+            return;
+        }
+        let Backing::Voting(voter) = &mut self.backing else {
+            return;
+        };
+        reach_projected(&mut self.recency, voter.node_mut().applier_mut(), now);
+        self.recency.say(now);
     }
 
     /// Wake when `materialized` is notified, and take back what the
@@ -2124,6 +2321,16 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     largest_map: maps.largest() as u64,
                 }
             },
+            gc: {
+                let (floor, collected) = voter.node().applier().store().reader().kv_floors();
+                coord_daemon::metrics::Gc {
+                    batches: self.gc.batches,
+                    rows_deleted: self.gc.rows_deleted,
+                    floor: floor.get(),
+                    collected: collected.get(),
+                    done: self.gc.done_at().map_or(0, |done| done.get()),
+                }
+            },
             table: {
                 let (waits, window) = voter.node().machine().table_waits();
                 coord_daemon::metrics::Table {
@@ -2150,6 +2357,26 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 }
             },
             table_full: voter.node().table_full(),
+            reproposed_commit_dependency_refusals: voter
+                .node()
+                .reproposed_commit_dependency_refusals(),
+            domain_rate_limited: voter
+                .domain_rate()
+                .map_or(0, coord_daemon::domain_rate::DomainRate::refused),
+            reserve_per_second: voter.reserve_reading(std::time::Instant::now()).0,
+            reserves_started: voter
+                .reserve()
+                .map_or(0, coord_daemon::reserve::CatchUpReserve::started),
+            reserves_expired: voter
+                .reserve()
+                .map_or(0, coord_daemon::reserve::CatchUpReserve::expired),
+            reserve_limited: voter.reserve_reading(std::time::Instant::now()).1,
+            progress_reports: voter.progress_counts().0,
+            progress_reports_refused: voter.progress_counts().1,
+            replace_marked: voter
+                .catch_up_reading(std::time::Instant::now())
+                .map_or(0, |r| r.replace.len() as u64),
+            flush_causes: self.flush_causes,
             busy,
             uptime: now.saturating_duration_since(self.started),
             recent,
@@ -2165,6 +2392,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 denied: self.frontend.frontend.denied,
                 deferred: self.frontend.frontend.deferred,
                 remembered: u64::try_from(self.frontend.frontend.remembered()).unwrap_or(u64::MAX),
+                holds: self.frontend.frontend.holds,
             },
             evidence_for_marked: self
                 .frontend
@@ -2241,6 +2469,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                             acks_sent: api.acks_sent,
                             acks_received: api.acks_received,
                         },
+                        api_frames: self.frontend.counts.api_frames,
                     })
                 },
             ),
@@ -2477,11 +2706,35 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self
     }
 
-    /// One operator's request (task-d99): `feature activate <name>` or
-    /// `feature status`. The answer's first line is `ok` or `refused:`
+    /// One operator's request: `feature activate <name>` or `feature
+    /// status` (task-d99), `state digest` (task-d152), `session list
+    /// [<after>]` or `session revoke <session>` (task-d157), `catch-up
+    /// status` (task-d173). The answer's first line is `ok` or `refused:`
     /// with the reason.
     fn on_admin(&mut self, api: &Transport, request: AdminRequest) {
         let words: Vec<&str> = request.line.split_whitespace().collect();
+        if words == ["state", "digest"] {
+            self.state_digest(request.reply);
+            return;
+        }
+        if let ["session", "revoke", session] = words[..] {
+            self.revoke_session(session, request.reply);
+            return;
+        }
+        if words == ["catch-up", "status"] {
+            let answer = match &self.backing {
+                Backing::Serving(_) => "refused: this node does not vote\n".to_owned(),
+                Backing::Voting(voter) => {
+                    let now = std::time::Instant::now();
+                    format!(
+                        "ok\n{}",
+                        catch_up_status_text(voter.catch_up_reading(now).as_ref(), now)
+                    )
+                }
+            };
+            let _ = request.reply.send(answer);
+            return;
+        }
         let answer = match (&mut self.backing, words.as_slice()) {
             (Backing::Serving(_), _) => "refused: this node does not vote\n".to_owned(),
             (Backing::Voting(voter), ["feature", "status"]) => match voter.feature_status() {
@@ -2522,9 +2775,116 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     },
                 }
             }
-            _ => "refused: expected `feature activate <name>` or `feature status`\n".to_owned(),
+            (Backing::Voting(voter), ["session", "list"]) => {
+                session_list_text(voter.node().applier().store(), None)
+            }
+            (Backing::Voting(voter), ["session", "list", after]) => {
+                match crate::retire::parse(after) {
+                    Some(after) => session_list_text(voter.node().applier().store(), Some(after)),
+                    None => format!("refused: {after} is not a session\n"),
+                }
+            }
+            _ => "refused: expected `feature activate <name>`, `feature status`, \
+                  `state digest`, `session list`, `session revoke <session>` \
+                  or `catch-up status`\n"
+                .to_owned(),
         };
         let _ = request.reply.send(answer);
+    }
+
+    /// Answer `reply` with the digest of the common state this voter's
+    /// projection has materialized, and the position it is at (task-d152).
+    ///
+    /// The snapshot is pinned here, a moment's work; the walk over the
+    /// whole state is another thread's, so the domain goes on serving. One
+    /// walk at a time, each bounded by [`DIGEST_DEADLINE`], since the
+    /// snapshot keeps the engine from reusing pages while it is held.
+    fn state_digest(&mut self, reply: tokio::sync::oneshot::Sender<String>) {
+        if self.digesting.strong_count() > 0 {
+            let _ = reply.send("refused: a state digest is already being computed\n".to_owned());
+            return;
+        }
+        let Backing::Voting(voter) = &self.backing else {
+            let _ = reply.send("refused: this node does not vote\n".to_owned());
+            return;
+        };
+        let view = match voter.node().applier().store().pin_state() {
+            Ok(view) => view,
+            Err(e) => {
+                let _ = reply.send(format!("refused: the state could not be read: {e}\n"));
+                return;
+            }
+        };
+        let origin = coord_checkpoint::CheckpointOrigin {
+            cluster: self.frontend.membership.cluster(),
+            domain: self.frontend.membership.domain(),
+        };
+        let deadline = std::time::Instant::now() + DIGEST_DEADLINE;
+        let running = std::sync::Arc::new(());
+        self.digesting = std::sync::Arc::downgrade(&running);
+        let worker = std::thread::Builder::new()
+            .name("state-digest".into())
+            .spawn(move || {
+                let limits = coord_checkpoint::ExportLimits::default();
+                let root =
+                    coord_checkpoint::state_root(view.view(), origin, &limits, Some(deadline));
+                drop(view);
+                drop(running);
+                let _ = reply.send(match root {
+                    Ok(root) => format!("ok\n{}", state_digest_text(&root)),
+                    Err(e) => format!("refused: the state could not be digested: {e}\n"),
+                });
+            });
+        if let Err(e) = worker {
+            // The reply went with the closure: the operator's connection
+            // closes without an answer, and this says why.
+            eprintln!("this node could not start a state digest: {e}");
+        }
+    }
+
+    /// End a session (task-d157): the leader's to order, once every voter's
+    /// build can read the command. The next turn proposes it, and answers
+    /// `reply` when this node's store shows the session ended.
+    fn revoke_session(&mut self, session: &str, reply: tokio::sync::oneshot::Sender<String>) {
+        use crate::retire::Standing;
+        use coord_types::formats::Feature;
+
+        let refused = match (&self.backing, &mut self.retirements) {
+            (Backing::Voting(voter), Some(retirements)) => {
+                let node = voter.node();
+                let ballot = node.machine().active();
+                if !voter.leads() {
+                    coord_daemon::feature::ActivateRefusal::NotLeader {
+                        leader: ballot.leader,
+                    }
+                    .to_string()
+                } else if !node
+                    .features()
+                    .is_some_and(|f| f.active().contains(&Feature::SessionRetirement))
+                {
+                    format!(
+                        "{} is not active: once every voter runs this build, \
+                         `coordctl feature activate {}`",
+                        Feature::SessionRetirement.name(),
+                        Feature::SessionRetirement.name()
+                    )
+                } else {
+                    match crate::retire::parse(session) {
+                        None => format!("{session} is not a session"),
+                        Some(id) => match crate::retire::standing(node.applier().store(), &id) {
+                            None => "this voter's store cannot be read".to_owned(),
+                            Some(Standing::Unknown) => format!("there is no session {session}"),
+                            Some(Standing::Active | Standing::Retired) => {
+                                retirements.ask(id, std::time::Instant::now(), reply);
+                                return;
+                            }
+                        },
+                    }
+                }
+            }
+            _ => "this node does not vote".to_owned(),
+        };
+        let _ = reply.send(format!("refused: {refused}\n"));
     }
 
     /// Submit to the other voters over `links`.
@@ -2560,14 +2920,23 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     }
 
     /// The admission line: this frontend's admission rate and what its
-    /// gate refused, by why. Said with every metrics snapshot, so a
-    /// reading carries the bound it was taken under and whether that
-    /// bound refused anything.
+    /// gate refused, by why, and the domain's rate its voter keeps when
+    /// it leads (task-d170). Said with every metrics snapshot, so a
+    /// reading carries the bounds it was taken under and whether the
+    /// frontend's refused anything; the domain rate's refusals are the
+    /// metrics line's `domain_rate_limited`.
     pub fn admission_line(&self) -> String {
         let admission = self.frontend.frontend.dispatcher().admission();
+        let domain = match &self.backing {
+            Backing::Voting(voter) => voter
+                .domain_rate()
+                .map(coord_daemon::domain_rate::DomainRate::per_second),
+            Backing::Serving(_) => None,
+        };
         admission_text(
             admission.limits().max_admitted_per_second,
             admission.refusals(),
+            domain,
         )
     }
 
@@ -2592,7 +2961,11 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     /// must not be able to decide how long the voter goes without its
     /// own turn -- its timers, its peers, its recovery -- so the loop
     /// only waits on a socket once the voter has nothing left to do.
-    pub async fn run(&mut self, transport: &mut Transport, clock: impl Fn() -> u64) {
+    pub async fn run(
+        &mut self,
+        transport: &mut Transport,
+        clock: impl Fn() -> u64 + Clone + Send + Sync + 'static,
+    ) {
         // Every lane wake-up this loop's sends make is held for its
         // hand-offs (task-d115, lever 8). What it still holds when it
         // stops goes then, as it would have at the next hand-off: the
@@ -2606,7 +2979,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     async fn serve(
         &mut self,
         transport: &mut Transport,
-        clock: impl Fn() -> u64,
+        clock: impl Fn() -> u64 + Clone + Send + Sync + 'static,
         hold: &coord_transport::WakeHold,
     ) {
         // Reach the other voters. The first dials are the re-dial
@@ -2619,6 +2992,16 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // arriving first was always correct anyway, since an unreachable
         // voter contributes nothing and the quorum rule decides.
         self.api_traffic = Some(transport.traffic_reader());
+        // A connection without a certificate has its first bind's token
+        // checked on its own task, against this frontend's keys and under
+        // this loop's clock, before anything of it reaches this loop; and
+        // a node that does not take binds says so before checking one
+        // (task-d122).
+        transport.publish_fresh_until(self.policy_fresh_until());
+        transport.set_bind_gate(std::sync::Arc::new(TokenGate {
+            config: self.frontend.frontend.shared_config(),
+            clock: Box::new(clock.clone()),
+        }));
         let now = std::time::Instant::now();
         if let Some(plane) = &mut self.plane {
             plane.redial.start(now);
@@ -2638,6 +3021,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             // due goes out before the work, so a pass that never ends
             // does not take the interval's counters with it.
             self.pacing.woke();
+            // Until when this node takes binds, for the transport's gate
+            // (task-d122).
+            transport.publish_fresh_until(self.policy_fresh_until());
             let executed = match &self.backing {
                 Backing::Voting(voter) => voter.node().executed,
                 _ => 0,
@@ -2675,7 +3061,12 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 // What the events so far owe the runtime goes before the
                 // flush, not after it (task-d115, lever 8).
                 self.hand_off_for(coord_daemon::metrics::HandOff::Flush);
-                if self.stops_on_flush(transport) {
+                let cause = if self.queued() >= FLUSH_QUEUED && !appending {
+                    Flush::Queued
+                } else {
+                    Flush::Events
+                };
+                if self.stops_on_flush(transport, cause) {
                     return;
                 }
             }
@@ -2690,11 +3081,15 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     return;
                 }
             };
-            // Whatever applying produced for a watch goes out before
-            // this loop waits on anything: a subscriber is not an event
-            // source, so nothing will wake the loop on its behalf.
-            self.pump_watches(&ClockHealth::healthy(clock(), CLOCK_UNCERTAINTY_SECONDS))
-                .await;
+            // Whatever applying produced for a watch is handed to its
+            // worker before this loop waits on anything: a subscriber is
+            // not an event source, so nothing will wake the loop on its
+            // behalf.
+            let health = ClockHealth::healthy(clock(), CLOCK_UNCERTAINTY_SECONDS);
+            self.pump_watches(&health);
+            // A frame naming a past invocation whose cut this pass
+            // reached, or whose allowance ran out (task-d145).
+            self.release_fenced(transport, &clock);
             // A release this node's own execution contradicts stops it
             // here, before anything else this pass can answer a caller
             // from that execution (task-d06).
@@ -2799,6 +3194,11 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             self.hand_off_before_waiting(hold, progressed, transport);
             let owes_flush = matches!(&self.backing, Backing::Voting(v) if v.owes_flush());
             let materialized = self.materialized.clone();
+            // Watches left owed output by a pass that stopped short, and
+            // what wakes the loop when a watch's worker has room for more
+            // or lost its stream (#312 finding 2).
+            let watch_backlog = self.frontend.watches.backlog();
+            let watch_wake = self.frontend.watches.wake();
             // Waiting from here: the select below returns at once when
             // there is work, and otherwise this is the loop's idle time.
             self.pacing.wait();
@@ -2829,7 +3229,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     () = std::future::ready(()), if owes_flush => {
                         // Work, not waiting: it is counted as busy.
                         self.pacing.woke();
-                        if self.stops_on_flush(transport) {
+                        if self.stops_on_flush(transport, Flush::Idle) {
                             return;
                         }
                         continue;
@@ -2850,6 +3250,12 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                         self.on_admin(transport, request);
                         continue;
                     }
+                    // Output a watch is owed, after every event that is
+                    // waiting: a pass that stopped short or selected some
+                    // goes again, and so does one a watch's worker woke
+                    // (#312 finding 2).
+                    () = std::future::ready(()), if watch_backlog => continue,
+                    () = watch_wake.notified() => continue,
                     () = sleep, if wake.is_some() => continue,
                 }
             } else {
@@ -2872,7 +3278,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     () = std::future::ready(()), if owes_flush => {
                         // Work, not waiting: it is counted as busy.
                         self.pacing.woke();
-                        if self.stops_on_flush(transport) {
+                        if self.stops_on_flush(transport, Flush::Idle) {
                             return;
                         }
                         continue;
@@ -2893,6 +3299,12 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                         self.on_admin(transport, request);
                         continue;
                     }
+                    // Output a watch is owed, after every event that is
+                    // waiting: a pass that stopped short or selected some
+                    // goes again, and so does one a watch's worker woke
+                    // (#312 finding 2).
+                    () = std::future::ready(()), if watch_backlog => continue,
+                    () = watch_wake.notified() => continue,
                     () = sleep, if wake.is_some() => continue,
                 }
             };
@@ -2902,7 +3314,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     self.peer_streak = 0;
                     self.since_flush = self.since_flush.saturating_add(1);
                     self.since_flush_api = self.since_flush_api.saturating_add(1);
-                    self.on_transport(transport, event, &clock).await;
+                    self.on_transport(transport, event, &clock);
                 }
                 Some(Arrived::Peer(event)) => {
                     self.peer_streak = self.peer_streak.saturating_add(1);
@@ -2943,10 +3355,12 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     /// sends queued frames for, and the callers it answered.
     ///
     /// One hand-off is one wake-up of a parked worker, however many
-    /// lanes and answers it carries: the answers go in one task, which
-    /// starts one task an answer from inside the runtime. Each answer is
-    /// still its own task, so a slow reader holds up no other caller and
-    /// not the voter's next turn. Whether it carried anything.
+    /// lanes and answers it carries: the answers go to one task that
+    /// writes every answer of every hand-off ([`drive_answers`],
+    /// task-d129), where they used to go in a task that started one task
+    /// an answer. Each answer is still written on its own, so a slow
+    /// reader holds up no other caller and not the voter's next turn.
+    /// Whether it carried anything.
     fn hand_off(&mut self) -> bool {
         let woken = coord_transport::WakeHold::release_this_thread();
         self.answering_since = None;
@@ -2954,13 +3368,24 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             return woken > 0;
         }
         let answers = std::mem::take(&mut self.answering);
-        tokio::spawn(async move {
-            for (responder, frame) in answers {
-                tokio::spawn(async move {
-                    let _ = responder.respond(frame).await;
-                });
-            }
+        let writer = self.answer_writer.get_or_insert_with(|| {
+            let (writer, answers) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(drive_answers(answers));
+            writer
         });
+        if let Err(tokio::sync::mpsc::error::SendError(answers)) = writer.send(answers) {
+            // The writer is gone, which only its task's end does: these
+            // go as they did before task-d129, and the next hand-off
+            // starts a writer again.
+            self.answer_writer = None;
+            tokio::spawn(async move {
+                for (responder, frame) in answers {
+                    tokio::spawn(async move {
+                        let _ = responder.respond(frame).await;
+                    });
+                }
+            });
+        }
         true
     }
 
@@ -2972,19 +3397,20 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         }
     }
 
-    /// Answer a caller from inside a pass, handing off what the loop holds
-    /// first if the answer has to wait (#256 review).
+    /// Answer a caller from inside a pass (#312 finding 2): the answer
+    /// joins those the loop hands to the runtime, and is written at the
+    /// next hand-off by the task that writes every handed-off answer
+    /// ([`drive_answers`]), as a released result is. That task polls each
+    /// answer on its own, so one waiting for room holds up no other.
     ///
-    /// An answer written inline waits when the lane's budget or the
-    /// stream's flow control has no room, for up to the responder's
-    /// deadline. The pass waits with it, and so would every frame and
-    /// answer the loop holds, which before lever 8 went out on their own.
-    /// An answer that goes at once hands off nothing.
-    async fn respond_inline(&mut self, responder: Responder, frame: Vec<u8>) {
-        let _ = unless_ready(responder.respond(frame), || {
-            self.hand_off_for(coord_daemon::metrics::HandOff::Answer);
-        })
-        .await;
+    /// It used to be written inline when it could go at once. One that
+    /// had to wait for room under the budgets or on the stream's flow
+    /// control held the pass for up to the responder's deadline, and the
+    /// wait for room had no deadline at all.
+    fn respond_from_pass(&mut self, responder: Responder, frame: Vec<u8>) {
+        self.answering_since
+            .get_or_insert_with(std::time::Instant::now);
+        self.answering.push((responder, frame));
     }
 
     /// Whether the loop holds anything for the runtime.
@@ -3047,6 +3473,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self.links_moved = false;
         self.links_checked = Some(now);
         let mut returned = Vec::new();
+        let mut relinked = false;
         if let Some(plane) = &mut self.plane {
             for i in 0..plane.peers.len() {
                 // A voter whose control lane came back is welcomed into
@@ -3062,7 +3489,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 // transfer to it would stay down.
                 let held =
                     control && plane.holds_lane(&plane.peers[i], coord_transport::Lane::Bulk);
-                plane.redial.observe(i, held, now);
+                if plane.redial.observe(i, held, now) == crate::redial::Change::Returned {
+                    relinked = true;
+                }
             }
             for i in plane.redial.due(now) {
                 let peer = plane.peers[i].clone();
@@ -3142,6 +3571,13 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             self.dialling.insert(task.id(), (Plane::Collector, i));
         }
         links.report(api);
+        // A voter whose links to another voter came back, both lanes,
+        // probes for executed history again (#312 finding 3): it heard
+        // nothing while they were down, and may be behind with nothing
+        // held to show it.
+        if relinked && matches!(self.backing, Backing::Voting(_)) {
+            self.catch_up.reconnected(now);
+        }
         // A voter that was away when this one won its ballot never heard
         // the campaign, and is told now (task-d01).
         if let Backing::Voting(voter) = &self.backing {
@@ -3382,6 +3818,12 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         }
     }
 
+    /// End sessions for operators from this node's leader (task-d157).
+    pub fn with_retirements(mut self, retirements: crate::retire::Retirements) -> Self {
+        self.retirements = Some(retirements);
+        self
+    }
+
     /// Schedule lease and private-TTL expiry from this node's leader.
     pub fn with_expiry(mut self, expiry: crate::leases::Expiry) -> Self {
         self.expiry = Some(expiry);
@@ -3482,6 +3924,23 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             .dispatcher()
             .next_read_deadline()
             .map(|at| self.started + std::time::Duration::from_millis(at.get()));
+        // A disclosure the gate holds is answered `Pending` at its
+        // deadline, and nothing arrives to say it has passed (task-d93).
+        let held = self
+            .frontend
+            .frontend
+            .next_hold_deadline()
+            .map(|at| self.started + std::time::Duration::from_millis(at.get()));
+        // A voter asks its leader for freshness on its period, and on an
+        // idle domain nothing else arrives to say the period has run
+        // (#320).
+        let freshness = self
+            .election
+            .as_ref()
+            .and_then(|_| self.recency.next_ask_at());
+        // A frame held for a cut is handled once the allowance from its
+        // arrival has run, and nothing arrives to say it has (task-d145).
+        let fenced = self.fenced_deadline();
         // A held read's round starts once the round out is
         // `ROUND_SPACING_MILLIS` old, and on an idle domain nothing else
         // arrives to start it.
@@ -3501,8 +3960,15 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // A held projection commit goes out at its bound on a quiet
         // domain too, and nothing arrives to say it is due (task-d86).
         let held_commit = self.backing.applier().store().projection_commit_due();
+        // An operator waiting for a session's end is answered from what
+        // the store shows next, or told that nothing was confirmed.
+        let retirements = self
+            .retirements
+            .as_ref()
+            .and_then(crate::retire::Retirements::next_deadline);
         [
             expiry,
+            retirements,
             parked,
             reoffer,
             redial,
@@ -3513,7 +3979,10 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             pages,
             report,
             read,
+            held,
             read_round,
+            freshness,
+            fenced,
             durable_projection,
             held_commit,
         ]
@@ -3541,7 +4010,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     /// Lower what the voter's rounds left queued as one group and send
     /// what that released (task-d47). Returns whether the voter must
     /// stop: it cannot make its transitions durable, or it is fenced.
-    fn stops_on_flush(&mut self, api: &Transport) -> bool {
+    fn stops_on_flush(&mut self, api: &Transport, cause: Flush) -> bool {
         let taken = u64::from(self.since_flush);
         let from_api = u64::from(self.since_flush_api);
         self.flushes.count(from_api, taken.saturating_sub(from_api));
@@ -3550,6 +4019,14 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let Backing::Voting(voter) = &mut self.backing else {
             return false;
         };
+        match cause {
+            Flush::Idle => self.flush_causes.idle += 1,
+            Flush::Events => self.flush_causes.events += 1,
+            Flush::Queued => self.flush_causes.queued += 1,
+        }
+        if voter.appending() {
+            self.flush_causes.appending += 1;
+        }
         // What the journal append released goes out before the execution
         // group's projection commit, and the group's results after it.
         let journaled = voter.flush();
@@ -3595,6 +4072,10 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     voter.node().batched_round(),
                 );
                 self.carry(api, out, provenance);
+                // And what a disclosure the gate held waited for: the
+                // projection may now show its caller's session
+                // (task-d93).
+                self.release_held();
                 false
             }
             Err(DriveError::Fenced(what)) => {
@@ -3621,6 +4102,10 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let expired = self.frontend.frontend.dispatcher_mut().expire_reads(now);
         self.read_orders.extend(expired);
         self.send_read_orders(api);
+        self.close_unbound(api);
+        // A held disclosure whose session the projection now shows, or
+        // whose hold has run out (task-d93).
+        self.release_held();
         let Backing::Voting(voter) = &mut self.backing else {
             return Ok(false);
         };
@@ -3640,27 +4125,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // leader for its patience, or an operator asked, and follow
         // whatever ballot the machine has moved to by any path.
         if let Some(election) = self.election.as_mut() {
-            let me = voter.provenance().from();
-            let (held, voters) = self
-                .plane
-                .as_ref()
-                .map_or((0, 1), |p| (p.reachable(), p.peers.len() + 1));
-            let machine = voter.node().machine();
-            let promised = machine.promised();
-            let linked = self.plane.as_ref().is_some_and(|p| {
-                p.peers
-                    .iter()
-                    .any(|peer| peer.replica == promised.leader && p.holds(peer))
-            });
-            let led = election.led(
-                voter.leads(),
-                me,
-                promised,
-                machine.active(),
-                linked,
-                std::time::Instant::now(),
-            );
-            let majority = (held + 1) * 2 > voters;
+            let now = std::time::Instant::now();
+            let (led, majority) = led_and_majority(election, voter, self.plane.as_ref(), now);
             let campaigning = voter.node().machine().campaigning();
             if let Some(why) =
                 election.observe(led, majority, campaigning, std::time::Instant::now())
@@ -3678,6 +4144,97 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             }
         }
         out.absorb(voter.follow_machine()?);
+        // The catch-up reserve runs by this voter's clock, reported to or
+        // not (task-d172).
+        let at = std::time::Instant::now();
+        voter.tick_reserve(at);
+        log_reserve(voter, at);
+        if self
+            .replace_said
+            .is_none_or(|said| at.saturating_duration_since(said) >= REPLACE_EVERY)
+            // Look for a mark before building a whole reading each turn
+            // (#479 review); the reading checks the ballot.
+            && voter.reserve().is_some_and(|r| !r.replace().is_empty())
+            && let Some(reading) = voter.catch_up_reading(at)
+            && !reading.replace.is_empty()
+        {
+            for line in replace_lines(&reading, at) {
+                println!("coordd: {line}");
+            }
+            self.replace_said = Some(at);
+        }
+        // Freshness (#320): stamp what the committed projection has
+        // reached, and ask the leader of the ballot this voter follows
+        // again when an ask is due.
+        if self.election.is_some() {
+            let at = std::time::Instant::now();
+            reach_projected(&mut self.recency, voter.node_mut().applier_mut(), at);
+            let ballot = voter.node().machine().promised();
+            if self.recency.due(at, ballot) {
+                let ask = self.recency.ask(at, ballot.leader, ballot);
+                let sent =
+                    match coord_collector::freshness_frame(&coord_collector::FreshnessAskV1 {
+                        ballot,
+                        ask,
+                    }) {
+                        // This voter's own ballot: asked here, if it leads it.
+                        // A candidate has nobody to ask yet.
+                        Ok(bytes) if ballot.leader == voter.provenance().from() => {
+                            match one_frame(&bytes) {
+                                Ok(frame) if voter.leads() => {
+                                    out.absorb(voter.on_freshness_ask(
+                                        &frame,
+                                        coord_daemon::voter::Origin::Local,
+                                        now,
+                                    ));
+                                    true
+                                }
+                                _ => false,
+                            }
+                        }
+                        // Over the link to its leader, as a read goes,
+                        // with how far this voter has executed where the
+                        // leader reads it (task-d172): the leader keeps a
+                        // catch-up reserve from these.
+                        Ok(bytes) => self
+                            .frontend
+                            .membership
+                            .voter_incarnation(&ballot.leader)
+                            .is_some_and(|incarnation| {
+                                let domain = self.frontend.membership.domain();
+                                let target = [(ballot.leader, incarnation)];
+                                let sent =
+                                    fanout::PeerFanOut::fan_out(api, &target, domain, &bytes)
+                                        .iter()
+                                        .all(Result::is_ok);
+                                if api.grants(
+                                    ballot.leader,
+                                    incarnation,
+                                    coord_transport::Lane::Unary,
+                                    coord_types::wire_v1::CAPABILITY_FRESHNESS_PROGRESS,
+                                ) && let Ok(progress) =
+                                    coord_collector::progress_frame(&coord_collector::ProgressV1 {
+                                        replica: voter.provenance().from(),
+                                        ballot,
+                                        executed: voter.node().machine().executed_through(),
+                                    })
+                                {
+                                    // Best effort: a report lost here is
+                                    // sent again on the next ask.
+                                    let _ = fanout::PeerFanOut::fan_out(
+                                        api, &target, domain, &progress,
+                                    );
+                                }
+                                sent
+                            }),
+                        Err(_) => false,
+                    };
+                if !sent {
+                    self.recency.unsent(ask);
+                }
+            }
+            self.recency.say(at);
+        }
         // Lowering in groups, commands are applied when the loop flushes,
         // with whatever else became executable by then (task-d47).
         if !voter.node().lowers_in_groups() {
@@ -3779,6 +4336,21 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // that have not arrived, paced like the re-send (task-d28).
         if voter.node().machine().campaigning() {
             let now = std::time::Instant::now();
+            // A campaign about to give up as `Behind` waits for the
+            // reports it hasn't read, asking again below, for the base
+            // election timeout before jitter and backoff (task-d120): it
+            // is then given up if a selection from every report in hand
+            // is still refused. Woken on the asks' interval.
+            match (voter.node().machine().report_wait(), self.report_wait) {
+                (Some((ballot, _)), Some((waiting, since))) if waiting == ballot => {
+                    if now.duration_since(since) >= crate::election::PATIENCE {
+                        self.report_wait = None;
+                        out.absorb(voter.end_report_wait()?);
+                    }
+                }
+                (Some((ballot, _)), _) => self.report_wait = Some((ballot, now)),
+                (None, _) => self.report_wait = None,
+            }
             if self
                 .pages_asked
                 .is_none_or(|at| now.duration_since(at) >= RESEND_INTERVAL)
@@ -3788,6 +4360,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             }
         } else {
             self.pages_asked = None;
+            self.report_wait = None;
         }
         // A voter that holds work it does not execute, and has not moved
         // for a while, asks a peer for the commands it executed after
@@ -3828,10 +4401,33 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         if voter.leads()
             && let Some(expiry) = self.expiry.as_mut()
         {
+            // A leader that has proposed nothing in its ballot answers no
+            // freshness ask, so it takes lease authority again: that
+            // epoch is its first proposal (#320).
+            if voter.leads_with_nothing_proposed() {
+                expiry.renew();
+            }
             let applied = voter.node().executed;
             let frames = expiry.due(voter.node().applier().store(), applied);
             for frame in frames {
                 out.absorb(voter.propose_service(&frame)?);
+            }
+        }
+        // A session an operator asked to end is ordered the same way, and
+        // the operator is answered once this store shows it.
+        if let Some(retirements) = self.retirements.as_mut() {
+            if voter.leads() {
+                let frames = {
+                    let store = voter.node().applier().store();
+                    retirements.due(std::time::Instant::now(), |session| {
+                        crate::retire::standing(store, session)
+                    })
+                };
+                for frame in frames {
+                    out.absorb(voter.propose_service(&frame)?);
+                }
+            } else {
+                retirements.stand_down();
             }
         }
         let provenance = voter.provenance();
@@ -3992,11 +4588,23 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 store.request_durable_projection();
             }
         }
+        self.collect();
         let Some(mut housekeeping) = self.housekeeping.take() else {
             return;
         };
         self.publish(&mut housekeeping);
         self.housekeeping = Some(housekeeping);
+    }
+
+    /// The GC driver's turn (task-d114, design Section 17.5.1): at most
+    /// one bounded `plan_gc` batch, queued to ride the projection's next
+    /// commit that carries records. A failure is said and left, as the
+    /// checkpoint's is: the rows stay, their cursors with them, and the
+    /// next floor tries again.
+    fn collect(&mut self) {
+        if let Err(e) = self.gc.turn(self.backing.applier_mut().store_mut()) {
+            eprintln!("the GC pass failed: {e}");
+        }
     }
 
     /// The local checkpoint's turn (task-j04, task-d51, task-d66):
@@ -4421,6 +5029,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             frame: plan.frame.into(),
         };
         let out = fanout::dispatch(&self.frontend.membership, api, None, &fan_out);
+        self.frontend.counts.api_frames.reads += out.queued_remote() as u64;
         if out.queued.is_empty()
             && let Some(action) = self
                 .frontend
@@ -4435,6 +5044,17 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
 
     /// Carry out what ordering a read the barrier did not serve asked for
     /// (task-d50): a submission to fan out, or an answer.
+    /// Close each connection whose held bind ended with no session, as a
+    /// bind refused before it was held is closed: the same code and
+    /// reason, from the same mapping (#323 review).
+    fn close_unbound(&mut self, api: &Transport) {
+        for (connection, reason) in std::mem::take(&mut self.unbound_closes) {
+            if let Step::Close { code, reason } = step(Ingress::Rejected(reason), None) {
+                api.disconnect(coord_transport::ConnectionId(connection), code, reason);
+            }
+        }
+    }
+
     fn send_read_orders(&mut self, api: &Transport) {
         for action in std::mem::take(&mut self.read_orders) {
             match action {
@@ -4475,6 +5095,73 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let out = voter.on_read(frame, coord_daemon::voter::Origin::Connection(from.0), now);
         let provenance = voter.provenance();
         self.carry(api, out, provenance);
+    }
+
+    /// A freshness ask the frontend beside another voter sent this voter
+    /// as the leader that voter follows (#320).
+    fn on_remote_freshness_ask(
+        &mut self,
+        api: &Transport,
+        frame: &Frame,
+        from: coord_transport::ConnectionId,
+    ) {
+        let now = self.now_millis();
+        let Backing::Voting(voter) = &mut self.backing else {
+            self.frontend.counts.unserved += 1;
+            return;
+        };
+        let out =
+            voter.on_freshness_ask(frame, coord_daemon::voter::Origin::Connection(from.0), now);
+        let provenance = voter.provenance();
+        self.carry(api, out, provenance);
+    }
+
+    /// A voter's report of how far it has executed, sent beside its
+    /// freshness ask to this voter as the leader it follows (task-d172).
+    /// Read only from the replica the connection is bound to.
+    fn on_remote_progress(
+        &mut self,
+        collector_of: Option<(ReplicaId, coord_types::ids::ReplicaIncarnation)>,
+        frame: &Frame,
+    ) {
+        let Backing::Voting(voter) = &mut self.backing else {
+            return;
+        };
+        let Ok(progress) = coord_collector::decode_progress(frame) else {
+            voter.refuse_progress();
+            return;
+        };
+        let membership = &self.frontend.membership;
+        if !reported_by_its_voter(collector_of, &progress, |node| {
+            membership.voter_incarnation(node)
+        }) {
+            voter.refuse_progress();
+            return;
+        }
+        let now = std::time::Instant::now();
+        voter.on_progress(&progress, now);
+        log_reserve(voter, now);
+    }
+
+    /// The answer to a freshness ask this voter sent, from the voter
+    /// `provenance` names (#320): it stamps once the committed
+    /// projection reaches the position it gives.
+    fn on_freshness_answer(&mut self, provenance: PeerProvenance, frame: &Frame) {
+        let (Ok(answer), Backing::Voting(voter)) =
+            (decode_freshness_answer(frame), &mut self.backing)
+        else {
+            self.frontend.counts.unserved += 1;
+            return;
+        };
+        let now = std::time::Instant::now();
+        self.recency.on_answer(
+            provenance.from(),
+            &answer,
+            voter.node().applier().projected_through(),
+            now,
+        );
+        ask_commit_reaching(&mut self.recency, voter.node_mut().applier_mut());
+        self.recency.say(now);
     }
 
     /// One frame a voter addressed to the trusted collector: to
@@ -4538,12 +5225,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let domain = self.frontend.membership.domain();
         let now = std::time::Instant::now();
         for (id, frames) in returning.0 {
+            let counts = &mut self.frontend.counts.api_frames;
             let offered = self.unreturned.send(id, frames, now, |frames| {
-                api.offer_many(
-                    coord_transport::Destination::Connection(coord_transport::ConnectionId(id)),
-                    domain,
-                    frames,
-                )
+                offer_returned(api, domain, id, frames, counts)
             });
             self.count_returns(offered);
         }
@@ -4559,14 +5243,11 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             return;
         }
         let domain = self.frontend.membership.domain();
+        let counts = &mut self.frontend.counts.api_frames;
         let offered = self
             .unreturned
             .offer_due(std::time::Instant::now(), |id, frames| {
-                api.offer_many(
-                    coord_transport::Destination::Connection(coord_transport::ConnectionId(id)),
-                    domain,
-                    frames,
-                )
+                offer_returned(api, domain, id, frames, counts)
             });
         self.count_returns(offered);
     }
@@ -4633,6 +5314,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let counts = &mut self.frontend.counts;
         counts.queued_local += out.queued_local() as u64;
         counts.queued_remote += out.queued_remote() as u64;
+        counts.api_frames.submissions += out.queued_remote() as u64;
         counts.not_a_voter += out.not_a_committed_voter() as u64;
         counts.saturated += out.saturated() as u64;
         counts.unavailable += out.unavailable() as u64;
@@ -4769,6 +5451,10 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     #[must_use]
     fn settle_from_records(&mut self) -> Option<Box<coord_collector::Mismatch>> {
         let half = self.frontend.frontend.dispatcher_mut().half_established();
+        // What the reads remember is what is still half held (Codex
+        // review of #168).
+        self.settle_reads
+            .retain(half.iter().map(|(command, _)| *command));
         if half.is_empty() {
             return None;
         }
@@ -4784,9 +5470,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let (this_turn, cursor) =
             coord_daemon::settle::window(half, self.settle_cursor, SETTLE_PER_TURN);
         self.settle_cursor = cursor;
-        let conflicts =
-            coord_daemon::settle::conflicts_for(self.backing.applier(), this_turn.iter().copied());
-        let records = coord_daemon::settle::records_for(self.backing.applier(), this_turn);
+        let coord_daemon::settle::Records { records, conflicts } =
+            self.settle_reads.read(self.backing.applier(), this_turn);
         // The release this collector holds and what this node executed
         // disagreeing is not an ordinary outcome: every replica executes
         // the committed commands in one order, and this node's frontend
@@ -4866,12 +5551,22 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     fn on_frame_from_voter(&mut self, provenance: PeerProvenance, frame: &Frame) {
         let delivered = match frame.kind {
             KIND_EVIDENCE => decode_evidence(frame).ok().and_then(|message| {
-                self.frontend
+                match self
+                    .frontend
                     .frontend
                     .dispatcher_mut()
                     .on_evidence(provenance, message)
-                    .ok()
-                    .flatten()
+                {
+                    Ok(delivery) => delivery,
+                    // A voter's `DecidedNothing` against a final release
+                    // held or answered from (task-d121): the same stop as
+                    // the release arriving second (Astra on #328).
+                    Err(coord_collector::collector::EvidenceError::AnsweredOtherwise(mismatch)) => {
+                        self.answered_otherwise = Some(mismatch);
+                        None
+                    }
+                    Err(_) => None,
+                }
             }),
             KIND_RELEASE => decode_release(frame).ok().and_then(|released| {
                 match self
@@ -4888,6 +5583,10 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     Err(_) => None,
                 }
             }),
+            KIND_FRESHNESS_ANSWER => {
+                self.on_freshness_answer(provenance, frame);
+                return;
+            }
             KIND_READ_ANSWER => {
                 let now = self.now_millis();
                 let resolved = decode_read_answer(frame).ok().and_then(|answer| {
@@ -4938,12 +5637,43 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         connection: u64,
         frame: &Frame,
     ) -> Option<Vec<u8>> {
+        let fresh = self.policy_open();
         retained_answer(
             &mut self.frontend.frontend,
             self.backing.applier().store(),
+            fresh,
             health,
             connection,
             frame,
+        )
+    }
+
+    /// The frontend's decision about a caller's frame, under this
+    /// node's policy as it stands right now: looked at again if the
+    /// last look is past the allowance (#320).
+    fn admit(
+        &mut self,
+        health: &ClockHealth,
+        now: MonotonicMillis,
+        connection: u64,
+        frame: &Frame,
+    ) -> coord_session::Ingress {
+        let fresh = self.policy_open();
+        let policy = Fresh {
+            source: StorePolicySource {
+                store: self.backing.applier().store(),
+                budget: ViewBudget::default(),
+            },
+            fresh,
+            until: None,
+        };
+        self.frontend.frontend.on_frame(
+            health,
+            now,
+            connection,
+            frame,
+            self.backing.applier().hub(),
+            &policy,
         )
     }
 
@@ -4962,17 +5692,22 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         {
             return;
         }
-        let policy = ReadViewPolicy {
-            applier: self.backing.applier(),
-            budget: ViewBudget::default(),
-        };
-        let delivery = match self.frontend.frontend.deliver(delivery, &policy) {
+        let fresh = self.policy_open();
+        let policy = answer_policy(self.backing.applier(), fresh, self.policy_fresh_until());
+        let now = self.now_millis();
+        let delivery = match self.frontend.frontend.deliver_at(now, delivery, &policy) {
             Delivered::Answer(delivery) => delivery,
+            // This node has not projected the caller's session yet
+            // (task-d93). The caller's stream stays held, and
+            // `release_held` answers it once the projection shows the
+            // session or the hold's deadline passes.
+            Delivered::Held => return,
             // The session this caller's credential named was not
-            // established. Its bind stream ends with no answer, which
-            // is the whole of what an unbound caller is told; the
-            // connection itself stays open and has no session, so its
-            // next frame closes it.
+            // established. Its bind stream ends with no answer, and the
+            // connection closes at the next turn as a bind refused at
+            // once does (`close_unbound`): left open, the caller waited
+            // out its whole bind timeout for the close that says why,
+            // holding its dial (#323 review).
             Delivered::Unbound {
                 connection,
                 retry_key,
@@ -4987,9 +5722,104 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     drop(held);
                 }
                 self.frontend.counts.unreturnable += 1;
+                self.unbound_closes.push((connection, reason));
                 return;
             }
         };
+        self.write_answer(delivery);
+    }
+
+    /// The disclosures the frontend's gate held for this node's
+    /// projection that can go out now (task-d93): once the projection
+    /// shows the caller's session, or at the hold's deadline as
+    /// `Pending`.
+    ///
+    /// A held disclosure is gated again against the barrier `answer`
+    /// gates with ([`answer_policy`]), looked at again now.
+    fn release_held(&mut self) {
+        if !self.frontend.frontend.holds_any() {
+            return;
+        }
+        if self.answered_otherwise.is_some()
+            || self.admission_halt.is_some()
+            || self.cycle_halt.is_some()
+            || self.caught_up_otherwise.is_some()
+        {
+            return;
+        }
+        let fresh = self.policy_open();
+        let policy = answer_policy(self.backing.applier(), fresh, self.policy_fresh_until());
+        let now = self.now_millis();
+        for delivery in self.frontend.frontend.release_held(now, &policy) {
+            self.write_answer(delivery);
+        }
+    }
+
+    /// Whether a caller's frame that arrived at `arrival` and names a
+    /// past invocation waits for a cut before anything answers it (#312
+    /// finding 1, task-d145): this process votes, no ask sent at or after
+    /// `arrival` has been answered into its store, and the allowance from
+    /// `arrival` has not run.
+    ///
+    /// A revocation the domain completed before the caller asked is in
+    /// this voter's policy once such an ask's answer is, however fresh
+    /// the policy otherwise looks; past the allowance with no cut, the
+    /// policy is stale ([`Recency::fresh`] stamps the same asks), so what
+    /// is answered then discloses nothing. A process with no voter has
+    /// no cut to take, and its policy is never fresh.
+    fn owes_cut(&self, arrival: std::time::Instant) -> bool {
+        self.election.is_some()
+            && !self.recency.cut(arrival)
+            && arrival.elapsed() <= self.recency.allowance
+    }
+
+    /// Hold `event`, a caller's frame naming a past invocation, for its
+    /// cut ([`Self::owes_cut`]), and have an ask go out for one.
+    fn fence(&mut self, arrival: std::time::Instant, connection: u64, event: TransportEvent) {
+        self.recency.want_cut(arrival);
+        self.fenced.push(Fenced {
+            arrival,
+            connection,
+            event,
+        });
+    }
+
+    /// Handle again the frames held for a cut (task-d145) that no longer
+    /// owe one: their cut is reached, and they are answered under the
+    /// policy as it is now, or their allowance has run, and the policy
+    /// they are answered under is stale.
+    ///
+    /// Handled again rather than answered from what was read at
+    /// arrival: the cut is what makes a revocation the domain completed
+    /// before the caller asked visible here, so only a read after it may
+    /// disclose.
+    fn release_fenced(&mut self, transport: &mut Transport, clock: &impl Fn() -> u64) {
+        if self.fenced.is_empty() {
+            return;
+        }
+        self.refresh_recency(std::time::Instant::now());
+        let (due, waiting): (Vec<Fenced>, Vec<Fenced>) = std::mem::take(&mut self.fenced)
+            .into_iter()
+            .partition(|fenced| !self.owes_cut(fenced.arrival));
+        self.fenced = waiting;
+        for fenced in due {
+            self.on_transport(transport, fenced.event, clock);
+        }
+    }
+
+    /// When the first frame or watch held for a cut runs out of its
+    /// allowance (task-d145).
+    fn fenced_deadline(&self) -> Option<std::time::Instant> {
+        self.fenced
+            .iter()
+            .map(|f| f.arrival)
+            .chain(self.watch_cuts.values().map(|&(arrival, _)| arrival))
+            .min()
+            .map(|arrival| arrival + self.recency.allowance)
+    }
+
+    /// Write a gated delivery on the stream its caller is waiting on.
+    fn write_answer(&mut self, delivery: coord_collector::Delivery) {
         match self
             .frontend
             .pending
@@ -5012,7 +5842,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         }
     }
 
-    async fn on_transport(
+    fn on_transport(
         &mut self,
         transport: &mut Transport,
         event: TransportEvent,
@@ -5021,14 +5851,21 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         match event {
             TransportEvent::ApiRequest {
                 connection,
+                lane,
                 identity,
                 frame,
                 responder,
-                ..
             } => {
                 // A collector's submission is a voter's work, not a
                 // caller's request, and it takes the same door a local
                 // one does. Everything else is a client's frame.
+                if (frame.kind == KIND_SUBMIT
+                    || frame.kind == KIND_READ
+                    || frame.kind == KIND_FRESHNESS)
+                    && is_collector(identity.role)
+                {
+                    self.frontend.counts.api_frames.from_collectors += 1;
+                }
                 if frame.kind == KIND_SUBMIT && is_collector(identity.role) {
                     self.on_remote_submission(transport, identity.role, &frame, connection);
                     drop(responder);
@@ -5041,8 +5878,64 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     drop(responder);
                     return;
                 }
+                // A voter's progress report for this voter as the leader
+                // it follows (task-d172): read, never answered.
+                if frame.kind == KIND_FRESHNESS
+                    && frame.version == coord_collector::VERSION_PROGRESS
+                    && is_collector(identity.role)
+                {
+                    self.on_remote_progress(identity.collector_of, &frame);
+                    drop(responder);
+                    return;
+                }
+                // A voter's freshness ask for this voter as the leader it
+                // follows (#320): answered on the link, as a read is.
+                if frame.kind == KIND_FRESHNESS && is_collector(identity.role) {
+                    self.on_remote_freshness_ask(transport, &frame, connection);
+                    drop(responder);
+                    return;
+                }
                 let health = ClockHealth::healthy(clock(), CLOCK_UNCERTAINTY_SECONDS);
-                let retry_key = invocation_of(&frame);
+                // Only a bound connection's frame names an invocation this
+                // node acts on: an unbound one's is refused whatever it
+                // names, so it is not decoded for it (task-d122).
+                let retry_key = self
+                    .frontend
+                    .frontend
+                    .binding(connection.0)
+                    .and_then(|_| invocation_of(&frame));
+                // A frame naming a past invocation is answered from what
+                // that invocation produced, and a voter answers that only
+                // past a cut taken after the frame arrived (#312 finding
+                // 1, task-d145). A resolve always names one; a request
+                // does when this process's collector retains its outcome,
+                // or (below) when this voter's store holds its record.
+                let arrival = responder.received();
+                let owes_cut = self.owes_cut(arrival);
+                if owes_cut
+                    && retry_key.is_some_and(|key| {
+                        frame.kind == coord_types::wire_v1::MessageKind::ResolveRequest as u16
+                            || self
+                                .frontend
+                                .frontend
+                                .dispatcher()
+                                .collector()
+                                .retains(&key)
+                    })
+                {
+                    self.fence(
+                        arrival,
+                        connection.0,
+                        TransportEvent::ApiRequest {
+                            connection,
+                            lane,
+                            identity,
+                            frame,
+                            responder,
+                        },
+                    );
+                    return;
+                }
                 // A request this domain has already executed is answered
                 // from its durable record rather than submitted again.
                 //
@@ -5058,30 +5951,39 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 // on the way out exactly as a fresh result is: a
                 // permission lost since it executed protects what it
                 // produced.
-                if let Some(answer) = self.retained(&health, connection.0, &frame) {
-                    self.frontend.counts.released += 1;
-                    self.frontend.answered(&responder, false);
-                    self.respond_inline(responder, answer).await;
+                let retained = self.retained(&health, connection.0, &frame);
+                // Answered from its record only past a cut (#312 finding
+                // 1, task-d145): what was read here is dropped, and read
+                // again when the frame is handled again.
+                if owes_cut && retained.is_some() {
+                    self.fence(
+                        arrival,
+                        connection.0,
+                        TransportEvent::ApiRequest {
+                            connection,
+                            lane,
+                            identity,
+                            frame,
+                            responder,
+                        },
+                    );
                     return;
                 }
-                let policy = StorePolicySource {
-                    store: self.backing.applier().store(),
-                    budget: ViewBudget::default(),
-                };
+                // Counted once, when it is handled for good.
+                self.frontend.counts.api_frames.requests += 1;
+                if let Some(answer) = retained {
+                    self.frontend.counts.released += 1;
+                    self.frontend.answered(&responder, false);
+                    self.respond_from_pass(responder, answer);
+                    return;
+                }
                 // Admission is the frontend's decision about this frame:
                 // verified and admitted, answered, or refused at the door.
                 self.recorder.entered(Stage::Admission);
                 let started = std::time::Instant::now();
                 let now = self.now_millis();
                 let refused_before = self.admission_refusals().total();
-                let ingress = self.frontend.frontend.on_frame(
-                    &health,
-                    now,
-                    connection.0,
-                    &frame,
-                    self.backing.applier().hub(),
-                    &policy,
-                );
+                let ingress = self.admit(&health, now, connection.0, &frame);
                 // A refused binding is the one refusal an operator
                 // cannot diagnose from the outside: the caller is told
                 // only that it was refused, deliberately, because
@@ -5105,9 +6007,13 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 } else {
                     self.recorder.completed(Stage::Admission, started.elapsed());
                 }
-                self.carry_out(transport, connection, decided, responder)
-                    .await;
+                self.carry_out(transport, connection, decided, responder);
             }
+            // A connection closed before negotiation reached a lane never
+            // had a `Connected`, so there is nothing of it to forget; and
+            // anyone can cause one with a handshake, so it costs the loop
+            // nothing (task-d122).
+            TransportEvent::Closed { lane: None, .. } => {}
             TransportEvent::Closed { connection, .. } => {
                 self.links_moved = true;
                 // Both sides of the same closing: the frontend forgets
@@ -5121,7 +6027,10 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 for held in self.frontend.pending.close(connection.0) {
                     drop(held);
                 }
-                self.frontend.watches.retain(|(c, _), _| *c != connection.0);
+                self.frontend.watches.close_connection(connection.0);
+                self.fenced
+                    .retain(|fenced| fenced.connection != connection.0);
+                self.watch_cuts.retain(|(c, _), _| *c != connection.0);
             }
             // A voter answering a submission this process's collector
             // made. It is evidence, and it is counted by the identity
@@ -5308,7 +6217,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self.route_parked(api);
     }
 
-    async fn carry_out(
+    fn carry_out(
         &mut self,
         transport: &Transport,
         connection: coord_transport::ConnectionId,
@@ -5317,7 +6226,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     ) {
         match decided {
             Step::Answer(frame) => {
-                self.respond_inline(responder, frame).await;
+                self.respond_from_pass(responder, frame);
             }
             Step::Hold(key) => {
                 // A retry held behind its invocation in flight, counted
@@ -5379,11 +6288,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 registration,
             } => {
                 self.frontend.counts.watches += 1;
-                // Opening may write to the stream and wait on it; what the
-                // loop holds goes first (#256 review).
-                self.hand_off_for(coord_daemon::metrics::HandOff::Watch);
-                self.open_watch(connection.0, watch_id, registration, responder)
-                    .await;
+                self.open_watch(connection.0, watch_id, registration, responder);
             }
             Step::Close { code, reason } => {
                 drop(responder);
@@ -5409,12 +6314,12 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     /// than starting it live: a watch that silently began above its
     /// requested revision would be a skipped change, which is exactly
     /// what a resumable stream may not do.
-    async fn open_watch(
+    fn open_watch(
         &mut self,
         connection: u64,
         watch_id: u64,
         registration: coord_storage::watch::Registration,
-        mut responder: Responder,
+        responder: Responder,
     ) {
         let hub = self.backing.applier().hub().clone();
         // The namespace the open named, from the frontend that admitted
@@ -5465,25 +6370,35 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 })
                 .encode()
                 .expect("bounded");
-                if responder.push(&close).await.is_ok() {
-                    self.frontend.counts.watch_frames += 1;
-                }
-                let _ = responder.finish();
+                // Written off the loop, as every watch frame is.
+                self.frontend.watches.close_with(responder, vec![close]);
                 return;
             }
         }
-        if let Some(displaced) = self
+        // A watch that replays history delivers nothing on a voter,
+        // history or live, until a cut taken after it was asked for
+        // (task-d145): the history was produced before the caller asked,
+        // as a retained result was. One that starts at the frontier is
+        // live output, under the allowance's bound.
+        if let (true, Some((from, _))) = (self.election.is_some(), registration.replay) {
+            let arrival = responder.received();
+            self.recency.want_cut(arrival);
+            // Nothing is delivered before the cut, so the watch resumes
+            // where it asked to start: after the revision before it.
+            let resume = coord_types::ids::KvRevision::new(from.get().saturating_sub(1)).ok();
+            self.watch_cuts
+                .insert((connection, watch_id), (arrival, resume));
+        }
+        if self
             .frontend
             .watches
-            .insert((connection, watch_id), responder)
+            .start((connection, watch_id), responder)
         {
             // The frontend refuses a second open under a live
             // identifier, so this cannot be a live subscription's
-            // stream. Ending it is still better than dropping it: a
-            // dropped stream is a reset, which a peer reads as a
-            // failure rather than an end.
+            // stream. The displaced worker drains the frames it was
+            // handed and finishes the stream.
             self.frontend.counts.watches_lost += 1;
-            let _ = displaced.finish();
         }
     }
 
@@ -5494,14 +6409,89 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     /// the path where the daemon has its own close to write, and a
     /// client that received two closes for one watch would have to
     /// decide which one to resume from.
+    /// One bounded pump of a watch, under this node's policy as it
+    /// stands right now. Each pump looks again: the pass's earlier pumps
+    /// take time too (#320, Codex review).
+    fn pump_watch(
+        &mut self,
+        health: &ClockHealth,
+        connection: u64,
+        watch_id: u64,
+        hub: &coord_storage::WatchHub,
+    ) -> Vec<Vec<u8>> {
+        // Before its cut a watch gets nothing, and the hub keeps what it
+        // is owed (task-d145). Past the allowance with no cut, it ends
+        // here as source-lost at the revision it resumes after, whether
+        // or not anything it matches has happened since: a stale policy
+        // closes a watch only when a batch reaches authorization, so an
+        // empty replay would otherwise stay open, or get progress (Astra
+        // on #418).
+        if let Some(&(arrival, resume)) = self.watch_cuts.get(&(connection, watch_id)) {
+            // Cancelled by its caller while it waited, which was
+            // answered `Cancelled` on the caller's own stream: nothing
+            // more is said on this one, and the frontend forgets it so
+            // the worker ends the stream now (Astra on #418).
+            if !self
+                .frontend
+                .frontend
+                .dispatcher()
+                .holds_watch(connection, watch_id)
+            {
+                self.watch_cuts.remove(&(connection, watch_id));
+                self.frontend
+                    .frontend
+                    .cancel_watch(connection, watch_id, hub);
+                return Vec::new();
+            }
+            if !self.recency.cut(arrival) {
+                if arrival.elapsed() <= self.recency.allowance {
+                    return Vec::new();
+                }
+                self.watch_cuts.remove(&(connection, watch_id));
+                // Ended here, if it is still a subscription at all.
+                if !self
+                    .frontend
+                    .frontend
+                    .cancel_watch(connection, watch_id, hub)
+                {
+                    return Vec::new();
+                }
+                let close = MessageV1::WatchClose(coord_types::wire_v1::WatchCloseV1 {
+                    watch_id,
+                    reason: coord_types::wire_v1::WatchCloseReasonV1::SourceLost,
+                    last_complete_revision: resume,
+                })
+                .encode()
+                .expect("bounded");
+                return vec![close];
+            }
+            self.watch_cuts.remove(&(connection, watch_id));
+        }
+        let fresh = self.policy_open();
+        let policy = Fresh {
+            source: StorePolicySource {
+                store: self.backing.applier().store(),
+                budget: ViewBudget::default(),
+            },
+            fresh,
+            until: None,
+        };
+        self.frontend
+            .frontend
+            .pump_watch(health, connection, watch_id, hub, &policy)
+    }
+
     fn forget_watch(&mut self, connection: u64, watch_id: u64, hub: &coord_storage::WatchHub) {
+        self.watch_cuts.remove(&(connection, watch_id));
         self.frontend
             .frontend
             .cancel_watch(connection, watch_id, hub);
-        self.frontend.watches.remove(&(connection, watch_id));
+        self.frontend.watches.end((connection, watch_id));
     }
 
-    /// Move whatever the hub has for each live watch onto its stream.
+    /// Hand what the hub has for each live watch to the watch's worker,
+    /// which writes it onto the watch's stream off this loop (#312
+    /// finding 2).
     ///
     /// Called every time round the loop rather than when something looks
     /// like it produced events. A revision reaches the hub from applying
@@ -5512,84 +6502,64 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     ///
     /// One bounded pump reads one fresh authorization barrier and
     /// authorizes exactly the batches it selected under it, so a
-    /// permission lost mid-subscription stops the very next batch. The
-    /// loop repeats until the hub has nothing left, which is what makes
-    /// a backlog drain without waiting for the next event.
-    async fn pump_watches(&mut self, health: &ClockHealth) {
+    /// permission lost mid-subscription stops the very next batch.
+    ///
+    /// Nothing here waits. A watch whose worker is still writing what it
+    /// was handed is not pumped: what it is owed stays in the hub, whose
+    /// queue is bounded per watch and closes a watch that overflows it as
+    /// a slow consumer, and the worker wakes the loop once it has room. A
+    /// pass pumps each watch once at most, and stops after
+    /// [`crate::delivery::PUMPS_PER_PASS`] pumps that selected output; a
+    /// pass that stopped short, or selected anything, has the loop take
+    /// another at once, so a backlog drains without waiting for the next
+    /// event and without holding up the voter's turns.
+    fn pump_watches(&mut self, health: &ClockHealth) {
+        let hub = self.backing.applier().hub().clone();
+        // A watch whose write failed has nobody to deliver to. The
+        // subscription ends with its stream: a hub that kept queueing for
+        // it would be a queue filling on behalf of a consumer that is
+        // gone.
+        for (connection, watch_id) in self.frontend.watches.take_lost() {
+            self.frontend.counts.watches_lost += 1;
+            self.forget_watch(connection, watch_id, &hub);
+        }
+        self.frontend.counts.watch_frames = self.frontend.watches.written();
         if self.frontend.watches.is_empty() {
             return;
         }
-        let hub = self.backing.applier().hub().clone();
-        let live: Vec<(u64, u64)> = self.frontend.watches.keys().copied().collect();
-        for (connection, watch_id) in live {
-            // Whether the subscription is over is the frontend's answer,
-            // not this map's: a client cancels on a stream of its own,
-            // and the close it was acknowledged with is written there.
-            let mut lost = false;
-            loop {
-                let policy = StorePolicySource {
-                    store: self.backing.applier().store(),
-                    budget: ViewBudget::default(),
-                };
-                let frames = self
-                    .frontend
-                    .frontend
-                    .pump_watch(health, connection, watch_id, &hub, &policy);
-                if frames.is_empty() {
-                    break;
-                }
-                // A push waits on the consumer's flow control, for up to the
-                // responder's deadline: what the loop holds goes first
-                // (#256 review).
-                self.hand_off_for(coord_daemon::metrics::HandOff::Watch);
-                let Some(responder) = self.frontend.watches.get_mut(&(connection, watch_id)) else {
-                    break;
-                };
-                let mut written = 0;
-                for frame in &frames {
-                    // A push completes when QUIC has room for it, so a
-                    // consumer that stopped reading blocks here rather
-                    // than accumulating. What it cannot do is block
-                    // forever: the responder's deadline ends the write,
-                    // and the subscription ends with it.
-                    if responder.push(frame).await.is_err() {
-                        lost = true;
-                        break;
-                    }
-                    written += 1;
-                }
-                self.frontend.counts.watch_frames += written;
-                if lost {
-                    break;
+        let order = self.frontend.watches.order();
+        let mut selected = 0;
+        let mut reached = None;
+        let mut short = false;
+        for (connection, watch_id) in order {
+            if selected == crate::delivery::PUMPS_PER_PASS {
+                short = true;
+                break;
+            }
+            reached = Some((connection, watch_id));
+            if let Some(room) = self.frontend.watches.room((connection, watch_id)) {
+                let frames = self.pump_watch(health, connection, watch_id, &hub);
+                if !frames.is_empty() {
+                    selected += 1;
+                    room.send(frames);
                 }
             }
-            let ended = self
+            // Whether the subscription is over is the frontend's answer:
+            // the close went out in what was just handed over, or the
+            // client cancelled on a stream of its own, and the close it
+            // was acknowledged with is written there. Either way the
+            // worker ends the stream orderly, once it has written what
+            // it holds, rather than as a reset.
+            if self
                 .frontend
                 .frontend
                 .watch_namespace(connection, watch_id)
-                .is_none();
-            if (lost || ended)
-                && let Some(responder) = self.frontend.watches.remove(&(connection, watch_id))
+                .is_none()
             {
-                {
-                    if lost {
-                        // Nobody to deliver to. The subscription ends
-                        // with its stream: a hub that kept queueing for
-                        // it would be a queue filling on behalf of a
-                        // consumer that is gone.
-                        self.frontend.counts.watches_lost += 1;
-                        drop(responder);
-                        self.forget_watch(connection, watch_id, &hub);
-                    } else {
-                        // The close has already gone out on this stream,
-                        // or the client cancelled on another: either way
-                        // the subscription is over and the stream ends
-                        // orderly rather than as a reset.
-                        let _ = responder.finish();
-                    }
-                }
+                self.frontend.watches.end((connection, watch_id));
             }
         }
+        self.frontend.watches.passed(reached, short, selected > 0);
     }
 }
 
@@ -5617,6 +6587,7 @@ async fn dial(
         role: coord_types::wire_v1::PeerRole::Voter,
         replica: Some(peer.replica),
         incarnation: Some(peer.incarnation),
+        collector_of: None,
         capabilities: Vec::new(),
     };
     let mut failed = Vec::new();
@@ -5734,6 +6705,13 @@ fn describe_divergence(
             "own execution",
             "the execution of that command a peer served this node to catch up from",
             "that peer",
+        ),
+        MismatchCheck::DecidedNothingAgainstRelease => (
+            "a voter's word that the command was decided as nothing, against the final release \
+             or record this node held or answered from",
+            "decided nothing",
+            "the final release or record of that command",
+            "the voter",
         ),
     };
     let why = if mismatch.differs.position {
@@ -5952,6 +6930,118 @@ fn reads(counts: &coord_daemon::reads::ReadCounts) -> coord_daemon::metrics::Rea
     }
 }
 
+/// How often the voters marked for replacement are named in the log.
+const REPLACE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The log's lines for the voters marked for replacement (task-d173).
+fn replace_lines(
+    reading: &coord_daemon::voter::CatchUpReading,
+    now: std::time::Instant,
+) -> Vec<String> {
+    reading
+        .replace
+        .iter()
+        .map(|(voter, mark)| {
+            format!(
+                "replace: voter {} ran its catch-up reserve out {} s ago and is {} commands \
+                 behind; the domain runs one fault short until it catches up. Restart it on \
+                 faster hardware or a better link, keeping its store",
+                coord_daemon::feature::hex(voter),
+                now.saturating_duration_since(mark.since).as_secs(),
+                mark.behind
+            )
+        })
+        .collect()
+}
+
+/// `coordctl catch-up status`'s text (task-d173): this voter's view, the
+/// domain's where it leads.
+pub fn catch_up_status_text(
+    reading: Option<&coord_daemon::voter::CatchUpReading>,
+    now: std::time::Instant,
+) -> String {
+    use coord_daemon::feature::hex;
+    use std::fmt::Write as _;
+    let Some(reading) = reading else {
+        return "this voter does not lead, or keeps no catch-up reserve: ask the leader\n"
+            .to_owned();
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "reserve {}",
+        reading
+            .rate
+            .map_or_else(|| "none".to_owned(), |r| format!("{r}/s"))
+    );
+    for (voter, behind) in &reading.lagging {
+        let _ = writeln!(out, "voter {} lagging behind {behind}", hex(voter));
+    }
+    for (voter, mark) in &reading.replace {
+        let _ = writeln!(
+            out,
+            "voter {} replace behind {} since {} s",
+            hex(voter),
+            mark.behind,
+            now.saturating_duration_since(mark.since).as_secs()
+        );
+    }
+    out
+}
+
+/// Whether a progress report came from the collector beside the voter it
+/// names (task-d172): the connection's collector certificate names that
+/// node, at the incarnation the membership holds for it as a voter now. A
+/// connection with no such name, a report for another node, or a
+/// collector of a replaced generation is not read.
+fn reported_by_its_voter(
+    collector_of: Option<(ReplicaId, coord_types::ids::ReplicaIncarnation)>,
+    progress: &coord_collector::ProgressV1,
+    current: impl Fn(&ReplicaId) -> Option<coord_types::ids::ReplicaIncarnation>,
+) -> bool {
+    collector_of.is_some_and(|(node, incarnation)| {
+        node == progress.replica && current(&node) == Some(incarnation)
+    })
+}
+
+/// Log what the catch-up reserve changed (task-d172), each with the rate
+/// it holds the domain to afterwards, which another voter's reserve may
+/// still set.
+fn log_reserve<P: Persistence>(voter: &mut Voter<P>, now: std::time::Instant) {
+    let changes = voter.take_reserve_changes();
+    if changes.is_empty() {
+        return;
+    }
+    let rate = voter.reserve_reading(now).0;
+    for change in changes {
+        println!("coordd: catch-up reserve: {}", reserve_line(change, rate));
+    }
+}
+
+/// One reserve change, and the rate the domain is held to after it.
+fn reserve_line(change: coord_daemon::reserve::ReserveChange, rate: Option<u32>) -> String {
+    use coord_daemon::reserve::ReserveChange;
+    let held = rate.map_or_else(
+        || "no reserve holds the domain now".to_owned(),
+        |r| format!("the domain is held to {r} new commands a second"),
+    );
+    match change {
+        ReserveChange::Started { voter, behind } => format!(
+            "voter {} is {behind} commands behind; {held}",
+            coord_daemon::feature::hex(&voter)
+        ),
+        ReserveChange::Closed { voter } => format!(
+            "voter {} caught up; {held}",
+            coord_daemon::feature::hex(&voter)
+        ),
+        ReserveChange::Expired { voter, behind } => format!(
+            "voter {} still {behind} commands behind after the reserve's bound, and runs \
+             behind until it catches up or is replaced; {held}",
+            coord_daemon::feature::hex(&voter)
+        ),
+    }
+}
+
 fn hex4(replica: &coord_types::ids::ReplicaId) -> String {
     replica.0[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -6086,6 +7176,64 @@ pub fn listen_admin(
     Ok(admin)
 }
 
+/// `coordctl state digest`'s text: one line, the boundary and the root.
+fn state_digest_text(root: &coord_checkpoint::StateRoot) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(64);
+    for byte in root.root.0 {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!(
+        "position {} revision {} floor {} lease-authority {} rows {} root {hex}\n",
+        root.boundary.execution_position.get(),
+        root.boundary.kv_revision.get(),
+        root.boundary.retention_floor.get(),
+        root.boundary.lease_authority.get(),
+        root.rows,
+    )
+}
+
+/// The most sessions one answer lists.
+const SESSIONS_LISTED: usize = 1_000;
+
+/// `session list`'s answer: the active sessions as `store` has them, and
+/// `more <after>` when there are more than one answer holds.
+fn session_list_text<P: Persistence>(
+    store: &P,
+    after: Option<coord_types::ids::SessionId>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let Ok(gated) = store.reader().snapshot() else {
+        return "refused: this voter's store cannot be read\n".to_owned();
+    };
+    let page = coord_storage::views::active_sessions_page(gated.view(), after, SESSIONS_LISTED);
+    let page = match page {
+        Ok(page) => page,
+        Err(e) => return format!("refused: this voter's store cannot be read: {e:?}\n"),
+    };
+    let mut out = String::from("ok\n");
+    for (id, record) in page.sessions {
+        let principal: String = record
+            .principal
+            .0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "session {} principal {principal} expires {}",
+            crate::retire::hex(&id),
+            record.expires_at
+        );
+    }
+    if let Some(after) = page.next {
+        let _ = writeln!(out, "more {}", crate::retire::hex(&after));
+    }
+    out
+}
+
 /// `coordctl feature status`'s text.
 pub fn feature_status_text(status: &coord_daemon::feature::FeatureStatus) -> String {
     use coord_daemon::feature::hex;
@@ -6182,6 +7330,79 @@ impl Returning {
             Some((_, frames)) => frames.push(frame),
             None => self.0.push((id, vec![frame])),
         }
+    }
+}
+
+/// Offer frames to the collector on the other end of `id`, and count
+/// each one the transport admits by its kind (task-d88's R3).
+///
+/// Every offer goes through here, a round's first and every repeat of
+/// what was kept, so a frame is counted once, when the transport takes
+/// it; one it refuses is counted when a later offer is admitted.
+fn offer_returned(
+    api: &Transport,
+    domain: coord_types::DomainId,
+    id: u64,
+    frames: Vec<Vec<u8>>,
+    counts: &mut coord_daemon::metrics::ApiFrames,
+) -> Vec<Result<(), coord_transport::Refused>> {
+    let kinds: Vec<Returned> = frames.iter().map(|bytes| returned_kind(bytes)).collect();
+    let results = api.offer_many(
+        coord_transport::Destination::Connection(coord_transport::ConnectionId(id)),
+        domain,
+        frames,
+    );
+    for (kind, result) in kinds.iter().zip(&results) {
+        if result.is_ok() {
+            kind.count(counts);
+        }
+    }
+    results
+}
+
+/// The kind of a frame returned to a collector elsewhere, read before
+/// the transport takes the bytes (task-d88's R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Returned {
+    FastAck,
+    SlowAck,
+    LeaderReply,
+    OtherEvidence,
+    Release,
+    ReadAnswer,
+    Other,
+}
+
+impl Returned {
+    fn count(self, counts: &mut coord_daemon::metrics::ApiFrames) {
+        let count = match self {
+            Returned::FastAck => &mut counts.fast_acks,
+            Returned::SlowAck => &mut counts.slow_acks,
+            Returned::LeaderReply => &mut counts.leader_replies,
+            Returned::OtherEvidence => &mut counts.other_evidence,
+            Returned::Release => &mut counts.releases,
+            Returned::ReadAnswer => &mut counts.read_answers,
+            Returned::Other => &mut counts.other_returned,
+        };
+        *count += 1;
+    }
+}
+
+fn returned_kind(bytes: &[u8]) -> Returned {
+    use coord_consensus::ProtocolMessage as M;
+    let Ok(frame) = one_frame(bytes) else {
+        return Returned::Other;
+    };
+    match frame.kind {
+        KIND_EVIDENCE => match M::decode(&frame.payload) {
+            Ok(M::FastAck(_)) => Returned::FastAck,
+            Ok(M::SlowAck(_)) => Returned::SlowAck,
+            Ok(M::LeaderReply { .. }) => Returned::LeaderReply,
+            _ => Returned::OtherEvidence,
+        },
+        KIND_RELEASE => Returned::Release,
+        KIND_READ_ANSWER => Returned::ReadAnswer,
+        _ => Returned::Other,
     }
 }
 
@@ -6350,8 +7571,56 @@ fn endpoint(
             ),
         }
     }
-    Transport::with_socket(socket, identity, std::sync::Arc::new(binder), limits)
-        .map_err(|e| TransportError::Endpoint(format!("{e:?}")))
+    // The loss thresholds, the congestion controller and the round trip
+    // assumed before one is measured, overridden from the environment for
+    // the same reason, on both planes: each is measured on a lossy,
+    // jittery path before a default moves (#185). Unset, the transport's
+    // defaults, which are QUIC's and quinn's.
+    //
+    // How far out of order a packet may arrive before loss detection calls
+    // it lost: `<packets>,<eighths of the round trip>`, `time` for loss by
+    // time alone at 7/4, or `quic` for QUIC's own three packets and 9/8.
+    if let Ok(value) = std::env::var("COORDD_REORDERING") {
+        match reordering(&value) {
+            Some(reordering) => limits.reordering = reordering,
+            None => eprintln!(
+                "COORDD_REORDERING={value:?} is not <packets>,<eighths of the \
+                 round trip> (at least 3, and 9 to 32 eighths), time or quic: \
+                 the default reordering thresholds are kept"
+            ),
+        }
+    }
+    // `cubic`, `bbr` or `newreno`.
+    if let Ok(value) = std::env::var("COORDD_CONGESTION") {
+        match congestion(&value) {
+            Some(congestion) => limits.congestion = congestion,
+            None => eprintln!(
+                "COORDD_CONGESTION={value:?} is not cubic, bbr or newreno: \
+                 the default congestion controller is kept"
+            ),
+        }
+    }
+    // `<milliseconds>`, from 1 to 1000.
+    if let Ok(value) = std::env::var("COORDD_INITIAL_RTT") {
+        match initial_rtt(&value) {
+            Some(rtt) => limits.initial_rtt = Some(rtt),
+            None => eprintln!(
+                "COORDD_INITIAL_RTT={value:?} is not a whole number of \
+                 milliseconds from 1 to 1000: quinn's initial round trip is kept"
+            ),
+        }
+    }
+    let transport = Transport::with_socket(socket, identity, std::sync::Arc::new(binder), limits)
+        .map_err(|e| TransportError::Endpoint(format!("{e:?}")))?;
+    // What the kernel gave the socket, against what was asked: a host
+    // whose `net.core.rmem_max` is still the default caps the receive
+    // buffer near 208 KiB, where a loaded node drops datagrams.
+    let plane = match role {
+        coord_types::wire_v1::PeerRole::Voter => "peer",
+        _ => "api",
+    };
+    eprintln!("{plane} endpoint: {}", transport.socket_buffers());
+    Ok(transport)
 }
 
 /// An acknowledgement cadence written `<threshold>`, which keeps the
@@ -6375,6 +7644,50 @@ fn ack_frequency(value: &str) -> Option<Option<coord_transport::AckFrequency>> {
     }))
 }
 
+/// Reordering thresholds written `<packets>,<eighths of the round trip>`,
+/// at least QUIC's three and nine and at most
+/// [`Reordering::MAX_TIME_EIGHTHS`](coord_transport::Reordering::MAX_TIME_EIGHTHS)
+/// eighths, `time` for loss by time alone, or `quic` for QUIC's own.
+/// `None` is a malformed value, or one out of those bounds.
+fn reordering(value: &str) -> Option<coord_transport::Reordering> {
+    let value = value.trim();
+    match value {
+        "quic" => return Some(coord_transport::Reordering::QUIC),
+        "time" => return Some(coord_transport::Reordering::BY_TIME),
+        _ => {}
+    }
+    let (packets, eighths) = value.split_once(',')?;
+    let reordering = coord_transport::Reordering {
+        packets: packets.trim().parse().ok()?,
+        time_eighths: eighths.trim().parse().ok()?,
+    };
+    let quic = coord_transport::Reordering::QUIC;
+    (reordering.packets >= quic.packets
+        && (quic.time_eighths..=coord_transport::Reordering::MAX_TIME_EIGHTHS)
+            .contains(&reordering.time_eighths))
+    .then_some(reordering)
+}
+
+/// A congestion controller written `cubic`, `bbr` or `newreno`. `None` is
+/// any other value.
+fn congestion(value: &str) -> Option<coord_transport::Congestion> {
+    match value.trim() {
+        "cubic" => Some(coord_transport::Congestion::Cubic),
+        "bbr" => Some(coord_transport::Congestion::Bbr),
+        "newreno" => Some(coord_transport::Congestion::NewReno),
+        _ => None,
+    }
+}
+
+/// An initial round trip written in whole milliseconds, from 1 to 1000.
+/// `None` is a malformed value or one outside that range.
+fn initial_rtt(value: &str) -> Option<std::time::Duration> {
+    let ms: u64 = value.trim().parse().ok()?;
+    (1..=1000)
+        .contains(&ms)
+        .then(|| std::time::Duration::from_millis(ms))
+}
+
 /// Why the endpoint could not be built.
 #[derive(Debug)]
 pub enum TransportError {
@@ -6390,6 +7703,382 @@ impl core::fmt::Display for TransportError {
             TransportError::Identity(e) => write!(f, "cannot present an identity: {e}"),
             TransportError::Endpoint(e) => write!(f, "cannot serve on the bound socket: {e}"),
         }
+    }
+}
+
+/// Whether a voter has a leader and reaches a majority of the voters,
+/// itself included, as its election reads them (task-d01): it leads,
+/// or holds a link to the voter its promised ballot names; and the peer
+/// links its plane holds make a majority.
+fn led_and_majority<P: Persistence>(
+    election: &mut crate::election::Election,
+    voter: &Voter<P>,
+    plane: Option<&PeerPlane>,
+    now: std::time::Instant,
+) -> (bool, bool) {
+    let me = voter.provenance().from();
+    let (held, voters) = plane.map_or((0, 1), |p| (p.reachable(), p.peers.len() + 1));
+    let machine = voter.node().machine();
+    let promised = machine.promised();
+    let linked = plane.is_some_and(|p| {
+        p.peers
+            .iter()
+            .any(|peer| peer.replica == promised.leader && p.holds(peer))
+    });
+    let led = election.led(voter.leads(), me, promised, machine.active(), linked, now);
+    (led, (held + 1) * 2 > voters)
+}
+
+/// When a voter last knew its policy current, and how long after that
+/// its own policy may still answer (#312, #320).
+///
+/// A voter cut off from the domain stops learning what the domain
+/// decides, revocations among them, and its store goes on saying what
+/// it last learned. Its frontend reads policy from that store. So a
+/// caller bound to it, or binding to it, would go on being authorized
+/// from a policy the domain has since revoked. A voter that is linked
+/// but behind, back from a partition, or restarted is the same until it
+/// has caught up.
+///
+/// So the voter asks the leader of the ballot it follows, about every
+/// half allowance, how far the domain has executed: a freshness ask
+/// (`FreshnessAskV1`). The leader holds it at its read barrier as it
+/// holds a current read (task-d50), and answers once a round started
+/// after the ask arrived has confirmed its ballot and everything it
+/// proposed below its read index has executed, with the position it
+/// has executed through then. Everything the domain committed before
+/// the ask reached the leader is at or below that position, in the
+/// execution order every voter shares (task-d06). Once this voter's
+/// committed projection, which is what its policy reads, has reached
+/// that position, its policy reflects everything committed before the
+/// ask was sent, and the ask's send time is its stamp: the policy
+/// answers while it is within the allowance of the latest stamp. Both
+/// ends of that are this voter's own clock; no clock is compared
+/// across nodes.
+///
+/// A voter that has no such stamp since it started answers nothing from
+/// its policy; one cut off, behind, or not yet caught up after a heal
+/// or a restart stops answering within the allowance of the last ask
+/// whose answer its store reached.
+#[derive(Clone, Debug)]
+struct Recency {
+    /// The send time of the latest ask whose answer this voter's store
+    /// has reached.
+    last: Option<std::time::Instant>,
+    /// How long after it the policy may still answer.
+    allowance: std::time::Duration,
+    /// The next ask's number.
+    next: u64,
+    /// The asks out, by number: when each was sent, and to which voter.
+    asked: BTreeMap<u64, (std::time::Instant, ReplicaId)>,
+    /// Answers taken whose position the store had not reached: each
+    /// ask's send time and the position its answer gave.
+    reaching: Vec<(std::time::Instant, coord_types::ids::ExecutionPosition)>,
+    /// When the last ask went out, and the ballot it followed.
+    last_ask: Option<(std::time::Instant, coord_types::ids::Ballot)>,
+    /// Whether the last ask could not be sent or was refused: the next
+    /// goes after an eighth of the allowance rather than half.
+    unanswered: bool,
+    /// Whether the policy was fresh when that was last said on the log.
+    said_fresh: bool,
+    /// The furthest answer's position a projection commit was asked for
+    /// ([`Recency::wants_commit`]).
+    commit_asked: Option<coord_types::ids::ExecutionPosition>,
+    /// The latest instant a disclosure fenced at a cut arrived at
+    /// (#312 finding 1): an ask sent at or after it is due at once.
+    cut_wanted: Option<std::time::Instant>,
+}
+
+impl Recency {
+    const fn new(allowance: std::time::Duration) -> Self {
+        Recency {
+            last: None,
+            allowance,
+            next: 0,
+            asked: BTreeMap::new(),
+            reaching: Vec::new(),
+            last_ask: None,
+            unanswered: false,
+            said_fresh: false,
+            commit_asked: None,
+            cut_wanted: None,
+        }
+    }
+
+    /// How long after the last ask the next one goes: half the
+    /// allowance, so one lost ask or answer still leaves time for the
+    /// next before the stamp runs out; an eighth after an ask that went
+    /// nowhere or was refused.
+    fn period(&self) -> std::time::Duration {
+        if self.unanswered {
+            self.allowance / 8
+        } else {
+            self.allowance / 2
+        }
+    }
+
+    /// Whether an ask is due at `now` for a voter following `ballot`: it
+    /// has never asked, its ballot moved since it last asked, or the
+    /// period since has run.
+    /// A disclosure waiting for a cut that no ask yet covers makes one
+    /// due at once ([`Recency::want_cut`]).
+    fn due(&self, now: std::time::Instant, ballot: coord_types::ids::Ballot) -> bool {
+        self.cut_uncovered()
+            || self.last_ask.is_none_or(|(at, asked)| {
+                asked != ballot || now.saturating_duration_since(at) >= self.period()
+            })
+    }
+
+    /// When the next ask is due, if this voter has asked before or a
+    /// disclosure waits for a cut; the loop wakes then, since on an idle
+    /// domain nothing else arrives.
+    fn next_ask_at(&self) -> Option<std::time::Instant> {
+        if self.cut_uncovered() {
+            return self.cut_wanted;
+        }
+        self.last_ask.map(|(at, _)| at + self.period())
+    }
+
+    /// A disclosure that arrived at `arrival` waits for a cut (#312
+    /// finding 1): an answer to an ask sent at or after it, which this
+    /// voter's store has reached ([`Recency::cut`]). An ask goes out at
+    /// once if none has since `arrival`.
+    fn want_cut(&mut self, arrival: std::time::Instant) {
+        self.cut_wanted = self.cut_wanted.max(Some(arrival));
+    }
+
+    /// Whether a disclosure that arrived at `arrival` has its cut: the
+    /// last ask whose answer this voter's store reached was sent at or
+    /// after it. Everything the domain committed before the ask reached
+    /// the leader is then in this voter's policy, a revocation completed
+    /// before the disclosure was asked for among it, whatever the
+    /// allowance says.
+    fn cut(&self, arrival: std::time::Instant) -> bool {
+        self.last.is_some_and(|last| last >= arrival)
+    }
+
+    /// Whether a cut is wanted that no ask sent so far covers.
+    fn cut_uncovered(&self) -> bool {
+        self.cut_wanted
+            .is_some_and(|wanted| self.last_ask.is_none_or(|(at, _)| at < wanted))
+    }
+
+    /// Number an ask sent at `now` to `leader`, which leads `ballot`.
+    /// Asks older than the allowance are forgotten: an answer to one
+    /// would stamp a time already past it.
+    fn ask(
+        &mut self,
+        now: std::time::Instant,
+        leader: ReplicaId,
+        ballot: coord_types::ids::Ballot,
+    ) -> u64 {
+        let allowance = self.allowance;
+        self.asked
+            .retain(|_, (sent, _)| now.saturating_duration_since(*sent) <= allowance);
+        let ask = self.next;
+        self.next += 1;
+        self.asked.insert(ask, (now, leader));
+        self.last_ask = Some((now, ballot));
+        self.unanswered = false;
+        ask
+    }
+
+    /// The ask just numbered could not be sent: the next goes sooner.
+    fn unsent(&mut self, ask: u64) {
+        self.asked.remove(&ask);
+        self.unanswered = true;
+    }
+
+    /// An answer `from` a voter, with this voter's committed projection
+    /// at `projected`. Taken only from the voter the ask went to; one
+    /// from anyone else, or to an ask forgotten or answered, is dropped.
+    fn on_answer(
+        &mut self,
+        from: ReplicaId,
+        answer: &coord_collector::FreshnessAnswerV1,
+        projected: coord_types::ids::ExecutionPosition,
+        now: std::time::Instant,
+    ) {
+        let Some(&(sent, to)) = self.asked.get(&answer.ask) else {
+            return;
+        };
+        if to != from {
+            return;
+        }
+        self.asked.remove(&answer.ask);
+        match answer.outcome {
+            coord_collector::FreshnessOutcomeV1::Through { position } => {
+                self.reaching.push((sent, position));
+                self.reach(projected, now);
+            }
+            coord_collector::FreshnessOutcomeV1::Refused { .. } => self.unanswered = true,
+        }
+    }
+
+    /// The committed projection is at `projected` at `now`: every answer
+    /// it has reached stamps its ask's send time, and an answer whose
+    /// ask is past the allowance is let go, since it could stamp nothing
+    /// fresh.
+    fn reach(&mut self, projected: coord_types::ids::ExecutionPosition, now: std::time::Instant) {
+        let allowance = self.allowance;
+        let mut last = self.last;
+        self.reaching.retain(|&(sent, position)| {
+            if position <= projected {
+                last = last.max(Some(sent));
+                false
+            } else {
+                now.saturating_duration_since(sent) <= allowance
+            }
+        });
+        self.last = last;
+    }
+
+    /// Whether to ask for a projection commit (#320): an answer still
+    /// reaching gives a position the journal already holds through
+    /// `journaled`, so it waits only on the projection commit that
+    /// carries it, which a hold for a larger commit (task-d86) can keep
+    /// back for the hold's whole wait. Asked once a position: a commit
+    /// asked for carries every record submitted by then (task-d86),
+    /// this one among them.
+    fn wants_commit(&mut self, journaled: Option<coord_types::ids::ExecutionPosition>) -> bool {
+        let Some(furthest) = journaled.and_then(|journaled| {
+            self.reaching
+                .iter()
+                .map(|&(_, position)| position)
+                .filter(|&position| position <= journaled)
+                .max()
+        }) else {
+            return false;
+        };
+        if self.commit_asked.is_some_and(|asked| asked >= furthest) {
+            return false;
+        }
+        self.commit_asked = Some(furthest);
+        true
+    }
+
+    /// Whether the policy may answer at `now`.
+    fn fresh(&self, now: std::time::Instant) -> bool {
+        self.last
+            .is_some_and(|at| now.saturating_duration_since(at) <= self.allowance)
+    }
+
+    /// The last instant at which [`Self::fresh`] holds, where it holds at
+    /// any (task-d122).
+    fn fresh_until(&self) -> Option<std::time::Instant> {
+        self.last.map(|at| at + self.allowance)
+    }
+
+    /// Say on the log when the policy turns fresh or stale at `now`, once
+    /// a turn (#320 review): an operator, and a test, can see when this
+    /// voter answers from its policy.
+    fn say(&mut self, now: std::time::Instant) {
+        let fresh = self.fresh(now);
+        if fresh == self.said_fresh {
+            return;
+        }
+        self.said_fresh = fresh;
+        if fresh {
+            eprintln!("this voter's policy is fresh: its store reached what its leader confirmed");
+        } else {
+            eprintln!(
+                "this voter's policy is stale: no confirmed freshness in the last {} ms, so \
+                 it answers nothing from its policy until it has one",
+                self.allowance.as_millis()
+            );
+        }
+    }
+}
+
+/// [`Recency::reach`] at `now`, against how far `applier`'s committed
+/// projection has reached (#320), then [`ask_commit_reaching`].
+fn reach_projected<P: Persistence>(
+    recency: &mut Recency,
+    applier: &mut Applier<P>,
+    now: std::time::Instant,
+) {
+    recency.reach(applier.projected_through(), now);
+    ask_commit_reaching(recency, applier);
+}
+
+/// Ask `applier`'s store for its next projection commit now where an
+/// answer waits only on that commit ([`Recency::wants_commit`]), as a
+/// read held at the barrier asks for one: the policy reads the
+/// committed projection, and nothing else would end the hold.
+fn ask_commit_reaching<P: Persistence>(recency: &mut Recency, applier: &mut Applier<P>) {
+    if recency.wants_commit(applier.journaled_through()) {
+        applier
+            .store_mut()
+            .request_projection_commit_for(coord_storage::AskCause::Other);
+    }
+}
+
+/// The pre-bind gate this node's API transport checks the first bind of
+/// a connection without a client certificate with (task-d122): its
+/// token verified against the frontend's keys, issuer and audience, as
+/// the frontend verifies it, on the connection's own task. A token this
+/// refuses, the frontend would refuse too; one it passes, the frontend
+/// still decides.
+///
+/// It holds the frontend's own configuration, shared, so a key rotation
+/// through `BoundFrontend::set_jwks` reaches it too (#334 review).
+struct TokenGate {
+    config: coord_session::SharedBindingConfig,
+    clock: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl coord_transport::BindGate for TokenGate {
+    fn check(&self, frame: &Frame) -> coord_transport::BindCheck {
+        let health = ClockHealth::healthy((self.clock)(), CLOCK_UNCERTAINTY_SECONDS);
+        match coord_session::check_bind(&self.config.load(), frame, &health) {
+            Ok(()) => coord_transport::BindCheck::Pass,
+            Err(_) => coord_transport::BindCheck::Refused,
+        }
+    }
+}
+
+/// A policy source that reads nothing once its node's policy may be
+/// stale (#312): every barrier is [`PolicyError::Stale`]. Nothing is
+/// disclosed on one, and no caller takes it as a denial (#320 review):
+/// a bind or an establishment is refused as unavailable, output is held
+/// as pending, and a watch closes as source-lost at its last complete
+/// revision. The caller retries each, here once the voter is fresh
+/// again or at another node.
+///
+/// Where `until` is set, the policy is also read as stale from that
+/// instant on, looked at on each barrier: a source that gates many
+/// disclosures in one go, as a release of held ones does, stops at the
+/// allowance's end rather than at the end of the batch (#186 review).
+struct Fresh<S> {
+    source: S,
+    fresh: bool,
+    until: Option<std::time::Instant>,
+}
+
+impl<S> Fresh<S> {
+    /// Whether the policy may be read now.
+    fn open(&self) -> bool {
+        self.fresh
+            && self
+                .until
+                .is_none_or(|until| std::time::Instant::now() <= until)
+    }
+}
+
+impl<S: PolicySource> PolicySource for Fresh<S> {
+    fn barrier(
+        &self,
+        namespace: NamespaceId,
+        session: &SessionId,
+    ) -> Result<AuthorizationBarrier, PolicyError> {
+        if !self.open() {
+            return Err(PolicyError::Stale);
+        }
+        self.source.barrier(namespace, session)
+    }
+
+    fn fresh(&self) -> bool {
+        self.open() && self.source.fresh()
     }
 }
 
@@ -6424,14 +8113,38 @@ impl<P: Persistence> PolicySource for ReadViewPolicy<'_, P> {
     }
 }
 
+/// The barrier an answer is gated against, and a disclosure the gate held
+/// is gated against again at its release (task-d93): over the applier's
+/// read view, so a revoke in a group the projection hasn't committed yet
+/// is seen (#281), and only while this voter's policy is fresh, so a stale
+/// one answers `Pending` (#320). Both build it here, so a release
+/// can't authorize from an older view, or a staler policy, than an answer.
+/// `until` is when the allowance ends, looked at on each barrier: a
+/// release gates every held disclosure with one source (#186 review).
+fn answer_policy<P: Persistence>(
+    applier: &Applier<P>,
+    fresh: bool,
+    until: Option<std::time::Instant>,
+) -> Fresh<ReadViewPolicy<'_, P>> {
+    Fresh {
+        source: ReadViewPolicy {
+            applier,
+            budget: ViewBudget::default(),
+        },
+        fresh,
+        until,
+    }
+}
+
 /// What the durable record answers for a request or a resolve, ahead of
 /// admission and of the collector's memory: the retained result, gated
 /// as a fresh one is, or a status from the record. `None` sends the frame
 /// on: a request to admission, a resolve to the collector.
 ///
 /// [`Domain::retained`] with what it reads named: the frontend that holds
-/// the caller's binding and this node's store. Split out so it can be
-/// asked of a frontend bound on a node whose projection is behind.
+/// the caller's binding, this node's store, and whether its policy may
+/// still be read (#312). Split out so it can be asked of a frontend bound
+/// on a node whose projection is behind.
 ///
 /// A resolve is answered from the record too (task-d23). The collector
 /// remembers a bounded window of outcomes, and only those it collected
@@ -6439,16 +8152,32 @@ impl<P: Persistence> PolicySource for ReadViewPolicy<'_, P> {
 /// never saw the request, was `Unknown` while this node held the executed
 /// record. A resolve names no request, and a result is gated against the
 /// request it answers; this node's payload row says what the request was
-/// while it keeps one. Without it, only a retirement is answered here.
+/// while it keeps one. Without it, only a retirement is answered here,
+/// or an executed nothing's canonical refusal, which reads no state
+/// (task-d121).
 fn retained_answer<P: Persistence>(
     frontend: &mut BoundFrontend,
     store: &P,
+    fresh: bool,
     health: &ClockHealth,
     connection: u64,
     frame: &Frame,
 ) -> Option<Vec<u8>> {
     use coord_storage::retry::Resolution;
 
+    // The connection must be bound, and bound to the session whose
+    // invocation this is. A retained result belongs to a session,
+    // and reading one is not something an unbound caller -- or a
+    // caller of another session -- may do. Whether it is bound is asked
+    // first, so an unbound caller's frame is not even decoded here
+    // (task-d122).
+    let session = {
+        let binding = frontend.binding(connection)?;
+        if !binding.active(health) {
+            return None;
+        }
+        binding.session
+    };
     let (key, command, logical, resolving) = match decode(frame).ok()? {
         MessageV1::Request(request) => {
             let logical = request.logical().ok()?;
@@ -6458,15 +8187,10 @@ fn retained_answer<P: Persistence>(
         MessageV1::ResolveRequest(resolve) => (resolve.retry_key, resolve.command_id, None, true),
         _ => return None,
     };
-    // The connection must be bound, and bound to the session whose
-    // invocation this is. A retained result belongs to a session,
-    // and reading one is not something an unbound caller -- or a
-    // caller of another session -- may do.
-    let binding = frontend.binding(connection)?;
-    if !binding.active(health) || binding.session != key.session_id {
+    if session != key.session_id {
         return None;
     }
-    let (logical, resolved, executed, below_floor) = {
+    let (logical, resolved, executed, below_floor, nothing) = {
         let gated = store.reader().snapshot().ok()?;
         let view = gated.view();
         let logical = logical.or_else(|| requested(view, key, command));
@@ -6478,14 +8202,20 @@ fn retained_answer<P: Persistence>(
             // for a session that may no longer execute.
             None => match resolve_retained_unread(view, key, command).ok()?? {
                 known @ (Resolution::Retired { .. } | Resolution::NoSession) => known,
+                // An executed nothing keeps no payload row, and writes no
+                // record under its key, which a later command may then
+                // take (Astra on #328): a resolve its record leaves
+                // pending, or names another command for, is looked up by
+                // command id.
+                other @ (Resolution::Pending | Resolution::Conflict { .. })
+                    if resolving
+                        && coord_daemon::settle::nothing_record(&gated, &command).is_some() =>
+                {
+                    other
+                }
                 _ => return None,
             },
         };
-        let executed = matches!(resolved, Resolution::NoSession)
-            && coord_storage::retry::lookup(view, &key)
-                .ok()
-                .flatten()
-                .is_some_and(|record| record.command_id == command);
         // A session that may no longer execute is answered `NoSession`
         // before its floor is read, and retirement deleted the rows it
         // covered. The floor row is still durable, and a sequence at or
@@ -6494,13 +8224,69 @@ fn retained_answer<P: Persistence>(
         // sequence at or below the floor never executes again (`admit`
         // answers it `TooOld`), and one that did executed with its row
         // deleted, so `NOT_ADMITTED` could name a command that ran.
+        // Read first: a decided nothing's execution row is kept by
+        // command id after its sequence is acknowledged, so a covered
+        // sequence is retired even when that row is still there (Astra
+        // on #330).
         let below_floor = matches!(resolved, Resolution::NoSession)
-            && !executed
             && coord_storage::retry::floor(view, &key.session_id, &key.client_instance_id, 0)
                 .ok()
                 .is_some_and(|floor| key.request_sequence <= floor.floor);
-        (logical, resolved, executed, below_floor)
+        // Executed here, above the floor, by its record under the key or,
+        // for a decided nothing, which writes none, by its command id
+        // (Astra on #328).
+        let executed = matches!(resolved, Resolution::NoSession)
+            && !below_floor
+            && (coord_storage::retry::lookup(view, &key)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.command_id == command)
+                || coord_daemon::settle::nothing_record(&gated, &command).is_some());
+        // An executed nothing (task-d121) writes no record under its key
+        // and keeps no payload row, so its record reads as pending, or as
+        // another command's once a later one takes the key. Found by
+        // command id, its canonical refusal answers a resolve (Astra on
+        // #328). The session's checks have run: `Pending` and `Conflict`
+        // are a live session's, above its floor.
+        let nothing = resolving
+            && matches!(resolved, Resolution::Pending | Resolution::Conflict { .. })
+            && coord_daemon::settle::nothing_record(&gated, &command).is_some();
+        (logical, resolved, executed, below_floor, nothing)
     };
+    // A stale voter's store may not hold what the domain's policy says
+    // now (#320): a result it reads as unauthorized may be permitted, and
+    // a session it reads as no longer executing may execute. Those are
+    // refusals read from its policy, so while it is stale they are "not
+    // yet", as at the output gate: answered pending and counted as
+    // deferred, with nothing disclosed. A retirement at or below the
+    // floor is not read from the policy and stays an answer.
+    let refused_by_policy = match &resolved {
+        Resolution::Unauthorized => true,
+        Resolution::NoSession => executed || !(below_floor || resolving),
+        _ => false,
+    };
+    if !fresh && refused_by_policy {
+        frontend.deferred += 1;
+        return MessageV1::Response(coord_collector::codes::pending_response(command))
+            .encode()
+            .ok();
+    }
+    // The canonical refusal reads no state, so it is not gated: the
+    // collector answers a resolve with it ungated as well.
+    if nothing {
+        return MessageV1::Response(coord_types::wire_v1::ResponseV1 {
+            command_id: command,
+            outcome: coord_types::wire_v1::OutcomeV1::Ok {
+                revision: None,
+                result: coord_types::wire_v1::BoundedBytes::new(
+                    coord_storage::retry::decided_nothing_response(),
+                )
+                .ok()?,
+            },
+        })
+        .encode()
+        .ok();
+    }
     let record = match resolved {
         Resolution::Result(record) => record,
         // The command executed, and this caller may not have what it
@@ -6560,13 +8346,18 @@ fn retained_answer<P: Persistence>(
         retry_key: key,
         frame: MessageV1::Response(response).encode().ok()?,
     };
-    let policy = StorePolicySource {
-        store,
-        budget: ViewBudget::default(),
+    let policy = Fresh {
+        source: StorePolicySource {
+            store,
+            budget: ViewBudget::default(),
+        },
+        fresh,
+        until: None,
     };
     match frontend.deliver_retained(delivery, command, &logical, &policy) {
         Delivered::Answer(delivery) => Some(delivery.frame),
-        Delivered::Unbound { .. } => None,
+        // A retained result is answered at once, never held.
+        Delivered::Unbound { .. } | Delivered::Held => None,
     }
 }
 
@@ -6704,6 +8495,115 @@ fn linked_voter(identity: &coord_transport::BoundIdentity) -> Option<ReplicaId> 
 
 #[cfg(test)]
 mod tests {
+    /// A progress report is read only from the collector beside the voter
+    /// it names, at that voter's current generation (task-d172, #476
+    /// review): not from a connection whose certificate names no node, nor
+    /// for another node, nor from a collector of a replaced generation.
+    #[test]
+    fn a_progress_report_is_read_only_from_its_voters_collector() {
+        let inc = |i: u64| ReplicaIncarnation::new(i).unwrap();
+        let progress = coord_collector::ProgressV1 {
+            replica: ReplicaId([1; 16]),
+            ballot: coord_types::ids::Ballot {
+                epoch: coord_types::ids::ConfigurationEpoch::new(1).unwrap(),
+                number: 0,
+                leader: ReplicaId([0; 16]),
+            },
+            executed: coord_types::ids::ExecutionPosition::new(9).unwrap(),
+        };
+        let current = |node: &ReplicaId| (*node == ReplicaId([1; 16])).then(|| inc(2));
+        assert!(super::reported_by_its_voter(
+            Some((ReplicaId([1; 16]), inc(2))),
+            &progress,
+            current
+        ));
+        for (what, collector_of) in [
+            ("no node named", None),
+            ("another node", Some((ReplicaId([2; 16]), inc(2)))),
+            ("a replaced generation", Some((ReplicaId([1; 16]), inc(1)))),
+        ] {
+            assert!(
+                !super::reported_by_its_voter(collector_of, &progress, current),
+                "{what}"
+            );
+        }
+        // A node the membership holds as no voter.
+        assert!(!super::reported_by_its_voter(
+            Some((ReplicaId([1; 16]), inc(2))),
+            &progress,
+            |_| None
+        ));
+    }
+
+    /// `coordctl catch-up status` names the reserve's rate, the voters it
+    /// runs for and the voters marked for replacement (task-d173), and a
+    /// voter that keeps no reserve sends the operator to the leader; the
+    /// log names each marked voter with what to do.
+    #[test]
+    fn catch_up_status_names_lagging_and_marked_voters() {
+        use coord_daemon::reserve::Replace;
+        use coord_daemon::voter::CatchUpReading;
+        let now = std::time::Instant::now();
+        let reading = CatchUpReading {
+            rate: Some(640),
+            lagging: vec![(ReplicaId([1; 16]), 5000)],
+            replace: vec![(
+                ReplicaId([2; 16]),
+                Replace {
+                    since: now - std::time::Duration::from_secs(90),
+                    behind: 9000,
+                },
+            )],
+        };
+        let text = super::catch_up_status_text(Some(&reading), now);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "reserve 640/s");
+        assert!(lines[1].starts_with("voter 0101") && lines[1].ends_with("lagging behind 5000"));
+        assert!(
+            lines[2].starts_with("voter 0202")
+                && lines[2].ends_with("replace behind 9000 since 90 s"),
+            "{text}"
+        );
+        assert!(super::catch_up_status_text(None, now).contains("ask the leader"));
+        let said = super::replace_lines(&reading, now);
+        assert_eq!(said.len(), 1);
+        assert!(
+            said[0].contains("90 s ago") && said[0].contains("9000 commands behind"),
+            "{}",
+            said[0]
+        );
+        assert!(said[0].contains("Restart it on faster hardware or a better link"));
+    }
+
+    /// The reserve's log line names the rate the domain is held to after
+    /// the change, which another voter's reserve may still set (#476
+    /// review), and never says "full rate" while one does.
+    #[test]
+    fn a_reserve_line_names_the_rate_after_it() {
+        use coord_daemon::reserve::ReserveChange;
+        let closed = ReserveChange::Closed {
+            voter: ReplicaId([1; 16]),
+        };
+        let line = super::reserve_line(closed, Some(400));
+        assert!(
+            line.contains("caught up; the domain is held to 400"),
+            "{line}"
+        );
+        let line = super::reserve_line(closed, None);
+        assert!(line.ends_with("no reserve holds the domain now"), "{line}");
+        let line = super::reserve_line(
+            ReserveChange::Expired {
+                voter: ReplicaId([1; 16]),
+                behind: 5000,
+            },
+            Some(800),
+        );
+        assert!(
+            line.contains("5000 commands behind") && line.contains("held to 800"),
+            "{line}"
+        );
+    }
+
     /// Only a link bound as a voter is a voter's new link (#272 review):
     /// one bound as anything else names no voter, whatever replica its
     /// certificate carries.
@@ -6715,6 +8615,7 @@ mod tests {
             role,
             replica: Some(ReplicaId([1; 16])),
             incarnation: Some(ReplicaIncarnation::new(1).unwrap()),
+            collector_of: None,
             capabilities: Vec::new(),
         };
         assert_eq!(
@@ -6775,12 +8676,14 @@ mod tests {
             collection_bound: 5,
         };
         assert_eq!(
-            super::admission_text(Some(1000), refusals),
-            "admission: per_second=1000 rate_limited=7 session_busy=3 other=1 collection_bound=5"
+            super::admission_text(Some(1000), refusals, Some(3000)),
+            "admission: per_second=1000 rate_limited=7 session_busy=3 other=1 collection_bound=5 \
+             domain_per_second=3000"
         );
         assert_eq!(
-            super::admission_text(None, coord_collector::AdmissionRefusals::default()),
-            "admission: per_second=none rate_limited=0 session_busy=0 other=0 collection_bound=0"
+            super::admission_text(None, coord_collector::AdmissionRefusals::default(), None),
+            "admission: per_second=none rate_limited=0 session_busy=0 other=0 collection_bound=0 \
+             domain_per_second=none"
         );
     }
 
@@ -6805,9 +8708,11 @@ mod tests {
             taken_stale: 28,
             stale_unasked: 29,
             empty: 15,
+            level: 37,
             cut_short: 16,
             stopped_ballot: 17,
             stopped_stale: 18,
+            stopped_undecided: 36,
             asked_ahead: 32,
             taken_ahead: 33,
         };
@@ -6838,7 +8743,8 @@ mod tests {
 asked_ahead=32 taken_ahead=33 declined_unbooted=3 declined_busy=4 declined_stopped=5 declined_unsynced=6 \
 declined_donor=7 dropped_ballot=8 dropped_unsynced=9 dropped_sender=10 \
 ignored_busy=11 ignored_stopped=12 ignored_campaign=13 ignored_after=14 taken_stale=28 \
-stale_unasked=29 empty=15 cut_short=16 stopped_ballot=17 stopped_stale=18 served=19 \
+stale_unasked=29 empty=15 level=37 cut_short=16 stopped_ballot=17 stopped_stale=18 stopped_undecided=36 \
+served=19 \
 serve_us=34 serve_longest_us=35 unserved_sender=20 \
 unserved_ballot=21 unserved_stopped=22 unserved_nothing_after=23 unserved_no_order=24 \
 unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
@@ -6912,27 +8818,6 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
         assert!(super::redial_now(true, None, Some(at), soon));
         assert!(super::redial_now(false, Some(soon), Some(at), soon));
         assert!(super::redial_now(false, None, Some(at), at + bound));
-    }
-
-    /// Work that ends on its first poll hands nothing off; work that has
-    /// to wait hands off once, before it waits, and still ends with its
-    /// own result (#256 review).
-    #[tokio::test]
-    async fn what_the_loop_holds_goes_before_an_answer_waits_not_otherwise() {
-        let mut handed = 0;
-        let out = super::unless_ready(async { 7 }, || handed += 1).await;
-        assert_eq!((out, handed), (7, 0));
-
-        let mut handed = 0;
-        let out = super::unless_ready(
-            async {
-                tokio::task::yield_now().await;
-                8
-            },
-            || handed += 1,
-        )
-        .await;
-        assert_eq!((out, handed), (8, 1));
     }
 
     /// What the loop holds goes once the oldest of it has waited the
@@ -7241,7 +9126,8 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                 .encode()
                 .unwrap(),
         );
-        let answered = super::retained_answer(&mut frontend, &store, &health, CONNECTION, &request);
+        let answered =
+            super::retained_answer(&mut frontend, &store, true, &health, CONNECTION, &request);
         assert!(
             answered.is_none(),
             "a session this node has not projected was refused ahead of admission: {:?}",
@@ -7271,8 +9157,9 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             })
             .unwrap();
         assert_eq!(store.flush().unwrap().committed, 1);
-        let refused = super::retained_answer(&mut frontend, &store, &health, CONNECTION, &request)
-            .expect("a retired session is refused");
+        let refused =
+            super::retained_answer(&mut frontend, &store, true, &health, CONNECTION, &request)
+                .expect("a retired session is refused");
         let messages = decode_stream(&refused).unwrap();
         let [MessageV1::Response(response)] = messages.as_slice() else {
             panic!("not one response")
@@ -7290,7 +9177,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                       store: &StoreWorker<ModelEngine>,
                       frame: &Frame|
          -> Option<OutcomeV1> {
-            let bytes = super::retained_answer(frontend, store, &health, CONNECTION, frame)?;
+            let bytes = super::retained_answer(frontend, store, true, &health, CONNECTION, frame)?;
             match decode_stream(&bytes).unwrap().as_slice() {
                 [MessageV1::Response(response)] => Some(response.outcome.clone()),
                 other => panic!("{other:?}"),
@@ -7406,6 +9293,75 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             answer(&mut frontend, &store, &resolve_frame(key3, command3)),
             None
         );
+        // An executed nothing (task-d121) writes no record under its key
+        // and has no payload row to gate against. Found by command id, its
+        // canonical refusal is the answer to a resolve: it reads no state,
+        // and the same bytes are every voter's (Astra on #328). A request
+        // of the invocation goes on to admission, where the voters' gate
+        // answers it.
+        let (key7, command7) = invocation(7);
+        write(
+            &mut store,
+            vec![
+                coord_consensus::rows::dependency_update(
+                    coord_types::ids::ConfigurationEpoch::new(1).unwrap(),
+                    &command7,
+                    &coord_consensus::CommandRecord {
+                        phase: coord_consensus::Phase::Commit,
+                        deps: Vec::new(),
+                        keys: Vec::new(),
+                        payload: Some(coord_consensus::commands::NOTHING_ADMISSION),
+                        paths: Vec::new(),
+                        synced_seq: None,
+                        path: coord_types::identity::Digest32([0; 32]),
+                    },
+                )
+                .unwrap(),
+            ],
+        );
+        write(
+            &mut store,
+            vec![
+                coord_storage::retry::executed_update(
+                    &command7,
+                    coord_types::ids::ExecutionPosition::new(7).unwrap(),
+                    None,
+                    coord_storage::retry::decided_nothing_digest(),
+                )
+                .unwrap(),
+            ],
+        );
+        match answer(&mut frontend, &store, &resolve_frame(key7, command7)) {
+            Some(OutcomeV1::Ok {
+                revision: None,
+                result,
+            }) => assert_eq!(
+                result.as_slice(),
+                coord_storage::retry::decided_nothing_response().as_slice()
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(answer(&mut frontend, &store, &request_frame(key7)), None);
+        // Another command's resolve under that key is not this nothing's.
+        let (_, command8) = invocation(8);
+        assert_eq!(
+            answer(&mut frontend, &store, &resolve_frame(key7, command8)),
+            None
+        );
+        // A nothing writes no record under its key, so a later command
+        // may take it (Astra on #328): the nothing's resolve is still
+        // answered from its own execution.
+        write(&mut store, executed(key7, command8, false));
+        match answer(&mut frontend, &store, &resolve_frame(key7, command7)) {
+            Some(OutcomeV1::Ok {
+                revision: None,
+                result,
+            }) => assert_eq!(
+                result.as_slice(),
+                coord_storage::retry::decided_nothing_response().as_slice()
+            ),
+            other => panic!("{other:?}"),
+        }
         // Past the retirement floor: retired, not unknown.
         write(
             &mut store,
@@ -7453,6 +9409,95 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             )),
             Some(coord_collector::codes::OUTPUT_WITHHELD)
         );
+        // And an executed nothing, which writes no record under its key,
+        // found by its command id (Astra on #328): withheld, not "not
+        // admitted" and not left to the collector.
+        let (key9, command9) = invocation(9);
+        write(
+            &mut store,
+            vec![
+                coord_consensus::rows::dependency_update(
+                    coord_types::ids::ConfigurationEpoch::new(1).unwrap(),
+                    &command9,
+                    &coord_consensus::CommandRecord {
+                        phase: coord_consensus::Phase::Commit,
+                        deps: Vec::new(),
+                        keys: Vec::new(),
+                        payload: Some(coord_consensus::commands::NOTHING_ADMISSION),
+                        paths: Vec::new(),
+                        synced_seq: None,
+                        path: coord_types::identity::Digest32([0; 32]),
+                    },
+                )
+                .unwrap(),
+                coord_storage::retry::executed_update(
+                    &command9,
+                    coord_types::ids::ExecutionPosition::new(9).unwrap(),
+                    None,
+                    coord_storage::retry::decided_nothing_digest(),
+                )
+                .unwrap(),
+            ],
+        );
+        assert_eq!(
+            code_of(answer(&mut frontend, &store, &request_frame(key9))),
+            Some(coord_collector::codes::OUTPUT_WITHHELD)
+        );
+        assert_eq!(
+            code_of(answer(
+                &mut frontend,
+                &store,
+                &resolve_frame(key9, command9)
+            )),
+            Some(coord_collector::codes::OUTPUT_WITHHELD)
+        );
+        // A nothing executed at or below the floor keeps its execution
+        // row by command id after acknowledgement, but its sequence is
+        // retired: retired to a request and to a resolve, not withheld
+        // (Astra on #330). The nothing above the floor stays withheld.
+        let (key1, command1) = invocation(1);
+        write(
+            &mut store,
+            vec![
+                coord_consensus::rows::dependency_update(
+                    coord_types::ids::ConfigurationEpoch::new(1).unwrap(),
+                    &command1,
+                    &coord_consensus::CommandRecord {
+                        phase: coord_consensus::Phase::Commit,
+                        deps: Vec::new(),
+                        keys: Vec::new(),
+                        payload: Some(coord_consensus::commands::NOTHING_ADMISSION),
+                        paths: Vec::new(),
+                        synced_seq: None,
+                        path: coord_types::identity::Digest32([0; 32]),
+                    },
+                )
+                .unwrap(),
+                coord_storage::retry::executed_update(
+                    &command1,
+                    coord_types::ids::ExecutionPosition::new(1).unwrap(),
+                    None,
+                    coord_storage::retry::decided_nothing_digest(),
+                )
+                .unwrap(),
+            ],
+        );
+        assert_eq!(
+            code_of(answer(&mut frontend, &store, &request_frame(key1))),
+            Some(coord_collector::codes::RESULT_RETIRED)
+        );
+        assert_eq!(
+            code_of(answer(
+                &mut frontend,
+                &store,
+                &resolve_frame(key1, command1)
+            )),
+            Some(coord_collector::codes::RESULT_RETIRED)
+        );
+        assert_eq!(
+            code_of(answer(&mut frontend, &store, &request_frame(key9))),
+            Some(coord_collector::codes::OUTPUT_WITHHELD)
+        );
         // A session that may no longer execute is refused before its
         // floor is read, and retirement deleted the row: what the floor
         // covers is still retired, not left to the collector's memory.
@@ -7483,6 +9528,686 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             code_of(answer(&mut frontend, &store, &request_frame(key6))),
             Some(coord_collector::codes::NOT_ADMITTED)
         );
+
+        // The same questions of a voter whose policy is stale (#320):
+        // each refusal read from its policy is pending, counted as
+        // deferred, not denied; a retirement by the floor, and what is
+        // left to the collector, are as before.
+        let stale = |frontend: &mut BoundFrontend,
+                     store: &StoreWorker<ModelEngine>,
+                     frame: &Frame|
+         -> Option<OutcomeV1> {
+            let bytes = super::retained_answer(frontend, store, false, &health, CONNECTION, frame)?;
+            match decode_stream(&bytes).unwrap().as_slice() {
+                [MessageV1::Response(response)] => Some(response.outcome.clone()),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (denied, deferred) = (frontend.denied, frontend.deferred);
+        for frame in [
+            request_frame(key5),
+            resolve_frame(key5, command5),
+            request_frame(key6),
+        ] {
+            let answered = stale(&mut frontend, &store, &frame);
+            assert!(matches!(answered, Some(OutcomeV1::Pending)), "{answered:?}");
+        }
+        assert_eq!(
+            (frontend.denied, frontend.deferred),
+            (denied, deferred + 3),
+            "deferred, not denied"
+        );
+        assert_eq!(
+            code_of(stale(&mut frontend, &store, &resolve_frame(key4, command4))),
+            Some(coord_collector::codes::RESULT_RETIRED)
+        );
+        assert_eq!(
+            code_of(stale(&mut frontend, &store, &request_frame(key4))),
+            Some(coord_collector::codes::RESULT_RETIRED)
+        );
+        assert_eq!(
+            stale(&mut frontend, &store, &resolve_frame(key6, command6)),
+            None
+        );
+    }
+
+    /// A voter cut off from the domain stops authorizing from its own
+    /// policy once the allowance of its last confirmed ask has passed
+    /// (#312, #320).
+    ///
+    /// The follower here keeps a live, bound client connection. The
+    /// domain revokes the caller's read through a majority the follower
+    /// is not part of, so the follower's own store goes on granting it.
+    /// Within the allowance it still answers from that store: that is the
+    /// bound, not zero. Past it, the same question is answered with
+    /// nothing -- pending, not withheld, since the caller's credential
+    /// was not refused (#320 review) -- and a new bind is refused as
+    /// unavailable. An ask that went nowhere, a refused one, and an
+    /// answer from a voter not asked stamp nothing. Linked again, an
+    /// answer past what its store has applied stamps nothing either,
+    /// until the store reaches it; then it answers from a policy that
+    /// has the revoke, and withholds the read.
+    #[test]
+    fn a_cut_off_voter_stops_answering_from_its_policy_after_the_allowance() {
+        use coord_authn::ClockHealth;
+        use coord_collector::{
+            Admission, AdmissionLimits, Collector, CollectorConfig, Dispatcher, MonotonicMillis,
+        };
+        use coord_core::effect::{BootId, PersistBatch};
+        use coord_core::outbox::BarrierAllocator;
+        use coord_session::{BindError, BindingConfig, BoundFrontend, Ingress, PolicySource as _};
+        use coord_state::Response;
+        use coord_state::plan::Outcome;
+        use coord_state::policy::{Action as PolicyAction, KeyInterval, PolicyRule};
+        use coord_storage::{GroupLimits, StoreWorker, WatchHub};
+        use coord_store_testkit::model::ModelEngine;
+        use coord_sts::{KeyRing, ServiceClaims, SigningKey};
+        use coord_types::ids::{
+            Ballot, ClientInstanceId, ClusterId, ConfigurationEpoch, DomainId, KvRevision,
+            NamespaceId, PolicyRuleId, PrincipalId, ReplicaId, ReplicaIncarnation, RequestSequence,
+            SessionId,
+        };
+        use coord_types::logical_v1::{CanonicalOperation, KeyRange, LogicalRequest, RangeOp};
+        use coord_types::wire_v1::{
+            Frame, FrameReader, MessageV1, OutcomeV1, RequestV1, decode_stream,
+        };
+        use coord_types::{CommandId, RetryKey};
+        use std::time::{Duration, Instant};
+
+        const CLUSTER: ClusterId = ClusterId([1; 16]);
+        const DOMAIN: DomainId = DomainId([2; 16]);
+        const SESSION: SessionId = SessionId([3; 16]);
+        const ALICE: PrincipalId = PrincipalId([0xa; 16]);
+        const NS: NamespaceId = NamespaceId([5; 16]);
+        const NOW: u64 = 1_700_000_000;
+        const CONNECTION: u64 = 7;
+        let frame_of = |bytes: &[u8]| -> Frame {
+            let mut reader = FrameReader::new();
+            reader.push(bytes).unwrap();
+            reader.next_frame().unwrap().unwrap()
+        };
+        let health = ClockHealth::healthy(NOW, 5);
+        fn policy(
+            store: &StoreWorker<ModelEngine>,
+            fresh: bool,
+        ) -> super::Fresh<coord_session::StorePolicySource<'_, StoreWorker<ModelEngine>>> {
+            super::Fresh {
+                source: coord_session::StorePolicySource {
+                    store,
+                    budget: coord_storage::views::ViewBudget::default(),
+                },
+                fresh,
+                until: None,
+            }
+        }
+
+        // The caller's read of `k`, and the rule that grants it.
+        let mut logical = LogicalRequest::new(
+            NS,
+            CanonicalOperation::Range(RangeOp {
+                range: KeyRange::exact(b"k".to_vec()),
+                revision: None,
+                limit: 0,
+                keys_only: false,
+                count_only: false,
+            }),
+        );
+        logical.canonicalize();
+        let rule = PolicyRuleId([1; 16]);
+        let grant = coord_storage::policy::rule_update(
+            &rule,
+            &PolicyRule {
+                principal: ALICE,
+                action: PolicyAction::Read,
+                namespace: NS,
+                interval: KeyInterval {
+                    lower: vec![],
+                    upper: Some(b"z".to_vec()),
+                },
+            },
+        )
+        .unwrap();
+        let retry = RetryKey {
+            cluster_id: CLUSTER,
+            domain_id: DOMAIN,
+            session_id: SESSION,
+            client_instance_id: ClientInstanceId([4; 16]),
+            request_sequence: RequestSequence::new(2).unwrap(),
+        };
+        let command = CommandId::derive(&retry, &logical).unwrap();
+        // The read executed: its retained result, with the payload row
+        // that says what it asked (task-d23).
+        let response = postcard::to_allocvec(&Response {
+            revision: KvRevision::new(3).unwrap(),
+            outcome: Outcome::Range {
+                items: vec![],
+                count: 0,
+                more: false,
+            },
+        })
+        .unwrap();
+        let digest = coord_storage::retry::result_digest(&response);
+        let position = coord_types::ids::ExecutionPosition::new(3).unwrap();
+        let mut updates =
+            coord_storage::policy::bootstrap_session(&SESSION, ALICE, 4, true).unwrap();
+        updates.push(grant.clone());
+        updates.push(coord_core::StoreUpdate {
+            collection: coord_store_api::Collection::RetryV1.id(),
+            key: coord_storage::codecs::retry_key(&retry),
+            value: Some(
+                coord_storage::codecs::encode_retry(&coord_storage::codecs::RetryRecordV1 {
+                    command_id: command,
+                    position,
+                    revision: None,
+                    result_digest: digest,
+                    response,
+                })
+                .unwrap(),
+            ),
+        });
+        updates.push(
+            coord_consensus::rows::payload_update(
+                &command,
+                &coord_consensus::PayloadRecordV1 {
+                    retry_key: retry,
+                    logical: logical.canonical_bytes().unwrap(),
+                    admission: None,
+                    ack_through: 0,
+                },
+            )
+            .unwrap(),
+        );
+        updates
+            .push(coord_storage::retry::executed_update(&command, position, None, digest).unwrap());
+
+        // The follower, and a voter of the majority, with the same state.
+        let incarnation = ReplicaIncarnation::new(1).unwrap();
+        let boot = BootId([1; 16]);
+        let mut barriers = BarrierAllocator::new(incarnation, boot);
+        let mut open = |updates: Vec<coord_core::StoreUpdate>| {
+            let mut store = StoreWorker::open(
+                ModelEngine::new(),
+                boot,
+                incarnation,
+                GroupLimits::default(),
+            )
+            .unwrap();
+            store
+                .submit(PersistBatch {
+                    barrier: barriers.allocate(),
+                    base: Some(store.application_base()),
+                    updates,
+                })
+                .unwrap();
+            assert_eq!(store.flush().unwrap().committed, 1);
+            store
+        };
+        let mut follower = open(updates.clone());
+        let majority = open(updates);
+        let hub = WatchHub::new(KvRevision::ZERO, KvRevision::ZERO);
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ring = KeyRing::new(SigningKey::from_pkcs8_der("sts-1", &key.serialize_der()).unwrap());
+        let config = BindingConfig {
+            issuer: "https://sts.cluster-1".into(),
+            resource: "tuplesky://cluster-1".into(),
+            jwks: ring.jwks(),
+            cluster: CLUSTER,
+            domain: DOMAIN,
+        };
+        let epoch = ConfigurationEpoch::new(1).unwrap();
+        let voters: Vec<_> = (0..3u8).map(|i| ReplicaId([i; 16])).collect();
+        let quorum = coord_consensus::BallotConfiguration::c2_default(
+            epoch,
+            Ballot {
+                epoch,
+                number: 0,
+                leader: voters[0],
+            },
+            voters.into_iter().collect(),
+        )
+        .unwrap();
+        let mut frontend = BoundFrontend::new(
+            Dispatcher::new(
+                Admission::new(CLUSTER, DOMAIN, AdmissionLimits::default()),
+                Collector::new(CollectorConfig {
+                    quorum,
+                    max_pending: 64,
+                    max_resolved: 16,
+                    max_undelivered_bytes: usize::MAX,
+                }),
+                16,
+            ),
+            config.clone(),
+            4,
+            64,
+        );
+        let credential = ring
+            .sign(&ServiceClaims {
+                iss: config.issuer.clone(),
+                sub: hex(&ALICE.0),
+                aud: config.resource.clone(),
+                sid: hex(&SESSION.0),
+                scope: PolicyAction::FULL_CEILING,
+                rule: hex(&SESSION.0),
+                generation: 1,
+                jti: hex(&[9u8; 32]),
+                iat: NOW,
+                exp: NOW + 1000,
+            })
+            .unwrap()
+            .into_bytes();
+        let bind = frame_of(&coord_session::bind_frame(&credential).unwrap());
+        let request = frame_of(
+            &MessageV1::Request(RequestV1::new(retry, &logical, 0, 0).unwrap())
+                .encode()
+                .unwrap(),
+        );
+        let ask = |frontend: &mut BoundFrontend,
+                   follower: &StoreWorker<ModelEngine>,
+                   fresh: bool|
+         -> OutcomeV1 {
+            let bytes =
+                super::retained_answer(frontend, follower, fresh, &health, CONNECTION, &request)
+                    .expect("the record answers");
+            match decode_stream(&bytes).unwrap().as_slice() {
+                [MessageV1::Response(response)] => response.outcome.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+
+        // A confirmed ask (#320): the follower asks its leader, which
+        // answers with the position its read round confirmed. The
+        // follower's store is at it, so the ask's send time is the
+        // stamp: the caller binds on the follower, a live connection,
+        // and its read is answered.
+        let allowance = Duration::from_secs(5);
+        let mut recency = super::Recency::new(allowance);
+        assert!(!recency.fresh(Instant::now()), "nothing seen yet");
+        let leader = ReplicaId([0; 16]);
+        let ballot = Ballot {
+            epoch,
+            number: 1,
+            leader,
+        };
+        let through = |ask: u64, position| coord_collector::FreshnessAnswerV1 {
+            ballot,
+            ask,
+            outcome: coord_collector::FreshnessOutcomeV1::Through { position },
+        };
+        let refused = |ask: u64| coord_collector::FreshnessAnswerV1 {
+            ballot,
+            ask,
+            outcome: coord_collector::FreshnessOutcomeV1::Refused {
+                reason: coord_collector::ReadRefusal::Expired,
+            },
+        };
+        let applied = coord_types::ids::ExecutionPosition::new(3).unwrap();
+        let led = Instant::now();
+        let first = recency.ask(led, leader, ballot);
+        recency.on_answer(
+            leader,
+            &through(first, applied),
+            applied,
+            led + Duration::from_millis(3),
+        );
+        assert!(recency.fresh(led), "stamped at the ask's send time");
+        assert!(matches!(
+            frontend.on_frame(
+                &health,
+                MonotonicMillis::new(0),
+                CONNECTION,
+                &bind,
+                &hub,
+                &policy(&follower, recency.fresh(led))
+            ),
+            Ingress::Bound(_)
+        ));
+        assert!(matches!(
+            ask(&mut frontend, &follower, recency.fresh(led)),
+            OutcomeV1::Ok { .. }
+        ));
+
+        // The follower is cut off. Its next ask goes nowhere, the one
+        // after is refused, and an answer from a voter it did not ask
+        // is dropped: none of them stamps.
+        let unsent = recency.ask(led + Duration::from_secs(1), leader, ballot);
+        recency.unsent(unsent);
+        let second = recency.ask(led + Duration::from_secs(2), leader, ballot);
+        recency.on_answer(
+            leader,
+            &refused(second),
+            applied,
+            led + Duration::from_secs(2),
+        );
+        let third = recency.ask(led + Duration::from_secs(3), leader, ballot);
+        recency.on_answer(
+            ReplicaId([1; 16]),
+            &through(third, applied),
+            applied,
+            led + Duration::from_secs(3),
+        );
+        // The majority revokes the read. The follower never learns it:
+        // its store still grants what the majority's no longer does.
+        let mut revoke = grant;
+        revoke.value = None;
+        let mut majority = majority;
+        majority
+            .submit(PersistBatch {
+                barrier: barriers.allocate(),
+                base: Some(majority.application_base()),
+                updates: vec![revoke.clone()],
+            })
+            .unwrap();
+        assert_eq!(majority.flush().unwrap().committed, 1);
+        let read_granted = |store: &StoreWorker<ModelEngine>| {
+            policy(store, true)
+                .barrier(NS, &SESSION)
+                .unwrap()
+                .permits_read(b"k")
+        };
+        assert!(!read_granted(&majority), "the majority revoked it");
+        assert!(read_granted(&follower), "the follower never learned it");
+
+        // Within the allowance of the last stamp, the follower still
+        // answers from its store.
+        let edge = led + allowance;
+        assert!(matches!(
+            ask(&mut frontend, &follower, recency.fresh(edge)),
+            OutcomeV1::Ok { .. }
+        ));
+        // Past it, nothing more: the read is held as pending, which the
+        // caller asks again about rather than taking as a refusal of its
+        // credential, and a new bind is refused as unavailable.
+        let past = edge + Duration::from_millis(1);
+        assert!(!recency.fresh(past));
+        let (denied, deferred) = (frontend.denied, frontend.deferred);
+        let answered = ask(&mut frontend, &follower, recency.fresh(past));
+        assert!(matches!(answered, OutcomeV1::Pending), "{answered:?}");
+        assert_eq!(
+            (frontend.denied, frontend.deferred),
+            (denied, deferred + 1),
+            "deferred, not denied"
+        );
+        assert!(matches!(
+            frontend.on_frame(
+                &health,
+                MonotonicMillis::new(0),
+                CONNECTION + 1,
+                &bind,
+                &hub,
+                &policy(&follower, recency.fresh(past))
+            ),
+            Ingress::Rejected(BindError::Stale)
+        ));
+        // Control: the follower's store alone would have answered.
+        assert!(matches!(
+            ask(&mut frontend, &follower, true),
+            OutcomeV1::Ok { .. }
+        ));
+
+        // Linked again, but behind (#320 review, finding 1): its leader
+        // answers with a position past what the follower has applied, so
+        // the answer does not stamp, and the follower still answers
+        // nothing from its policy.
+        let back = past + Duration::from_secs(1);
+        let fourth = recency.ask(back, leader, ballot);
+        let revoked = applied.checked_next().unwrap();
+        recency.on_answer(leader, &through(fourth, revoked), applied, back);
+        assert!(!recency.fresh(back), "its store is behind the answer");
+        assert!(matches!(
+            ask(&mut frontend, &follower, recency.fresh(back)),
+            OutcomeV1::Pending
+        ));
+        // It applies the revoke and reaches that position: the ask's
+        // send time is its stamp, and its policy, now current, refuses
+        // the read.
+        follower
+            .submit(PersistBatch {
+                barrier: barriers.allocate(),
+                base: Some(follower.application_base()),
+                updates: vec![revoke],
+            })
+            .unwrap();
+        assert_eq!(follower.flush().unwrap().committed, 1);
+        let caught_up = back + Duration::from_millis(10);
+        recency.reach(revoked, caught_up);
+        assert!(recency.fresh(caught_up), "stamped at the ask's send time");
+        let deferred = frontend.deferred;
+        let answered = ask(&mut frontend, &follower, recency.fresh(caught_up));
+        assert!(
+            matches!(
+                answered,
+                OutcomeV1::Err { code, .. } if code == coord_collector::codes::OUTPUT_WITHHELD
+            ),
+            "withheld under the current policy: {answered:?}"
+        );
+        assert_eq!(frontend.deferred, deferred, "not deferred");
+    }
+
+    /// A disclosure that names a past invocation waits for a cut (#312
+    /// finding 1, task-d145): an answer to an ask sent at or after it
+    /// arrived, reached by this voter's store. A policy fresh by the
+    /// allowance is not enough, an ask sent before the arrival does not
+    /// cut however late its answer comes, and wanting a cut makes an ask
+    /// due at once rather than at the period.
+    #[test]
+    fn a_disclosure_waits_for_an_ask_sent_after_it_arrived() {
+        use coord_collector::{FreshnessAnswerV1, FreshnessOutcomeV1};
+        use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition};
+        use std::time::{Duration, Instant};
+
+        let allowance = Duration::from_secs(8);
+        let mut recency = super::Recency::new(allowance);
+        let leader = ReplicaId([0; 16]);
+        let ballot = Ballot {
+            epoch: ConfigurationEpoch::new(1).unwrap(),
+            number: 1,
+            leader,
+        };
+        let through = |ask: u64, position| FreshnessAnswerV1 {
+            ballot,
+            ask,
+            outcome: FreshnessOutcomeV1::Through { position },
+        };
+        let three = ExecutionPosition::new(3).unwrap();
+        let five = ExecutionPosition::new(5).unwrap();
+        let ms = Duration::from_millis(1);
+
+        let t0 = Instant::now();
+        let first = recency.ask(t0, leader, ballot);
+        recency.on_answer(leader, &through(first, three), three, t0 + ms);
+        // An ask in flight when the frame arrives: sent before it.
+        let early = recency.ask(t0 + ms, leader, ballot);
+
+        let arrival = t0 + 2 * ms;
+        assert!(recency.fresh(arrival), "fresh by the allowance");
+        assert!(!recency.cut(arrival), "but no ask after it");
+        assert!(!recency.due(arrival, ballot), "nor one due by the period");
+        recency.want_cut(arrival);
+        assert!(recency.due(arrival, ballot), "wanting a cut: due at once");
+        assert_eq!(recency.next_ask_at(), Some(arrival));
+
+        // The early ask's answer is reached: it stamps, but does not cut.
+        recency.on_answer(leader, &through(early, three), three, arrival + ms);
+        assert!(!recency.cut(arrival));
+
+        let asked = arrival + ms;
+        let after = recency.ask(asked, leader, ballot);
+        assert!(!recency.due(asked, ballot), "the cut is asked for");
+        assert_eq!(recency.next_ask_at(), Some(asked + allowance / 2));
+
+        // Its answer names a position the store has not reached: no cut
+        // yet, until the store reaches it.
+        recency.on_answer(leader, &through(after, five), three, asked + ms);
+        assert!(!recency.cut(arrival));
+        recency.reach(five, asked + 2 * ms);
+        assert!(recency.cut(arrival));
+        assert!(!recency.cut(asked + ms), "a later arrival wants its own");
+    }
+
+    /// When a voter asks its leader again (#320): never having asked, at
+    /// once; after an answered ask, half the allowance later, so one lost
+    /// ask or answer still leaves time before the stamp runs out; after
+    /// an ask refused or never sent, an eighth; and at once when the
+    /// ballot it follows moves.
+    #[test]
+    fn the_next_freshness_ask_is_paced_by_how_the_last_one_went() {
+        use coord_collector::{FreshnessAnswerV1, FreshnessOutcomeV1, ReadRefusal};
+        use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition};
+        use std::time::{Duration, Instant};
+
+        let allowance = Duration::from_secs(8);
+        let mut recency = super::Recency::new(allowance);
+        let leader = ReplicaId([0; 16]);
+        let epoch = ConfigurationEpoch::new(1).unwrap();
+        let ballot = Ballot {
+            epoch,
+            number: 1,
+            leader,
+        };
+        let applied = ExecutionPosition::new(3).unwrap();
+        let through = |ask: u64| FreshnessAnswerV1 {
+            ballot,
+            ask,
+            outcome: FreshnessOutcomeV1::Through { position: applied },
+        };
+        let refused = |ask: u64| FreshnessAnswerV1 {
+            ballot,
+            ask,
+            outcome: FreshnessOutcomeV1::Refused {
+                reason: ReadRefusal::Expired,
+            },
+        };
+        let ms = Duration::from_millis(1);
+
+        let t0 = Instant::now();
+        assert!(recency.due(t0, ballot), "never asked: due at once");
+        assert_eq!(recency.next_ask_at(), None);
+
+        let first = recency.ask(t0, leader, ballot);
+        recency.on_answer(leader, &through(first), applied, t0);
+        assert!(recency.fresh(t0));
+        assert_eq!(recency.next_ask_at(), Some(t0 + allowance / 2));
+        assert!(!recency.due(t0 + allowance / 2 - ms, ballot));
+        assert!(recency.due(t0 + allowance / 2, ballot));
+        // The ballot it follows moves: due at once, period or not.
+        let moved = Ballot {
+            number: 2,
+            ..ballot
+        };
+        assert!(recency.due(t0 + ms, moved));
+
+        let t1 = t0 + allowance / 2;
+        let second = recency.ask(t1, leader, ballot);
+        recency.on_answer(leader, &refused(second), applied, t1);
+        assert_eq!(recency.next_ask_at(), Some(t1 + allowance / 8), "refused");
+        assert!(recency.due(t1 + allowance / 8, ballot));
+
+        let t2 = t1 + allowance / 8;
+        let third = recency.ask(t2, leader, ballot);
+        recency.unsent(third);
+        assert_eq!(recency.next_ask_at(), Some(t2 + allowance / 8), "unsent");
+        // An answer to an ask never sent stamps nothing.
+        let stamped = recency.last;
+        recency.on_answer(leader, &through(third), applied, t2);
+        assert_eq!(recency.last, stamped, "an unsent ask was answered");
+        assert_eq!(recency.last, Some(t0));
+
+        // Asked and answered again: back to half the allowance, and
+        // stamped at that ask's send time.
+        let t3 = t2 + allowance / 8;
+        let fourth = recency.ask(t3, leader, ballot);
+        assert_eq!(recency.next_ask_at(), Some(t3 + allowance / 2));
+        recency.on_answer(leader, &through(fourth), applied, t3 + ms);
+        assert!(recency.fresh(t3 + allowance));
+        assert!(!recency.fresh(t3 + allowance + ms));
+    }
+
+    /// An answer to an ask sent under one ballot stamps the voter even
+    /// when it arrives after the ballot it follows has moved (#320
+    /// follow-up). `Recency` keeps no ballot with an ask, and needs none.
+    ///
+    /// The answer says that a round the leader started after the ask
+    /// arrived was confirmed by a quorum still in the ask's ballot, and
+    /// that everything the leader proposed below the ask's index had
+    /// executed. A later ballot's commits need a quorum that has left the
+    /// ask's ballot, and that quorum shares a voter with the confirming
+    /// one, which left after it confirmed: after the ask arrived. So what
+    /// a later ballot commits is after the ask too, and is what the
+    /// allowance after the ask's send time bounds, as for any answer. An
+    /// answer covers everything committed before its ask arrived, and
+    /// nothing after, whichever ballot the voter follows by then.
+    #[test]
+    fn an_answer_after_the_ballot_moved_still_stamps_its_send_time() {
+        use coord_collector::{FreshnessAnswerV1, FreshnessOutcomeV1};
+        use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition};
+        use std::time::{Duration, Instant};
+
+        let allowance = Duration::from_secs(8);
+        let mut recency = super::Recency::new(allowance);
+        let leader = ReplicaId([0; 16]);
+        let next = ReplicaId([1; 16]);
+        let epoch = ConfigurationEpoch::new(1).unwrap();
+        let ballot = Ballot {
+            epoch,
+            number: 1,
+            leader,
+        };
+        let moved = Ballot {
+            epoch,
+            number: 2,
+            leader: next,
+        };
+        let applied = ExecutionPosition::new(3).unwrap();
+        let ms = Duration::from_millis(1);
+
+        let t0 = Instant::now();
+        let first = recency.ask(t0, leader, ballot);
+        // The ballot moves before the answer comes back, and the voter
+        // asks the new leader at once.
+        assert!(recency.due(t0 + ms, moved));
+        let second = recency.ask(t0 + ms, next, moved);
+        // The old leader's answer, under the old ballot, stamps the
+        // first ask's send time.
+        recency.on_answer(
+            leader,
+            &FreshnessAnswerV1 {
+                ballot,
+                ask: first,
+                outcome: FreshnessOutcomeV1::Through { position: applied },
+            },
+            applied,
+            t0 + 2 * ms,
+        );
+        assert_eq!(recency.last, Some(t0));
+        assert!(recency.fresh(t0 + allowance));
+        assert!(!recency.fresh(t0 + allowance + ms));
+        // An answer is taken only from the voter its ask went to: the
+        // new leader can't answer the old leader's ask.
+        recency.on_answer(
+            next,
+            &FreshnessAnswerV1 {
+                ballot: moved,
+                ask: first,
+                outcome: FreshnessOutcomeV1::Through { position: applied },
+            },
+            applied,
+            t0 + 3 * ms,
+        );
+        assert_eq!(recency.last, Some(t0));
+        // The new leader's answer to the ask sent to it stamps later.
+        recency.on_answer(
+            next,
+            &FreshnessAnswerV1 {
+                ballot: moved,
+                ask: second,
+                outcome: FreshnessOutcomeV1::Through { position: applied },
+            },
+            applied,
+            t0 + 3 * ms,
+        );
+        assert_eq!(recency.last, Some(t0 + ms));
     }
 
     /// Held evidence registers when it is due to be let go.
@@ -7560,6 +10285,70 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             "none",
         ] {
             assert_eq!(super::ack_frequency(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn reordering_thresholds_parse_from_the_environments_spelling() {
+        use coord_transport::Reordering;
+        assert_eq!(
+            super::reordering(" 16, 10 "),
+            Some(Reordering {
+                packets: 16,
+                time_eighths: 10,
+            })
+        );
+        // `quic` is QUIC's own thresholds, the default; `time` is loss by
+        // time alone.
+        assert_eq!(super::reordering("quic"), Some(Reordering::QUIC));
+        assert_eq!(super::reordering("3,9"), Some(Reordering::QUIC));
+        assert_eq!(super::reordering(" time "), Some(Reordering::BY_TIME));
+        assert_eq!(
+            super::reordering("3,32"),
+            Some(Reordering {
+                packets: 3,
+                time_eighths: Reordering::MAX_TIME_EIGHTHS,
+            })
+        );
+        // Below QUIC's is refused: the setting tolerates more, never less.
+        // Past four round trips is refused too: a loss would wait for the
+        // probe timeout.
+        for refused in [
+            "",
+            "16",
+            "16,",
+            ",10",
+            "2,10",
+            "16,8",
+            "3,33",
+            "3,100000",
+            "sixteen,10",
+            "16,1.25",
+            "off",
+        ] {
+            assert_eq!(super::reordering(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn congestion_and_initial_round_trip_parse_from_the_environments_spelling() {
+        use coord_transport::Congestion;
+        assert_eq!(super::congestion("cubic"), Some(Congestion::Cubic));
+        assert_eq!(super::congestion(" bbr "), Some(Congestion::Bbr));
+        assert_eq!(super::congestion("newreno"), Some(Congestion::NewReno));
+        for refused in ["", "BBR", "reno", "bbr2", "cubic,bbr"] {
+            assert_eq!(super::congestion(refused), None, "{refused:?}");
+        }
+        assert_eq!(
+            super::initial_rtt(" 140 "),
+            Some(std::time::Duration::from_millis(140))
+        );
+        assert_eq!(
+            super::initial_rtt("1000"),
+            Some(std::time::Duration::from_secs(1))
+        );
+        for refused in ["", "0", "1001", "140ms", "-1", "0.5"] {
+            assert_eq!(super::initial_rtt(refused), None, "{refused:?}");
         }
     }
 
@@ -7749,6 +10538,8 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             wif_rules: vec![serde_json::json!({ "issuer": "test" })],
             admin: hex(&[0xa; 16]),
             protocol_version: 1,
+            features: Vec::new(),
+            restores: None,
         };
         coord_membership::membership::Membership::from_genesis(&manifest).expect("membership")
     }
@@ -8000,6 +10791,67 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
     }
 
     /// The pieces of a divergence stop's description (task-d17).
+    /// A [`Fresh`] with an end reads its policy as stale from that end on,
+    /// looked at on each barrier and not once when it was built (#186
+    /// review): a release of many held disclosures can outlast the
+    /// allowance it started inside.
+    #[test]
+    fn a_fresh_source_with_an_end_is_stale_past_it() {
+        use coord_session::PolicySource as _;
+        // A source that would answer every barrier: whatever is not
+        // `Stale` came from it, so the wrapper let the read through.
+        struct Answers;
+        impl coord_session::PolicySource for Answers {
+            fn barrier(
+                &self,
+                _: coord_types::ids::NamespaceId,
+                _: &coord_types::ids::SessionId,
+            ) -> Result<coord_session::AuthorizationBarrier, coord_session::PolicyError>
+            {
+                Err(coord_session::PolicyError::Unavailable)
+            }
+        }
+        let read = |fresh: &super::Fresh<Answers>| {
+            fresh
+                .barrier(
+                    coord_types::ids::NamespaceId([5; 16]),
+                    &coord_types::ids::SessionId([3; 16]),
+                )
+                .err()
+        };
+        let now = std::time::Instant::now();
+        let ahead = super::Fresh {
+            source: Answers,
+            fresh: true,
+            until: Some(now + std::time::Duration::from_secs(3600)),
+        };
+        assert_eq!(read(&ahead), Some(coord_session::PolicyError::Unavailable));
+        assert!(ahead.fresh());
+        let lapsed = super::Fresh {
+            source: Answers,
+            fresh: true,
+            until: Some(now),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(read(&lapsed), Some(coord_session::PolicyError::Stale));
+        assert!(!lapsed.fresh());
+        let open_ended = super::Fresh {
+            source: Answers,
+            fresh: true,
+            until: None,
+        };
+        assert_eq!(
+            read(&open_ended),
+            Some(coord_session::PolicyError::Unavailable)
+        );
+        let stale = super::Fresh {
+            source: Answers,
+            fresh: false,
+            until: Some(now + std::time::Duration::from_secs(3600)),
+        };
+        assert_eq!(read(&stale), Some(coord_session::PolicyError::Stale));
+    }
+
     mod divergence {
         use coord_collector::{Differs, Mismatch, MismatchCheck, ReleaseOrigin, Said};
         use coord_storage::codecs::ExecutedRecordV1;
@@ -8199,6 +11051,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             MismatchCheck::HeldReleaseAgainstRecord,
             MismatchCheck::LateReleaseAgainstAnswer,
             MismatchCheck::CatchUpAgainstDonor,
+            MismatchCheck::DecidedNothingAgainstRelease,
         ] {
             let m = divergence::mismatch(check, |own| own.response_len += 1);
             let said = divergence::describe(&m);
@@ -8311,15 +11164,20 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
         }
 
         fn admitted(sequence: u64) -> AdmittedRequest {
-            let mut logical = LogicalRequest::new(
-                NS,
+            admitted_op(
+                sequence,
                 CanonicalOperation::Put(PutOp {
                     key: b"k".to_vec(),
                     value: b"v".to_vec(),
                     lease: None,
                     prev_kv: false,
                 }),
-            );
+            )
+        }
+
+        /// [`admitted`], for `operation` instead of a put of `k`.
+        fn admitted_op(sequence: u64, operation: CanonicalOperation) -> AdmittedRequest {
+            let mut logical = LogicalRequest::new(NS, operation);
             logical.canonicalize();
             let request = RequestV1::new(retry_key(sequence), &logical, 0, 0).unwrap();
             AdmittedRequest {
@@ -8371,6 +11229,62 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
         /// and held for `wait` or 2^32 records.
         fn held_leader(wait: Duration) -> (Voter<Journaled>, ManualHandle<ModelEngine>) {
             held_voter(me(), wait, [me()].into_iter().collect())
+        }
+
+        /// A lone leader, as [`held_leader`] with no hold, that has
+        /// executed one command (`admitted(1)`) and committed its
+        /// projection through it (#320): it has proposed, so it answers
+        /// a freshness ask, and its store is at the position it answers
+        /// with.
+        fn proposed_leader() -> (Voter<Journaled>, ManualHandle<ModelEngine>) {
+            proposed_leader_with(&[])
+        }
+
+        /// [`proposed_leader`], having also executed `then` from
+        /// connection 7, in order, after `admitted(1)`.
+        fn proposed_leader_with(
+            then: &[AdmittedRequest],
+        ) -> (Voter<Journaled>, ManualHandle<ModelEngine>) {
+            let (mut leader, handle) = held_leader(Duration::ZERO);
+            execute(&mut leader, &mut collector());
+            for request in then {
+                execute_admitted(
+                    &mut leader,
+                    &mut collector(),
+                    request,
+                    Origin::Connection(7),
+                );
+            }
+            let executed = match leader.node().machine() {
+                Machine::Leader(l) => l.executed_through(),
+                Machine::Follower(_) => unreachable!("a lone leader"),
+            };
+            for _ in 0..8 {
+                if leader.node().applier().projected_through() >= executed {
+                    break;
+                }
+                handle.run();
+                leader.settle().expect("settled");
+            }
+            assert_eq!(leader.node().applier().projected_through(), executed);
+            (leader, handle)
+        }
+
+        /// Turn `domain` until its policy is fresh, at most `turns` times,
+        /// a read round's spacing apart; whether it turned fresh.
+        async fn turn_until_fresh(
+            domain: &mut super::super::Domain<Journaled>,
+            api: &coord_transport::Transport,
+            turns: usize,
+        ) -> bool {
+            for _ in 0..turns {
+                domain.turn(api).await.expect("a turn");
+                if domain.policy_fresh() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
         }
 
         /// Voter `replica` of a ballot of `voters` that voter 1 leads
@@ -8459,6 +11373,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                 voters: voters.clone(),
                 replica,
                 incarnation,
+                store: coord_types::ids::StoreInstanceId(replica.0),
                 role: coord_consensus::ReplicaRole::Voter,
             };
             let quorum =
@@ -8541,9 +11456,19 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             sequence: u64,
             origin: Origin,
         ) -> Vec<Vec<u8>> {
+            execute_admitted(voter, collector, &admitted(sequence), origin)
+        }
+
+        /// [`execute_from`], for the admitted request `request`.
+        fn execute_admitted(
+            voter: &mut Voter<Journaled>,
+            collector: &mut Collector,
+            request: &AdmittedRequest,
+            origin: Origin,
+        ) -> Vec<Vec<u8>> {
             let executed = voter.node().executed;
             let Submitted::FanOut(fan_out) = collector
-                .submit(MonotonicMillis::ZERO, &admitted(sequence))
+                .submit(MonotonicMillis::ZERO, request)
                 .expect("submitted")
             else {
                 panic!("not new work")
@@ -8571,6 +11496,15 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             voter: Voter<Journaled>,
             collector: Collector,
         ) -> super::super::Domain<Journaled> {
+            domain_trusting(voter, collector, serde_json::json!({ "keys": [] }))
+        }
+
+        /// [`domain`], its frontend trusting the token keys `jwks`.
+        fn domain_trusting(
+            voter: Voter<Journaled>,
+            collector: Collector,
+            jwks: serde_json::Value,
+        ) -> super::super::Domain<Journaled> {
             let membership = super::membership();
             let dispatcher = Dispatcher::new(
                 Admission::new(CLUSTER, DOMAIN, AdmissionLimits::default()),
@@ -8583,7 +11517,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     coord_session::BindingConfig {
                         issuer: "https://sts.cluster-1".into(),
                         resource: "tuplesky://cluster-1".into(),
-                        jwks: serde_json::json!({ "keys": [] }),
+                        jwks,
                         cluster: CLUSTER,
                         domain: DOMAIN,
                     },
@@ -8594,7 +11528,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                 pending: coord_daemon::pending::Pending::new(),
                 answered: coord_daemon::metrics::Answered::default(),
                 local: None,
-                watches: std::collections::BTreeMap::new(),
+                watches: crate::delivery::Deliveries::default(),
                 counts: super::super::Counts::default(),
             };
             super::super::Domain::new(
@@ -8613,6 +11547,97 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
 
         /// An api-plane transport for a turn to send through; nothing in
         /// these tests reaches it.
+        /// A connection whose held bind ended with no session is closed at
+        /// the next turn, with the code and reason a bind refused at once
+        /// gets (#323 review): left open, its client waited out its whole
+        /// bind timeout for a close.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_held_bind_that_ends_unbound_closes_its_connection_on_the_next_turn() {
+            use coord_transport::{ALPN_API, CloseCode, Lane, TransportEvent};
+            use coord_transport_testkit::{TestBinder, TestCa};
+            use coord_types::wire_v1::{BoundedVec, HelloV1, MessageV1, PeerRole};
+            use quinn::crypto::rustls::QuicClientConfig;
+            let ca = TestCa::new();
+            let node = ca.issue("node-1", me(), inc(), PeerRole::Voter);
+            let client = ca.issue("client-1", ReplicaId([9; 16]), inc(), PeerRole::Client);
+            let mut binder = TestBinder::new(CLUSTER, DOMAIN);
+            binder.register(&node);
+            binder.register(&client);
+            let mut local = node.local(&ca, CLUSTER, DOMAIN, vec![1, 2]);
+            local.serves = Some(coord_transport::Class::Api);
+            let mut api = coord_transport::Transport::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                local,
+                std::sync::Arc::new(binder),
+                coord_transport::Limits::default(),
+            )
+            .unwrap();
+            // A client with a certificate, past `Hello`.
+            let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(ca.roots())
+                .with_client_auth_cert(client.chain.clone(), client.key.clone_key())
+                .unwrap();
+            config.alpn_protocols = vec![ALPN_API.to_vec()];
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(std::sync::Arc::new(
+                QuicClientConfig::try_from(config).unwrap(),
+            )));
+            let conn = endpoint
+                .connect(api.local_addr().unwrap(), &node.name)
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut control, _recv) = conn.open_bi().await.unwrap();
+            let hello = MessageV1::Hello(HelloV1 {
+                role: PeerRole::Client,
+                cluster_id: CLUSTER,
+                domain_id: DOMAIN,
+                incarnation: None,
+                capabilities: BoundedVec::new(vec![Lane::Unary.capability()]).unwrap(),
+            })
+            .encode()
+            .unwrap();
+            control.write_all(&hello).await.unwrap();
+            let connection = loop {
+                match tokio::time::timeout(Duration::from_secs(5), api.next_event())
+                    .await
+                    .expect("an event within the deadline")
+                    .expect("the endpoint is alive")
+                {
+                    TransportEvent::Connected { connection, .. } => break connection,
+                    _ => continue,
+                }
+            };
+            let (leader, _handle) = held_leader(Duration::from_secs(3600));
+            let mut domain = domain(leader, collector());
+            // What `answer` queues for a `Delivered::Unbound`.
+            domain
+                .unbound_closes
+                .push((connection.0, coord_session::BindError::Unavailable));
+            domain.turn(&api).await.expect("a turn");
+            assert!(domain.unbound_closes.is_empty(), "the turn took the close");
+            match tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .expect("closed within the deadline")
+            {
+                quinn::ConnectionError::ApplicationClosed(close) => {
+                    assert_eq!(
+                        close.error_code.into_inner(),
+                        CloseCode::Rejected as u64,
+                        "closed as a refused bind is"
+                    );
+                    assert_eq!(
+                        close.reason.as_ref(),
+                        coord_transport::BIND_UNAVAILABLE.as_bytes()
+                    );
+                }
+                other => panic!("not closed by the application: {other:?}"),
+            }
+        }
+
         fn transport() -> coord_transport::Transport {
             use coord_transport_testkit::{TestBinder, TestCa};
             let ca = TestCa::new();
@@ -8841,6 +11866,13 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                 (owed_open.len() as u64, owed_gone.len() as u64, 2),
                 "every frame handed off, one hand-off a collector"
             );
+            // Counted by kind only where the transport took the frame:
+            // the gone connection's are not (task-d88's R3).
+            assert_eq!(
+                returned_by_kind(&counts.api_frames),
+                owed_open.len() as u64,
+                "{counts:?}"
+            );
 
             // The collector's end hears every frame owed to it. One frame
             // a stream on the api plane, so the streams may be read in
@@ -8879,6 +11911,18 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
         /// and reaches the collector as the lane drains: nothing is let go
         /// (the +loss1 reading's fix 2, #185).
         ///
+        /// The frames counted as returned to a collector, every kind
+        /// summed (task-d88's R3).
+        fn returned_by_kind(frames: &coord_daemon::metrics::ApiFrames) -> u64 {
+            frames.fast_acks
+                + frames.slow_acks
+                + frames.leader_replies
+                + frames.other_evidence
+                + frames.releases
+                + frames.read_answers
+                + frames.other_returned
+        }
+
         /// One round owes the collector twice what its lane's queue holds.
         /// The hand-off admits what the queue takes and the transport
         /// refuses the rest for a full queue. That rest is kept, the loop
@@ -8928,6 +11972,13 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             );
             assert_eq!(counts.returned + counts.kept_returns, total as u64);
             assert_eq!(domain.unreturned.frames() as u64, counts.kept_returns);
+            // Counted by kind where the transport admits a frame, and only
+            // there (task-d88's R3): what is kept is not counted yet.
+            assert_eq!(
+                returned_by_kind(&counts.api_frames),
+                counts.returned,
+                "{counts:?}"
+            );
             // What is kept registers a wake, so a quiet domain takes the
             // turn that offers it again.
             let due = domain.unreturned.next_due().expect("kept frames are due");
@@ -8948,6 +11999,20 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             assert_eq!(
                 (counts.returned, counts.returned_again, counts.unreturnable),
                 (total as u64, counts.kept_returns, 0),
+                "{counts:?}"
+            );
+            // A kept frame is counted once, when an offer of it is
+            // admitted, and by its own kind.
+            assert_eq!(
+                returned_by_kind(&counts.api_frames),
+                total as u64,
+                "{counts:?}"
+            );
+            assert_eq!(
+                counts.api_frames.releases,
+                sent.iter()
+                    .filter(|f| f.kind == coord_collector::KIND_RELEASE)
+                    .count() as u64,
                 "{counts:?}"
             );
 
@@ -9099,6 +12164,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     payload: coord_consensus::ProtocolMessage::NewLeader {
                         ballot: higher,
                         executed: coord_types::ids::ExecutionPosition::ZERO,
+                        store: coord_types::ids::StoreInstanceId([0; 16]),
                     }
                     .encode(),
                 },
@@ -9321,13 +12387,16 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
 
         /// coordd's own guards on a non-voter's link (#272 review,
         /// 6849212225). A peer frame, and an api delivery of each kind a
-        /// voter sends a collector -- evidence, a release, a read answer
-        /// -- on a link bound as an observer or a learner is counted
-        /// unserved here and handed to nothing, though the replica it
-        /// names is a voter's. The voter's ballot does not move.
+        /// voter sends a collector -- evidence, a release, a read answer,
+        /// a freshness answer (#320) -- on a link bound as an observer or
+        /// a learner is counted unserved here and handed to nothing,
+        /// though the replica it names is a voter's. The voter's ballot
+        /// does not move.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_non_voters_frames_are_counted_unserved_and_reach_nothing() {
-            use coord_collector::wire::{KIND_EVIDENCE, KIND_READ_ANSWER, KIND_RELEASE};
+            use coord_collector::wire::{
+                KIND_EVIDENCE, KIND_FRESHNESS_ANSWER, KIND_READ_ANSWER, KIND_RELEASE,
+            };
             use coord_transport::{BoundIdentity, ConnectionId, Lane, TransportEvent};
             use coord_transport_testkit::bound_provenance;
 
@@ -9355,30 +12424,34 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     unserved + 1,
                     "a peer frame on a {role:?} link"
                 );
-                for kind in [KIND_EVIDENCE, KIND_RELEASE, KIND_READ_ANSWER] {
+                for kind in [
+                    KIND_EVIDENCE,
+                    KIND_RELEASE,
+                    KIND_READ_ANSWER,
+                    KIND_FRESHNESS_ANSWER,
+                ] {
                     let unserved = domain.frontend.counts.unserved;
-                    domain
-                        .on_transport(
-                            &mut api,
-                            TransportEvent::ApiDelivery {
-                                connection: ConnectionId(8),
-                                lane: Lane::Unary,
-                                identity: BoundIdentity {
-                                    role,
-                                    replica: Some(named),
-                                    incarnation: Some(inc()),
-                                    capabilities: Vec::new(),
-                                },
-                                provenance: Some(provenance),
-                                frame: coord_types::wire_v1::Frame {
-                                    kind,
-                                    version: 1,
-                                    payload: b"never read".to_vec(),
-                                },
+                    domain.on_transport(
+                        &mut api,
+                        TransportEvent::ApiDelivery {
+                            connection: ConnectionId(8),
+                            lane: Lane::Unary,
+                            identity: BoundIdentity {
+                                role,
+                                replica: Some(named),
+                                incarnation: Some(inc()),
+                                collector_of: None,
+                                capabilities: Vec::new(),
                             },
-                            &|| 0,
-                        )
-                        .await;
+                            provenance: Some(provenance),
+                            frame: coord_types::wire_v1::Frame {
+                                kind,
+                                version: 1,
+                                payload: b"never read".to_vec(),
+                            },
+                        },
+                        &|| 0,
+                    );
                     assert_eq!(
                         domain.frontend.counts.unserved,
                         unserved + 1,
@@ -9435,6 +12508,523 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     .projection_commit_due(),
                 None
             );
+        }
+
+        /// A policy allowance for the tests that let it run out: long
+        /// enough that a look and the check right after it fall inside
+        /// it on a loaded runner (#320 review), and the smallest a
+        /// configuration may name (`MIN_POLICY_STALENESS_MILLIS`).
+        const ALLOWANCE: Duration = Duration::from_millis(100);
+
+        /// A wait that runs past [`ALLOWANCE`].
+        const PAST_IT: Duration = Duration::from_millis(150);
+
+        /// Only a confirmed ask opens a voter's policy (#312, #320). A
+        /// lone leader that has proposed answers its own ask once a read
+        /// round confirms, and its store is at the position it answers
+        /// with; one that has proposed nothing refuses the ask, and stays
+        /// closed; a follower holding no link to the voter it follows has
+        /// nobody to ask; and the allowance runs out without another.
+        #[tokio::test]
+        async fn only_a_confirmed_ask_opens_the_policy() {
+            let api = transport();
+            let hour = Duration::from_secs(3600);
+            let (leader, _commits) = proposed_leader();
+            let mut leading = domain(leader, collector());
+            assert!(
+                !leading.policy_fresh(),
+                "nothing confirmed since it started"
+            );
+            assert!(
+                turn_until_fresh(&mut leading, &api, 8).await,
+                "it leads, a majority of one, and its store is at what it confirmed"
+            );
+
+            let (idle, _idle_commits) = held_leader(hour);
+            let mut idle = domain(idle, collector());
+            assert!(
+                !turn_until_fresh(&mut idle, &api, 4).await,
+                "a leader that has proposed nothing refuses the ask"
+            );
+
+            let voters: std::collections::BTreeSet<ReplicaId> =
+                (1..=3u8).map(|n| ReplicaId([n; 16])).collect();
+            let (follower, _its_commits) = held_voter(ReplicaId([2; 16]), hour, voters);
+            let mut following = domain(follower, collector());
+            assert!(
+                !turn_until_fresh(&mut following, &api, 4).await,
+                "no link to the voter it follows"
+            );
+
+            let (leader, _lapsing_commits) = proposed_leader();
+            let mut lapsing = domain(leader, collector()).policy_staleness(ALLOWANCE);
+            assert!(turn_until_fresh(&mut lapsing, &api, 8).await);
+            tokio::time::sleep(PAST_IT).await;
+            assert!(!lapsing.policy_fresh(), "the allowance ran out");
+            assert!(!lapsing.policy_open(), "and a look asks nobody");
+        }
+
+        /// A leader that has proposed nothing in its ballot refuses every
+        /// freshness ask, its own among them (#320). So in a domain where
+        /// every voter is stale -- a leader just elected, nobody writing --
+        /// nobody would turn fresh until a client wrote. What gets such a
+        /// domain fresh is the leader's expiry schedule: it takes lease
+        /// authority at its first scan, that epoch is the ballot's first
+        /// proposal, and once it has executed and the projection has it,
+        /// the leader's own ask is answered and the domain is fresh with
+        /// no client write. The control is the same idle leader with no
+        /// expiry schedule, driven the same way: it proposes nothing, and
+        /// stays closed. This is a leader's first ballot; a leader
+        /// elected again after its epoch is installed takes authority
+        /// again through `Expiry::renew`, which
+        /// `leases::tests::a_renewal_takes_authority_again_although_its_epoch_is_installed`
+        /// covers. Both run on [`ALLOWANCE`], so the ask after the first
+        /// one's refusal (an eighth of the allowance later) falls inside
+        /// the turns they get.
+        #[tokio::test]
+        async fn an_idle_leader_proposes_so_a_stale_domain_turns_fresh() {
+            let api = transport();
+            let hour = Duration::from_secs(3600);
+
+            let (idle, handle) = held_leader(hour);
+            assert!(idle.leads_with_nothing_proposed());
+            let mut control = domain(idle, collector()).policy_staleness(ALLOWANCE);
+            assert!(
+                !serve_until_fresh(&mut control, &handle, &api, 32).await,
+                "with no expiry schedule nothing proposes, and nothing answers its ask"
+            );
+            assert!(voter(&mut control).leads_with_nothing_proposed());
+
+            let (idle, handle) = held_leader(hour);
+            let mut scheduled = domain(idle, collector())
+                .policy_staleness(ALLOWANCE)
+                .with_expiry(crate::leases::Expiry::new(CLUSTER, DOMAIN));
+            assert!(!scheduled.policy_fresh());
+            assert!(
+                serve_until_fresh(&mut scheduled, &handle, &api, 32).await,
+                "a leader with nothing proposed took lease authority, and its ask was answered"
+            );
+            assert!(!voter(&mut scheduled).leads_with_nothing_proposed());
+        }
+
+        /// Serve `domain` as the loop does, at most `turns` times a read
+        /// round's spacing apart, until its policy is fresh: a turn, the
+        /// flush that makes what it proposed durable, and whatever the
+        /// materializer behind `handle` committed. Whether it turned
+        /// fresh.
+        async fn serve_until_fresh(
+            domain: &mut super::super::Domain<Journaled>,
+            handle: &ManualHandle<ModelEngine>,
+            api: &coord_transport::Transport,
+            turns: usize,
+        ) -> bool {
+            for _ in 0..turns {
+                domain.turn(api).await.expect("a turn");
+                assert!(
+                    !domain.stops_on_flush(api, super::super::Flush::Idle),
+                    "journaled"
+                );
+                if handle.run() {
+                    assert!(!domain.stops_on_settle(api), "settled");
+                }
+                if domain.policy_fresh() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        }
+
+        /// A quiet voter asks again before its allowance runs out (#320):
+        /// the loop wakes for the next ask (`next_deadline`), half an
+        /// allowance after the last, so a quiet spell closes nothing
+        /// while the leader answers. Past the allowance with no turn, the
+        /// policy is closed -- a look takes what the store reached, and
+        /// asks nobody -- and the next turn's ask opens it again.
+        #[tokio::test]
+        async fn a_quiet_voter_asks_again_before_its_allowance_runs_out() {
+            let api = transport();
+            let (leader, _commits) = proposed_leader();
+            let mut quiet = domain(leader, collector()).policy_staleness(ALLOWANCE);
+            assert!(turn_until_fresh(&mut quiet, &api, 8).await);
+            let asked = quiet.recency.last_ask.expect("asked").0;
+            assert_eq!(
+                quiet.recency.next_ask_at(),
+                Some(asked + ALLOWANCE / 2),
+                "the next ask is due half an allowance after the last"
+            );
+            assert!(
+                quiet
+                    .next_deadline()
+                    .is_some_and(|at| at <= asked + ALLOWANCE / 2),
+                "and the loop wakes for it"
+            );
+            tokio::time::sleep(PAST_IT).await;
+            assert!(!quiet.policy_open(), "past the allowance with no ask");
+            assert!(
+                turn_until_fresh(&mut quiet, &api, 8).await,
+                "the next turn asks, and is answered"
+            );
+        }
+
+        /// An answer that waits only on a projection commit held for a
+        /// larger one (task-d86) asks for that commit (#320). A lone
+        /// leader whose commits are held for an hour answers its own ask
+        /// at a position its journal holds and its committed projection
+        /// does not: nothing else would end the hold, so the voter asks
+        /// for the commit, the next turn lends it, and once it is back
+        /// the policy is fresh.
+        #[tokio::test]
+        async fn an_answer_asks_for_the_projection_commit_it_waits_on() {
+            let api = transport();
+            let (mut leader, handle) = held_leader(Duration::from_secs(3600));
+            execute(&mut leader, &mut collector());
+            assert_eq!(handle.waiting(), 0, "the group's commit is held");
+            let mut domain = domain(leader, collector());
+            let mut fresh = false;
+            for _ in 0..8 {
+                domain.turn(&api).await.expect("a turn");
+                if handle.run() {
+                    voter(&mut domain).settle().expect("settled");
+                }
+                if domain.policy_open() {
+                    fresh = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                fresh,
+                "the voter asked for the held commit, and turned fresh"
+            );
+        }
+
+        /// The fourth read of a voter's policy, a retried request answered
+        /// from its retained record (`Domain::retained`), goes through the
+        /// staleness cap as the other three do (#320 review): while fresh
+        /// the record's result is disclosed; past the allowance with no
+        /// confirmed ask, the retry is answered pending, not withheld.
+        #[tokio::test]
+        async fn a_retained_answer_goes_through_the_staleness_cap() {
+            use coord_authn::ClockHealth;
+            use coord_session::Ingress;
+            use coord_sts::{KeyRing, ServiceClaims, SigningKey};
+            use coord_types::logical_v1::{KeyRange, RangeOp};
+            use coord_types::wire_v1::{OutcomeV1, decode_stream};
+
+            const NOW: u64 = 1_700_000_000;
+            const CONNECTION: u64 = 7;
+            let health = ClockHealth::healthy(NOW, 5);
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let ring =
+                KeyRing::new(SigningKey::from_pkcs8_der("sts-1", &key.serialize_der()).unwrap());
+            let credential = ring
+                .sign(&ServiceClaims {
+                    iss: "https://sts.cluster-1".into(),
+                    sub: super::hex(&ALICE.0),
+                    aud: "tuplesky://cluster-1".into(),
+                    sid: super::hex(&SESSION.0),
+                    scope: PolicyAction::FULL_CEILING,
+                    rule: super::hex(&SESSION.0),
+                    generation: 1,
+                    jti: super::hex(&[9u8; 32]),
+                    iat: NOW,
+                    exp: NOW + 1000,
+                })
+                .unwrap()
+                .into_bytes();
+            let bind = frame(&coord_session::bind_frame(&credential).unwrap());
+            // A read of `k` the leader executed, and its retry. A put's
+            // acknowledgement discloses nothing, so the gate passes it
+            // without reading the policy; a read's result is gated.
+            let read = admitted_op(
+                2,
+                CanonicalOperation::Range(RangeOp {
+                    range: KeyRange::exact(b"k".to_vec()),
+                    revision: None,
+                    limit: 0,
+                    keys_only: false,
+                    count_only: false,
+                }),
+            );
+            let retry = frame(&read.frame);
+            let outcome = |answered: Option<Vec<u8>>| -> OutcomeV1 {
+                match decode_stream(&answered.expect("the record answers"))
+                    .unwrap()
+                    .as_slice()
+                {
+                    [MessageV1::Response(response)] => response.outcome.clone(),
+                    other => panic!("{other:?}"),
+                }
+            };
+
+            let api = transport();
+            let (leader, _commits) = proposed_leader_with(std::slice::from_ref(&read));
+            let mut domain =
+                domain_trusting(leader, collector(), ring.jwks()).policy_staleness(ALLOWANCE);
+            assert!(turn_until_fresh(&mut domain, &api, 8).await);
+            assert!(matches!(
+                domain.admit(&health, MonotonicMillis::new(0), CONNECTION, &bind),
+                Ingress::Bound(_)
+            ));
+            let answered = outcome(domain.retained(&health, CONNECTION, &retry));
+            assert!(matches!(answered, OutcomeV1::Ok { .. }), "{answered:?}");
+
+            tokio::time::sleep(PAST_IT).await;
+            let f = &domain.frontend.frontend;
+            let (denied, deferred) = (f.denied, f.deferred);
+            let answered = outcome(domain.retained(&health, CONNECTION, &retry));
+            assert!(matches!(answered, OutcomeV1::Pending), "{answered:?}");
+            let f = &domain.frontend.frontend;
+            assert_eq!(
+                (f.denied, f.deferred),
+                (denied, deferred + 1),
+                "deferred, not denied"
+            );
+            // Control: the record, read as fresh, answers.
+            let answered = outcome(super::super::retained_answer(
+                &mut domain.frontend.frontend,
+                domain.backing.applier().store(),
+                true,
+                &health,
+                CONNECTION,
+                &retry,
+            ));
+            assert!(matches!(answered, OutcomeV1::Ok { .. }), "{answered:?}");
+        }
+
+        /// Every read of a voter's policy that the serving loop makes
+        /// goes through the staleness cap (#320 review): a frame's
+        /// admission, an answer's gate and a watch's pump, each through
+        /// the `Domain` method the loop calls. Two voters over the same
+        /// store, with the same caller and grants: a lone leader whose
+        /// own freshness ask was confirmed, and a follower of three with
+        /// no peer plane, whose ask goes nowhere. The follower binds
+        /// nothing; output for a caller bound while it was fresh is held
+        /// as pending, not withheld; and that caller's watch closes as
+        /// source-lost at the last revision it was given, not as
+        /// unauthorized. The leader does each. The fourth read, a
+        /// retained answer, is
+        /// `a_retained_answer_goes_through_the_staleness_cap`.
+        #[tokio::test]
+        async fn every_read_of_a_voters_policy_goes_through_the_staleness_cap() {
+            use coord_authn::ClockHealth;
+            use coord_collector::Action;
+            use coord_session::{BindError, Ingress, StorePolicySource};
+            use coord_state::Response;
+            use coord_state::plan::{KvEvent, KvEventKind, Outcome};
+            use coord_state::view::KvEntry;
+            use coord_storage::WatchHub;
+            use coord_storage::views::ViewBudget;
+            use coord_sts::{KeyRing, ServiceClaims, SigningKey};
+            use coord_types::ids::KvRevision;
+            use coord_types::logical_v1::{KeyRange, RangeOp};
+            use coord_types::wire_v1::{
+                BoundedBytes, OutcomeV1, ResponseV1, WatchOpenV1, decode_stream,
+            };
+
+            const NOW: u64 = 1_700_000_000;
+            const CONNECTION: u64 = 7;
+            const WATCH: u64 = 9;
+            let health = ClockHealth::healthy(NOW, 5);
+            let at = MonotonicMillis::new(0);
+
+            // The caller's credential, its read of `k`, the answer to it,
+            // and a watch over `k`.
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let ring =
+                KeyRing::new(SigningKey::from_pkcs8_der("sts-1", &key.serialize_der()).unwrap());
+            let credential = ring
+                .sign(&ServiceClaims {
+                    iss: "https://sts.cluster-1".into(),
+                    sub: super::hex(&ALICE.0),
+                    aud: "tuplesky://cluster-1".into(),
+                    sid: super::hex(&SESSION.0),
+                    scope: PolicyAction::FULL_CEILING,
+                    rule: super::hex(&SESSION.0),
+                    generation: 1,
+                    jti: super::hex(&[9u8; 32]),
+                    iat: NOW,
+                    exp: NOW + 1000,
+                })
+                .unwrap()
+                .into_bytes();
+            let bind = frame(&coord_session::bind_frame(&credential).unwrap());
+            let mut logical = LogicalRequest::new(
+                NS,
+                CanonicalOperation::Range(RangeOp {
+                    range: KeyRange::exact(b"k".to_vec()),
+                    revision: None,
+                    limit: 0,
+                    keys_only: false,
+                    count_only: false,
+                }),
+            );
+            logical.canonicalize();
+            let read = frame(
+                &MessageV1::Request(RequestV1::new(retry_key(2), &logical, 0, 0).unwrap())
+                    .encode()
+                    .unwrap(),
+            );
+            let command = coord_types::CommandId::derive(&retry_key(2), &logical).unwrap();
+            let revision = KvRevision::new(1).unwrap();
+            let result = postcard::to_allocvec(&Response {
+                revision,
+                outcome: Outcome::Range {
+                    items: vec![],
+                    count: 0,
+                    more: false,
+                },
+            })
+            .unwrap();
+            let answer = || coord_collector::Delivery {
+                connection: CONNECTION,
+                retry_key: retry_key(2),
+                frame: MessageV1::Response(ResponseV1 {
+                    command_id: command,
+                    outcome: OutcomeV1::Ok {
+                        revision: Some(revision),
+                        result: BoundedBytes::new(result.clone()).unwrap(),
+                    },
+                })
+                .encode()
+                .unwrap(),
+            };
+            let open = frame(
+                &MessageV1::WatchOpen(WatchOpenV1 {
+                    watch_id: WATCH,
+                    namespace: NS,
+                    key: BoundedBytes::new(b"a".to_vec()).unwrap(),
+                    range_end: Some(BoundedBytes::new(b"m".to_vec()).unwrap()),
+                    start_revision: None,
+                    prev_kv: false,
+                    progress_notify: false,
+                })
+                .encode()
+                .unwrap(),
+            );
+            // A put of `k` at the hub's next revision; which one.
+            let publish = |hub: &WatchHub| -> u64 {
+                let next = KvRevision::new(hub.published().get() + 1).unwrap();
+                hub.publish(
+                    NS,
+                    next,
+                    &[KvEvent {
+                        kind: KvEventKind::Put,
+                        key: b"k".to_vec(),
+                        entry: Some(KvEntry {
+                            value: b"v".to_vec(),
+                            create_revision: next,
+                            mod_revision: next,
+                            version: 1,
+                            lease: None,
+                            lease_generation: None,
+                        }),
+                        prev: None,
+                    }],
+                )
+                .unwrap();
+                next.get()
+            };
+            let kinds = |frames: &[Vec<u8>]| -> Vec<String> {
+                frames
+                    .iter()
+                    .map(|f| match decode_stream(f).unwrap().remove(0) {
+                        MessageV1::WatchEvents(e) => format!("events@{}", e.revision.get()),
+                        MessageV1::WatchClose(c) => format!(
+                            "close:{:?}@{}",
+                            c.reason,
+                            c.last_complete_revision.map_or(0, KvRevision::get)
+                        ),
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            };
+
+            let hour = Duration::from_secs(3600);
+            let api = transport();
+            let (leader, _commits) = proposed_leader();
+            let mut fresh = domain_trusting(leader, collector(), ring.jwks());
+            assert!(turn_until_fresh(&mut fresh, &api, 8).await);
+            let voters: std::collections::BTreeSet<ReplicaId> =
+                (1..=3u8).map(|n| ReplicaId([n; 16])).collect();
+            let (follower, _its_commits) = held_voter(ReplicaId([2; 16]), hour, voters);
+            let mut stale = domain_trusting(follower, collector(), ring.jwks());
+
+            // Admission: the stale voter binds nothing; the fresh one binds.
+            assert!(matches!(
+                stale.admit(&health, at, CONNECTION, &bind),
+                Ingress::Rejected(BindError::Stale)
+            ));
+            assert!(matches!(
+                fresh.admit(&health, at, CONNECTION, &bind),
+                Ingress::Bound(_)
+            ));
+            // The same caller bound on the follower while it was fresh:
+            // its store read with nothing in the way.
+            let stale_hub = stale.backing.applier().hub().clone();
+            {
+                let store = StorePolicySource {
+                    store: stale.backing.applier().store(),
+                    budget: ViewBudget::default(),
+                };
+                assert!(matches!(
+                    stale
+                        .frontend
+                        .frontend
+                        .on_frame(&health, at, CONNECTION, &bind, &stale_hub, &store),
+                    Ingress::Bound(_)
+                ));
+            }
+
+            // An answer: the read is admitted on both, a request admission
+            // reads no barrier, and its output is gated.
+            for domain in [&mut stale, &mut fresh] {
+                assert!(matches!(
+                    domain.admit(&health, at, CONNECTION, &read),
+                    Ingress::Action(_)
+                ));
+                domain.answer(answer());
+            }
+            let gated = |domain: &super::super::Domain<Journaled>| {
+                let f = &domain.frontend.frontend;
+                (f.deferred, f.denied)
+            };
+            assert_eq!(gated(&stale), (1, 0), "held as pending, not withheld");
+            assert_eq!(gated(&fresh), (0, 0), "answered");
+
+            // A watch: opened on both, a revision given to the caller on
+            // the follower while it was fresh, then the next one pumped
+            // through the loop's own call.
+            let mut watching = Vec::new();
+            for domain in [&mut stale, &mut fresh] {
+                let registration = match domain.admit(&health, at, CONNECTION, &open) {
+                    Ingress::Action(Action::WatchOpened { registration, .. }) => registration,
+                    other => panic!("{other:?}"),
+                };
+                let hub = domain.backing.applier().hub().clone();
+                hub.replay_complete(registration.id).unwrap();
+                watching.push(publish(&hub));
+            }
+            let given = watching[0];
+            {
+                let store = StorePolicySource {
+                    store: stale.backing.applier().store(),
+                    budget: ViewBudget::default(),
+                };
+                let frames = stale
+                    .frontend
+                    .frontend
+                    .pump_watch(&health, CONNECTION, WATCH, &stale_hub, &store);
+                assert_eq!(kinds(&frames), [format!("events@{given}")]);
+            }
+            publish(&stale_hub);
+            let frames = stale.pump_watch(&health, CONNECTION, WATCH, &stale_hub);
+            assert_eq!(kinds(&frames), [format!("close:SourceLost@{given}")]);
+            assert_eq!(gated(&stale), (1, 0), "a source lost is not a denial");
+            let fresh_hub = fresh.backing.applier().hub().clone();
+            let frames = fresh.pump_watch(&health, CONNECTION, WATCH, &fresh_hub);
+            assert_eq!(kinds(&frames), [format!("events@{}", watching[1])]);
         }
 
         /// A half-established entry's record is found within one commit

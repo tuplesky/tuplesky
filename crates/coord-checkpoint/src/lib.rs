@@ -66,17 +66,22 @@
 pub mod export;
 pub mod feature;
 pub mod floor;
+pub mod fs;
 pub mod handoff;
 pub mod install;
 pub mod local;
 pub mod maintain;
 pub mod manifest;
+pub mod peer_store;
 pub mod restore;
 pub mod store;
 pub mod trim;
 pub mod verify;
 
-pub use export::{CheckpointOrigin, ExportError, ExportLimits, common_state_bytes, export_shared};
+pub use export::{
+    CheckpointOrigin, ExportError, ExportLimits, StateRoot, common_state_bytes, export_shared,
+    state_root,
+};
 pub use local::{
     InstallLocalError, InstallLocalLimits, LocalCheckpointV1, LocalError, LocalLimits,
     LocalManifestV1, LocalPin, export_local, install_local, verify_local,
@@ -93,6 +98,7 @@ pub use floor::{
     ActivatedFloorV1, CheckpointReadinessV1, RecoveryObligation, RecoveryReport, activate_floor,
     publish_activation, read_readiness, record_readiness, recovery_obligation,
 };
+pub use fs::{ImageFs, RealFs};
 pub use handoff::{
     HandoffActivationV1, LocalEvidence, TerminalCertificateV1, TerminalInstallV1, TerminalStateV1,
     activate_successor, publish_certificate, publish_handoff_activation, published_certificate,
@@ -100,9 +106,12 @@ pub use handoff::{
 };
 pub use maintain::{
     BaselineError, LocalBaseline, Phases, Pinned, Publication, QueuedPointer, Written,
-    reclaim_local,
+    attach_at_baseline, reclaim_local,
 };
-pub use store::{LocalCheckpointStore, SharedImageStore, StoreError};
+pub use store::{
+    LocalCheckpointStore, SharedImageStore, StoreError, StreamedChunks, StreamedError,
+    StreamedImage,
+};
 
 pub use install::{
     ChunkSet, InstallError, InstallLimits, InstallRequirements, Installed, InstalledCheckpointV1,

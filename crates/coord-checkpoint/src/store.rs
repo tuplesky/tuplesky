@@ -38,20 +38,28 @@
 //! published that image, so not finding it is damage, not absence.
 
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use coord_journal_api::frontier::{CheckpointPointerV1, LOCAL_CHECKPOINT_FORMAT_V1};
 use coord_journal_api::record::RecordOrigin;
 use coord_types::identity::Digest32;
 
-use crate::local::{LocalCheckpointV1, LocalError, LocalManifestV1, verify_local};
+use crate::fs::{ImageFs, RealFs};
+use crate::local::{
+    ChunkChecks, ChunkSink, LocalCheckpointV1, LocalError, LocalLimits, LocalManifestV1,
+    check_manifest, export_into, verify_local, verify_local_each,
+};
 use crate::manifest::{
     ArtifactError, ChunkV1, MAX_CHUNK_BYTES, MAX_MANIFEST_BYTES, SharedCheckpointV1,
     SharedManifestV1,
 };
 use crate::verify::verify_shared;
+use coord_store_api::engine::OrderedRead;
+use coord_types::ids::LocalJournalSeq;
 
 /// Name of the manifest inside an image directory.
 const MANIFEST: &str = "manifest.bin";
@@ -98,9 +106,118 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+impl From<LocalError> for StoreError {
+    fn from(e: LocalError) -> Self {
+        StoreError::Invalid(e)
+    }
+}
+
 impl From<io::Error> for StoreError {
     fn from(e: io::Error) -> Self {
         StoreError::Io(e)
+    }
+}
+
+/// Why [`LocalCheckpointStore::write_streamed`] stopped: the export, as
+/// [`export_local`](crate::local::export_local) would have, or the image's
+/// files. Either way the pending directory is removed (best effort), and
+/// whatever is left of it is no image and is reclaimed as one.
+#[derive(Debug)]
+pub enum StreamedError {
+    /// The export failed, or the caller's check after a chunk refused.
+    Export(LocalError),
+    /// Writing the image failed.
+    Image(StoreError),
+}
+
+impl From<LocalError> for StreamedError {
+    fn from(e: LocalError) -> Self {
+        StreamedError::Export(e)
+    }
+}
+
+impl From<io::Error> for StreamedError {
+    fn from(e: io::Error) -> Self {
+        StreamedError::Image(StoreError::Io(e))
+    }
+}
+
+impl fmt::Display for StreamedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StreamedError::Export(e) => write!(f, "checkpoint export: {e}"),
+            StreamedError::Image(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for StreamedError {}
+
+/// What [`LocalCheckpointStore::write_streamed`] wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamedImage {
+    /// The pointer that would select it.
+    pub pointer: CheckpointPointerV1,
+    /// Time spent writing and syncing its files and directories, inside
+    /// the export's time and after it.
+    pub write: Duration,
+}
+
+/// Chunks written by [`LocalCheckpointStore::stream_chunks`] and not yet
+/// sealed into an image: no snapshot is held by it, and only
+/// [`StreamedChunks::seal`] seals it, into the store that wrote it.
+/// Dropped unsealed, its pending directory stays until reclaim removes it.
+#[must_use]
+#[derive(Debug)]
+pub struct StreamedChunks {
+    /// The store whose root holds the pending directory: the image is
+    /// sealed there and nowhere else (#378 review).
+    store: LocalCheckpointStore,
+    /// The attempt's pending directory; `None` if it couldn't be made.
+    pending: Option<PathBuf>,
+    /// The manifest, or why the export stopped.
+    exported: Result<LocalManifestV1, StreamedError>,
+    /// Time spent writing and syncing files so far.
+    write: Duration,
+}
+
+impl StreamedChunks {
+    /// Seal the image in the store that wrote its chunks: see
+    /// [`LocalCheckpointStore::write_streamed`].
+    pub fn seal(self) -> Result<StreamedImage, StreamedError> {
+        let StreamedChunks {
+            store,
+            pending,
+            exported,
+            write,
+        } = self;
+        store.seal_streamed(pending, exported, write)
+    }
+}
+
+/// A chunk sealed by the export, written to the pending directory at
+/// once and then dropped (task-d126).
+struct ToFiles<'a, F> {
+    fs: &'a dyn ImageFs,
+    pending: &'a Path,
+    checks: ChunkChecks,
+    after: F,
+    write: Duration,
+}
+
+impl<F: FnMut() -> Result<(), LocalError>> ChunkSink for ToFiles<'_, F> {
+    type Error = StreamedError;
+
+    fn sealed(&mut self, chunk: ChunkV1, encoded: &[u8]) -> Result<(), StreamedError> {
+        // The descriptor was made from `encoded` just now; what is left
+        // to check is the rows' order across chunks and their counts.
+        self.checks.sealed(&chunk)?;
+        let started = Instant::now();
+        self.fs
+            .write_synced(&self.pending.join(chunk_name(chunk.ordinal)), encoded)?;
+        self.write += started.elapsed();
+        (self.after)()?;
+        Ok(())
     }
 }
 
@@ -110,23 +227,9 @@ impl From<ArtifactError> for StoreError {
     }
 }
 
-/// Sync one directory's own metadata, so a rename or creation inside it
-/// survives. Opening a directory for reading is enough on the platforms
-/// this build supports.
-fn sync_dir(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
-/// Write `bytes` to `path` and sync the file itself.
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-fn read_bounded(path: &Path, bound: usize) -> Result<Vec<u8>, StoreError> {
-    let mut file = match File::open(path) {
-        Ok(f) => f,
+fn read_bounded(fs: &dyn ImageFs, path: &Path, bound: usize) -> Result<Vec<u8>, StoreError> {
+    let bytes = match fs.read_bounded(path, bound as u64) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(StoreError::Quarantine {
                 reason: "a file the manifest names is missing",
@@ -134,18 +237,88 @@ fn read_bounded(path: &Path, bound: usize) -> Result<Vec<u8>, StoreError> {
         }
         Err(e) => return Err(StoreError::Io(e)),
     };
-    let mut bytes = Vec::new();
-    // One byte over the bound is read deliberately: a file that is too
-    // long is damage to report, not a prefix to accept.
-    Read::by_ref(&mut file)
-        .take(bound as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    // The seam reads one byte over the bound deliberately: a file that
+    // is too long is damage to report, not a prefix to accept.
     if bytes.len() > bound {
         return Err(StoreError::Quarantine {
             reason: "a file the manifest names is longer than the artifact allows",
         });
     }
     Ok(bytes)
+}
+
+/// Open (creating) `root` on `fs`, and sync every directory of its path
+/// into its parent, innermost first, up to the first ancestor this
+/// process may not read.
+///
+/// Syncing only the root's parent left a created grandparent's entry
+/// unsynced, so a crash could lose the whole directory and every image
+/// in it (task-j05 step 4's matrix found it, as #210 found it in the
+/// journal adapter). Syncing only what this call created would not do
+/// either: an open stopped after `create_dir_all` and before the syncs
+/// leaves the directories there, and the next open would create none of
+/// them (step 4's review). So every open syncs the path; a directory
+/// sync with nothing to write is cheap, and opens are rare.
+///
+/// The walk stops at an ancestor it may not open for reading (#366
+/// review): a service can own its state directory beneath one it may
+/// only search. Nothing this process created is above such a directory,
+/// since a directory it made it can read, so the entries it is
+/// responsible for are all below it.
+fn open_root(fs: &dyn ImageFs, root: &Path) -> Result<(), StoreError> {
+    fs.create_dir_all(root)?;
+    let mut at = root;
+    loop {
+        let parent = match at.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            Some(_) => Path::new("."),
+            None => break,
+        };
+        match fs.sync_dir(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
+            Err(e) => return Err(e.into()),
+        }
+        if parent == Path::new(".") {
+            break;
+        }
+        at = parent;
+    }
+    Ok(())
+}
+
+/// Whether the image directories `pending` (just written) and `image`
+/// (already in place) hold the same files with the same bytes: a rewrite
+/// of an image that may keep it in place.
+///
+/// A file missing from `image` is a difference, since that is damage the
+/// rewrite repairs. Any other error reading either copy is returned, not
+/// taken as a difference (#366 review): a read that failed, of the new
+/// copy above all, says nothing about the published one, and taking it
+/// for a difference would remove an image a durable pointer may name.
+fn same_image(fs: &dyn ImageFs, pending: &Path, image: &Path) -> Result<bool, StoreError> {
+    let names = |dir: &Path| -> Result<Vec<String>, StoreError> {
+        let mut out: Vec<String> = fs.read_dir(dir)?.into_iter().map(|e| e.name).collect();
+        out.sort();
+        Ok(out)
+    };
+    let (left, right) = (names(pending)?, names(image)?);
+    if left != right {
+        return Ok(false);
+    }
+    let bound = MAX_CHUNK_BYTES.max(MAX_MANIFEST_BYTES) as u64;
+    for name in &left {
+        let new = fs.read_bounded(&pending.join(name), bound)?;
+        let old = match fs.read_bounded(&image.join(name), bound) {
+            Ok(old) => old,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if new != old {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn chunk_name(ordinal: u32) -> String {
@@ -156,17 +329,22 @@ fn chunk_name(ordinal: u32) -> String {
 #[derive(Clone, Debug)]
 pub struct LocalCheckpointStore {
     root: PathBuf,
+    fs: Arc<dyn ImageFs>,
 }
 
 impl LocalCheckpointStore {
     /// Open (creating) the directory `root`, syncing its creation.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
-        fs::create_dir_all(root)?;
-        if let Some(parent) = root.parent() {
-            sync_dir(parent)?;
-        }
+        Self::open_on(root, Arc::new(RealFs))
+    }
+
+    /// [`LocalCheckpointStore::open`] on the file system `fs`: a crash
+    /// test's seam (task-j05, step 4).
+    pub fn open_on(root: &Path, fs: Arc<dyn ImageFs>) -> Result<Self, StoreError> {
+        open_root(fs.as_ref(), root)?;
         Ok(LocalCheckpointStore {
             root: root.to_path_buf(),
+            fs,
         })
     }
 
@@ -193,37 +371,218 @@ impl LocalCheckpointStore {
     /// under the same name, because the name is the image's own
     /// identity.
     pub fn write(&self, checkpoint: &LocalCheckpointV1) -> Result<CheckpointPointerV1, StoreError> {
-        verify_local(checkpoint).map_err(StoreError::Invalid)?;
         let manifest = checkpoint.manifest.encode()?;
         let checkpoint_id = checkpoint.manifest.root;
         let pending = self.root.join(format!("{PENDING}{}", hex(&checkpoint_id)));
         // A leftover pending directory of an interrupted attempt is not
         // evidence of anything; it is replaced.
-        if pending.exists() {
-            fs::remove_dir_all(&pending)?;
+        if self.fs.exists(&pending) {
+            self.fs.remove_dir_all(&pending)?;
         }
-        fs::create_dir(&pending)?;
-        for chunk in &checkpoint.chunks {
-            let encoded = chunk.encode()?;
-            write_synced(&pending.join(chunk_name(chunk.ordinal)), &encoded)?;
+        self.fs.create_dir(&pending)?;
+        // Each chunk is written from the bytes its verification encoded,
+        // so a chunk is encoded once here (task-d92). The image is not
+        // known to verify until the walk returns, and until then it is
+        // only a pending directory, which nothing reads.
+        let written = verify_local_each(checkpoint, |chunk, encoded| {
+            self.fs
+                .write_synced(&pending.join(chunk_name(chunk.ordinal)), encoded)
+                .map_err(StoreError::Io)
+        });
+        if let Err(e) = written {
+            let _ = self.fs.remove_dir_all(&pending);
+            return Err(e);
         }
-        write_synced(&pending.join(MANIFEST), &manifest)?;
+        self.seal(&pending, &checkpoint.manifest, &manifest)
+    }
+
+    /// [`LocalCheckpointStore::write`] of the image [`export_local`]
+    /// would produce from `view`, with each chunk written to its file as
+    /// soon as it is sealed (task-d126), so the export holds one chunk at
+    /// a time rather than the whole image. The files, the manifest and
+    /// the pointer are the same bytes `write` would make of
+    /// `export_local`'s image of the same view, and the order is the same:
+    /// every file synced, the pending directory synced, renamed into
+    /// place, the root synced.
+    ///
+    /// [`LocalCheckpointStore::stream_chunks`] then
+    /// [`StreamedChunks::seal`]; a caller that pins a
+    /// snapshot for the export calls the two itself, to release the
+    /// snapshot between them.
+    ///
+    /// [`export_local`]: crate::local::export_local
+    pub fn write_streamed<V: OrderedRead>(
+        &self,
+        view: &V,
+        origin: RecordOrigin,
+        represented: LocalJournalSeq,
+        limits: &LocalLimits,
+        after: impl FnMut() -> Result<(), LocalError>,
+    ) -> Result<StreamedImage, StreamedError> {
+        let chunks = self.stream_chunks(view, origin, represented, limits, after);
+        chunks.seal()
+    }
+
+    /// The first half of [`LocalCheckpointStore::write_streamed`]: export
+    /// from `view` and write each chunk to a pending directory of this
+    /// attempt's own as it is sealed. `view` is not read after this
+    /// returns, and nothing about it is kept, so the caller can release
+    /// its snapshot before the manifest's and the directories' syncs.
+    ///
+    /// `after` runs after each chunk is written; an error from it
+    /// abandons the export (the caller's deadline). A failure is carried
+    /// in the result, and [`StreamedChunks::seal`] removes
+    /// the pending directory for it.
+    ///
+    /// Each attempt creates its pending directory exclusively, so two
+    /// exports at one position never write into each other's files.
+    pub fn stream_chunks<V: OrderedRead>(
+        &self,
+        view: &V,
+        origin: RecordOrigin,
+        represented: LocalJournalSeq,
+        limits: &LocalLimits,
+        after: impl FnMut() -> Result<(), LocalError>,
+    ) -> StreamedChunks {
+        let started = Instant::now();
+        let pending = match self.create_pending(represented) {
+            Ok(pending) => pending,
+            Err(e) => {
+                return StreamedChunks {
+                    store: self.clone(),
+                    pending: None,
+                    exported: Err(e.into()),
+                    write: started.elapsed(),
+                };
+            }
+        };
+        let created = started.elapsed();
+        let sink = ToFiles {
+            fs: self.fs.as_ref(),
+            pending: &pending,
+            checks: ChunkChecks::new(),
+            after,
+            write: Duration::ZERO,
+        };
+        let mut write = created;
+        let exported =
+            export_into(view, origin, represented, limits, sink).and_then(|(manifest, sink)| {
+                write += sink.write;
+                check_manifest(&manifest, manifest.chunks.len())?;
+                sink.checks.finish(&manifest)?;
+                Ok(manifest)
+            });
+        StreamedChunks {
+            store: self.clone(),
+            pending: Some(pending),
+            exported,
+            write,
+        }
+    }
+
+    /// The second half of [`LocalCheckpointStore::write_streamed`], for
+    /// [`StreamedChunks::seal`]: the manifest, the pending directory's
+    /// sync, its rename into place and the root's sync, or, for an export
+    /// that failed, the removal of its pending directory (best effort;
+    /// what is left is reclaimed). `self` is the store that wrote them.
+    fn seal_streamed(
+        &self,
+        pending: Option<PathBuf>,
+        exported: Result<LocalManifestV1, StreamedError>,
+        write: Duration,
+    ) -> Result<StreamedImage, StreamedError> {
+        let (pending, manifest) = match (pending, exported) {
+            (Some(pending), Ok(manifest)) => (pending, manifest),
+            (pending, Err(e)) => {
+                if let Some(pending) = pending {
+                    let _ = self.fs.remove_dir_all(&pending);
+                }
+                return Err(e);
+            }
+            (None, Ok(_)) => unreachable!("an export runs only in its pending directory"),
+        };
+        let started = Instant::now();
+        let pointer = manifest
+            .encode()
+            .map_err(|e| StreamedError::Image(e.into()))
+            .and_then(|encoded| {
+                self.seal(&pending, &manifest, &encoded)
+                    .map_err(StreamedError::Image)
+            });
+        if pointer.is_err() && self.fs.exists(&pending) {
+            let _ = self.fs.remove_dir_all(&pending);
+        }
+        Ok(StreamedImage {
+            pointer: pointer?,
+            write: write + started.elapsed(),
+        })
+    }
+
+    /// A pending directory no other attempt has: named by the position
+    /// the image represents (its root is known only at the end), this
+    /// process and an attempt counter, and created exclusively, so a
+    /// name already taken (another attempt's, or a leftover of an
+    /// interrupted one, which reclaim removes) is passed over.
+    fn create_pending(&self, represented: LocalJournalSeq) -> io::Result<PathBuf> {
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+        let mut last = None;
+        for _ in 0..64 {
+            let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            let pending = self.root.join(format!(
+                "{PENDING}at-{:020}-{}-{attempt}",
+                represented.get(),
+                std::process::id()
+            ));
+            match self.fs.create_dir(&pending) {
+                Ok(()) => return Ok(pending),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.expect("tried at least once"))
+    }
+
+    /// The end of a write: the manifest's file, the pending directory
+    /// synced, renamed to the image's name (or dropped where that image
+    /// is already there, the same), the root synced.
+    fn seal(
+        &self,
+        pending: &Path,
+        manifest_value: &LocalManifestV1,
+        manifest: &[u8],
+    ) -> Result<CheckpointPointerV1, StoreError> {
+        let checkpoint_id = manifest_value.root;
+        self.fs.write_synced(&pending.join(MANIFEST), manifest)?;
         // Every file is durable before the directory is: a directory
         // that appears with a file whose bytes are not there yet is
         // exactly the "complete image" that is not one.
-        sync_dir(&pending)?;
+        self.fs.sync_dir(pending)?;
         let image = self.image_dir(&checkpoint_id);
-        if image.exists() {
-            fs::remove_dir_all(&image)?;
+        if self.fs.exists(&image) {
+            // A durable pointer may already name the image in place, so
+            // it is not taken away for the same bytes (step 4's review):
+            // between its removal and the rename nothing would be there.
+            // Only one that differs, which is damage, is replaced.
+            if same_image(self.fs.as_ref(), pending, &image)? {
+                self.fs.remove_dir_all(pending)?;
+                self.fs.sync_dir(&self.root)?;
+                return Self::pointer(manifest_value);
+            }
+            self.fs.remove_dir_all(&image)?;
         }
-        fs::rename(&pending, &image)?;
-        sync_dir(&self.root)?;
+        self.fs.rename(pending, &image)?;
+        self.fs.sync_dir(&self.root)?;
+        Self::pointer(manifest_value)
+    }
+
+    /// The pointer that selects the image `manifest` describes.
+    fn pointer(manifest: &LocalManifestV1) -> Result<CheckpointPointerV1, StoreError> {
         Ok(CheckpointPointerV1 {
-            origin: checkpoint.manifest.origin,
-            represented: checkpoint.manifest.represented,
+            origin: manifest.origin,
+            represented: manifest.represented,
             format: LOCAL_CHECKPOINT_FORMAT_V1,
-            manifest_digest: checkpoint.manifest.digest()?,
-            checkpoint_id,
+            manifest_digest: manifest.digest()?,
+            checkpoint_id: manifest.root,
         })
     }
 
@@ -240,12 +599,12 @@ impl LocalCheckpointStore {
             });
         }
         let dir = self.image_dir(&pointer.checkpoint_id);
-        if !dir.is_dir() {
+        if !self.fs.is_dir(&dir) {
             return Err(StoreError::Quarantine {
                 reason: "the image the selected pointer names is not present",
             });
         }
-        let encoded = read_bounded(&dir.join(MANIFEST), MAX_MANIFEST_BYTES)?;
+        let encoded = read_bounded(self.fs.as_ref(), &dir.join(MANIFEST), MAX_MANIFEST_BYTES)?;
         let digest = crate::local::manifest_digest(&encoded);
         if digest != pointer.manifest_digest {
             return Err(StoreError::Quarantine {
@@ -263,7 +622,11 @@ impl LocalCheckpointStore {
         }
         let mut chunks = Vec::with_capacity(manifest.chunks.len());
         for descriptor in &manifest.chunks {
-            let bytes = read_bounded(&dir.join(chunk_name(descriptor.ordinal)), MAX_CHUNK_BYTES)?;
+            let bytes = read_bounded(
+                self.fs.as_ref(),
+                &dir.join(chunk_name(descriptor.ordinal)),
+                MAX_CHUNK_BYTES,
+            )?;
             chunks.push(ChunkV1::decode(&bytes)?);
         }
         let checkpoint = LocalCheckpointV1 { manifest, chunks };
@@ -281,22 +644,20 @@ impl LocalCheckpointStore {
     pub fn reclaim(&self, keep: &CheckpointPointerV1) -> Result<usize, StoreError> {
         let survivor = hex(&keep.checkpoint_id);
         let mut removed = 0;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name == survivor || !entry.file_type()?.is_dir() {
+        for entry in self.fs.read_dir(&self.root)? {
+            let name = entry.name.as_str();
+            if name == survivor || !entry.is_dir {
                 continue;
             }
             if !name.starts_with(PENDING) && !is_image_name(name) {
                 // Not this store's to delete.
                 continue;
             }
-            fs::remove_dir_all(entry.path())?;
+            self.fs.remove_dir_all(&self.root.join(name))?;
             removed += 1;
         }
         if removed > 0 {
-            sync_dir(&self.root)?;
+            self.fs.sync_dir(&self.root)?;
         }
         Ok(removed)
     }
@@ -308,11 +669,9 @@ impl LocalCheckpointStore {
     /// space, and so a test can say which directories a crash left.
     pub fn images(&self) -> Result<Vec<Digest32>, StoreError> {
         let mut out = Vec::new();
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !entry.file_type()?.is_dir() || !is_image_name(name) {
+        for entry in self.fs.read_dir(&self.root)? {
+            let name = entry.name.as_str();
+            if !entry.is_dir || !is_image_name(name) {
                 continue;
             }
             if let Some(id) = unhex(name) {
@@ -339,17 +698,21 @@ impl LocalCheckpointStore {
 #[derive(Clone, Debug)]
 pub struct SharedImageStore {
     root: PathBuf,
+    fs: Arc<dyn ImageFs>,
 }
 
 impl SharedImageStore {
     /// Open (creating) the directory `root`, syncing its creation.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
-        fs::create_dir_all(root)?;
-        if let Some(parent) = root.parent() {
-            sync_dir(parent)?;
-        }
+        Self::open_on(root, Arc::new(RealFs))
+    }
+
+    /// [`SharedImageStore::open`] on the file system `fs`.
+    pub fn open_on(root: &Path, fs: Arc<dyn ImageFs>) -> Result<Self, StoreError> {
+        open_root(fs.as_ref(), root)?;
         Ok(SharedImageStore {
             root: root.to_path_buf(),
+            fs,
         })
     }
 
@@ -382,27 +745,32 @@ impl SharedImageStore {
             .sum::<u64>()
             .saturating_add(manifest.len() as u64);
         let image = self.root.join(hex(&root));
-        if image.exists() {
+        if self.fs.exists(&image) {
+            // An earlier keep may have stopped between its rename and the
+            // root's sync, so the entry is synced before the image is
+            // promised about (step 4's review).
+            self.fs.sync_dir(&self.root)?;
             return Ok(bytes);
         }
         let pending = self.root.join(format!("{PENDING}{}", hex(&root)));
-        if pending.exists() {
-            fs::remove_dir_all(&pending)?;
+        if self.fs.exists(&pending) {
+            self.fs.remove_dir_all(&pending)?;
         }
-        fs::create_dir(&pending)?;
+        self.fs.create_dir(&pending)?;
         for (chunk, encoded) in checkpoint.chunks.iter().zip(&chunks) {
-            write_synced(&pending.join(chunk_name(chunk.ordinal)), encoded)?;
+            self.fs
+                .write_synced(&pending.join(chunk_name(chunk.ordinal)), encoded)?;
         }
-        write_synced(&pending.join(MANIFEST), &manifest)?;
-        sync_dir(&pending)?;
-        fs::rename(&pending, &image)?;
-        sync_dir(&self.root)?;
+        self.fs.write_synced(&pending.join(MANIFEST), &manifest)?;
+        self.fs.sync_dir(&pending)?;
+        self.fs.rename(&pending, &image)?;
+        self.fs.sync_dir(&self.root)?;
         Ok(bytes)
     }
 
     /// Whether a complete image with `root` is kept here.
     pub fn holds(&self, root: &Digest32) -> bool {
-        self.root.join(hex(root)).is_dir()
+        self.fs.is_dir(&self.root.join(hex(root)))
     }
 
     /// Read back the image kept under `root` and verify it: every chunk
@@ -414,16 +782,20 @@ impl SharedImageStore {
     /// absence to start over from.
     pub fn verify(&self, root: &Digest32) -> Result<(), StoreError> {
         let dir = self.root.join(hex(root));
-        if !dir.is_dir() {
+        if !self.fs.is_dir(&dir) {
             return Err(StoreError::Quarantine {
                 reason: "the shared image a floor promise names is not present",
             });
         }
-        let manifest =
-            SharedManifestV1::decode(&read_bounded(&dir.join(MANIFEST), MAX_MANIFEST_BYTES)?)?;
+        let manifest = SharedManifestV1::decode(&read_bounded(
+            self.fs.as_ref(),
+            &dir.join(MANIFEST),
+            MAX_MANIFEST_BYTES,
+        )?)?;
         let mut chunks = Vec::with_capacity(manifest.chunks.len());
         for descriptor in &manifest.chunks {
             chunks.push(read_bounded(
+                self.fs.as_ref(),
                 &dir.join(chunk_name(descriptor.ordinal)),
                 MAX_CHUNK_BYTES,
             )?);
@@ -446,21 +818,19 @@ impl SharedImageStore {
     pub fn reclaim(&self, keep: &[Digest32]) -> Result<usize, StoreError> {
         let survivors: Vec<String> = keep.iter().map(hex).collect();
         let mut removed = 0;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if survivors.iter().any(|s| s == name) || !entry.file_type()?.is_dir() {
+        for entry in self.fs.read_dir(&self.root)? {
+            let name = entry.name.as_str();
+            if survivors.iter().any(|s| s == name) || !entry.is_dir {
                 continue;
             }
             if !name.starts_with(PENDING) && !is_image_name(name) {
                 continue;
             }
-            fs::remove_dir_all(entry.path())?;
+            self.fs.remove_dir_all(&self.root.join(name))?;
             removed += 1;
         }
         if removed > 0 {
-            sync_dir(&self.root)?;
+            self.fs.sync_dir(&self.root)?;
         }
         Ok(removed)
     }

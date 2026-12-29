@@ -475,7 +475,8 @@ async fn the_socket_a_process_bound_is_the_socket_it_serves_on() {
 #[test]
 fn durable_state_is_only_opened_under_a_name_this_build_serves() {
     use coord_daemon::config::{
-        EXPERIMENTAL_ENGINE, JOURNAL_ENGINE, JOURNAL_PROFILE, STATE_ENGINE, STATE_PROFILE,
+        DEFAULT_JOURNAL_PROFILE, EXPERIMENTAL_ENGINE, JOURNAL_ENGINE, JOURNAL_PROFILES,
+        STATE_ENGINE, STATE_PROFILE,
     };
 
     // Omitted engine and profile mean this build's own: a configuration
@@ -484,7 +485,7 @@ fn durable_state_is_only_opened_under_a_name_this_build_serves() {
     assert_eq!(config.state.engine, STATE_ENGINE);
     assert_eq!(config.state.profile, STATE_PROFILE);
     assert_eq!(config.journal.engine, JOURNAL_ENGINE);
-    assert_eq!(config.journal.profile, JOURNAL_PROFILE);
+    assert_eq!(config.journal.profile, DEFAULT_JOURNAL_PROFILE);
     // Naming them explicitly is equally fine, and equally binding.
     let spelled = base_config("").replace(
         "[state]\nroot = \"state\"",
@@ -520,7 +521,14 @@ fn durable_state_is_only_opened_under_a_name_this_build_serves() {
             "[journal]\nroot",
             "[journal]\nprofile = \"journaled-loose-v1\"\nroot",
             "journal.profile",
-            JOURNAL_PROFILE,
+            JOURNAL_PROFILES,
+        ),
+        // The text that lists the two names is not a name (#377 review).
+        (
+            "[journal]\nroot",
+            "[journal]\nprofile = \"journaled-replay-v1 or journaled-strict-v1\"\nroot",
+            "journal.profile",
+            JOURNAL_PROFILES,
         ),
     ] {
         let text = base_config("").replace(find, replace);
@@ -955,6 +963,54 @@ fn the_command_table_capacity_is_configuration_within_bounds() {
     }
 }
 
+/// The policy staleness bound (#312, #320) is configuration within
+/// bounds: unset, a voter gets the default; inside them, it is taken as
+/// written; outside them, it is refused and the setting named. Zero
+/// would close a leading voter's policy between two looks in one pass,
+/// and a huge value would bound nothing.
+#[test]
+fn the_policy_staleness_is_configuration_within_bounds() {
+    use coord_daemon::config::{
+        DEFAULT_MAX_POLICY_STALENESS_MILLIS, MAX_POLICY_STALENESS_MILLIS,
+        MIN_POLICY_STALENESS_MILLIS,
+    };
+    let unset = Config::parse(&base_config("")).unwrap();
+    assert_eq!(
+        unset.limits.max_policy_staleness_millis,
+        DEFAULT_MAX_POLICY_STALENESS_MILLIS
+    );
+    let limits = |millis: u64| {
+        base_config(&format!(
+            "\n[limits]\nmax_request_bytes = 2097152\nmax_response_bytes = 8388608\n\
+             max_outstanding_per_session = 256\nmax_live_subscriptions = 4096\n\
+             max_policy_staleness_millis = {millis}\n"
+        ))
+    };
+    for millis in [
+        MIN_POLICY_STALENESS_MILLIS,
+        DEFAULT_MAX_POLICY_STALENESS_MILLIS,
+        MAX_POLICY_STALENESS_MILLIS,
+    ] {
+        let config = Config::parse(&limits(millis)).unwrap();
+        assert_eq!(config.limits.max_policy_staleness_millis, millis);
+    }
+    for millis in [
+        0,
+        MIN_POLICY_STALENESS_MILLIS - 1,
+        MAX_POLICY_STALENESS_MILLIS + 1,
+    ] {
+        assert_eq!(
+            Config::parse(&limits(millis)),
+            Err(ConfigError::OutOfRange {
+                field: "limits.max_policy_staleness_millis",
+                min: MIN_POLICY_STALENESS_MILLIS,
+                max: MAX_POLICY_STALENESS_MILLIS,
+            }),
+            "{millis}"
+        );
+    }
+}
+
 /// The largest configured table still gives a Sync that can be written
 /// as one row and sent as one frame (task-d05, measured again in
 /// task-d20).
@@ -1083,6 +1139,8 @@ fn a_sync_past_its_row_refuses_the_campaign_by_name() {
             })
             .collect(),
         reproposed: Default::default(),
+        counted: Default::default(),
+        nothing: Default::default(),
     };
     match bounded_sync_update(ballot.epoch, &decision) {
         Err(RecoveryError::SyncTooLarge {
@@ -1109,14 +1167,23 @@ fn a_sync_past_its_row_refuses_the_campaign_by_name() {
     }
 }
 
-/// task-j06: the replay-backed projection profile is named, never a
-/// default, and its durable-commit cadence has no zero bound.
+/// task-j06: the replay-backed projection profile is the default once
+/// its gate is met, the strict one is taken when named, and the replay
+/// profile's durable-commit cadence has no zero bound.
 #[test]
-fn the_replay_profile_is_opt_in_and_its_cadence_is_bounded() {
-    use coord_daemon::config::{JOURNAL_PROFILE, JOURNAL_REPLAY_PROFILE};
+fn the_replay_profile_is_the_default_and_its_cadence_is_bounded() {
+    use coord_daemon::config::{JOURNAL_REPLAY_PROFILE, JOURNAL_STRICT_PROFILE};
 
-    let strict = Config::parse(&base_config("")).unwrap();
-    assert_eq!(strict.journal.profile, JOURNAL_PROFILE);
+    let unnamed = Config::parse(&base_config("")).unwrap();
+    assert_eq!(unnamed.journal.profile, JOURNAL_REPLAY_PROFILE);
+    assert!(unnamed.journal.replays_projection());
+
+    let strict = Config::parse(&base_config("").replace(
+        "[journal]\nroot",
+        &format!("[journal]\nprofile = \"{JOURNAL_STRICT_PROFILE}\"\nroot"),
+    ))
+    .unwrap();
+    assert_eq!(strict.journal.profile, JOURNAL_STRICT_PROFILE);
     assert!(!strict.journal.replays_projection());
 
     let named = base_config("").replace(
@@ -1125,18 +1192,25 @@ fn the_replay_profile_is_opt_in_and_its_cadence_is_bounded() {
     );
     let replay = Config::parse(&named).unwrap();
     assert!(replay.journal.replays_projection());
+    assert_eq!(
+        replay.journal, unnamed.journal,
+        "naming the default changes nothing"
+    );
     assert_eq!(replay.journal.projection_durable_commits, 64);
     assert_eq!(replay.journal.projection_durable_records, 4096);
     assert_eq!(replay.journal.projection_durable_ms, 100);
-    // The commit hold (task-d86): on under the replay profile, off under
-    // strict, and zero turns it off rather than being refused.
+    // The commit hold (task-d86): on under either profile, and zero
+    // turns it off rather than being refused.
     assert_eq!(replay.journal.projection_commit_records, 32);
     assert_eq!(replay.journal.projection_commit_ms, 5);
     assert_eq!(
         replay.journal.projection_commit_hold(),
         Some((32, std::time::Duration::from_millis(5)))
     );
-    assert_eq!(strict.journal.projection_commit_hold(), None);
+    assert_eq!(
+        strict.journal.projection_commit_hold(),
+        Some((32, std::time::Duration::from_millis(5)))
+    );
     for field in ["projection_commit_records", "projection_commit_ms"] {
         let zero = named.replace("[journal]\n", &format!("[journal]\n{field} = 0\n"));
         let parsed = Config::parse(&zero).unwrap_or_else(|e| panic!("{field} = 0: {e:?}"));

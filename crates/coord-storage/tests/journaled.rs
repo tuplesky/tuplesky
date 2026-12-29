@@ -257,7 +257,7 @@ fn journal_durability_and_materialization_are_separate_facts_and_visibility_foll
 
     // The record is durable in the journal and still invisible: the gated
     // view proves the materialized frontier, not the journal's.
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(
         coord_storage::protocol::read_promise(gated.view(), epoch()).unwrap(),
         None
@@ -275,7 +275,7 @@ fn journal_durability_and_materialization_are_separate_facts_and_visibility_foll
             journal_seq: seq(3),
         }]
     );
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(
         coord_storage::protocol::read_promise(gated.view(), epoch())
             .unwrap()
@@ -465,7 +465,8 @@ fn an_ambiguous_append_is_reconciled_from_the_actual_durable_head_and_never_blin
                 vec![StorageEvent::Failed {
                     barrier_id: barrier,
                     error: StorageError::DefinitelyNotCommitted,
-                }]
+                }],
+                "an append that did not happen fails its barrier"
             );
             assert_eq!(world.store.frontiers(A).unwrap().durable(), seq(2));
         }
@@ -547,7 +548,7 @@ fn a_recovery_cut_held_behind_materialization_still_summarizes_every_voting_obli
     assert_eq!(world.store.frontiers(A).unwrap().durable(), seq(4));
 
     // The projection alone omits the obligation.
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     let materialized = read_protocol(gated.view(), epoch(), ViewBudget::default()).unwrap();
     assert!(materialized.records.is_empty());
     assert_eq!(materialized.promise.unwrap().promised, ballot(7));
@@ -566,7 +567,7 @@ fn a_recovery_cut_held_behind_materialization_still_summarizes_every_voting_obli
     // Materializing the suffix produces exactly the same summary: the cut
     // anticipated the state, it did not invent any.
     world.store.materialize().unwrap();
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(
         read_protocol(gated.view(), epoch(), ViewBudget::default()).unwrap(),
         summary
@@ -836,7 +837,7 @@ fn replay_restores_the_exact_state_results_and_events_from_the_records_alone() {
 fn the_journaled_stores_open_builds_the_key_index_from_the_projection() {
     for materialize_inline in [true, false] {
         let next = workload_store(materialize_inline);
-        let view = next.reader(A).unwrap().snapshot().unwrap();
+        let view = next.reader(A).unwrap().recovery_snapshot().unwrap();
         let live = view
             .with_kv_index(coord_storage::kv_index::KvIndex::clone)
             .unwrap();
@@ -1113,15 +1114,18 @@ fn regrouped(journal: &mut ModelJournal, prefix: usize, forms: &[Form]) {
 }
 
 /// The projection's rows but its stamp, which names the last record by
-/// its sequence and digest: those differ between the two forms, and
-/// nothing else may.
+/// its sequence and digest, and the tails' coverage, which is that sequence
+/// (task-d116): those differ between the two forms, and nothing else
+/// may.
 fn rows_but_the_stamp(engine: &ModelEngine) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
     let meta = coord_store_api::registry::Collection::MetaV1.id().0;
     engine
         .durable_rows()
         .into_iter()
         .filter(|(c, k, _)| {
-            !(*c == meta && k.as_slice() == coord_store_api::registry::meta_fields::APPLIED_STAMP)
+            !(*c == meta
+                && (k.as_slice() == coord_store_api::registry::meta_fields::APPLIED_STAMP
+                    || k.as_slice() == coord_store_api::registry::meta_fields::TAILS_THROUGH))
         })
         .collect()
 }
@@ -1384,6 +1388,7 @@ fn a_projection_ahead_of_the_journal_is_refused_rather_than_repaired() {
 /// ending boot saw it.
 fn end_a_boot_with_a_baseline() -> (
     CheckpointPointerV1,
+    coord_storage::journaled::RecoveryImage,
     ModelJournal,
     ModelEngine,
     LocalJournalSeq,
@@ -1403,6 +1408,7 @@ fn end_a_boot_with_a_baseline() -> (
         manifest_digest: Digest32([0x5a; 32]),
         checkpoint_id: Digest32([0x5b; 32]),
     };
+    let image = world.store.recovery_image(A).expect("taken back");
     world.store.publish_checkpoint(A, &pointer).unwrap();
     for step in 4..=6u64 {
         world.protocol(A, ballot(step), promise(step));
@@ -1411,12 +1417,12 @@ fn end_a_boot_with_a_baseline() -> (
     let durable = world.store.frontiers(A).unwrap().durable();
     let (journal, mut engines) = world.store.into_parts();
     let engine = engines.pop().expect("one domain").1;
-    (pointer, journal, engine, durable)
+    (pointer, image, journal, engine, durable)
 }
 
 #[test]
 fn attaching_with_the_recovered_baseline_counts_only_the_records_past_it() {
-    let (pointer, journal, engine, durable) = end_a_boot_with_a_baseline();
+    let (pointer, image, journal, engine, durable) = end_a_boot_with_a_baseline();
     let mut next = JournaledStore::open(
         journal,
         CLUSTER,
@@ -1431,8 +1437,8 @@ fn attaching_with_the_recovered_baseline_counts_only_the_records_past_it() {
         .unwrap()
         .expect("the published pointer selects");
     assert_eq!(baseline, pointer);
-    next.attach_with_baseline(A, shard(), engine, baseline.represented)
-        .unwrap();
+    assert_eq!(image.represented(), baseline.represented);
+    next.attach_with_image(A, shard(), engine, image).unwrap();
     let recovered = next.frontiers(A).unwrap();
     assert_eq!(next.status(A), Some(DomainStatus::Ready));
     assert_eq!(
@@ -1455,7 +1461,7 @@ fn attaching_with_the_recovered_baseline_counts_only_the_records_past_it() {
 /// not cross it.
 #[test]
 fn a_baseline_past_the_projection_is_refused_at_attach() {
-    let (_pointer, journal, engine, durable) = end_a_boot_with_a_baseline();
+    let (_pointer, _image, journal, engine, durable) = end_a_boot_with_a_baseline();
     let mut next = JournaledStore::open(
         journal,
         CLUSTER,
@@ -1466,10 +1472,23 @@ fn a_baseline_past_the_projection_is_refused_at_attach() {
     )
     .unwrap();
     assert!(matches!(
-        next.attach_with_baseline(A, shard(), engine, seq(durable.get() + 10)),
+        next.attach_with_image(A, shard(), engine, image_at(seq(durable.get() + 10))),
         Err(JournaledError::Frontier(_))
     ));
     assert_eq!(next.frontiers(A), None, "nothing was attached");
+}
+
+/// A recovery image at `at` holding nothing: what a pointer of a test's
+/// own names, where the image itself is beside the point.
+fn image_at(at: LocalJournalSeq) -> coord_storage::journaled::RecoveryImage {
+    coord_storage::journaled::RecoveryImage {
+        stamp: coord_store_api::envelope::AppliedStamp::new(
+            coord_store_api::seq::StoreSeq::from_journal(at),
+            Digest32([0; 32]),
+        ),
+        frontier: coord_storage::lowering::ExecutionFrontier::INITIAL,
+        map: coord_storage::recovery_map::RecoveryMap::at(at.get()),
+    }
 }
 
 /// Steps of the atomic-initialization exploration.
@@ -1533,7 +1552,7 @@ fn run_schedule(
                 if world.store.queued(A) > 0 || world.store.unmaterialized(A) > 0 {
                     continue;
                 }
-                let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+                let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
                 if let Some(payload) = half.remove(&i) {
                     drop(gated);
                     world.protocol(A, ballot(1), vec![payload]);
@@ -1570,7 +1589,7 @@ fn run_schedule(
                 world.store.materialize().unwrap();
             }
         }
-        let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+        let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
         match read_protocol(gated.view(), epoch(), ViewBudget::default()) {
             Ok(recovered) => {
                 for (id, _) in &recovered.records {
@@ -1722,7 +1741,7 @@ fn the_pipeline_never_reports_a_store_sequence_that_is_not_the_materialized_reco
         applied.store_seq().journal_seq(),
         world.store.frontiers(A).unwrap().materialized()
     );
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(gated.meta().stamp.journal_seq(), seq(3));
     assert_eq!(gated.meta().stamp.last_batch_digest(), applied.last_digest);
 }
@@ -2043,7 +2062,7 @@ fn a_seal_is_recovered_from_its_row_and_the_cut_sees_it_before_the_projection() 
     world.store.append_pending().unwrap();
 
     // Durable, unmaterialized: the projection has not seen the fence.
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     assert_eq!(
         read_protocol(gated.view(), epoch(), ViewBudget::default())
             .unwrap()
@@ -2061,7 +2080,7 @@ fn a_seal_is_recovered_from_its_row_and_the_cut_sees_it_before_the_projection() 
 
     // And materializing the suffix produces the same answer.
     world.store.materialize().unwrap();
-    let gated = world.store.reader(A).unwrap().snapshot().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
     let recovered = read_protocol(gated.view(), epoch(), ViewBudget::default()).unwrap();
     assert_eq!(recovered.seal, Some(record));
     assert_eq!(
@@ -2078,6 +2097,7 @@ fn a_seal_is_recovered_from_its_row_and_the_cut_sees_it_before_the_projection() 
         voters: (0..3).map(|i| ReplicaId([i; 16])).collect(),
         replica: ReplicaId([0; 16]),
         incarnation: ReplicaIncarnation::new(1).unwrap(),
+        store: coord_types::ids::StoreInstanceId(ReplicaId([0; 16]).0),
         role: coord_consensus::ReplicaRole::Voter,
     };
     let mut state = coord_consensus::BallotState::recover_sealed(
@@ -2178,13 +2198,19 @@ fn a_replaced_node_replays_the_suffix_its_previous_generation_wrote() {
 /// The journal catches that within a page, where each page seeds from
 /// its first record; across a page boundary it is the store's to refuse,
 /// so the same suffix is replayed one record per page as well.
-fn a_carried_stream_that_goes_back_a_generation_is_refused(limits: JournalLimits) {
+/// The two may stand on either side of what the projection holds: with
+/// `materialized`, the newer one is in the projection, read for the
+/// recovery map alone, and the older one is the first to replay into it.
+fn a_carried_stream_that_goes_back_a_generation_is_refused(
+    limits: JournalLimits,
+    materialized: bool,
+) {
     let world = World::new();
     let (journal, mut engines) = world.store.into_parts();
     let engine = engines.pop().expect("one domain").1;
 
     // The node's key was replaced and the replacement wrote a suffix,
-    // durable and deliberately not materialized.
+    // durable and not materialized unless the case asks for it.
     let replaced = ReplicaIncarnation::new(inc().get() + 1).unwrap();
     let boot = BootId([0x89; 16]);
     let mut next = JournaledStore::open(journal, CLUSTER, REPLICA, replaced, boot, limits).unwrap();
@@ -2206,10 +2232,14 @@ fn a_carried_stream_that_goes_back_a_generation_is_refused(limits: JournalLimits
     })
     .unwrap();
     next.append_pending().unwrap();
+    if materialized {
+        next.materialize().unwrap();
+    }
     let frontiers = next.frontiers(A).unwrap();
-    assert!(
-        frontiers.materialized() < frontiers.durable(),
-        "nothing was owed, so this test would prove nothing"
+    assert_eq!(
+        frontiers.materialized() == frontiers.durable(),
+        materialized,
+        "the suffix is on the wrong side, so this test would prove nothing"
     );
 
     // Then a record at the replaced generation, chained onto the newer
@@ -2258,15 +2288,23 @@ fn a_carried_stream_that_goes_back_a_generation_is_refused(limits: JournalLimits
 
 #[test]
 fn a_carried_stream_that_goes_back_a_generation_is_refused_within_a_page() {
-    a_carried_stream_that_goes_back_a_generation_is_refused(JournalLimits::default());
+    a_carried_stream_that_goes_back_a_generation_is_refused(JournalLimits::default(), false);
 }
 
 #[test]
 fn a_carried_stream_that_goes_back_a_generation_is_refused_across_pages() {
-    a_carried_stream_that_goes_back_a_generation_is_refused(JournalLimits {
-        read: ReadBudget::new(1, 1024 * 1024),
-        ..JournalLimits::default()
-    });
+    a_carried_stream_that_goes_back_a_generation_is_refused(
+        JournalLimits {
+            read: ReadBudget::new(1, 1024 * 1024),
+            ..JournalLimits::default()
+        },
+        false,
+    );
+}
+
+#[test]
+fn a_carried_stream_that_goes_back_a_generation_is_refused_past_the_projection() {
+    a_carried_stream_that_goes_back_a_generation_is_refused(JournalLimits::default(), true);
 }
 
 /// An entry of several records whose append ended uncertain is settled
@@ -2293,13 +2331,20 @@ fn an_uncertain_entry_of_several_records_reconciles_all_or_none() {
             .iter()
             .filter_map(StorageEvent::barrier)
             .collect();
-        assert_eq!(settled, barriers, "applied = {applied}");
+        assert_eq!(
+            settled, barriers,
+            "every barrier settled, applied = {applied}"
+        );
         let durable = report
             .events
             .iter()
             .filter(|e| matches!(e, StorageEvent::JournalDurable { .. }))
             .count();
-        assert_eq!(durable, if applied { 3 } else { 0 }, "applied = {applied}");
+        assert_eq!(
+            durable,
+            if applied { 3 } else { 0 },
+            "durable facts for an entry that applied = {applied}"
+        );
         assert_eq!(world.store.status(A), Some(DomainStatus::Ready));
         assert_eq!(
             world.store.frontiers(A).unwrap().durable(),
@@ -2364,7 +2409,7 @@ fn the_materializers_commits_keep_the_published_key_index_as_the_projection_has_
         world.application(A, step, position(step), updates);
     };
     let published = |world: &World| {
-        let view = world.store.reader(A).unwrap().snapshot().unwrap();
+        let view = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
         let live = view
             .with_kv_index(coord_storage::kv_index::KvIndex::clone)
             .unwrap();
@@ -2468,7 +2513,7 @@ fn a_commit_writes_each_meta_key_once_with_its_last_value() {
         if how != Run::Replayed {
             // The key index the commits kept is the one their rows build:
             // it saw every revision and floor the meta rows carried.
-            let view = world.store.reader(A).unwrap().snapshot().unwrap();
+            let view = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
             let live = view
                 .with_kv_index(coord_storage::kv_index::KvIndex::clone)
                 .unwrap();
@@ -2498,7 +2543,7 @@ fn a_commit_writes_each_meta_key_once_with_its_last_value() {
         store.attach(A, shard(), engine).unwrap();
         let frontiers = store.frontiers(A).unwrap();
         assert_eq!(frontiers.materialized(), frontiers.durable(), "{how:?}");
-        let view = store.reader(A).unwrap().snapshot().unwrap();
+        let view = store.reader(A).unwrap().recovery_snapshot().unwrap();
         let live = view
             .with_kv_index(coord_storage::kv_index::KvIndex::clone)
             .unwrap();
@@ -2529,6 +2574,467 @@ fn a_commit_writes_each_meta_key_once_with_its_last_value() {
     );
     assert_eq!(one, each, "one commit leaves what a commit a command does");
     assert_eq!(replayed, each, "replay leaves what a commit a command does");
-    // The three keys once each, and the stamp and the frontier.
-    assert_eq!(meta_writes, 3 + 2, "meta rows written by the one commit");
+    // The three keys once each, and the stamp, the frontier and the
+    // tails' coverage (task-d116).
+    assert_eq!(meta_writes, 3 + 3, "meta rows written by the one commit");
+}
+
+/// The retry window (task-d117, step 3): a journaled store writes no
+/// `retry_v1` or `retry_floor_v1` row to its projection. Every view the
+/// gate hands out reads them from the recovery map at its stamp, and the
+/// next boot rebuilds them from the journal.
+#[test]
+fn the_retry_window_is_kept_in_the_map_and_rebuilt_at_attach() {
+    use coord_core::effect::CollectionId;
+    use coord_store_api::engine::{LocalEngine, OrderedRead, ScanRequest, SnapshotSource};
+    use coord_store_api::registry::Collection;
+    let retry = Collection::RetryV1.id();
+    let floor = Collection::RetryFloorV1.id();
+    let mut world = World::new();
+    world.protocol(A, ballot(1), promise(1));
+    world.store.flush().unwrap();
+    for step in 1..=3u64 {
+        let mut updates = workload_updates(step);
+        updates.push(StoreUpdate {
+            collection: retry,
+            key: vec![b'r', step as u8],
+            value: Some(vec![step as u8; 8]),
+        });
+        updates.push(StoreUpdate {
+            collection: floor,
+            key: b"client".to_vec(),
+            value: Some(vec![step as u8; 4]),
+        });
+        // The second step's result is retired by the third.
+        if step == 3 {
+            updates.push(StoreUpdate {
+                collection: retry,
+                key: vec![b'r', 2],
+                value: None,
+            });
+        }
+        world.application(A, step, position(step), updates);
+        world.store.flush().unwrap();
+    }
+    let rows = |view: &dyn Fn(CollectionId) -> Vec<(Vec<u8>, Vec<u8>)>| (view(retry), view(floor));
+    let expected = (
+        vec![(vec![b'r', 1], vec![1; 8]), (vec![b'r', 3], vec![3; 8])],
+        vec![(b"client".to_vec(), vec![3; 4])],
+    );
+    let check = |store: &JournaledStore<ModelJournal, ModelEngine>, what: &str| {
+        let raw = store.projection(A).unwrap().reader().snapshot().unwrap();
+        for collection in [retry, floor] {
+            let page = raw
+                .scan_page(collection, &ScanRequest::all(100, 1 << 20))
+                .unwrap();
+            assert!(
+                page.rows.is_empty(),
+                "{what}: the projection holds {collection:?}"
+            );
+        }
+        let gated = store.reader(A).unwrap().snapshot().unwrap();
+        let scan = |collection| {
+            gated
+                .view()
+                .scan_page(collection, &ScanRequest::all(100, 1 << 20))
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| (row.key, row.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&scan), expected, "{what}: the view's retry window");
+        assert_eq!(
+            gated.view().get(retry, &[b'r', 3]).unwrap(),
+            Some(vec![3; 8]),
+            "{what}"
+        );
+    };
+    check(&world.store, "while it runs");
+    let (journal, mut engines) = world.store.into_parts();
+    let engine = engines.pop().expect("one domain").1;
+    let mut next = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        BootId([0x89; 16]),
+        JournalLimits::default(),
+    )
+    .unwrap();
+    next.attach(A, shard(), engine).unwrap();
+    check(&next, "after the attach");
+}
+
+/// A restore (task-59) writes the backup's retry window into the
+/// projection at the initial stamp, the one writer of those rows into a
+/// journaled store's projection (task-d117, step 3). With no image
+/// published, the attach takes them as the map at the initial stamp, and
+/// every later boot replays the journal onto them again.
+#[test]
+fn a_restored_retry_window_is_the_map_at_the_initial_stamp() {
+    use coord_store_api::engine::{LocalEngine, OrderedRead, WriteTxn};
+    use coord_store_api::registry::Collection;
+    let retry = Collection::RetryV1.id();
+    let mut engine = ModelEngine::new();
+    let mut tx = engine.begin_write().unwrap();
+    tx.put(retry, b"restored-1", b"one").unwrap();
+    tx.put(retry, b"restored-2", b"two").unwrap();
+    tx.commit_durable().unwrap();
+    let mut store = JournaledStore::open(
+        ModelJournal::new(),
+        CLUSTER,
+        REPLICA,
+        inc(),
+        BOOT,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    store.attach(A, shard(), engine).unwrap();
+    let read = |store: &JournaledStore<ModelJournal, ModelEngine>, key: &[u8]| {
+        let gated = store.reader(A).unwrap().snapshot().unwrap();
+        gated.view().get(retry, key).unwrap()
+    };
+    assert_eq!(read(&store, b"restored-1"), Some(b"one".to_vec()));
+    // A later command retires one of them, through the journal.
+    let mut world = World {
+        store,
+        barriers: BarrierAllocator::new(inc(), BOOT),
+    };
+    world.protocol(A, ballot(1), promise(1));
+    let mut updates = workload_updates(1);
+    updates.push(StoreUpdate {
+        collection: retry,
+        key: b"restored-1".to_vec(),
+        value: None,
+    });
+    world.application(A, 1, position(1), updates);
+    world.store.flush().unwrap();
+    assert_eq!(read(&world.store, b"restored-1"), None);
+    assert_eq!(read(&world.store, b"restored-2"), Some(b"two".to_vec()));
+    // The next boot takes the restored rows again and replays the
+    // retirement onto them.
+    let (journal, mut engines) = world.store.into_parts();
+    let engine = engines.pop().expect("one domain").1;
+    let mut next = JournaledStore::open(
+        journal,
+        CLUSTER,
+        REPLICA,
+        inc(),
+        BootId([0x8a; 16]),
+        JournalLimits::default(),
+    )
+    .unwrap();
+    next.attach(A, shard(), engine).unwrap();
+    assert_eq!(read(&next, b"restored-1"), None);
+    assert_eq!(read(&next, b"restored-2"), Some(b"two".to_vec()));
+}
+
+/// Each key's tails in the recovery map (task-d116; design Section 17.18,
+/// point 2), across attaches: kept by the lowering and carried by the
+/// local image, rebuilt from `decided_v1` only when the image has none (an
+/// alpha build's) or a record the lowering could not follow came after
+/// the image's last rebuild, and carried rebuilt by the next image.
+#[test]
+fn each_keys_tails_are_rebuilt_at_attach_only_when_the_image_does_not_keep_them() {
+    use coord_storage::journaled::RecoveryImage;
+    use coord_storage::recovery_map::RecoveryMap;
+    use coord_storage::tails;
+
+    // The commands 1 to 4 of one key, each depending on the one before,
+    // taken in and executed one by one.
+    fn record(step: u64) -> CommandRecord {
+        CommandRecord {
+            phase: Phase::Commit,
+            deps: if step > 1 {
+                vec![command(step as u8 - 1)]
+            } else {
+                Vec::new()
+            },
+            keys: vec![b"k".to_vec()],
+            payload: Some(Digest32([0x5; 32])),
+            paths: Vec::new(),
+            path: Digest32([step as u8; 32]),
+            synced_seq: None,
+        }
+    }
+    fn take_in_and_execute(world: &mut World, step: u64) {
+        world.protocol(
+            A,
+            ballot(step),
+            vec![dependency_update(epoch(), &command(step as u8), &record(step)).unwrap()],
+        );
+        world.application(A, 4, position(step), workload_updates(step));
+        world.store.flush().unwrap();
+    }
+    fn reopen(
+        journal: ModelJournal,
+        engine: ModelEngine,
+        image: RecoveryImage,
+    ) -> JournaledStore<ModelJournal, ModelEngine> {
+        let mut next = JournaledStore::open(
+            journal,
+            CLUSTER,
+            REPLICA,
+            inc(),
+            BootId([0x99; 16]),
+            JournalLimits::default(),
+        )
+        .unwrap();
+        next.attach_with_image(A, shard(), engine, image).unwrap();
+        assert_eq!(next.status(A), Some(DomainStatus::Ready));
+        next
+    }
+    /// The store's tails are kept, they are the fold of its decided
+    /// records, and the key's are the commands `tails`.
+    fn check(store: &JournaledStore<ModelJournal, ModelEngine>, tails: &[u8]) {
+        let gated = store.reader(A).unwrap().recovery_snapshot().unwrap();
+        let (projection, map) = (gated.view().view(), gated.view().map());
+        assert!(tails::kept(map, projection).unwrap());
+        let held: BTreeMap<Vec<u8>, Vec<u8>> = tails::kept_rows(map)
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect();
+        assert_eq!(&held, tails::Fold::of_view(projection).unwrap().rows());
+        let row = map
+            .row(
+                coord_store_api::registry::Collection::ProtocolV1.id(),
+                &tails::tails_key(epoch().to_be_bytes(), b"k"),
+            )
+            .unwrap();
+        let named: Vec<CommandId> = tails::decode_tails(row)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.command)
+            .collect();
+        assert_eq!(named, tails.iter().map(|t| command(*t)).collect::<Vec<_>>());
+    }
+    /// Publish a pointer to what `store` has materialized; its image.
+    fn publish(store: &mut JournaledStore<ModelJournal, ModelEngine>) -> RecoveryImage {
+        let represented = store.frontiers(A).unwrap().materialized();
+        let pointer = CheckpointPointerV1 {
+            origin: store.origin(A).unwrap(),
+            represented,
+            format: coord_journal_api::frontier::LOCAL_CHECKPOINT_FORMAT_V1,
+            manifest_digest: Digest32([0x5a; 32]),
+            checkpoint_id: Digest32([0x5b; 32]),
+        };
+        let image = store.recovery_image(A).expect("taken back");
+        store.publish_checkpoint(A, &pointer).unwrap();
+        image
+    }
+
+    /// A boot that executes the commands 1 to 4, with an image published
+    /// after the third.
+    fn first_boot() -> (RecoveryImage, ModelJournal, ModelEngine) {
+        let mut world = World::new();
+        for step in 1..=3 {
+            take_in_and_execute(&mut world, step);
+        }
+        check(&world.store, &[3]);
+        let image = publish(&mut world.store);
+        take_in_and_execute(&mut world, 4);
+        let (journal, mut engines) = world.store.into_parts();
+        (image, journal, engines.pop().unwrap().1)
+    }
+
+    // Kept in the image, and the records above it lowered into them: no
+    // rebuild.
+    let (image, journal, engine) = first_boot();
+    let mut next = reopen(journal, engine, image.clone());
+    assert_eq!(next.replayed(A).unwrap().tails_rebuilt, None);
+    check(&next, &[4]);
+
+    // An image without them, as an alpha build published it: rebuilt from
+    // the decided records, with no wipe.
+    let alpha = RecoveryImage {
+        map: RecoveryMap::from_rows(
+            image.map.stamp(),
+            image
+                .map
+                .rows()
+                .filter(|(_, key, _)| !tails::in_region(key))
+                .map(|(c, k, v)| (c, k.to_vec(), v.to_vec())),
+        )
+        .unwrap(),
+        ..image.clone()
+    };
+    let (_, journal, engine) = first_boot();
+    let upgraded = reopen(journal, engine, alpha);
+    assert_eq!(
+        upgraded.replayed(A).unwrap().tails_rebuilt,
+        Some(2),
+        "the key's tails row and its tail's record"
+    );
+    check(&upgraded, &[4]);
+    drop(upgraded);
+
+    // A record the lowering can't follow (the second command's record
+    // deleted after it executed) marks them stale: the next attach from
+    // the same image rebuilds them, and the image after it carries them
+    // rebuilt, kept past that record.
+    let mut barriers = BarrierAllocator::new(inc(), BootId([0x99; 16]));
+    let barrier = barriers.allocate();
+    next.submit(Submission {
+        domain: A,
+        ballot: ballot(9),
+        kind: TransitionKind::Protocol,
+        batch: PersistBatch {
+            barrier,
+            base: None,
+            updates: vec![coord_consensus::rows::dependency_delete(
+                epoch(),
+                &command(2),
+            )],
+        },
+    })
+    .unwrap();
+    next.flush().unwrap();
+    let stale = next.frontiers(A).unwrap().materialized().get();
+    let (journal, mut engines) = next.into_parts();
+    let engine = engines.pop().unwrap().1;
+    let mut rebuilt = reopen(journal, engine, image);
+    // With the second's record gone, nothing decided depends on the first:
+    // it is a tail again, as the full read finds it.
+    assert_eq!(rebuilt.replayed(A).unwrap().tails_rebuilt, Some(3));
+    check(&rebuilt, &[1, 4]);
+    let carried = publish(&mut rebuilt);
+    assert_eq!(
+        carried
+            .map
+            .row(
+                coord_store_api::registry::Collection::ProtocolV1.id(),
+                &tails::kept_key()
+            )
+            .map(|v| tails::decode_kept(v).unwrap().0),
+        Some(stale),
+        "the next image carries them kept past the stale record"
+    );
+
+    // A rollback to a build that doesn't keep them, then this build again
+    // (review on #417). That build carries the region's rows as they are,
+    // mark included, and keeps nothing: neither the tails, nor a stale
+    // record in the projection, nor the projection's coverage.
+    //
+    // Its image: published after the fourth command, the tails still the
+    // third's. The mark covers the third's stamp, not the image's: rebuilt.
+    let mut world = World::new();
+    for step in 1..=3 {
+        take_in_and_execute(&mut world, step);
+    }
+    let third = publish(&mut world.store);
+    take_in_and_execute(&mut world, 4);
+    let fourth = publish(&mut world.store);
+    let (journal, mut engines) = world.store.into_parts();
+    let engine = engines.pop().unwrap().1;
+    let older = RecoveryImage {
+        map: RecoveryMap::from_rows(
+            fourth.map.stamp(),
+            fourth
+                .map
+                .rows()
+                .filter(|(_, key, _)| !tails::in_region(key))
+                .chain(third.map.rows().filter(|(_, key, _)| tails::in_region(key)))
+                .map(|(c, k, v)| (c, k.to_vec(), v.to_vec())),
+        )
+        .unwrap(),
+        ..fourth.clone()
+    };
+    {
+        let protocol = coord_store_api::registry::Collection::ProtocolV1.id();
+        let named = |map: &RecoveryMap| {
+            tails::decode_tails(
+                map.row(protocol, &tails::tails_key(epoch().to_be_bytes(), b"k"))
+                    .unwrap(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|t| t.command)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named(&older.map),
+            vec![command(3)],
+            "the older build's image"
+        );
+    }
+    let upgraded = reopen(journal, engine, older);
+    assert!(upgraded.replayed(A).unwrap().tails_rebuilt.is_some());
+    check(&upgraded, &[4]);
+    drop(upgraded);
+
+    // The older build materialized a record this build's tails can't
+    // follow (the second's delete) and published nothing: the image is
+    // this build's, the projection's stale record and coverage are not.
+    let mut world = World::new();
+    for step in 1..=3 {
+        take_in_and_execute(&mut world, step);
+    }
+    let image = publish(&mut world.store);
+    take_in_and_execute(&mut world, 4);
+    let barrier = world.barriers.allocate();
+    world
+        .store
+        .submit(Submission {
+            domain: A,
+            ballot: ballot(9),
+            kind: TransitionKind::Protocol,
+            batch: PersistBatch {
+                barrier,
+                base: None,
+                updates: vec![coord_consensus::rows::dependency_delete(
+                    epoch(),
+                    &command(2),
+                )],
+            },
+        })
+        .unwrap();
+    world.store.flush().unwrap();
+    let (journal, mut engines) = world.store.into_parts();
+    let mut engine = engines.pop().unwrap().1;
+    {
+        use coord_store_api::engine::{LocalEngine, WriteTxn};
+        use coord_store_api::registry::{Collection, meta_fields};
+        let mut tx = engine.begin_write().unwrap();
+        tx.delete(Collection::MetaV1.id(), meta_fields::TAILS_STALE_AT)
+            .unwrap();
+        tx.put(
+            Collection::MetaV1.id(),
+            meta_fields::TAILS_THROUGH,
+            &image.map.stamp().to_be_bytes(),
+        )
+        .unwrap();
+        tx.commit_durable().unwrap();
+    }
+    let mut upgraded = reopen(journal, engine, image.clone());
+    assert!(upgraded.replayed(A).unwrap().tails_rebuilt.is_some());
+    check(&upgraded, &[1, 4]);
+
+    // Then one commit of this build, which moves the coverage mark past
+    // the gap, and another attach from the same image, with no image
+    // published between (review on #417, round 2): the gap was written
+    // as a stale record in that commit, so the image's tails, kept below
+    // it, are rebuilt again.
+    let mut barriers = BarrierAllocator::new(inc(), BootId([0x99; 16]));
+    let barrier = barriers.allocate();
+    upgraded
+        .submit(Submission {
+            domain: A,
+            ballot: ballot(10),
+            kind: TransitionKind::Protocol,
+            batch: PersistBatch {
+                barrier,
+                base: None,
+                updates: promise(10),
+            },
+        })
+        .unwrap();
+    upgraded.flush().unwrap();
+    check(&upgraded, &[1, 4]);
+    let (journal, mut engines) = upgraded.into_parts();
+    let again = reopen(journal, engines.pop().unwrap().1, image);
+    assert!(
+        again.replayed(A).unwrap().tails_rebuilt.is_some(),
+        "the gap outlives the commit that moved the coverage past it"
+    );
+    check(&again, &[1, 4]);
 }

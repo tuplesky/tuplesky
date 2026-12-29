@@ -94,6 +94,8 @@ struct Shared {
     scripts: VecDeque<CommitScript>,
     /// Inject an iterator error after this many rows in the next scan.
     iterator_error_after: Option<usize>,
+    /// Fail the next reader snapshots with this class, one a time.
+    snapshot_errors: VecDeque<ErrorClass>,
     /// Fail the next `begin_write`.
     fail_begin_write: bool,
     /// Fail a write transaction's Nth `put`/`delete` (1 = the first).
@@ -105,6 +107,9 @@ struct Shared {
     txn_counter: u64,
     /// Snapshots handed out, for a test that counts a reader's views.
     snapshots: u64,
+    /// Snapshots handed out and not yet dropped, for a test of how long
+    /// a view is held.
+    views_open: u64,
 }
 
 /// The model engine.
@@ -140,6 +145,11 @@ impl ModelEngine {
         self.shared.lock().unwrap().snapshots
     }
 
+    /// Snapshots its readers have handed out and that are still held.
+    pub fn views_open(&self) -> u64 {
+        self.shared.lock().unwrap().views_open
+    }
+
     /// Script the outcome of upcoming commits (consumed in order).
     pub fn script_commit(&self, script: CommitScript) {
         self.shared.lock().unwrap().scripts.push_back(script);
@@ -148,6 +158,12 @@ impl ModelEngine {
     /// Inject an iterator error after `rows` rows in the next scan.
     pub fn inject_iterator_error(&self, rows: usize) {
         self.shared.lock().unwrap().iterator_error_after = Some(rows);
+    }
+
+    /// Fail the next reader snapshot with an error of `class`. Each call
+    /// fails one more snapshot.
+    pub fn inject_snapshot_error(&self, class: ErrorClass) {
+        self.shared.lock().unwrap().snapshot_errors.push_back(class);
     }
 
     /// Fail the next attempt to open a write transaction.
@@ -170,6 +186,7 @@ impl ModelEngine {
         s.fail_begin_write = false;
         s.fail_write_at = None;
         s.writes_in_txn = 0;
+        s.snapshot_errors.clear();
     }
 
     /// Crash and reopen: everything not durable is lost.
@@ -323,6 +340,14 @@ pub struct ModelView {
     shared: Arc<Mutex<Shared>>,
 }
 
+impl Drop for ModelView {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.views_open -= 1;
+        }
+    }
+}
+
 impl OrderedRead for ModelView {
     fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
         let k = (collection.0, key.to_vec());
@@ -354,7 +379,11 @@ impl SnapshotSource for ModelReader {
 
     fn snapshot(&self) -> Result<ModelView, EngineError> {
         let mut s = self.0.lock().unwrap();
+        if let Some(class) = s.snapshot_errors.pop_front() {
+            return Err(EngineError::new(class, "injected snapshot error"));
+        }
         s.snapshots += 1;
+        s.views_open += 1;
         if s.misbehaviors.contains(&Misbehavior::MixedSnapshots) {
             return Ok(ModelView {
                 pinned: None,

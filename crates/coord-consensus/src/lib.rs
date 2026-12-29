@@ -111,10 +111,23 @@
 //!   consult, and no path from a fence back to `Stable`.
 //! * [`rows`], [`messages`]: the promise, payload, dependency and proposal
 //!   rows and the postcard-encoded protocol messages of this increment.
+#![cfg_attr(kani, feature(const_type_name))]
 #![forbid(unsafe_code)]
 #![no_std]
 #![warn(missing_docs)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 extern crate alloc;
+
+/// A closure with its contract, which only Verus reads: a `verus_spec`
+/// attribute on an expression, which stable Rust does not take.
+#[cfg(not(verus_keep_ghost))]
+macro_rules! specified {
+    (($($spec:tt)*) $($closure:tt)*) => { $($closure)* };
+}
+#[cfg(verus_keep_ghost)]
+macro_rules! specified {
+    (($($spec:tt)*) $($closure:tt)*) => { #[verus_spec($($spec)*)] $($closure)* };
+}
 
 pub mod ballot;
 pub mod campaign;
@@ -124,20 +137,33 @@ pub mod digest;
 pub mod feature;
 pub mod floor;
 pub mod follower;
+mod forgetting;
 pub mod graph;
 pub mod handoff;
+#[cfg(kani)]
+mod harnesses;
+mod index;
 pub mod leader;
 pub mod learner;
+#[cfg(verus_keep_ghost)]
+mod link;
 pub mod messages;
+mod nothing;
 pub mod phase;
 pub mod publication;
 pub mod quorum;
 pub mod recovery;
 pub mod replay;
+mod reporting;
 pub mod role;
 pub mod rows;
 pub mod speculation;
+mod submission;
 pub mod summary;
+#[cfg(verus_keep_ghost)]
+mod system;
+#[cfg(verus_keep_ghost)]
+pub mod trusted;
 pub mod vote;
 
 pub use ballot::{
@@ -147,8 +173,8 @@ pub use ballot::{
 pub use campaign::Campaign;
 pub use catch_up::{CatchUpDivergence, CatchUpPaths, DonorExecution, OwnExecution};
 pub use commands::{
-    CommandRecord, CommandTable, InitError, Initialized, RECOVERY_RESERVE_PARTS, RelayRoom,
-    RetireError, TableWait, TableWaits,
+    CommandRecord, CommandTable, InitError, Initialized, NOTHING_ADMISSION, RECOVERY_RESERVE_PARTS,
+    RelayRoom, RetireError, TableWait, TableWaits, is_nothing,
 };
 pub use floor::{
     ActivatedFloor, ActivationError, Discovered, FenceVerdict, FloorCandidate, FloorConflict,
@@ -156,8 +182,8 @@ pub use floor::{
 };
 pub use follower::{
     COMMIT_ROWS_BATCH_BYTES, COMMIT_ROWS_BATCH_UPDATES, FRAME_BATCH_BYTES, FRAME_BATCH_UPDATES,
-    Follower, FollowerConfig, FollowerRejection, HELD_PROPOSAL_SLACK, HeldProposal,
-    MAX_KEPT_RELAYED_BYTES, RelayTaken, kept_relayed_size,
+    Follower, FollowerConfig, FollowerRejection, HELD_PROPOSAL_SLACK, HeldProposal, LearnPasses,
+    MAX_KEPT_RELAYED_BYTES, RelayTaken, UnreportedDrops, kept_relayed_size,
 };
 pub use graph::{
     Closure, ClosureCursor, ClosureProgress, PathLog, Position, anchored_path, chain,
@@ -168,6 +194,7 @@ pub use handoff::{
     SealCertificate, Stage, Stance, StanceError, StanceLedger, StanceRecord, TerminalCertificate,
     TerminalReport, TerminalReportError, Transition, cancel, resume, seal, select_terminal,
 };
+pub use index::{keep_in_map, same_key};
 pub use leader::{
     CONSERVATIVE_KEY, FenceReason, Leader, LeaderConfig, MAX_PROPOSAL_ATTEMPTS, Proposal,
     REPROPOSE_BATCH, RESEND_BACKOFF_CAP, RESEND_HANDOFF_CALLS, RESEND_INTERVAL_CAP,
@@ -183,12 +210,13 @@ pub use phase::{GuardViolation, Phase, guard_accept, guard_commit, guard_execute
 pub use publication::{DurableRecord, Publication};
 pub use quorum::{BallotConfiguration, ConfigurationError, EpochVoters, FastQuorumClass};
 pub use recovery::{
-    CandidateDecisions, ExecutedFacts, MAX_REPORT_ENTRIES, MAX_TABLE_CAPACITY, RecoveryError,
-    RecoveryReport, ReportEntry, SelectionRules, SyncDecision, SyncEntry, entry_order,
-    max_report_entries, select, select_decided, select_from, select_ruled, select_with,
+    CandidateDecisions, CountedStore, ExecutedFacts, MAX_REPORT_ENTRIES, MAX_TABLE_CAPACITY,
+    RecoveryError, RecoveryReport, ReportEntry, SelectionRules, SyncDecision, SyncEntry,
+    entry_order, max_report_entries, select, select_decided, select_from, select_ruled,
+    select_with,
 };
 pub use replay::{MAX_EVIDENCE_REPAIRS, ReplayRefusal};
-pub use role::{PendingReport, RecoveredState};
+pub use role::{PendingReport, RecoveredState, ServedRefusal};
 pub use rows::{
     PayloadRecordV1, PromiseRecordV1, ProposalRecordV1, SYNC_KIND, SYNC_SCHEMA_VERSION,
     SealRecordV1, SyncRecordV1, bounded_sync_update, decode_dependency, decode_payload,
@@ -198,8 +226,8 @@ pub use rows::{
     promise_update, proposal_key, proposal_update, seal_key, seal_update, sync_key, sync_update,
 };
 pub use speculation::{
-    DEFAULT_SPECULATION_BOUND, ReleaseGate, Speculation, SpeculationMismatch, SpeculationRequest,
-    TentativeOutcome,
+    DEFAULT_SPECULATION_BOUND, Speculation, SpeculationMismatch, SpeculationRequest,
+    TentativeOutcome, release_prefix,
 };
 pub use summary::{
     DurableLedger, HistoryMaps, MAX_PAGE_ASK, MAX_PAGE_ENTRIES, MAX_REPORT_PAGES, PageError,

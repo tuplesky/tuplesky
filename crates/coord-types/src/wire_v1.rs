@@ -119,6 +119,17 @@ pub const KIND_SESSION_BIND_ACK: u16 = 0x0106;
 /// A frame of any other version is refused at the boundary.
 pub const SESSION_BIND_VERSION: u16 = 1;
 
+/// The largest service token a [`KIND_SESSION_BIND`] frame carries
+/// (`coord_session::MAX_TOKEN_BYTES` is this number).
+pub const SESSION_BIND_MAX_TOKEN_BYTES: usize = 8 * 1024;
+
+/// The largest whole [`KIND_SESSION_BIND`] frame, length field included:
+/// the header, the token's length prefix and the largest token, with a
+/// few bytes to spare (task-d122). A connection that has not bound yet
+/// may send nothing larger, and the transport refuses a longer one from
+/// its header, before it reads any of the payload.
+pub const SESSION_BIND_MAX_FRAME: usize = HEADER_LEN + 8 + SESSION_BIND_MAX_TOKEN_BYTES;
+
 /// A trusted collector's submission to one voter (`spec/wire-v1.md`,
 /// "Collector frames"). Another raw kind of the API range, for the same
 /// reason as the binding above: its payload is
@@ -168,6 +179,30 @@ pub const KIND_COLLECTOR_READ: u16 = 0x0107;
 
 /// The only schema version of a collector read this build understands.
 pub const COLLECTOR_READ_VERSION: u16 = 1;
+
+/// A voter's freshness ask, sent by the frontend beside it to the leader
+/// of the ballot the voter follows (#320): has that leader, confirmed by
+/// a quorum after the ask arrived, executed everything committed before
+/// it, and through which execution position? A raw kind of the API
+/// range like [`KIND_COLLECTOR_READ`], admitted on the same terms. Its
+/// payload is `coord_collector::wire::FreshnessAskV1`.
+pub const KIND_COLLECTOR_FRESHNESS: u16 = 0x0108;
+
+/// The schema version of a freshness ask.
+pub const COLLECTOR_FRESHNESS_VERSION: u16 = 1;
+
+/// The schema version of a voter's progress report under the same kind
+/// (task-d172): how far the voter has executed, sent beside its freshness
+/// ask to the leader it follows, which reads a voter's lag from it. Its
+/// payload is `coord_collector::wire::ProgressV1`. Sent only on a link
+/// whose `HelloAck` granted [`CAPABILITY_FRESHNESS_PROGRESS`]: a build
+/// from before it closes a connection that carries this version.
+pub const COLLECTOR_FRESHNESS_PROGRESS_VERSION: u16 = 2;
+
+/// The capability an API-plane `Hello` offers, and its `HelloAck`
+/// grants, when the acceptor reads [`COLLECTOR_FRESHNESS_PROGRESS_VERSION`]
+/// frames (task-d172; registered in `spec/wire-v1.md`).
+pub const CAPABILITY_FRESHNESS_PROGRESS: u16 = 0x0021;
 
 /// Registered message kinds with frozen discriminants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -454,6 +489,14 @@ impl FrameReader {
         let mut header = [0u8; HEADER_LEN];
         header.copy_from_slice(&avail[..HEADER_LEN]);
         Some(check_header(&header))
+    }
+
+    /// The kind of the frame whose header is buffered, once the header is
+    /// complete (task-d122): what a reader that admits only some kinds
+    /// checks before it reads the payload.
+    pub fn pending_kind(&self) -> Option<u16> {
+        let avail = &self.buf[self.start..];
+        (avail.len() >= HEADER_LEN).then(|| u16::from_be_bytes([avail[4], avail[5]]))
     }
 
     /// Bytes buffered but not yet consumed as frames.

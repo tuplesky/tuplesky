@@ -120,6 +120,27 @@ class ReduceTests(unittest.TestCase):
         self.assertAlmostEqual(reads["mean_served_ms"], 4.0)
         self.assertNotIn("reads", cost.per_command("n1", snapshot()))
 
+    def test_the_output_gate_is_read_when_reported(self):
+        snap = snapshot()
+        snap["cost"]["Observed"]["gate"] = {"holds": 40, "deferred": 3, "denied": 1}
+        gate = cost.per_command("n1", snap)["gate"]
+        self.assertEqual(gate, {"holds": 40, "deferred": 3, "denied": 1})
+        quiet = snapshot()
+        quiet["cost"]["Observed"]["gate"] = {"holds": 0, "deferred": 0, "denied": 0}
+        self.assertNotIn("gate", cost.per_command("n1", quiet))
+        self.assertNotIn("gate", cost.per_command("n1", snapshot()))
+        # A binary from before the hold reports no holds, and the records
+        # the gate keeps are a gauge, not something it did.
+        older = snapshot()
+        older["cost"]["Observed"]["gate"] = {"denied": 2, "deferred": 1, "remembered": 40}
+        gate = cost.per_command("n1", older)["gate"]
+        self.assertEqual(gate, {"holds": 0, "deferred": 1, "denied": 2})
+        keeping = snapshot()
+        keeping["cost"]["Observed"]["gate"] = {
+            "denied": 0, "deferred": 0, "remembered": 40, "holds": 0,
+        }
+        self.assertNotIn("gate", cost.per_command("n1", keeping))
+
     def test_the_read_waits_are_taken_apart_into_three(self):
         snap = snapshot()
         snap["cost"]["Observed"]["reads"] = {
@@ -247,6 +268,29 @@ class ReduceTests(unittest.TestCase):
         self.assertIn("| 1 | n1 | 1.900 | 0.900 | 0.600 | 0.200 | 0.100 | 0.100 "
                       "| 3.30 (1.00) | 3.00 | 1.25 |", table)
         self.assertNotIn("groups_per_command", cost.per_command("n1", snapshot()))
+
+    def test_flush_causes_are_read_per_command_when_reported(self):
+        snap = snapshot(executed=100, appends=50)
+        snap["cost"]["Observed"]["flush_causes"] = {
+            "idle": 80, "events": 5, "queued": 1, "appending": 30,
+        }
+        reading = cost.per_command("n1", snap)
+        flushes = reading["flush_causes_per_command"]
+        self.assertAlmostEqual(flushes["idle"], 0.8)
+        self.assertAlmostEqual(flushes["events"], 0.05)
+        self.assertAlmostEqual(flushes["appending"], 0.3)
+        table = cost.flush_causes_table({"runs": [{"callers": 10, "voters": [reading]}]})
+        self.assertIn("| 10 | n1 | 0.800 | 0.050 | 0.010 | 0.300 | 2.00 |", table)
+        self.assertNotIn("flush_causes_per_command", cost.per_command("n1", snapshot()))
+
+    def test_a_voter_with_no_append_or_commit_reads_as_a_dash(self):
+        snap = snapshot(executed=100, appends=0, commits=0)
+        snap["cost"]["Observed"]["flush_causes"] = {
+            "idle": 80, "events": 5, "queued": 1, "appending": 30,
+        }
+        reading = cost.per_command("n1", snap)
+        table = cost.flush_causes_table({"runs": [{"callers": 10, "voters": [reading]}]})
+        self.assertIn("| 10 | n1 | 0.800 | 0.050 | 0.010 | 0.300 | -- | -- |", table)
 
     def test_a_run_with_no_fast_decision_is_a_finding(self):
         def voter(fast):

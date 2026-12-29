@@ -618,6 +618,11 @@ fn check_target<V: OrderedRead>(view: &V, manifest: &SharedManifestV1) -> Result
         return Err(InstallError::AlreadyInstalled);
     }
     // Payloads pending execution are obligations too (task-d113, step 2).
+    // A journaled store's projection holds neither (task-d117, step 2):
+    // they are in its journal and its local image's recovery map, which
+    // an install does not touch, and the attach that follows rebuilds them
+    // from those or refuses to start below the journal's retired prefix.
+    // What this still catches is a target that keeps them in its rows.
     if !empty(view, Collection::ProtocolV1)? || !empty(view, Collection::PendingPayloadV1)? {
         return Err(InstallError::ExistingObligations);
     }
