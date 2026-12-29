@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -231,6 +232,11 @@ func Run(ctx context.Context, arm Arm, spec Spec) (*RunV1, *Window, error) {
 			}
 			if measured && offered == 0 {
 				measuredStart = scheduled
+				if path := os.Getenv("TRACE_START"); path != "" {
+					if err := os.WriteFile(path, []byte(fmt.Sprint(scheduled.UnixNano())), 0600); err != nil {
+						panic(err)
+					}
+				}
 			}
 			if measured {
 				offered++

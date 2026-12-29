@@ -283,6 +283,11 @@ pub async fn run(dir: &Path, mut spec: RunSpec) -> Result<(WanRunV1, MeasuredWin
         }
         if measured && offered == 0 {
             measured_started = scheduled;
+            if let Ok(path) = std::env::var("TRACE_START") {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                let started = now.saturating_sub(measured_started.elapsed());
+                std::fs::write(path, started.as_nanos().to_string()).expect("write trace marker");
+            }
             before = ProcessCounters::read();
         }
         if measured {

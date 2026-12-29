@@ -1,105 +1,127 @@
-# TupleSky against etcd over TLS with the clients on a CPU of their own
-# (milestone 2, #481; task-d174). `docs/operations/etcd-parity.md` says how
-# to read it.
-#
-# Dispatched for a reading. A pull request that touches the comparison runs a
-# short one, to show that it still runs: its ratios come from seconds, not a
-# minute, and are not a reading. Neither gates on a ratio; a run that does not
-# count (the client was the limit, a caller idled, a server died) is red.
-name: etcd-parity
-
-on:
-  workflow_dispatch:
-    inputs:
-      pairs:
-        description: "Pairs at each load and caller count, alternating which side goes first"
-        default: "3"
-      seconds:
-        description: "Measured seconds a run"
-        default: "60"
-      loads:
-        description: "Loads, comma-separated: mixed, writes"
-        default: "mixed,writes"
-      profile:
-        description: "TupleSky's journal profile"
-        type: choice
-        options: [replay, strict]
-        default: replay
-      runtime:
-        description: "TupleSky's threads: default, or single for one thread for a voter's network and loop (task-d175)"
-        type: choice
-        options: [default, single]
-        default: default
+name: Native control with barrier and traced stalls
 permissions:
   contents: read
-
-concurrency:
-  group: etcd-parity-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+  actions: read
 env:
   CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  ETCD_VERSION: "3.7.5"
+  CARGO_INCREMENTAL: '0'
+  ETCD_VERSION: 3.7.5
   ETCD_SHA256: c94423a71b2fd7ce4f291968ae7d7bc76194ee16b99d2d8a83001f25f64712b4
-
 jobs:
+  base:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
+        persist-credentials: false
+        ref: 57c51187ddb082cf9a6c979652a7ce8a885e8ab8
+    - &id001
+      name: Install the exact Rust toolchain from rust-toolchain.toml
+      run: rustup show active-toolchain || rustup toolchain install
+    - &id002
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      with:
+        key: etcd-parity
+    - run: 'cargo build --release --locked -p coordd
+
+        mkdir -p "$RUNNER_TEMP/baseline"
+
+        cp target/release/coordd "$RUNNER_TEMP/baseline/"
+
+        strip --strip-debug "$RUNNER_TEMP/baseline/coordd"
+
+        tar czf tag.tgz -C "$RUNNER_TEMP" baseline'
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: tag
+        path: tag.tgz
+        retention-days: 1
+  tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - &id003
+      uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      with:
+        persist-credentials: false
+    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      with:
+        go-version-file: adapters/kine/go.mod
+        cache-dependency-path: adapters/kine/go.sum
+    - &id004
+      uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+      with:
+        python-version: '3.12'
+    - *id001
+    - *id002
+    - name: Build the daemon, the harness and both clients
+      run: 'cargo build --locked --release -p coordd -p coord-harness -p coord-wan-bench
+
+        (cd adapters/kine && go build -o ../../target/release/kine-bench ./cmd/kine-bench)
+
+        '
+    - run: 'mkdir "$RUNNER_TEMP/current"
+
+        cp target/release/{coordd,coord-harness,coord-wan-bench,kine-bench} "$RUNNER_TEMP/current/"
+
+        strip --strip-debug "$RUNNER_TEMP/current/"*
+
+        tar czf now.tgz -C "$RUNNER_TEMP" current'
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: now
+        path: now.tgz
+        retention-days: 1
   compare:
-    name: 'Isolated clients, ${{ matrix.callers }} callers'
+    name: 120 callers, ${{ matrix.cell }}
     strategy:
       fail-fast: false
       matrix:
-        callers: [1,30,120]
+        cell:
+        - ordinary
+        - smooth
+        - long
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: adapters/kine/go.mod
-          cache-dependency-path: adapters/kine/go.sum
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        with:
-          python-version: "3.12"
-      - name: Install the exact Rust toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: etcd-parity
-      - name: Build the daemon, the harness and both clients
-        run: |
-          cargo build --locked --release -p coordd -p coord-harness -p coord-wan-bench
-          (cd adapters/kine && go build -o ../../target/release/kine-bench ./cmd/kine-bench)
-      - name: Fetch the pinned etcd
-        run: |
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/etcd.tgz" \
-            "https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION/etcd-v$ETCD_VERSION-linux-amd64.tar.gz"
-          echo "$ETCD_SHA256  $RUNNER_TEMP/etcd.tgz" | sha256sum --check
-          mkdir "$RUNNER_TEMP/etcd"
-          tar -xzf "$RUNNER_TEMP/etcd.tgz" -C "$RUNNER_TEMP/etcd" --strip-components=1
-      - name: The runner's CPUs and the disk under the state
-        run: |
-          lscpu | head -n 25
-          python3 scripts/ci/disk_probe.py "$RUNNER_TEMP"
-      - name: Compare
-        env:
-          PAIRS: ${{ inputs.pairs || '1' }}
-          SECONDS_A_RUN: ${{ inputs.seconds || '10' }}
-          CALLERS: ${{ matrix.callers }}
-          LOADS: ${{ inputs.loads || 'mixed,writes' }}
-          PROFILE: ${{ inputs.profile || 'replay' }}
-          VOTER_RUNTIME: ${{ inputs.runtime || 'default' }}
-        run: |
-          python3 scripts/ci/etcd_parity.py run "$RUNNER_TEMP/etcd-parity" \
-            --etcd-bin "$RUNNER_TEMP/etcd" --state "$RUNNER_TEMP/etcd-parity-state" \
-            --pairs "$PAIRS" --seconds "$SECONDS_A_RUN" --callers "$CALLERS" \
-            --loads "$LOADS" --profile "$PROFILE" --runtime "$VOTER_RUNTIME"
-      - name: Keep the readings and the servers' logs
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: light-${{ matrix.callers }}
-          path: ${{ runner.temp }}/etcd-parity
-          if-no-files-found: warn
+    - *id003
+    - *id004
+    - name: Fetch the pinned etcd
+      run: "curl -fsSL --retry 5 -o \"$RUNNER_TEMP/etcd.tgz\" \\\n  \"https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION/etcd-v$ETCD_VERSION-linux-amd64.tar.gz\"\necho \"$ETCD_SHA256  $RUNNER_TEMP/etcd.tgz\" | sha256sum --check\nmkdir \"$RUNNER_TEMP/etcd\"\
+        \ntar -xzf \"$RUNNER_TEMP/etcd.tgz\" -C \"$RUNNER_TEMP/etcd\" --strip-components=1\n"
+    - name: Verify builds and disk
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: "set -euo pipefail\ngh run download \"$GITHUB_RUN_ID\" -n tag\ngh run download \"$GITHUB_RUN_ID\" -n now\nunset GH_TOKEN\ntar xzf now.tgz -C \"$RUNNER_TEMP\"\ntar xzf tag.tgz -C \"$RUNNER_TEMP\"\nmkdir \"$RUNNER_TEMP/out\"\ncd \"$RUNNER_TEMP\"\nln\
+        \ -s \"$RUNNER_TEMP/current/\"{coord-wan-bench,coord-harness} baseline/\nsha256sum current/* baseline/* > out/identity\ncd \"$GITHUB_WORKSPACE\"\nscripts/ci/disk_barrier.sh\ntest \"$(findmnt -no TARGET -T \"$RUNNER_TEMP\")\" = \"$(findmnt -no TARGET\
+        \ -T /var/lib/docker)\"\nd=\"$RUNNER_TEMP\"\nif [ \"$CELL\" != ordinary ]; then\n  gcc -Wall -Wextra -Werror -shared -O2 -fPIC scripts/ci/pause.c -o \"$d/pause.so\"\n  bash scripts/ci/direct.sh\n  d=\"$d/slow\"\n  sudo mkdir \"$d/state\"\n  sudo chown\
+        \ \"$USER\" \"$d/state\"\nfi\nmkdir -p \"$d/state\"\nfindmnt -n -o SOURCE,FSTYPE,OPTIONS -T \"$d/state\" |tee \"$RUNNER_TEMP/out/mount.txt\"\npython3 scripts/ci/disk_probe.py \"$d/state\" --count 250 |tee \"$RUNNER_TEMP/out/disk-probe.txt\"\necho \"\
+        STATE=$d/state\" >>\"$GITHUB_ENV\"\n"
+    - name: Compare
+      run: python3 scripts/ci/etcd_parity.py run "$RUNNER_TEMP/out" --etcd-bin "$RUNNER_TEMP/etcd" --bin "$RUNNER_TEMP/current" --state "$STATE" --pairs 3 --seconds 40 --warmup-ops 1800 --callers 120 --runtime single
+    - if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: flush-${{ matrix.cell }}
+        path: '${{ runner.temp }}/out/*.txt
+
+          ${{ runner.temp }}/out/identity
+
+          ${{ runner.temp }}/out/*.json
+
+          ${{ runner.temp }}/out/runs/
+
+          ${{ runner.temp }}/out/bench/
+
+          ${{ runner.temp }}/out/traces/'
+        retention-days: 14
+        if-no-files-found: warn
+    env:
+      CELL: ${{ matrix.cell }}
+      TOKIO_WORKER_THREADS: '1'
+    needs:
+    - tools
+    - base
+'on':
+  workflow_dispatch: {}

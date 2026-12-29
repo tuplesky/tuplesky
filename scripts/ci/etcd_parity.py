@@ -36,6 +36,7 @@ smaller one gets its ratios and no verdict.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -336,7 +337,9 @@ def schedule(loads, callers, pairs):
     """Every run in order: all of a pair's cells side by side, the side that
     goes first alternating from pair to pair."""
     for pair in range(1, pairs + 1):
-        order = SIDES if pair % 2 else SIDES[::-1]
+        seq = ("base", "tuplesky", "etcd")
+        k = (pair-1) % 3
+        order = seq[k:] + seq[:k]
         for load in loads:
             for count in callers:
                 for side in order:
@@ -512,7 +515,7 @@ class Etcd:
         stop(self.processes)
 
 
-SYSTEMS = {"tuplesky": TupleSky, "etcd": Etcd}
+SYSTEMS = {"tuplesky": TupleSky, "etcd": Etcd, "base": TupleSky}
 
 
 def one(args, out: Path, pair, load, callers, side) -> dict:
@@ -523,13 +526,33 @@ def one(args, out: Path, pair, load, callers, side) -> dict:
     state.mkdir(parents=True)
     logs.mkdir(parents=True, exist_ok=True)
     os.sync()  # what the run before wrote is not this one's to flush
+    args = copy.copy(args)
+    if side == 'base':
+        args.runtime = 'default'
+        args.bin = Path(os.environ['RUNNER_TEMP']) / 'baseline'
     system = SYSTEMS[side](args, state, logs)
+    tracer = None
     run = {"name": name, "pair": pair, "load": load, "callers": callers, "side": side}
     try:
         system.up()
         time.sleep(2)
         report = out / "bench" / f"{name}.json"
         report.parent.mkdir(exist_ok=True)
+        checks=[]
+        for pid in system.pids:
+            for t in (Path('/proc')/str(pid)/'task').iterdir():
+                try: checks.append(sorted(os.sched_getaffinity(int(t.name))))
+                except ProcessLookupError: pass
+        assert len(system.pids)==5 and all(c and set(c)<={0,1,2} for c in checks)
+        run['masks']=checks
+        if os.environ['CELL']=='long':
+            path=out/'traces'/name
+            path.mkdir(exist_ok=True,parents=True)
+            os.environ['TRACE_START']=str(path/'start')
+            with (path/'trace.txt').open('wb') as dest:
+                tracer=subprocess.Popen(['sudo','python3','-Es',ROOT/'scripts/ci/stall_trace.py',
+                    path/'start',os.environ['GITHUB_RUN_ID'],str(args.seconds),
+                    Path(os.environ['RUNNER_TEMP'])/'pause.so','long'],stdout=dest)
         sampler = Sampler(system.pids)
         sampler.start()
         with open(logs / "client.log", "w") as log:
@@ -537,6 +560,10 @@ def one(args, out: Path, pair, load, callers, side) -> dict:
                 ["taskset", "-c", args.client_cpus, *system.client(load, callers, args.seconds, report)],
                 stdout=log, stderr=log, timeout=args.seconds + 300)
         samples = sampler.finish()
+        (out / 'bench' / (name+'.cpu.json')).write_text(json.dumps(samples))
+        if tracer:
+            run['trace_exit']=tracer.wait(timeout=args.seconds+10)
+            run['marker_ns']=int(Path(os.environ['TRACE_START']).read_text())
         if client.returncode:
             raise RuntimeError(f"the client failed: {(logs / 'client.log').read_text()[-400:]}")
         run |= read_bench(json.loads(report.read_text()), json.loads(window_file(report).read_text()))
@@ -544,6 +571,7 @@ def one(args, out: Path, pair, load, callers, side) -> dict:
                         parse_cpus(args.client_cpus))
         run["servers_lost"] = sum(not alive(pid) for pid in system.pids)
         run["problems"] = problems(run, args.seconds)
+        if run.get('trace_exit'):run['problems'].append('missed trace deadline')
     except (RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
         run["problems"] = [f"failed: {error}"]
     finally:
@@ -596,7 +624,7 @@ def run_all(args) -> int:
         reading = f"{run['ops_per_s']:,.0f} ops/s" if "ops_per_s" in run else "no reading"
         print(f"[{index}/{len(plan)}] {run['name']}: {reading}"
               + (f" DOES NOT COUNT: {'; '.join(run['problems'])}" if run["problems"] else ""), flush=True)
-    return summarize(out)
+    return int(any(json.loads(p.read_text())["problems"] for p in (out/'runs').glob('*.json')))
 
 
 def listed(kind):
