@@ -2194,7 +2194,7 @@ The per-domain owner validates against accepted durable head. Initially one unco
 <a id="s17-3-3"></a>
 #### 17.3.3 Durable group writes and effects
 
-Use nonempty `LogBatch` with `Engine::write(&mut batch, true)`. Its return is byte count, not a sequence; map success to exact caller-owned stream sequences/barriers. [R4] Drain ready work with bounded fair scheduler: initial targets 64 transitions/256 KiB, no idle timer. Valid larger atomic records use a separately bounded admitted path rather than illegal splitting.
+Use nonempty `LogBatch` with `Engine::write(&mut batch, true)`. Its return is byte count, not a sequence; map success to exact caller-owned stream sequences/barriers. [R4] Drain ready work with bounded fair scheduler: targets 256 records/1 MiB, no idle timer. The first targets were 64 and 256 KiB. A leader journals about three records a command, so 64 held about 21 commands, and on a disk whose sync takes 5 ms that bound, not the load, set how many shared a sync at 120 writers. Valid larger atomic records use a separately bounded admitted path rather than illegal splitting.
 
 Preserve per-domain order and promise/acceptance guards. Each vote must be justified by final durable state, not an intermediate update overwritten within the batch. Never combine ApplyPlans computed from the same predecessor as serially valid. Either form explicit multi-group batches or bounded concurrent callers use internal grouping; do not stack hidden timer batchers. Measure actual bytes/records/syncs.
 
@@ -3198,7 +3198,7 @@ These starting limits are not capacity claims. Replicated semantic limits and lo
 | Snapshot chunk | ≤1 MiB uncompressed plus bounded metadata |
 | Control | Message-class bound; recovery segmented with verified total assembly |
 | redb cache | 256 MiB initial per active allocation, subject to node aggregate cap |
-| Ready journal batch | 64 records/256 KiB target, no idle wait; separate hard-bounded larger record path |
+| Ready journal batch | 256 records/1 MiB target, no idle wait; separate hard-bounded larger record path |
 | Recovery/control | Reserved count+bytes independent of ordinary admission |
 
 Chunks/pages bind transfer ID, number, total bounds and digest; huge advertised totals cannot force unlimited graph allocation or partial activation. Local config rejects unknown fields and must support active semantic maximums before serving.
