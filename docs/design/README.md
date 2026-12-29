@@ -7,7 +7,7 @@ The review has two authoritative documents:
 | Document | Contents |
 |---|---|
 | [tuplesky-design.md](tuplesky-design.md) | Architecture, source-mapped protocol and recovery safeguards, APIs, identity, leases, observers, client-aware membership, transport, shared journal/materialization, tests and release gates |
-| [tuplesky-prs-plan.md](tuplesky-prs-plan.md) | All 89 task specifications, one index, direct prerequisites, acceptance criteria and optional tracks |
+| [tuplesky-prs-plan.md](tuplesky-prs-plan.md) | How the plan is used, the release gates, and one index of every task with its direct prerequisites. The specifications and acceptance criteria are in the [beta plan](../tuplesky-beta-prs-plan.md) (open tasks) and the [alpha archive](../archive/tuplesky-alpha-prs-plan.md) (finished ones) |
 | [tuplesky-checklist-review.md](tuplesky-checklist-review.md) | Review record against an external SwiftPaxos correctness checklist: item-by-item coverage, two confirmed safety bugs and the tasks that close each gap (task-d18 through task-d33); not a specification |
 | [tuplesky-batching-rule.md](tuplesky-batching-rule.md) | The design step of task-d115: the owner's batching rule, the audit against it, the cost model per command and per turn, the proposals that follow, and the leader-log end state with its fault model; not a specification until its code steps amend the design |
 | [../tip-0001-perf.md](../tip-0001-perf.md) | TIP-0001: performance audit, steelmanned PoC results, memory anatomy, and phased throughput/memory optimization roadmap; proposal for review, not a specification until its implementation PRs amend the design |

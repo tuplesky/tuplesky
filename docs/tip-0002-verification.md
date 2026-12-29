@@ -1,6 +1,6 @@
 # TIP-0002: Layered Formal Verification of Core Protocol Soundness Under Realistic Network and Storage Abstractions
 
-**Status:** Accepted (merged in #382, Revision 2 with §7 dispositions); tasks in [`tuplesky-prs-plan.md`](design/tuplesky-prs-plan.md#gate-checklist-and-deferred-work) (TIP-0002 amendment, `task-d132` through `task-d143`)  
+**Status:** Accepted (merged in #382, Revision 2 with §7 dispositions); tasks in [`tuplesky-alpha-prs-plan.md`](archive/tuplesky-alpha-prs-plan.md#tip-0002-amendment) (TIP-0002 amendment, `task-d132` through `task-d143`)  
 **Tracking issue:** [tuplesky/tuplesky#381](https://github.com/tuplesky/tuplesky/issues/381)  
 **Related issues & PRs:** [tuplesky/tuplesky#369](https://github.com/tuplesky/tuplesky/issues/369), [tuplesky/tuplesky#312](https://github.com/tuplesky/tuplesky/issues/312), [tuplesky/tuplesky#364](https://github.com/tuplesky/tuplesky/issues/364), [tuplesky/tuplesky#365](https://github.com/tuplesky/tuplesky/pull/365) ([`tip-0001-perf.md`](tip-0001-perf.md))  
 **Baseline:** `main` (`04260e0`)  
