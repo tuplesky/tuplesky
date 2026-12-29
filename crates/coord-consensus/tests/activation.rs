@@ -13177,8 +13177,19 @@ fn install_sync_reproposing(
     entries: Vec<coord_consensus::SyncEntry>,
     reproposed: BTreeSet<CommandId>,
 ) -> Vec<FollowerRejection> {
-    let executed = cluster.nodes[1].executed_through();
-    let effects = cluster.nodes[1].step(peer_event(
+    install_sync_at(cluster, 1, b, entries, reproposed)
+}
+
+/// [`install_sync_reproposing`] at node `i`.
+fn install_sync_at(
+    cluster: &mut Cluster,
+    i: usize,
+    b: Ballot,
+    entries: Vec<coord_consensus::SyncEntry>,
+    reproposed: BTreeSet<CommandId>,
+) -> Vec<FollowerRejection> {
+    let executed = cluster.nodes[i].executed_through();
+    let effects = cluster.nodes[i].step(peer_event(
         b.leader,
         ProtocolMessage::NewLeader {
             ballot: b,
@@ -13186,7 +13197,7 @@ fn install_sync_reproposing(
             store: coord_types::ids::StoreInstanceId([0; 16]),
         },
     ));
-    cluster.handle(1, effects);
+    cluster.handle(i, effects);
     let decision = SyncDecision {
         ballot: b,
         source_ballot: ballot(0, 0),
@@ -13195,10 +13206,10 @@ fn install_sync_reproposing(
         counted: Default::default(),
         nothing: Default::default(),
     };
-    let effects = cluster.nodes[1].step(peer_event(b.leader, ProtocolMessage::Sync(decision)));
-    cluster.handle(1, effects);
-    assert_eq!(cluster.nodes[1].follower().ballots().synced(), b);
-    cluster.nodes[1].follower_mut().take_rejections()
+    let effects = cluster.nodes[i].step(peer_event(b.leader, ProtocolMessage::Sync(decision)));
+    cluster.handle(i, effects);
+    assert_eq!(cluster.nodes[i].follower().ballots().synced(), b);
+    cluster.nodes[i].follower_mut().take_rejections()
 }
 
 /// task-d121, C2: a Sync entry carrying a command as nothing replaces
@@ -14478,6 +14489,115 @@ fn a_candidate_binds_a_selection_carrying_a_nothing_without_its_payload() {
         Some(coord_consensus::NOTHING_ADMISSION),
         "{decision:?}"
     );
+}
+
+/// What a candidate has of D as nothing that its table does not hold yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NothingBehind {
+    /// An entry of the last Sync it installed.
+    Sync,
+    /// A proposal held in the last ballot it synchronized with.
+    Proposal,
+}
+
+/// task-d121 (Gemini on #487): a candidate still has D as nothing from an
+/// earlier ballot, behind a dependency it lacks, so its table holds no nothing
+/// of D: no record at all, or one under other facts. Its own selection, from a
+/// voter of a later ballot, carries D with facts. The payload it asks for is
+/// taken when it comes, and the selection is bound. Dropped as a nothing's at
+/// every answer, it was asked for again, and the campaign never bound.
+#[test]
+fn a_candidate_takes_the_payload_its_selection_names_over_an_older_nothing() {
+    for behind in [NothingBehind::Sync, NothingBehind::Proposal] {
+        for other_facts in [false, true] {
+            for reproposed in [false, true] {
+                let case = (behind, other_facts, reproposed);
+                let mut cluster = Cluster::new(3);
+                cluster.cut = (0..3u8)
+                    .flat_map(|a| (0..3u8).map(move |b| (a, b)))
+                    .filter(|(a, b)| a != b)
+                    .collect();
+                let d = cluster.admit_presented(1, 1, &[2], 9);
+                if other_facts {
+                    cluster.admit_presented(1, 1, &[1], 10);
+                }
+                // Only voter 0 has E, which D's nothing is ordered after.
+                let e = cluster.admit_at(2, 2, &[0]);
+                let x = cluster.admit_at(3, 3, &[1, 2]);
+                cluster.settle();
+                let facts = facts_of(&cluster.nodes[2], &d).unwrap();
+                let facts_x = facts_of(&cluster.nodes[2], &x).unwrap();
+
+                // The candidate's last ballot: D as nothing, after E.
+                let b1 = ballot(1, 0);
+                let mut nothing = sync_entry(d, Phase::Accept, coord_consensus::NOTHING_ADMISSION);
+                nothing.deps = vec![e];
+                match behind {
+                    NothingBehind::Sync => {
+                        let again = BTreeSet::from([e]);
+                        install_sync_reproposing(&mut cluster, b1, vec![nothing], again);
+                    }
+                    NothingBehind::Proposal => {
+                        // Re-proposed, so its record is kept.
+                        let again = BTreeSet::from([d]);
+                        install_sync_reproposing(&mut cluster, b1, vec![], again);
+                        let effects = cluster.nodes[1].step(peer_event(
+                            b1.leader,
+                            ProtocolMessage::Proposal(coord_consensus::FastAck {
+                                replica: b1.leader,
+                                ballot: b1,
+                                command: d,
+                                deps: vec![e],
+                                paths: Vec::new(),
+                                path: coord_consensus::empty_path(),
+                                admission: coord_consensus::NOTHING_ADMISSION,
+                                seqnum: Some(1),
+                            }),
+                        ));
+                        cluster.handle(1, effects);
+                    }
+                }
+                let table = cluster.nodes[1].follower().table();
+                let held = table.record(&d).and_then(|r| r.payload);
+                assert_ne!(held, Some(coord_consensus::NOTHING_ADMISSION), "{case:?}");
+                assert_eq!(held.is_some(), other_facts, "{case:?}");
+
+                // A later ballot, which only voter 2 synchronized with, has D
+                // with facts: as an entry, or as a dependency of X.
+                let b2 = ballot(2, 0);
+                let mut after = sync_entry(x, Phase::Accept, facts_x);
+                after.deps = vec![d];
+                if reproposed {
+                    install_sync_at(&mut cluster, 2, b2, vec![after], BTreeSet::from([d]));
+                } else {
+                    let first = sync_entry(d, Phase::Accept, facts);
+                    install_sync_at(&mut cluster, 2, b2, vec![first, after], BTreeSet::new());
+                }
+
+                let b3 = ballot(3, 1);
+                cluster.cut = vec![(0, 1), (1, 0), (0, 2), (2, 0)];
+                cluster.campaign(1, b3);
+                cluster.settle();
+                assert!(
+                    matches!(cluster.nodes[1].role, Some(Role::Leader(_))),
+                    "{case:?}: the selection is bound and the candidate leads"
+                );
+                let bound = sync_rows(&cluster.nodes[1].storage)
+                    .into_iter()
+                    .find(|s| s.ballot == b3)
+                    .expect("the selection is bound");
+                let named = bound.entries.get(&d).and_then(|e| e.admission);
+                assert_eq!(named, (!reproposed).then_some(facts), "{case:?}");
+                assert_eq!(bound.reproposed.contains(&d), reproposed, "{case:?}");
+                let written = payload_rows(&cluster.nodes[1].storage)
+                    .into_iter()
+                    .find(|(c, _)| *c == d)
+                    .map(|(_, p)| p.admission_digest());
+                assert!(written.is_some(), "{case:?}");
+                assert!(reproposed || written == Some(facts), "{case:?}");
+            }
+        }
+    }
 }
 
 /// task-d121, C2: a command adopted as nothing from a proposal is not

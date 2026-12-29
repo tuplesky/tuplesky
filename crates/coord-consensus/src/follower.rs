@@ -3552,17 +3552,16 @@ impl Follower {
         );
         // No payload is asked for under a nothing (task-d121): one held as
         // nothing is asked for only as facts a selection or a held
-        // proposal names over it. A pending Sync entry may still carry that
-        // nothing: this replica's own unbound selection comes before it, and
-        // `submission::transfer` takes the payload over the record.
+        // proposal names over it. This replica's own unbound selection
+        // comes before any nothing of an earlier ballot (`sought`).
         debug_assert!(
             out.iter().all(|c| {
-                !proposes_nothing(&self.held, c)
-                    && if holds_nothing(&self.table, c) {
-                        self.awaits_selected_facts(c) || self.awaits_rebind(c)
-                    } else {
-                        !carries_nothing(&self.sync_pending, c)
-                    }
+                self.selection_lacks(c)
+                    || !proposes_nothing(&self.held, c)
+                        && !carries_nothing(&self.sync_pending, c)
+                        && (!holds_nothing(&self.table, c)
+                            || self.awaits_selected_facts(c)
+                            || self.awaits_rebind(c))
             }),
             "a payload asked for under a nothing"
         );
@@ -7554,14 +7553,39 @@ impl Follower {
         self.release()
     }
 
+    /// Whether this replica's own campaign cannot bind its selection before
+    /// it has the payload of `command` ([`binding::is_lacking`]).
+    fn selection_lacks(&self, command: &CommandId) -> bool {
+        self.campaign
+            .as_ref()
+            .filter(|c| c.binding().is_none() && !c.is_durable())
+            .and_then(Campaign::decision)
+            .is_some_and(|d| {
+                (d.entries.contains_key(command) || d.reproposed.contains(command))
+                    && binding::is_lacking(&self.table, &self.history.payloads, d, command)
+            })
+    }
+
     /// What a payload of `command` is waited for here for.
+    ///
+    /// The last Sync, or a proposal held in its ballot, can carry as nothing
+    /// a command whose payload this replica's own selection needs. The
+    /// selection is of a later ballot, and comes first: dropped as a
+    /// nothing's, the payload was asked for again at every answer, and the
+    /// campaign never bound (Gemini on #487).
     fn sought(&self, command: &CommandId) -> Sought {
         let held = self.held.get(command);
+        let selected = self.selection_lacks(command);
         Sought {
-            named: self.selected_admission(command),
+            // Without facts in the selection, what the last Sync names is
+            // read, and that can be the nothing.
+            named: self
+                .selected_admission(command)
+                .filter(|d| !(selected && is_nothing(d))),
             proposed: held.map(|h| h.proposal.admission),
-            as_nothing: proposes_nothing(&self.held, command)
-                || carries_nothing(&self.sync_pending, command),
+            as_nothing: !selected
+                && (proposes_nothing(&self.held, command)
+                    || carries_nothing(&self.sync_pending, command)),
             releasing: self.sync_barrier.is_some() && self.sync_released.contains(command),
             ordered: held.is_some()
                 || self.sync_pending.contains_key(command)
