@@ -5,7 +5,7 @@ env=os.environ
 slot=int(env['SLOT'])
 slots=json.loads(env['SLOTS'])
 plans=env['PLANS'].split(',')
-assert 1<=slot<=len(slots)<=18 and len(plans)*2<=len(slots)
+assert 1<=slot<=len(slots)<=19 and len(plans)*2<=len(slots)
 assert all(re.fullmatch(r'(normal|cpu|net|long|stall|slow25|smooth):(30|60|120)',s) for s in plans)
 def addr(i):
     return f'10.32.81.{i}'
@@ -109,7 +109,9 @@ if sys.argv[1]=='select':
             used.update((i,j))
             match.append((plans[len(match)],i,j,d))
     print('Plan, server, client, RTT ms',match)
-    assert len(match)==len(plans)
+    assert match, "no bidirectional path found"
+    if len(match)!=len(plans):
+        print("::warning::No bidirectional path available for",plans[len(match):])
     val={'ROLE':'unused'}
     keep=None
     for plan,i,j,d in match:

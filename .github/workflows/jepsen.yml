@@ -2,6 +2,9 @@ name: Two-host TupleSky and etcd TLS
 'on':
   workflow_dispatch:
     inputs:
+      reuse:
+        type: string
+        default: 'false'
       plans:
         type: string
         default: cpu:30,long:120
@@ -58,6 +61,7 @@ env:
   ETCD_TEST_REF: b47cc401f27bfb7c28afd9ac088b5f0dca4501b8
   LEIN_VERSION: 2.11.2
   LEIN_SHA256: f83e3de252cb09d301f18f1912acffa807b54c1c9a96772ae63847a946032bd4
+  REUSE: ${{ inputs.reuse }}
   BASE_REF: ${{ inputs.base }}
   HEAD_REF: ${{ inputs.head }}
   ROUNDS: ${{ inputs.rounds }}
@@ -77,18 +81,22 @@ jobs:
         path: tuplesky
         persist-credentials: false
         ref: ${{ env.HEAD_REF }}
+      if: inputs.reuse != 'true'
     - name: Install the exact Rust toolchain from rust-toolchain.toml
       working-directory: tuplesky
       run: rustup show active-toolchain || rustup toolchain install
+      if: inputs.reuse != 'true'
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       with:
         workspaces: tuplesky
         key: jepsen
+      if: inputs.reuse != 'true'
     - name: Build the daemon, the harness and the Jepsen client
       working-directory: tuplesky
       run: cargo build --locked --release -p coordd -p coord-harness -p coord-jepsen -p coordctl
+      if: inputs.reuse != 'true'
     - name: Keep the head's binaries
-      if: env.IN_PAIR_BASE != ''
+      if: inputs.reuse != 'true' && (env.IN_PAIR_BASE != '')
       run: |
         mkdir -p "$RUNNER_TEMP/head-bin"
         for b in coordd coord-harness coord-jepsen coord-jepsen-executed coordctl; do
@@ -97,15 +105,15 @@ jobs:
         # REF+env:NAME=VALUE checks out REF alone.
         echo "PAIR_BASE_REF=${IN_PAIR_BASE%%+env:*}" >> "$GITHUB_ENV"
     - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
-      if: env.IN_PAIR_BASE != '' && env.IN_PAIR_BASE != 'same' && !startsWith(env.IN_PAIR_BASE, 'env:') && !startsWith(env.IN_PAIR_BASE, 'harness:') && !startsWith(env.IN_PAIR_BASE, 'profile:') && !startsWith(env.IN_PAIR_BASE,
-        'quirks:')
+      if: inputs.reuse != 'true' && (env.IN_PAIR_BASE != '' && env.IN_PAIR_BASE != 'same' && !startsWith(env.IN_PAIR_BASE, 'env:') && !startsWith(env.IN_PAIR_BASE, 'harness:') && !startsWith(env.IN_PAIR_BASE,
+        'profile:') && !startsWith(env.IN_PAIR_BASE, 'quirks:'))
       with:
         ref: ${{ env.PAIR_BASE_REF }}
         path: tuplesky-base
         persist-credentials: false
     - name: Build the pair's base
-      if: env.IN_PAIR_BASE != '' && env.IN_PAIR_BASE != 'same' && !startsWith(env.IN_PAIR_BASE, 'env:') && !startsWith(env.IN_PAIR_BASE, 'harness:') && !startsWith(env.IN_PAIR_BASE, 'profile:') && !startsWith(env.IN_PAIR_BASE,
-        'quirks:')
+      if: inputs.reuse != 'true' && (env.IN_PAIR_BASE != '' && env.IN_PAIR_BASE != 'same' && !startsWith(env.IN_PAIR_BASE, 'env:') && !startsWith(env.IN_PAIR_BASE, 'harness:') && !startsWith(env.IN_PAIR_BASE,
+        'profile:') && !startsWith(env.IN_PAIR_BASE, 'quirks:'))
       working-directory: tuplesky-base
       run: |
         rustup show active-toolchain || rustup toolchain install
@@ -137,12 +145,14 @@ jobs:
         sha256sum head-bin/* base-bin/* > identity
         cat identity
         tar -czf suite.tar.gz head-bin base-bin identity revisions
+      if: inputs.reuse != 'true'
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: suite
         path: ${{ runner.temp }}/suite.tar.gz
         retention-days: 1
         if-no-files-found: error
+      if: inputs.reuse != 'true'
   duet:
     runs-on: ubuntu-24.04
     needs: build
@@ -161,7 +171,7 @@ jobs:
     - name: Create ephemeral WireGuard endpoint
       run: |
         if ! command -v wg; then
-          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y --no-install-recommends wireguard-tools || sudo apt-get update -q > /dev/null
           sudo apt-get install -y --no-install-recommends wireguard-tools
         fi
         python3 tuplesky/scripts/ci/duet_link.py prepare
@@ -236,7 +246,13 @@ jobs:
       run: |-
         set -eu
         cd "$RUNNER_TEMP"
-        gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" -n suite
+        suite=$GITHUB_RUN_ID
+        if [[ "$REUSE" = true ]];then
+          test "$HEAD_REF" = 2b5a1b4c5af7454d6130b6efaf007d44f70cc650
+          test "$BASE_REF" = 57c51187ddb082cf9a6c979652a7ce8a885e8ab8
+          suite=52428692066
+        fi
+        gh run download "$suite" --repo "$GITHUB_REPOSITORY" -n suite
         tar xzf suite.tar.gz
         sha256sum --check identity
         test "$(head -1 revisions)" = "$HEAD_REF"
