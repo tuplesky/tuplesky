@@ -19,6 +19,13 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// What of a file goes to the device at a time.
+const PIECE_BYTES: usize = 256 * 1024;
+
+/// The slowest a file is written, however long it may take.
+const SLOWEST_BYTES_A_SECOND: f64 = (8 << 20) as f64;
 
 /// One entry of a directory listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +50,12 @@ pub trait ImageFs: fmt::Debug + Send + Sync {
     /// file itself. Its directory entry is durable only once a
     /// [`ImageFs::sync_dir`] of its directory follows.
     fn write_synced(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// [`ImageFs::write_synced`], taking up to `over` about it, to leave the
+    /// device to others.
+    fn write_synced_over(&self, path: &Path, bytes: &[u8], over: Duration) -> io::Result<()> {
+        let _ = over;
+        self.write_synced(path, bytes)
+    }
     /// Sync one directory's own entries, so a creation, rename or removal
     /// inside it survives a crash.
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
@@ -83,8 +96,35 @@ impl ImageFs for RealFs {
     }
 
     fn write_synced(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.write_synced_over(path, bytes, Duration::ZERO)
+    }
+
+    /// A piece at a time, each on its way to the device before the next is
+    /// written: the sync at the end would otherwise hand it all of them at
+    /// once, and the journal's syncs wait behind them.
+    fn write_synced_over(&self, path: &Path, bytes: &[u8], over: Duration) -> io::Result<()> {
         let mut file = File::create(path)?;
-        file.write_all(bytes)?;
+        if !coord_writeback::supported(&file) {
+            file.write_all(bytes)?;
+            return file.sync_all();
+        }
+        let started = Instant::now();
+        let over = over.min(Duration::from_secs_f64(
+            bytes.len() as f64 / SLOWEST_BYTES_A_SECOND,
+        ));
+        let (mut at, mut before) = (0, 0..0);
+        for piece in bytes.chunks(PIECE_BYTES) {
+            file.write_all(piece)?;
+            let range = at..at + piece.len() as u64;
+            // An error of either is told once, and the sync after it would
+            // succeed over what the device never took: the file is given up.
+            coord_writeback::start(&file, range.clone())?;
+            coord_writeback::wait(&file, before)?;
+            at = range.end;
+            before = range;
+            let due = over.mul_f64(at as f64 / bytes.len() as f64);
+            std::thread::sleep(due.saturating_sub(started.elapsed()));
+        }
         file.sync_all()
     }
 
@@ -143,5 +183,34 @@ impl ImageFs for RealFs {
 
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file written over a time is the bytes given, and takes that time;
+    /// but never longer than the slowest rate allows, and an empty one none.
+    #[test]
+    fn a_file_is_written_whole_over_the_time_it_may_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let bytes: Vec<u8> = (0..PIECE_BYTES as u32 * 5 / 2)
+            .map(|i| (i / 3) as u8)
+            .collect();
+        let slowest = Duration::from_secs_f64(bytes.len() as f64 / SLOWEST_BYTES_A_SECOND);
+        for (over, least) in [
+            (Duration::ZERO, Duration::ZERO),
+            (slowest / 2, slowest / 2),
+            (Duration::MAX, slowest),
+        ] {
+            let started = Instant::now();
+            RealFs.write_synced_over(&path, &bytes, over).unwrap();
+            assert!(started.elapsed() >= least);
+            assert!(fs::read(&path).unwrap() == bytes);
+        }
+        RealFs.write_synced_over(&path, b"", Duration::MAX).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"");
     }
 }

@@ -2139,6 +2139,23 @@ struct HistoryWriter {
     out: Option<std::thread::JoinHandle<Result<HistoryWritten, EngineError>>>,
     /// A write failed: none before this.
     not_before: Option<std::time::Instant>,
+    /// When the last write began.
+    began: Option<std::time::Instant>,
+}
+
+impl HistoryWriter {
+    /// How long the write that begins `now` may take: three quarters of the
+    /// time since the last one began. The rows of a segment take that long to
+    /// come, so the writes keep up with them, and the disk gets a segment's
+    /// megabytes spread over most of the time until the next. At its own
+    /// speed, the segments of five voters on one disk, each due at the same
+    /// position, added half to the p99 of a write.
+    fn over(&mut self, now: std::time::Instant) -> std::time::Duration {
+        match self.began.replace(now) {
+            Some(began) => (now - began) * 3 / 4,
+            None => std::time::Duration::MAX,
+        }
+    }
 }
 
 /// How long after a failed write of history's segments the next is tried.
@@ -4848,7 +4865,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 return Ok(());
             };
             let writer = std::thread::Builder::new().name("history".into());
-            match writer.spawn(move || job.run()) {
+            let over = self.history.over(now);
+            match writer.spawn(move || job.run_over(over)) {
                 Ok(out) => {
                     self.history.out = Some(out);
                     Ok(())
@@ -8770,6 +8788,19 @@ mod tests {
         assert_eq!((housekeeping.floor, housekeeping.done), (60, (0, 2)));
         assert_eq!(housekeeping.pace, None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A write of history's segments takes less than the time their rows took
+    /// to come, so the rows in memory don't pile up behind it.
+    #[test]
+    fn historys_segments_are_written_as_fast_as_their_rows_come() {
+        use std::time::{Duration, Instant};
+        let mut writer = super::HistoryWriter::default();
+        let start = Instant::now();
+        assert_eq!(writer.over(start), Duration::MAX);
+        let second = Duration::from_secs(1);
+        assert_eq!(writer.over(start + second), second * 3 / 4);
+        assert_eq!(writer.over(start + second * 3), second * 3 / 2);
     }
 
     /// Five voters that start within a moment of each other take turns a

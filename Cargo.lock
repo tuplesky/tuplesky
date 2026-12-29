@@ -639,6 +639,7 @@ dependencies = [
  "coord-store-api",
  "coord-store-testkit",
  "coord-types",
+ "coord-writeback",
  "postcard",
  "serde",
  "serde_json",

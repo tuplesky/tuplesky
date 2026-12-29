@@ -746,9 +746,9 @@ impl SegmentFiles for SegmentDir {
     /// Written whole under another name and synced, then renamed, and the
     /// directory synced: a crash leaves the segment or a file no reader
     /// takes for one, which the next attach removes.
-    fn store(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    fn store(&self, name: &str, bytes: &[u8], over: Duration) -> io::Result<()> {
         let pending = self.dir.join(format!("{name}{UNNAMED}"));
-        self.fs.write_synced(&pending, bytes)?;
+        self.fs.write_synced_over(&pending, bytes, over)?;
         self.fs.rename(&pending, &self.dir.join(name))?;
         self.fs.sync_dir(&self.dir)
     }

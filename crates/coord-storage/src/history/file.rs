@@ -15,6 +15,7 @@ use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use coord_store_api::engine::{EngineError, ErrorClass};
 use coord_types::identity::{Digest32, HashDomain};
@@ -124,8 +125,9 @@ impl SegmentName {
 /// * a file read back is what was stored, or the difference shows in its
 ///   digests: nothing here is trusted to be undamaged.
 pub trait SegmentFiles: fmt::Debug + Send + Sync {
-    /// Write the file `name` whole, and make it and its name durable.
-    fn store(&self, name: &str, bytes: &[u8]) -> io::Result<()>;
+    /// Write the file `name` whole, and make it and its name durable. It may
+    /// take up to `over` about it, to leave the device to others.
+    fn store(&self, name: &str, bytes: &[u8], over: Duration) -> io::Result<()>;
     /// The file's length.
     fn len(&self, name: &str) -> io::Result<u64>;
     /// `len` bytes of the file from `offset`; fewer is an error.
@@ -344,8 +346,9 @@ pub struct SegmentStore {
     /// Its domain is no longer attached: another attach may be over the
     /// same files, and nothing more is written or removed here.
     closed: AtomicBool,
-    /// Held while a segment is written, so that closing waits for one.
-    writing: Mutex<()>,
+    /// Held while a segment is written, so that closing waits for one, with
+    /// the time that writing one may take ([`SegmentFiles::store`]).
+    writing: Mutex<Duration>,
 }
 
 impl SegmentStore {
@@ -365,8 +368,13 @@ impl SegmentStore {
             positions: positions.max(1),
             kept: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
-            writing: Mutex::new(()),
+            writing: Mutex::new(Duration::ZERO),
         })
+    }
+
+    /// Let each segment written from here on take up to `over`.
+    pub(super) fn spread(&self, over: Duration) {
+        *self.writing.lock().unwrap_or_else(PoisonError::into_inner) = over;
     }
 
     /// Write and remove nothing more, once a segment being written is.
@@ -413,7 +421,7 @@ impl SegmentStore {
             ));
         }
         self.files
-            .store(&name.file(), &bytes)
+            .store(&name.file(), &bytes, *writing)
             .map_err(|e| Self::failed(&name, "write", &e))?;
         drop(writing);
         self.open(name)
@@ -638,7 +646,7 @@ impl MemorySegments {
 }
 
 impl SegmentFiles for MemorySegments {
-    fn store(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    fn store(&self, name: &str, bytes: &[u8], _: Duration) -> io::Result<()> {
         self.files().insert(name.to_owned(), bytes.to_vec());
         Ok(())
     }
