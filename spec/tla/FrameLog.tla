@@ -214,12 +214,13 @@ LeaderDurable(b) ==
     /\ UNCHANGED <<prom, lab, acc, tail, com, syn, plog, live, camp, rep, fack, told, seen, read, restarts>>
 
 \* A follower takes the leader's log through j (rule 3): what it holds must
-\* be on that log. It acknowledges once durable.
+\* be on that log. It acknowledges once durable. "start-digest" compares where
+\* the frame starts and no further: some frame starts where the two still agree.
 Accept(v, b, j) ==
     LET f == Upto(plog[b], j) IN
     /\ v # LeaderOf(b) /\ syn[b].on /\ Follows(v, b)
     /\ j \in (Len(aack[b][v]) + 1)..Len(plog[b])
-    /\ Comparable(acc[v], f)
+    /\ "start-digest" \in Broken \/ Comparable(acc[v], f)
     /\ acc' = [acc EXCEPT ![v] = Longer(acc[v], f)]
     /\ dlen' = [dlen EXCEPT ![v] = Len(acc'[v])]
     /\ tail' = [tail EXCEPT ![v] = TailAfter(v, acc'[v])]

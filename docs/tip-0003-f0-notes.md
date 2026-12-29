@@ -37,6 +37,11 @@ any code. Rule numbers are the TIP's.
   under two admissions (task-d14). A digest over ids alone would count votes for
   the two together. Each entry is an id with its admission digest, and the proof
   keeps an id from standing in a log twice under either.
+- **A frame's start says too little.** The TIP first had a follower compare
+  digests where a frame starts. The model always compared the whole overlap, so
+  it did not show the gap. A follower that caught up from a later ballot can
+  agree with an old frame there and hold another command after it
+  (`frame-start-digest`: three voters, one restart, 14 steps).
 - **A restart need not hold executions back.** The first rule kept a voter's
   executions no further than its journal. That is not needed: what it executed
   is decided, so its log may take it from there. The rule only has to say so, or
@@ -55,8 +60,9 @@ any code. Rule numbers are the TIP's.
 
 CI's weekly run has no room for these, so they are not in `checks.toml`. Each
 is `FrameLogMC.tla` with the constants below, the fast path on unless the row
-says otherwise, and nothing broken, on a four-core runner of the fork (run 52608704267, 2026-12-29). All
-hold `Safety`, `LabelTrue` and `AnyMajorityLeads` over the whole state graph.
+says otherwise, and nothing broken, on a four-core runner of the fork (run
+52608704267, 2026-12-29). All hold `Safety`, `LabelTrue` and
+`AnyMajorityLeads` over the whole state graph.
 
 | Voters, commands, ballots, restarts | With | States | Time |
 |---|---|---|---|
@@ -65,15 +71,15 @@ hold `Safety`, `LabelTrue` and `AnyMajorityLeads` over the whole state graph.
 | 3, 2, 0-2, 1 | learning by one's own count | 9.89M | 51 min |
 | 3, 2, 0-2, 0 | a read at the leader's commit, learning from the leader | 17.92M | 56 min |
 
-The row with learning by one's own count predates the restart that keeps executions ahead of the
-journal; it is being run again. Three bounds at five voters had no outcome yet
-when this was written.
+The row with learning by one's own count predates the restart that keeps
+executions ahead of the journal; it is being run again. Three bounds at five
+voters had no outcome yet when this was written.
 
 ## Sizes
 
 - **The model:** `spec/tla/FrameLog.tla`. Its bounds, states and times are in
   [the model's README](../spec/tla/README.md).
-- **The proof:** `crates/coord-consensus/src/frame_log`, 48 functions, proved in
+- **The proof:** `crates/coord-consensus/src/frame_log`, 49 functions, proved in
   about two seconds on their own. The whole-system proof of today's protocol
   (`system`) is five times as long. Not all of that is the design: `system` also
   covers memory ahead of the journal and clients' histories, and `link.rs` ties

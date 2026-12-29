@@ -80,8 +80,10 @@ pub proof fn theorem_one_order_ever(cfg: Config, h: Seq<World>, i: int, u: Voter
 /// Rule 12. A read comes to a ballot's leader at `i` and notes where the
 /// leader's log ends. A majority says after that, each at its own time, that it
 /// promised no higher ballot. Once some voter executed that far, at `j`, what it
-/// executed starts with all that was decided when the read came, whoever counted
-/// the votes: a voter, or a collector that answered a client.
+/// executed starts with all that was decided by the time the read came, whoever
+/// counted the votes: a voter, or a collector that answered a client. So it does
+/// with all that anyone had executed by then, though every voter that did may
+/// have restarted since and forgotten it.
 pub proof fn theorem_read(
     cfg: Config,
     h: Seq<World>,
@@ -90,7 +92,6 @@ pub proof fn theorem_read(
     when: spec_fn(Voter) -> int,
     i: int,
     j: int,
-    x: Log,
     v: Voter,
 )
     requires
@@ -102,33 +103,50 @@ pub proof fn theorem_read(
         forall|m: Voter| #[trigger]
             q.contains(m) ==> i <= when(m) <= j && (h[when(m)].v)(m).prom <= b,
         (h[i].b)(b).prop.len() <= (h[j].v)(v).com.len(),
-        known(cfg, h[i], x),
     ensures
-        starts(x, (h[j].v)(v).com),
+        forall|k: int, x: Log|
+            0 <= k <= i && #[trigger] known(cfg, h[k], x) ==> starts(x, (h[j].v)(v).com),
+        forall|k: int, u: Voter|
+            0 <= k <= i ==> starts((#[trigger] (h[k].v)(u)).com, (h[j].v)(v).com),
 {
     let w = h[i];
     let y = (h[j].v)(v).com;
     theorem_run(cfg, h, i);
     theorem_run(cfg, h, j);
     assert(voter_ok(cfg, h[j], v));
-    if x.len() > 0 {
-        if over(cfg, w, b) {
-            // Then a majority had promised more when the read came.
-            let c = choose|c: Ballot| c > b && #[trigger] settled(cfg, w, c);
-            let s = choose|s: Set<Voter>| #[trigger]
-                cfg.majority(s) && forall|m: Voter| #[trigger] s.contains(m) ==> ((w.b)(c).inst)(m);
-            let m = lemma_meet(cfg, q, s);
-            assert(votes_ok(cfg, w, c, m));
-            assert(voter_ok(cfg, w, m));
-            lemma_along(cfg, h, i, when(m));
-            assert((h[i].v)(m).prom <= (h[when(m)].v)(m).prom);
-            assert(false);
+    if over(cfg, w, b) {
+        // Then a majority had promised more when the read came.
+        let c = choose|c: Ballot| c > b && #[trigger] settled(cfg, w, c);
+        let s = choose|s: Set<Voter>| #[trigger]
+            cfg.majority(s) && forall|m: Voter| #[trigger] s.contains(m) ==> ((w.b)(c).inst)(m);
+        let m = lemma_meet(cfg, q, s);
+        assert(votes_ok(cfg, w, c, m));
+        assert(voter_ok(cfg, w, m));
+        lemma_along(cfg, h, i, when(m));
+        assert((h[i].v)(m).prom <= (h[when(m)].v)(m).prom);
+        assert(false);
+    }
+    assert forall|k: int, x: Log| 0 <= k <= i && #[trigger] known(cfg, h[k], x) implies starts(
+        x,
+        y,
+    ) by {
+        if x.len() > 0 {
+            // Votes stay, so what was decided then still is.
+            lemma_along(cfg, h, k, i);
+            lemma_along(cfg, h, i, j);
+            lemma_place(cfg, w, b, x);
+            lemma_known_agree(cfg, h[j], x, y);
+            if starts(y, x) {
+                lemma_same(y, x);
+            }
         }
-        lemma_place(cfg, w, b, x);
-        lemma_along(cfg, h, i, j);
-        lemma_known_agree(cfg, h[j], x, y);
-        if starts(y, x) {
-            lemma_same(y, x);
+    }
+    assert forall|k: int, u: Voter| 0 <= k <= i implies starts((#[trigger] (h[k].v)(u)).com, y) by {
+        theorem_run(cfg, h, k);
+        assert(voter_ok(cfg, h[k], u));
+        let x = (h[k].v)(u).com;
+        if x.len() > 0 {
+            assert(known(cfg, h[k], x));
         }
     }
 }

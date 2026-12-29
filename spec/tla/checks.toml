@@ -2030,6 +2030,16 @@ minutes = 5
 expect = "violates:Safety"
 
 [[check]]
+name = "frame-start-digest"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-start-digest.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
 name = "frame-leader-resumes"
 set = "pr"
 tool = "tlc"
