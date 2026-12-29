@@ -21,6 +21,15 @@ for it.
   is the longest a record waits when no write comes and nothing asks for
   it.
 
+## After alpha.2: more writes share a journal sync under load
+
+One journal sync carries up to 256 records or 1 MiB, from 64 and 256 KiB.
+A leader journals about three records a write, so 64 held about 21 writes.
+
+- **What to expect.** With a disk whose sync takes 5 ms, writes only at 120
+  callers completed 5 to 14% more. Other loads, and faster disks, change
+  little: their syncs were not full.
+
 ## After alpha.2: larger projection commits
 
 A projection commit now waits for 128 records or 20 ms, or less when

@@ -1110,8 +1110,8 @@ pub struct Established {
 }
 
 /// Most commands one execution group applies before it is lowered
-/// (task-d47). Half the journal group's 64 records, so the protocol's
-/// batches queued with them still fit beside them in one append.
+/// (task-d47). An eighth of the journal group's 256 records, so the
+/// protocol's batches queued with them still fit beside them in one append.
 const GROUP_COMMANDS: usize = 32;
 
 /// Queued batches past which execution lowers what is queued before it
@@ -1120,7 +1120,7 @@ const GROUP_COMMANDS: usize = 32;
 const GROUP_QUEUE_ROOM: usize = 128;
 
 /// Durable records a pipelined store may owe its projection before
-/// execution waits for the materializer (task-d52): four journal groups.
+/// execution waits for the materializer (task-d52): one full journal group.
 /// Past it the learner is held, not dropped: the domain thread drains the
 /// commit out, and the next group is planned over what it committed.
 const PIPELINE_RECORDS: usize = 256;

@@ -8700,7 +8700,7 @@ every concurrency about three syncs a command on every voter, in series
 on the domain thread. A voter now lowers what is ready together.
 
 - **The journal group** (`JournaledDomain::append`) takes every queued
-  transition of a stream that fits its bounds, 64 records or 256 KiB,
+  transition of a stream that fits its bounds, 256 records or 1 MiB,
   as one raft-engine entry of chained records, synced once. Each record
   keeps its own barrier, sequence and predecessor digest, so
   `JournalDurable` still names each batch, and a vote is still justified

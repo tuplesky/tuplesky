@@ -124,6 +124,10 @@ def alive(pid):
         return False
 
 
+class ClientFailed(Exception):
+    """A round's client gave no report; the other rounds still stand."""
+
+
 class Link:
     """A round trip between servers: what goes from one to another is marked
     by its ports and leaves through a delayed band of the loopback's queue."""
@@ -322,7 +326,7 @@ def one(a, round_, name, side, run_dir, state):
         io_after = [io_bytes(p) for p in pids]
         mem = [memory(p) for p in pids]
         if client.returncode:
-            raise RuntimeError(f"{name}: the client failed: {(run_dir / 'client.log').read_text()[-2000:]}")
+            raise ClientFailed(f"{name}: the client failed: {(run_dir / 'client.log').read_text()[-2000:].strip()}")
     finally:
         # The last metrics line is printed after the load.
         time.sleep(1.2 if isinstance(side, TupleSky) else 0)
@@ -428,20 +432,28 @@ def main():
         sides[label] = kind(pathlib.Path(bins).resolve(), parsed)
     names = list(sides)
     reference = a.reference or next((n for n in names if n.startswith("etcd")), names[0])
-    readings = []
+    readings, broken = [], []
     for round_ in range(a.rounds):
         for step in range(len(names)):
             name = names[(round_ + step) % len(names)]
             slug = re.sub(r"[^\w.-]+", "_", name)
-            r = one(a, round_ + 1, name, sides[name], a.out / f"{round_ + 1}-{slug}", a.state)
+            try:
+                r = one(a, round_ + 1, name, sides[name], a.out / f"{round_ + 1}-{slug}", a.state)
+            except ClientFailed as e:
+                # Named beside the table, and the lab's own failure once it is done.
+                log(f"round {round_ + 1} {e}")
+                broken.append(f"round {round_ + 1} {e}")
+                continue
             readings.append(r)
             log(f"round {round_ + 1} {name}: {r['ops_per_s']:,.0f} ops/s, server {r['server_us_per_op']:.0f} µs/op, "
                 f"client {r['client_us_per_op']:.0f}, rss {r['memory_mib']['rss']:.0f}, failed {r['not_completed']}")
-    text = table(readings, names, reference)
-    (a.out / "readings.json").write_text(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "readings": readings}, indent=2))
+    text = "\n".join([table(readings, names, reference), *(f"\nNo reading: {b}" for b in broken)])
+    (a.out / "readings.json").write_text(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "readings": readings,
+                                                     "broken": broken}, indent=2))
     (a.out / "table.md").write_text(text + "\n")
     print(text)
+    return 1 if broken else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

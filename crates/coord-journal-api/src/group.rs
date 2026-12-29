@@ -28,10 +28,13 @@ pub struct GroupLimits {
 }
 
 impl GroupLimits {
-    /// Initial fair-scheduler targets: 64 transitions, 256 KiB.
+    /// The fair scheduler's targets: 256 records, 1 MiB. A group takes what
+    /// was queued while the last one synced, so on a slow disk the bound,
+    /// not the load, sets how many commands share a sync once it is below
+    /// that. A leader journals about three records a command.
     pub const DEFAULT: GroupLimits = GroupLimits {
-        max_records: 64,
-        max_bytes: 256 * 1024,
+        max_records: 256,
+        max_bytes: 1024 * 1024,
     };
     /// The admitted path for one large atomic record.
     pub const LARGE_RECORD: GroupLimits = GroupLimits {

@@ -1784,7 +1784,8 @@ const OFFERS_PER_TURN: usize = 16;
 const PEER_BEFORE_API: u32 = 8;
 
 /// Queued batches at which the loop lowers before it takes another event
-/// (task-d47): a full journal group (`GroupLimits::DEFAULT`).
+/// (task-d47), where no append is out. While one is, what is queued waits
+/// for the next, up to a journal group (`GroupLimits::DEFAULT`).
 const FLUSH_QUEUED: usize = 64;
 
 /// Events the loop takes before it flushes what they left owed, however

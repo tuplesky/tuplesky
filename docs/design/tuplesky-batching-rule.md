@@ -858,7 +858,7 @@ So depth buys little while the work stays per command, and a timer pays latency 
 
 **Cut by a count or a moment, not by the downstream:**
 - **`FLUSH_EVENTS` = 64** (`serve.rs`). The loop flushes after 64 events however many more are ready. Every peer frame and vote counts, and about three quarters of a leader's events are peer events. So 64 events hold about 16 caller operations, which is about 10.6 commands at 0.66 commands an operation. Review measured 10.1, 11.4 and 11.4 commands an append at 120, 240 and 480 callers (relayed by the lead): the cut, not the load, sets the leader's depth.
-- **The journal group: 64 records or 256 KiB** (`GroupLimits::DEFAULT`), and `FLUSH_QUEUED` = 64 batches to match. It is the next cut once `FLUSH_EVENTS` is lifted.
+- **The journal group: 64 records or 256 KiB** (`GroupLimits::DEFAULT`), and `FLUSH_QUEUED` = 64 batches to match. It is the next cut once `FLUSH_EVENTS` is lifted. (Raised after alpha.2 to 256 records or 1 MiB, a full queue. `FLUSH_QUEUED` stays: it applies only while no append is out.)
 - **Frames are cut at every flush** (`cut_frames` in `flush_queued`), even while the append that carries their proposals is still out. A frame can't leave before that append is durable, so cutting it earlier only makes more, smaller frames.
 - **A follower flushes at every lull.** The frame and the commit frontier leave the leader at different moments: the frame behind its barrier, the frontier with none. So they arrive as two events, and each gets its own append (the cost pass's Section 5). That, not the frame's size, is why a follower's depth doesn't follow the leader's.
 - **Execution groups: 32 commands** (`GROUP_COMMANDS`), or 128 batches queued, or 256 records not yet materialized.
@@ -877,7 +877,7 @@ So depth buys little while the work stays per command, and a timer pays latency 
 | 4 | The leader's proposals | its append is out | 64 batches | one `PersistBatch` and one barrier for the proposals made while the last append was out; the barrier list once | 10.2 | leader 4, 19 |
 | 5 | The leader's reads | a read round is being served | none | one view a read round; due reads by range | 5.4 | leader 1 |
 | 6 | The frame | its proposals' append is out | 1 MiB | cut when that append is lent: one frame a follower an append, encoded once for all four | 3.7 | leader 17 |
-| 7 | The journal record | an append is out | 64 records, 256 KiB | already one append a buffer; one record a buffer saves nothing more, since the appender's work is per byte (Section 4.3) | 0 | — |
+| 7 | The journal record | an append is out | 256 records, 1 MiB | already one append a buffer; one record a buffer saves nothing more, since the appender's work is per byte (Section 4.3) | 0 | — |
 | 8 | The store | a commit is out; under `replay`, until a reader asks | 128 records or 20 ms | one commit for several buffers, with execution from memory in front (Section 9.6) | 15 to 25, modeled | — |
 | 9 | Intake | the collector has submissions in flight to that voter | 1 | one frame of a collector's queued submissions, behind a feature | not sized: tokio's streams, outside the pass | — |
 | 10 | Releases and answers | the loop's hand-off to that connection is held (lever 8) | 1 | one release frame a collector a buffer, behind a feature | not sized: tokio's streams, outside the pass | leader 11 |
