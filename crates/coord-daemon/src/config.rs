@@ -533,6 +533,13 @@ pub struct JournalConfig {
     /// next command's acceptance waits for its sync.
     #[serde(default = "append_hold_ms")]
     pub append_hold_ms: u64,
+    /// Bytes of zeroes the journal keeps written past the end of its data,
+    /// inside what it preallocated: an append that lands on them changes
+    /// no block's state, so its sync waits for no commit of the file
+    /// system's own journal. Zero writes none, for a file system that
+    /// never overwrites in place, where they only cost their writes.
+    #[serde(default = "zero_ahead_bytes")]
+    pub zero_ahead_bytes: u32,
 }
 
 impl JournalConfig {
@@ -578,6 +585,10 @@ const APPEND_HOLD_RECORDS: core::num::NonZeroU32 =
 
 fn append_hold_ms() -> u64 {
     20
+}
+
+fn zero_ahead_bytes() -> u32 {
+    128 * 1024
 }
 
 fn projection_durable_commits() -> u32 {

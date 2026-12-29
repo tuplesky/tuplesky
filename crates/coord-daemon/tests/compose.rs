@@ -1226,6 +1226,13 @@ fn the_replay_profile_is_the_default_and_its_cadence_is_bounded() {
     let parsed = Config::parse(&zero).expect("zero is allowed");
     assert_eq!(parsed.journal.append_hold(), None);
 
+    // Zeroes ahead of the journal's data: on by default, and zero writes
+    // none.
+    assert_eq!(replay.journal.zero_ahead_bytes, 128 * 1024);
+    let zero = named.replace("[journal]\n", "[journal]\nzero_ahead_bytes = 0\n");
+    let parsed = Config::parse(&zero).expect("zero is allowed");
+    assert_eq!(parsed.journal.zero_ahead_bytes, 0);
+
     for field in [
         "projection_durable_commits",
         "projection_durable_records",
