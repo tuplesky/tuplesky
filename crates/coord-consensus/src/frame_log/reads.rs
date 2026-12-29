@@ -80,7 +80,8 @@ pub proof fn theorem_one_order_ever(cfg: Config, h: Seq<World>, i: int, u: Voter
 /// Rule 12. A read comes to a ballot's leader at `i` and notes where the
 /// leader's log ends. A majority says after that, each at its own time, that it
 /// promised no higher ballot. Once some voter executed that far, at `j`, what it
-/// executed starts with all that anyone had executed when the read came.
+/// executed starts with all that was decided when the read came, whoever counted
+/// the votes: a voter, or a collector that answered a client.
 pub proof fn theorem_read(
     cfg: Config,
     h: Seq<World>,
@@ -89,7 +90,7 @@ pub proof fn theorem_read(
     when: spec_fn(Voter) -> int,
     i: int,
     j: int,
-    u: Voter,
+    x: Log,
     v: Voter,
 )
     requires
@@ -101,15 +102,15 @@ pub proof fn theorem_read(
         forall|m: Voter| #[trigger]
             q.contains(m) ==> i <= when(m) <= j && (h[when(m)].v)(m).prom <= b,
         (h[i].b)(b).prop.len() <= (h[j].v)(v).com.len(),
+        known(cfg, h[i], x),
     ensures
-        starts((h[i].v)(u).com, (h[j].v)(v).com),
+        starts(x, (h[j].v)(v).com),
 {
     let w = h[i];
-    let x = (w.v)(u).com;
     let y = (h[j].v)(v).com;
     theorem_run(cfg, h, i);
     theorem_run(cfg, h, j);
-    assert(voter_ok(cfg, w, u) && voter_ok(cfg, h[j], v));
+    assert(voter_ok(cfg, h[j], v));
     if x.len() > 0 {
         if over(cfg, w, b) {
             // Then a majority had promised more when the read came.
@@ -124,7 +125,8 @@ pub proof fn theorem_read(
             assert(false);
         }
         lemma_place(cfg, w, b, x);
-        theorem_one_order_ever(cfg, h, i, u, j, v);
+        lemma_along(cfg, h, i, j);
+        lemma_known_agree(cfg, h[j], x, y);
         if starts(y, x) {
             lemma_same(y, x);
         }

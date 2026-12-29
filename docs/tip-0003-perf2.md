@@ -16,7 +16,7 @@
 - the fast path stays, and costs recovery one extra clause;
 - a command is decided at one place, so the cases where a later ballot decided a command again under other dependencies cannot arise.
 
-**What is shown already.** The rules below are proved in Verus for any number of voters, ballots, commands and crashes, and checked in TLA+ over complete state graphs at three and five voters. Rules were also broken on purpose, in 23 ways, and the proof or the model catches each ([Section 5](#5-evidence)).
+**What is shown already.** The rules below are proved in Verus for any number of voters, ballots, commands and crashes, and checked in TLA+ over complete state graphs at three and five voters. Rules were also broken on purpose, in 26 ways, and the proof or the model catches each ([Section 5](#5-evidence)).
 
 **What the owner is asked** is in [Section 9](#9-decisions-for-the-owner).
 
@@ -40,7 +40,7 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 
 ### What a voter holds
 
-1. **One log.** A command's place is its position, counted from the domain's first. The log's digest at a position chains the digest before it with the command there, as `graph::chain` does today. Equal digests at a position mean equal logs up to it. A frame is any run of positions. How a leader cuts its log into frames means nothing to the protocol, so a later leader may cut it otherwise.
+1. **One log.** A command's place is its position, counted from the domain's first. What stands there is the command as it was admitted: its id and its admission digest. The log's digest at a position chains the digest before it with both. (`graph::chain` takes the id alone, since today's votes carry the admission beside the path.) Equal digests at a position mean equal logs up to it, admission facts included. So a retry under other facts (task-d14) is another entry: votes for the two never count together, and a tail that has the one disagrees with a frame that has the other (rule 4). No log has one command id twice, under the same facts or others. A frame is any run of positions. How a leader cuts its log into frames means nothing to the protocol, so a later leader may cut it otherwise.
 
    A voter holds, durably:
    - the ballot it promised;
@@ -52,7 +52,7 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 
 2. **The leader** puts each command at the end of its log, once, and sends frames at once, before its own journal has them. Its own vote counts only when that write is durable.
 3. **A follower** at the ballot takes a frame if it starts where the follower's log ends or within it, and the digest there agrees. It writes one row, the frame as received, and acknowledges the position it is durable through. One acknowledgement covers all before it.
-4. **The tail after a frame.** If the frame agrees with the tail, the follower drops from the tail what the frame covers. The row then names the range and carries no payload again. If they disagree, the whole tail goes.
+4. **The tail after a frame.** If the frame agrees with the tail, the follower drops from the tail what the frame covers. The row then names the range and carries no payload again. If they disagree, the whole tail goes, and the row carries the frame's payloads and facts.
 5. **The fast path.** A follower in the fast set that gets a command from its collector first puts it at the end of its tail. It votes for the digest of its whole log through that command once that is durable. A command is decided fast when the leader's durable log and every other fast-set member's vote have the same digest at its position.
 6. **Decided** means that a majority holds the log durably at one ballot, or rule 5. Everything before a decided position is decided with it. The leader counts, and tells the others its frontier as a position and a digest. A voter executes as far as it knows the log to be decided. It takes missing positions from any voter that executed them.
 
@@ -65,11 +65,11 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
    3. if a reporter at that label, in that ballot's fast set, holds a log that starts with that one and goes on in its tail, it takes that reporter's whole log.
 9. **The candidate binds** the selection as its ballot's Sync once it holds every byte of it, durably, then leads. A reporter in its majority holds each byte, since a voter acknowledges only what it has. If one of them is lost first, nothing was bound, and it selects again from the reports it can still use. It gives up if it knows of a decision that the selection lacks: a majority has then gone on without it.
 10. **A follower installs a Sync whole.** Its log becomes the Sync's, its label the ballot, and its tail goes, in one durable step, and only with every byte in hand. Until then it keeps its old label and does not vote. What it knows to be decided stays, even past the Sync's end.
-11. **After a restart** a voter holds what its journal has. It leads nothing and campaigns only at a new ballot.
+11. **After a restart** a voter holds what its journal has. It leads nothing and campaigns only at a new ballot. Its executed state may be ahead of its journal, since a leader can learn of a majority without its own disk (rule 6). What it executed is decided, so its log then goes as far as that: it writes those positions to its journal before it promises, votes or reports.
 
 ### Reads
 
-12. **A read** at the leader notes where the leader's log ends. It is answered once a majority has confirmed the ballot after the read came, and the leader has executed that far. This is today's rule.
+12. **A read** at the leader notes where the leader's log ends. It is answered once a majority has confirmed the ballot after the read came, and the leader has executed that far. This is today's rule. It covers all that was decided before the read came, whoever counted the votes: the leader, a follower, or a collector that answered a client.
 
 ## 4. Why it holds
 
@@ -89,17 +89,17 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 
 **The proof** is `crates/coord-consensus/src/frame_log`, about 2,400 lines, and CI runs it. Today's protocol takes 12,100 (`system`), which also cover a voter whose memory is ahead of its journal, and clients' histories. It shows, for any run:
 - all that is decided, at any time and ballot, is one log (`theorem_one_log`), and every voter executes starts of it (`theorem_one_order_ever`);
-- no command stands at two positions (`theorem_once`);
-- a read misses nothing executed before it came (`theorem_read`);
+- no command stands at two positions, under the same admission facts or others (`theorem_once`);
+- a read misses nothing decided before it came, by whoever's count (`theorem_read`);
 - the steps are possible: one run decides a command fast, loses its leader and decides the command again at the same position (`witness_takeover`).
 
 **The model** is [`spec/tla/FrameLog.tla`](../spec/tla/FrameLog.tla). A run that holds has searched every state its constants allow, with no bound on depth. It also checks what the proof does not: from any state, any majority can elect a leader from its own reports, so no loss of a minority blocks a domain for good. Runs and times are in [its README](../spec/tla/README.md).
 
-**Rules broken one at a time.** 20 mutants of the proof and 12 runs of the model must fail in CI. Rules 5, 6 and 9 have none of their own yet:
+**Rules broken one at a time.** 22 mutants of the proof and 13 runs of the model must fail in CI. Rules 5, 6 and 9 have none of their own yet:
 
 | Rule | Broken how | Proof | Model |
 |---|---|---|---|
-| 1 | A leader proposes a command its log has | yes | |
+| 1 | A leader proposes a command its log has; or has under other admission facts | yes | |
 | 2 | The leader's vote leaves before its journal has the frame | yes | yes |
 | 3 | A follower takes a frame that does not follow what it holds | yes | |
 | 4 | A tail is kept past a disagreement | yes | |
@@ -113,9 +113,10 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 | 10 | Frames kept past the Sync; the label before the bytes | yes | yes |
 | 10 | A Sync installed over executed commands that it lacks | yes | |
 | 11 | A restarted leader goes on | yes | yes |
+| 11 | A restarted voter's log stops short of what it executed | yes | |
 | 12 | No majority behind the read; too low a position | yes | yes |
 | 12 | A confirmation from before the read | yes | |
-| 12 | A read waits for the leader's commit alone, while followers count votes themselves ([Section 8](#8-phases)) | | yes |
+| 12 | A read waits for the leader's commit alone, while followers count votes themselves; or a collector does and answers ([Section 8](#8-phases)) | | yes |
 
 **What neither covers yet:** the first frame ballot ([Section 7](#7-starting-it-in-a-running-domain)), dropping the log's old part, a change of voters, results and retries, and the code. The simulator, the crash matrix and Jepsen cover code once there is some.
 
@@ -153,9 +154,15 @@ So a per-command ballot can only follow a frame ballot that no majority installe
 **The first frame ballot's candidate:**
 1. selects by today's rules, since the newest label it reads is a per-command ballot;
 2. executes as far as any reporter in its majority had, by catch-up, as now;
-3. starts the log there, with a digest of its own for that position, and lays the selection out after it: the recovered order, then what it proposes again. Positions are today's execution positions.
+3. starts the log there, and lays the selection out after it: the recovered order, then what it proposes again. Positions are today's execution positions.
 
-**A voter that installs it** drops its undecided per-command records in the same durable step. If it is behind the start, it catches up first, as now. If it executed past the start, it compares the commands there, position by position, and stops if one differs.
+**The start's digest** is a hash of the domain and the start's position, and of nothing else. Two candidates that start at one position so give it the same digest, and equal digests after it mean equal logs from there. If they start at different positions, nothing compares the two: digests are compared only within one ballot or one label, and both name one Sync. A Sync names its start, a voter that installs it takes that start with it, and every later frame ballot keeps it.
+
+**A command decided as nothing** (task-d121) takes an execution position today, so it takes a position in the log. It is an entry like another, whose admission is the nothing marker, and voters execute it as a refusal, as now. So positions do not shift. A frame ballot decides no new ones (Section 6).
+
+**A voter that installs it** drops its undecided per-command records in the same durable step. If it is behind the start, it catches up first, as now. If it executed past the start, it keeps what it executed (rule 10) and compares it with the log, position by position, admission digests included. One that differs stops it.
+- **That comparison is a check, not what safety rests on.** Today's protocol gives every voter one order, and the first Sync has all of it that was decided. The check finds a damaged store or a bug.
+- **So it takes what records there are.** A voter compares the positions whose executed records it still has. One that was restored from a checkpoint, or has trimmed them, skips the rest and counts how many it skipped.
 
 **No way back** once a majority has installed a frame ballot. Until a leader leads one, a domain is untouched.
 
@@ -184,8 +191,8 @@ Each has its own changes and notes file. No phase starts paid runs.
 - **Added:** changing voters and trimming are named as work.
 
 **Likely gains to measure in F3, not counted above:**
-- **A slow leader disk hurts less.** Rule 6 lets a majority without the leader's own disk decide. Today a stalled leader disk stops every write (task-d98's hold).
-- **Reads that do not wait for writes in flight.** If followers learn only from the leader, a read may wait for what the leader has committed, and its Sync's end at least, and not for its whole log. The model checks this, and finds a stale read where followers count votes themselves. It has to be proved before it is used.
+- **A slow leader disk hurts less.** Rule 6 lets a majority without the leader's own disk decide. Today a stalled leader disk stops every write (task-d98's hold). Rule 11 is the price: the projection may then be durable ahead of the journal, so a restart has to write the log up to it first. F3's crash matrix needs a crash at each point between the two.
+- **Reads that do not wait for writes in flight.** A read may wait for what the leader has committed, and its Sync's end at least, and not for its whole log, but only if nobody acts on a decision before the leader has learned it. Followers must learn only from the leader, and a collector must answer only on the leader's release. On `main` a collector does: a release follows the leader's learning, a speculative one also waits for it, and answering on a collector's own count (task-d64) is not built. So this gain and task-d64 rule each other out. Followers do but for one: at three voters, the fast-set follower counts a fast decision itself (task-d98). In frame ballots it must not. The model checks the rule, and finds a stale read where a follower or a collector counts for itself. It has to be proved before it is used.
 
 ## 9. Decisions for the owner
 

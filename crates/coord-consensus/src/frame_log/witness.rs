@@ -15,6 +15,7 @@ pub open spec fn three() -> Config {
         voters: set![0nat, 1nat, 2nat],
         leader: |b: Ballot| (b % 3) as nat,
         fast: |b: Ballot| set![(b % 3) as nat, ((b + 1) % 3) as nat],
+        id: |c: int| c,
     }
 }
 

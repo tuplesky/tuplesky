@@ -2070,13 +2070,23 @@ minutes = 5
 expect = "violates:Safety"
 
 # No rule left out: a read may wait for the leader's commit alone only where
-# followers learn from the leader alone, as in frame-reads.
+# nobody acts on a decision before the leader has learned it, as in frame-reads.
 [[check]]
 name = "frame-read-peer-learned"
 set = "pr"
 tool = "tlc"
 module = "FrameLogMC"
 config = "bounds/frame-read-peer-learned.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-read-collector-answers"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-read-collector-answers.cfg"
 parallel = true
 minutes = 5
 expect = "violates:Safety"
@@ -2159,4 +2169,14 @@ module = "FrameLogMC"
 config = "bounds/frame-fast-ballots.cfg"
 parallel = true
 minutes = 30
+expect = "holds"
+
+[[check]]
+name = "frame-reads-collector"
+set = "weekly"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-reads-collector.cfg"
+parallel = true
+minutes = 10
 expect = "holds"
