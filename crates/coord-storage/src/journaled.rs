@@ -833,6 +833,9 @@ struct Domain<E: LocalEngine> {
     projection_durable: LocalJournalSeq,
     /// Working commits since the last durable one.
     working: Working,
+    /// Why the materializer's last idle sync failed, until it is told
+    /// ([`JournaledStore::sync_idle_projections`]).
+    idle_sync_failed: Option<JournaledError>,
     /// What the attach replayed into the projection.
     replayed: Replayed,
     /// A checkpoint pointer published on the journal worker (task-d66),
@@ -1777,6 +1780,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             // What a crash left is durable, whichever profile wrote it.
             projection_durable: applied.materialized,
             working: Working::default(),
+            idle_sync_failed: None,
             replayed: Replayed {
                 from: applied.materialized,
                 through: applied.materialized,
@@ -4412,22 +4416,50 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// commits would otherwise stay volatile until the next command, the
     /// next checkpoint or the stop. A domain whose engine is lent is
     /// left: the commit out there, or the one after it, takes the
-    /// request. One empty durable commit per such domain, on the
-    /// caller's thread.
+    /// request. One empty durable commit per such domain: on the
+    /// materializer's thread for a pipelined store, because it writes what
+    /// the commits since the last durable one changed and this thread's
+    /// votes would wait for it, and on the caller's otherwise. A
+    /// materializer's failure is returned by the next call, and the request
+    /// stands.
     pub fn sync_idle_projections(&mut self) -> Result<(), JournaledError> {
         if matches!(self.profile, ProjectionProfile::Strict) {
             return Ok(());
         }
-        for state in self.domains.values_mut() {
-            if state.status == DomainStatus::Quarantined
-                || !state.working.requested
-                || state.engine.is_none()
+        let mut failed = None;
+        for (id, state) in &mut self.domains {
+            failed = failed.or(state.idle_sync_failed.take());
+            if state.status == DomainStatus::Quarantined || !state.working.requested {
+                continue;
+            }
+            let Some(materializer) = &mut self.materializer else {
+                state.sync_projection()?;
+                continue;
+            };
+            if state.status == DomainStatus::MaterializationUncertain
+                || state.projection_durable >= state.frontiers.materialized()
             {
                 continue;
             }
-            state.sync_projection()?;
+            let Some(engine) = state.engine.take() else {
+                continue;
+            };
+            state.lent = Some(Lent {
+                records: 0,
+                bytes: 0,
+            });
+            materializer.submit(MaterializeJob {
+                domain: *id,
+                engine,
+                records: Vec::new(),
+                maintenance: Vec::new(),
+                meta: state.meta,
+                next: None,
+                gate: state.gate.clone(),
+                durable: true,
+            });
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// What the attach replayed into `domain`'s projection, or `None`
@@ -4825,6 +4857,13 @@ fn take_back<E: LocalEngine>(
                 }
             }
         }
+        // Nothing was committed while the engine was out, so what is
+        // materialized now is what the sync covered.
+        Outcome::Synced(Ok(())) => {
+            state.projection_durable = state.frontiers.materialized();
+            state.working = Working::default();
+        }
+        Outcome::Synced(Err(e)) => state.idle_sync_failed = Some(e),
         Outcome::NotCommitted => {
             give_back(state, records);
             // A journal append in doubt meanwhile keeps its own status:
@@ -5134,7 +5173,8 @@ impl<E: LocalEngine> MaterializeJob<E> {
         self.domain
     }
 
-    /// Records the commit takes.
+    /// Records the commit takes; none for an idle domain's sync
+    /// ([`JournaledStore::sync_idle_projections`]).
     pub fn records(&self) -> usize {
         self.records.len()
     }
@@ -5154,6 +5194,20 @@ impl<E: LocalEngine> MaterializeJob<E> {
             gate,
             durable,
         } = self;
+        if records.is_empty() {
+            let outcome = Outcome::Synced(
+                engine
+                    .sync_working()
+                    .map_err(|e| JournaledError::Engine(e.error().clone())),
+            );
+            return MaterializeDone {
+                domain,
+                engine,
+                records,
+                outcome,
+                durable,
+            };
+        }
         let mut failure = None;
         let mut held = None;
         let outcome = match project(
@@ -5219,6 +5273,8 @@ impl<E: LocalEngine> MaterializeDone<E> {
 /// How a lent commit ended.
 enum Outcome {
     Committed(DurableMeta),
+    /// An idle domain's working commits made durable, or not.
+    Synced(Result<(), JournaledError>),
     NotCommitted,
     /// The metadata the commit wrote, and its changes to the index.
     Indeterminate(DurableMeta, Box<IndexDelta>),

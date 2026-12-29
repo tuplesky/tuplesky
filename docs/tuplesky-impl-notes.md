@@ -11526,6 +11526,7 @@ projection's file grew by 5 to 12%. A follower killed under load (`kill
 -9`) replayed 1,813 records in 39 ms at 2 s, against 23 in under a
 millisecond at 100 ms, and served 1.3 to 1.6 s after its restart in
 either case: the start's time goes to reading the journal. A domain that
-goes idle makes the last commits durable on its own thread, as before,
-and there are now up to a second of them, so a request that arrives in
-that moment waits for that sync.
+goes idle makes the last commits durable with a sync of its own. There are
+now up to a second of them (14 to 33 MB at 1,000 to 3,000 commands a
+second, in a simulation of redb's tables), so that sync runs on the materializer's thread: on the domain's,
+as it did, a request that came in that moment would wait for it.
