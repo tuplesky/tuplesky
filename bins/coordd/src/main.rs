@@ -1523,8 +1523,13 @@ fn main() -> ExitCode {
     let api_socket = listeners.take_api();
     let peer_socket = listeners.take_peer();
     // The runtime's worker count is the configuration's if it sets one,
-    // and tokio's (a worker a core) otherwise (task-d91).
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // and tokio's (a worker a core) otherwise (task-d91). On a single
+    // thread, this one polls the network beside the domain loop (task-d175).
+    let mut builder = if config.runtime.single_thread {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
     if let Some(workers) = config.runtime.worker_threads {
         builder.worker_threads(workers.get());
     }

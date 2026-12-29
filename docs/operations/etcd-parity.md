@@ -34,6 +34,10 @@ and the same mix:
 * **`writes`:** half puts, half contended transactions. The transaction's
   compare holds for any key written before, and both branches write.
 
+`--runtime single` runs each TupleSky voter's network and domain loop on one
+thread (`[runtime] single_thread`, task-d175), which is how voters that share
+cores are best run. The summary names the runtime a reading used.
+
 The servers run on CPUs 0 to 2 and the client on CPU 3 of a four-CPU runner.
 Every run has a fresh cluster and a warm-up that isn't measured. A pair is one
 run of each side. Which side goes first alternates, so a runner that speeds up

@@ -65,6 +65,8 @@ LATENCY_TARGET = 1.25  # p50 at one caller, over etcd's
 MILESTONE_CELLS = [(load, callers) for load in LOADS for callers in (1, 30, 120)]
 MILESTONE_PAIRS = 3
 MILESTONE_SECONDS = 60
+# How a voter's network and domain loop share threads, as the summary says it.
+RUNTIMES = {"default": "the default runtime", "single": "one thread for a voter's network and loop"}
 NO_FILESYSTEM = "an unnamed filesystem"
 NOT_A_DISK = ("tmpfs", "ramfs", NO_FILESYSTEM)
 
@@ -277,7 +279,7 @@ def render(facts: dict, runs: list[dict]) -> str:
         lines.append(f"- Highest p50 ratio at one caller: {outcome['latency']:.2f}x (target {LATENCY_TARGET:.2f}x or less)")
     lines += [
         "",
-        f"`{facts['commit']}`, {facts['profile']} profile, {facts['cpu']}. Servers on CPUs {facts['server_cpus']}, "
+        f"`{facts['commit']}`, {facts['profile']} profile, {RUNTIMES[facts.get('runtime', 'default')]}, {facts['cpu']}. Servers on CPUs {facts['server_cpus']}, "
         f"client on {facts['client_cpus']}. {facts['seconds']:g} s a run, state on {facts['filesystem']}. "
         "Ratios are the mean of the pairs', TupleSky over etcd. p50 and p99 are over every operation of a run. "
         "CPU is the five servers' together.",
@@ -422,6 +424,8 @@ class TupleSky:
     def up(self):
         shape = ["--dir", self.state, "--voters", str(MEMBERS), "--edge-port", "0",
                  "--journal-profile", self.args.profile, "--max-admitted-per-second", "100000"]
+        if self.args.runtime == "single":
+            shape.append("--single-thread")
         harness = self.args.bin / "coord-harness"
         with open(self.logs / "provision.log", "w") as log:
             subprocess.run([harness, "provision", *shape], check=True, stdout=log, stderr=log)
@@ -565,6 +569,7 @@ def facts_of(args) -> dict:
         "kernel": os.uname().release,
         "filesystem": text_of("findmnt", "-n", "-o", "FSTYPE", "-T", args.state) or NO_FILESYSTEM,
         "profile": args.profile,
+        "runtime": args.runtime,
         "server_cpus": args.server_cpus,
         "client_cpus": args.client_cpus,
         "seconds": args.seconds,
@@ -634,6 +639,8 @@ def main(argv=None) -> int:
     run.add_argument("--server-cpus", default="0-2")
     run.add_argument("--client-cpus", default="3")
     run.add_argument("--profile", choices=["replay", "strict"], default="replay")
+    run.add_argument("--runtime", choices=["default", "single"], default="default",
+                     help="TupleSky's threads: tokio's workers beside the loop, or one thread for both")
     commands.add_parser("summary", help="summarize a kept reading again").add_argument("out", type=Path)
     args = parser.parse_args(argv)
     args.out = args.out.resolve()

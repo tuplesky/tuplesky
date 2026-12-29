@@ -3,6 +3,30 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: a voter can run on one thread
+
+A setting for voters that share cores, off by default (task-d175, #481):
+
+```toml
+[runtime]
+single_thread = true
+```
+
+The thread that runs the domain loop then also runs the network and the
+timers, so neither has to wake the other. The store's threads stay their own.
+
+- **What it gains.** With five voters on three cores, 2% to 22% more
+  operations a second and 9% to 22% less server CPU an operation. The most is
+  at one caller.
+- **What it costs.** The loop pays for the network too, so the most writes a
+  leader with cores to spare can take falls, by about a fifth by its thread's
+  CPU. Leave it off on a host with cores of its own. At 120 callers p99 rose
+  by a quarter to a third in the same runs, where throughput gained least.
+- **With `worker_threads`.** The two rule each other out, and a configuration
+  with both is refused.
+- **Upgrading.** Nothing to do. An older build refuses the setting, so take it
+  out before going back to one.
+
 ## After alpha.2: a voter that cannot catch up is marked for replacement
 
 When a voter's catch-up reserve runs its 10 minutes and the voter is

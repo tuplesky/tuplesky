@@ -104,6 +104,10 @@ struct Provisioning {
     /// one.
     #[arg(long)]
     max_admitted_per_second: Option<u32>,
+    /// Run each voter's network and domain loop on one thread, for voters
+    /// that share cores (task-d175; `COORD_HARNESS_SINGLE_THREAD=true`).
+    #[arg(long)]
+    single_thread: bool,
     /// Bytes of each voter's projection page cache, where not the
     /// daemon's default (task-d127; `COORD_HARNESS_STATE_CACHE_BYTES`); at
     /// least one.
@@ -213,6 +217,15 @@ impl Provisioning {
             return Err("state_cache_bytes must be at least 1".into());
         }
         Ok(bytes)
+    }
+
+    /// `single_thread` from its flag, or from its variable, `true` or
+    /// `false`.
+    fn single_thread(&self) -> Result<bool, String> {
+        if self.single_thread {
+            return Ok(true);
+        }
+        Ok(from_env("COORD_HARNESS_SINGLE_THREAD")?.unwrap_or(false))
     }
 
     /// `featureless_genesis` from its flag, or from its variable, which
@@ -369,6 +382,7 @@ fn provision(
     let journal = provisioning.journal()?;
     let checkpoint_after_records = provisioning.checkpoint_after_records()?;
     let max_admitted_per_second = provisioning.max_admitted_per_second()?;
+    let single_thread = provisioning.single_thread()?;
     let state_cache_bytes = provisioning.state_cache_bytes()?;
     let featureless_genesis = provisioning.featureless_genesis()?;
     Ok(coord_harness::provision(&Plan {
@@ -376,6 +390,7 @@ fn provision(
         journal,
         checkpoint_after_records,
         max_admitted_per_second,
+        single_thread,
         state_cache_bytes,
         featureless_genesis,
         restores: provisioning.restores,

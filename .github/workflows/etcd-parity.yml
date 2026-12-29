@@ -28,6 +28,11 @@ on:
         type: choice
         options: [replay, strict]
         default: replay
+      runtime:
+        description: "TupleSky's threads: default, or single for one thread for a voter's network and loop (task-d175)"
+        type: choice
+        options: [default, single]
+        default: default
   pull_request:
     paths:
       - .github/workflows/etcd-parity.yml
@@ -92,11 +97,12 @@ jobs:
           CALLERS: ${{ inputs.callers || '1,30,120' }}
           LOADS: ${{ inputs.loads || 'mixed,writes' }}
           PROFILE: ${{ inputs.profile || 'replay' }}
+          VOTER_RUNTIME: ${{ inputs.runtime || 'default' }}
         run: |
           python3 scripts/ci/etcd_parity.py run "$RUNNER_TEMP/etcd-parity" \
             --etcd-bin "$RUNNER_TEMP/etcd" --state "$RUNNER_TEMP/etcd-parity-state" \
             --pairs "$PAIRS" --seconds "$SECONDS_A_RUN" --callers "$CALLERS" \
-            --loads "$LOADS" --profile "$PROFILE"
+            --loads "$LOADS" --profile "$PROFILE" --runtime "$VOTER_RUNTIME"
       - name: Keep the readings and the servers' logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
