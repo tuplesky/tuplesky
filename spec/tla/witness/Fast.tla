@@ -1190,4 +1190,19 @@ D178Commit ==
 D178Uncommitted == Done => rec[3][2] = NoRec /\ 2 \in pending[3]
 D178Learned == step = 21 => rec[3][2].ph = COM /\ mark[3].mark = 2
 
+\* The same installed at b2, and a report for b4 after it: the report waits
+\* for the rows queued before it, 2's COMMIT row among them, so a crash
+\* keeps the decision (Astra on #485, round 3).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Flushed == SubSeq(D178Commit, 1, Len(D178Commit) - 1) \o
+    << St("Install", 3, 2, 0), Camp(4, 4, {2, 3, 4}), St("Restart", 3, 0, 0) >>
+D178KeptCommit == Done => rec[3][2].ph = COM /\ 2 \notin pending[3]
+
+\* Node 3 restarts between its report and the marker, with 2 only an entry:
+\* the cut it rebuilds from its rows doesn't have 2, so b2's marker doesn't
+\* release it and 2's payload is taken (Astra on #485, round 3).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Rebuilt == SubSeq(D178Waiting, 1, 8) \o << St("Restart", 3, 0, 0), St("Marker", 3, 2, 0) >>
+D178Taken == Done => mark[3].rel = {} /\ ENABLED PreAccept(3, 1, 2)
+
 ================================================================================

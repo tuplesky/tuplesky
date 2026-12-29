@@ -1122,7 +1122,9 @@ IsUndecided(ph) == ph \in {PRE, ACC}
 \* What v's report names and its later Sync may release (`report_cut`). The
 \* code's report names a Sync entry that waits to be installed too, which the
 \* cut has here only with Env's "marker" (task-d178): without it, one that is
-\* installed after the promise is demoted where the code releases it.
+\* installed after the promise is demoted where the code releases it. A
+\* restart rebuilds the cut from the rows alone, before the Sync resumes
+\* (Astra on #485, round 3).
 \* @type: (Int -> {ph: Int, deps: Set(Int), bal: Int}, Set(Int)) => Set(Int);
 CutOf(r, waiting) ==
     {c \in Cmds : IsUndecided(r[c].ph)} \cup (IF Marker THEN waiting ELSE {})
@@ -1191,11 +1193,14 @@ RestartKeeping(v, k) ==
            \* step yet: the batch has ACCEPT (Astra on #456, round 8).
            heldAcc(c) == /\ Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos < k
                          /\ unack[v][c].acc /\ rec[v][c].ph = PRE
+           \* What has no row but an older one. A COMMIT row written since,
+           \* or at the crash, is one (Astra on #485, round 3).
+           rowless == {c \in mark[v].lost : ~(c \in comRow[v] \cup wrote /\ rec[v][c].ph = COM)}
            r1 == [c \in Cmds |-> IF c \in back THEN IF early(c) THEN DoneRec(v, c) ELSE prior[v][c]
                                  ELSE IF Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos >= k THEN unack[v][c].r
                                  ELSE IF heldAcc(c) THEN DoneRec(v, c)
                                  \* An entry whose batch was refused has its older row.
-                                 ELSE IF c \in mark[v].lost THEN mark[v].back[c]
+                                 ELSE IF c \in rowless THEN mark[v].back[c]
                                  \* A record written behind a marker the crash loses.
                                  ELSE IF c \in mark[v].behind THEN NoRec
                                  ELSE rec[v][c]]
@@ -1206,7 +1211,7 @@ RestartKeeping(v, k) ==
            p1 == [c \in Cmds |-> IF c \in back THEN IF early(c) THEN DonePath(v, c) ELSE priorPath[v][c]
                                  ELSE IF Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos >= k THEN unack[v][c].p
                                  ELSE IF heldAcc(c) THEN DonePath(v, c)
-                                 ELSE IF c \in mark[v].lost THEN mark[v].backp[c]
+                                 ELSE IF c \in rowless THEN mark[v].backp[c]
                                  ELSE IF c \in mark[v].behind THEN <<>>
                                  ELSE rpath[v][c]]
            still == {c \in rows : \A i \in 1..k : exec[v][i] # c}
@@ -1243,7 +1248,7 @@ RestartKeeping(v, k) ==
           \* (Astra on #445).
           /\ pending' = [pending EXCEPT ![v] =
                            \* An entry with no row of its own is installed again.
-                           @ \cup {c \in mark[v].lost : copyKind[v][c] # K_NONE}
+                           @ \cup {c \in rowless : copyKind[v][c] # K_NONE}
                              \cup {c \in lost \cup {d \in Cmds : LostCommit(v, d)} :
                                                /\ copyKind[v][c] = K_ACC
                                                \* Not a COMMIT record kept (`resume_sync`
@@ -1257,7 +1262,7 @@ RestartKeeping(v, k) ==
                                                 /\ r3[c].ph # COM
                                                 /\ c \notin keptSet}]
           /\ cut' = IF prom[v] # sync[v]
-                    THEN [cut EXCEPT ![v][prom[v]] = CutOf(r3, pending'[v])]
+                    THEN [cut EXCEPT ![v][prom[v]] = CutOf(r3, {})]
                     ELSE cut
           \* With "fast" the key index and log come back from the records
           \* (`CommandTable::restore`): the key's last record is the highest

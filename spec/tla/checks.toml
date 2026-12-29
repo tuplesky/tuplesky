@@ -1776,6 +1776,22 @@ config = "witness/marker-waiting.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "marker-flushed"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-flushed.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-rebuilt"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-rebuilt.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "mexp-d78-on"
 set = "pr"
 tool = "tlc"
