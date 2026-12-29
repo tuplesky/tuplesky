@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use coord_checkpoint::local::{LocalLimits, export_local};
+use coord_checkpoint::local::{LocalLimits, export_local_over};
 use coord_checkpoint::store::LocalCheckpointStore;
 use coord_checkpoint::{BaselineError, ImagePace, LocalBaseline, Written};
 use coord_checkpoint_faultkit as ckit;
@@ -149,8 +149,10 @@ fn image_now_with(
     let store = domain.store();
     let represented = store.frontiers(DOMAIN).unwrap().materialized();
     let gated = store.reader(DOMAIN).unwrap().recovery_snapshot().unwrap();
-    let checkpoint = export_local(
+    let (gated, history, _segments) = gated.for_image();
+    let checkpoint = export_local_over(
         gated.view(),
+        &history,
         store.origin(DOMAIN).unwrap(),
         represented,
         limits,

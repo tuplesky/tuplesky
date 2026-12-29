@@ -9,6 +9,9 @@
 //! ([`proof::theorem_history_is_one_table`]). So a node that wrote its
 //! segments and one that never did, or that crashed at any point and laid
 //! the same rows over an earlier image, read the same history.
+//!
+//! What lies before a position can be forgotten, for a reader that asks
+//! for nothing there ([`super::events`]): the same holds from it on.
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -187,6 +190,57 @@ impl Segments {
             before.supersede();
         }
         Ok(())
+    }
+
+    /// Let go of every segment that ends before `before`, whose file goes
+    /// when nothing names it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            forall|c: int, p: u64| #![trigger final(self).shown(c, p)]
+                p >= before ==> final(self).shown(c, p) == old(self).shown(c, p),
+    ))]
+    fn forget(&mut self, before: u64) {
+        let mut at = self.forget_next(0, before);
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.inv(),
+                old(self).inv(),
+                at matches Some(from) ==> from <= before,
+                left_from(old(self).by_first@, self.by_first@, before),
+            decreases (match at { Some(from) => before - from + 1, None => 0 }),
+        ))]
+        while let Some(from) = at {
+            at = self.forget_next(from, before);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_left_shows_the_same(*old(self), *self, before);
+        }
+    }
+
+    /// Let go of the first segment from `at` on if it ends before `before`.
+    /// Returns where the next may begin, if it did.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            left_from(old(self).by_first@, final(self).by_first@, before),
+            r matches Some(next) ==> at < next <= before,
+    ))]
+    fn forget_next(&mut self, at: u64, before: u64) -> Option<u64> {
+        let (first, last) = match self.by_first.at_or_after(at) {
+            Some((first, segment)) => (first, segment.name().last),
+            None => return None,
+        };
+        if last >= before {
+            return None;
+        }
+        if let Some(segment) = self.by_first.remove(first) {
+            segment.supersede();
+        }
+        Some(last + 1)
     }
 }
 
@@ -381,6 +435,61 @@ impl Layer {
             None => 0,
         }
     }
+
+    /// Let go of the segments that end before `before`, and of the rows in
+    /// memory at every position before it: what is shown there is nobody's
+    /// to read any more. Returns the rows' bytes.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).inv(),
+        ensures final(self).inv(), alike_from(*final(self), *old(self), before),
+    ))]
+    fn forget(&mut self, before: u64) -> usize {
+        self.segments.forget(before);
+        let mut gone = 0;
+        let mut column = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                column <= COLUMNS,
+                self.inv(),
+                alike_from(*self, *old(self), before),
+            decreases COLUMNS - column,
+        ))]
+        while column < COLUMNS {
+            gone = self.forget_rows(column, before, gone);
+            column += 1;
+        }
+        gone
+    }
+
+    /// Let go of the rows in memory of `column` before `before`. Returns
+    /// their bytes and `gone`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).inv(), column < COLUMNS,
+        ensures final(self).inv(), alike_from(*final(self), *old(self), before),
+    ))]
+    fn forget_rows(&mut self, column: usize, before: u64, gone: usize) -> usize {
+        let mut gone = gone;
+        let mut at = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                column < COLUMNS,
+                at <= before,
+                self.inv(),
+                alike_from(*self, *old(self), before),
+            decreases before - at,
+        ))]
+        while at < before {
+            let position = match self.tail[column].at_or_after(at) {
+                Some((position, _)) if position < before => position,
+                _ => return gone,
+            };
+            if let Some(row) = self.tail[column].remove(position) {
+                gone = gone.saturating_add(bytes(&row));
+            }
+            at = position + 1;
+        }
+        gone
+    }
 }
 
 /// Segments taken, and the rows they were written from: what the memory
@@ -503,6 +612,15 @@ impl History {
         self.bytes = self.bytes.saturating_add(added).saturating_sub(gone);
     }
 
+    /// Whether a write is out, or rows of the last are still being let go
+    /// of: what they read must stay as it is.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == (self.writing is Some || self.settling is Some),
+    ))]
+    fn at_work(&self) -> bool {
+        self.writing.is_some() || self.settling.is_some()
+    }
+
     /// Begin a write of segments from the rows as they are: `None` while one
     /// is out, or the rows of the last are still being let go of.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -513,7 +631,7 @@ impl History {
             r matches Some(from) ==> from.inv(),
     ))]
     pub(super) fn begin(&mut self) -> Option<Arc<Layer>> {
-        if self.writing.is_some() || self.settling.is_some() {
+        if self.at_work() {
             return None;
         }
         let from = Arc::new(self.now.again());
@@ -528,6 +646,21 @@ impl History {
     ))]
     pub fn give_up(&mut self) {
         self.writing = None;
+    }
+
+    /// Let go of what lies before `before`: nobody reads there any more.
+    /// What is not yet out of the way of a write, or of rows being let go
+    /// of, stays, and a later call takes it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).inv(),
+        ensures final(self).inv(), stepped(old(self).reads(), final(self).reads(), Step::Forget(before)),
+    ))]
+    pub(super) fn forget(&mut self, before: u64) {
+        if self.at_work() {
+            return;
+        }
+        let gone = self.now.forget(before);
+        self.bytes = self.bytes.saturating_sub(gone);
     }
 
     /// Take what the write that is out wrote: its segments go under the

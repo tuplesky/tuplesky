@@ -84,7 +84,7 @@ pub use export::{
 };
 pub use local::{
     InstallLocalError, InstallLocalLimits, LocalCheckpointV1, LocalError, LocalLimits,
-    LocalManifestV1, LocalPin, export_local, install_local, verify_local,
+    LocalManifestV1, LocalPin, export_local, export_local_over, install_local, verify_local,
 };
 
 pub use feature::{

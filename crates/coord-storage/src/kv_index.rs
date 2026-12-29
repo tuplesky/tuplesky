@@ -729,13 +729,23 @@ fn from_view<V: OrderedRead, E: From<EngineError>>(
     Ok(())
 }
 
-/// What the event row of `version` says `key` holds.
+/// What `key` holds at `version`: its current row, if nothing has written the
+/// key since, or what the version's event row says. Most keys of a range
+/// read a while back are the first kind, and their current rows are next to
+/// each other, where event rows are spread over the event log's segments.
 fn read_version<V: OrderedRead>(
     view: &V,
     namespace: NamespaceId,
     key: &[u8],
     version: Version,
 ) -> Result<Chosen, EngineError> {
+    let current = codecs::current_key(&namespace, key);
+    if let Some(row) = view.get(Collection::KvCurrentV1.id(), &current)? {
+        let entry = codecs::decode_current(&row)?;
+        if entry.mod_revision == version.revision {
+            return Ok(Some(entry));
+        }
+    }
     let row = view
         .get(Collection::EventsV1.id(), &version.event_key())?
         .ok_or_else(|| {

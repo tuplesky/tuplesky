@@ -96,6 +96,8 @@ use coord_journal_faultkit as jkit;
 use coord_journal_raft_engine::{JournalIdentity, JournalOptions, RaftEngineJournal};
 use coord_redb_faultkit as rkit;
 use coord_storage::JournaledDomain;
+use coord_storage::compaction::events_cursor_at;
+use coord_storage::history::events::EventAt;
 use coord_storage::journaled::{
     DomainStatus, DurableCadence, JournalLimits, JournaledError, JournaledStore, Submission,
     TransitionKind,
@@ -128,6 +130,13 @@ const PUBLISH_AFTER: [u64; 2] = [2, 4];
 /// first again, since steps 3 and 4 change records it holds. So the second
 /// publication also lets go of a segment's superseded file.
 const SEGMENT_POSITIONS: u64 = 2;
+/// The steps whose commit a compaction's batch rides in, which has been past
+/// every event row before the last step's and keeps them all: they go from
+/// the event log to the projection there (task-d117, step 4), and the log
+/// lets go of its segment. The first falls before the second publication,
+/// the second after it. No row a reader sees changes, whether or not a crash
+/// leaves the batch.
+const COMPACTED: [u64; 2] = [4, 5];
 
 fn images_root() -> PathBuf {
     PathBuf::from("/node/checkpoints")
@@ -506,6 +515,14 @@ fn workload(
         for step in 1..=STEPS {
             boot.attempted = step;
             boot.step_starts.push(kits.journal.log().len());
+            if COMPACTED.contains(&step) {
+                let cursor = events_cursor_at(EventAt {
+                    revision: step - 1,
+                    ordinal: 0,
+                });
+                let store = domain.store_mut();
+                store.queue_maintenance(A, vec![cursor.unwrap()]).unwrap();
+            }
             if !submit_step(domain.store_mut(), &mut barriers, step) {
                 break;
             }
@@ -960,7 +977,11 @@ fn probe(replay: Option<DurableCadence>) -> Boot {
     let (boot, _) = workload(&dir.path().join("journal"), replay, None, None);
     assert_eq!(boot.acked, STEPS, "the workload runs to the end unfaulted");
     assert_eq!(boot.windows.len(), PUBLISH_AFTER.len());
-    assert_eq!(boot.segments.len(), 2, "segments are written twice");
+    assert_eq!(
+        boot.segments.len(),
+        4,
+        "executed history's segments are written twice, and the event log's"
+    );
     assert!(boot.published.is_some());
     boot
 }

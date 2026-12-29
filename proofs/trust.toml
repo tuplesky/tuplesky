@@ -1240,7 +1240,7 @@ why = "their bodies are calls of `imbl`'s map and of `Arc`'s and the slice's fun
 [[trust]]
 file = "crates/coord-storage/src/history/file.rs"
 kind = "trusted"
-sha256 = { module = "977a1f001b67b8864d65459d5cf362b1c3c55b4359b72bf5c62e640e5be12fc3" }
+sha256 = { module = "a7cef5cd7e753f76cdb8864cde7ae7892d461eaa6682b242ce1fe8d47cf45532" }
 why = "where history's bytes leave the process: what is assumed is that a segment written gives back the rows its draft was given, or an error. Its digests stand for it, which tell a file that is not what was written, and its tests, which read every row back, damage and cut a file everywhere, and cut the power at each operation of a write"
 
 [[trust]]
@@ -1292,6 +1292,7 @@ why = "the invariants, which `History::over` and `Segments::none` establish and 
 "History::give_up" = "old(self).inv()"
 "History::take" = "old(self).inv(), written.inv()"
 "History::settle" = "old(self).inv()"
+"History::forget" = "old(self).inv()"
 
 [[trust]]
 file = "crates/coord-daemon/src/node/owed.rs"

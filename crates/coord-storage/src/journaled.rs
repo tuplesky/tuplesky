@@ -119,7 +119,9 @@ use coord_types::ids::{
 };
 
 use crate::cut::{CutOverlay, RecoveryCut};
-use crate::history::{HistoryImageV1, HistoryJob, HistoryWritten, Imaged, SegmentStore, Segments};
+use crate::history::{
+    HistoryImageV1, HistoryJob, HistoryWritten, ImageSegments, Imaged, SegmentStore, Segments,
+};
 use crate::intake::{Assigner, IndexDelta, IntakeIndex};
 use crate::lowering::{DurableMeta, ExecutionFrontier, Lowered, batch_bytes};
 use crate::recovery_map::{RecoveryMap, WithRecovery};
@@ -1095,10 +1097,10 @@ impl RecoveryImage {
         })
     }
 
-    /// The image with its executed history over the segments `history` names
-    /// in `store` (task-d117, step 4), where the attached domain keeps those
-    /// it writes. A segment missing or damaged is refused: its rows are in
-    /// no journal.
+    /// The image with its executed history and its event log over the
+    /// segments `history` names in `store` (task-d117, step 4), where the
+    /// attached domain keeps those it writes. A segment missing or damaged is
+    /// refused: its rows are in no journal.
     ///
     /// Every other file there is removed: a crash left it, of a segment no
     /// image names, whose rows the image or the journal above it holds.
@@ -1107,9 +1109,15 @@ impl RecoveryImage {
         store: Arc<SegmentStore>,
         history: &HistoryImageV1,
     ) -> Result<Self, EngineError> {
+        let events = store.of_events();
         store.remove_others(&history.segments)?;
+        events.remove_others(&history.events.over.segments)?;
         let segments = Segments::open(store, &history.segments)?;
-        self.map = self.map.over_history(segments, &history.deleted)?;
+        let events = Segments::open(events, &history.events.over.segments)?;
+        self.map = self
+            .map
+            .over_history(segments, &history.deleted)?
+            .over_events(events, &history.events);
         Ok(self)
     }
 
@@ -1801,6 +1809,16 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         if baseline.get() == 0 {
             image.map.restore(&snapshot)?;
         }
+        // The image's segments stay while it is the one to boot from, those
+        // the event log lets go of next with them.
+        let imaged = Imaged::from(baseline, image.map.segments());
+        // Compaction went on in the projection after the image: the event
+        // log begins where it does there.
+        if !image.map.begin_events(&snapshot)? {
+            return Err(JournaledError::ProjectionInvalid(
+                "the projection holds fewer event rows than the image left to it",
+            ));
+        }
         // The index by command of the intake-keyed rows (task-d113) and of
         // the executed ones, from the map at the image's stamp. The replay
         // of `(C, M]` below brings both to the projection's. A store of another layout is refused
@@ -1815,13 +1833,6 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let intake_entries = intake.len();
         gate.install_index(intake);
         let intake_index = building.elapsed();
-        // The key index of the retained event rows (task-d105), from the
-        // same snapshot, before the replay lowers into it.
-        let building = Instant::now();
-        let keys = crate::kv_index::KvIndex::build(&snapshot)?;
-        let key_versions = keys.versions();
-        gate.install_kv_index(keys);
-        let key_index = building.elapsed();
         drop(snapshot);
         gate.set_completed(meta.stamp.store_seq());
         let mut state = Domain {
@@ -1854,8 +1865,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 took: Duration::ZERO,
                 intake_index,
                 intake_entries,
-                key_index,
-                key_versions,
+                key_index: Duration::ZERO,
+                key_versions: 0,
                 recovery_from: baseline,
                 recovery_replay: Duration::ZERO,
                 recovery_rows: 0,
@@ -1868,7 +1879,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             lent_spent: None,
             maintenance: Vec::new(),
             maintenance_lent: false,
-            imaged: Imaged::from(baseline, image.map.history().segments().clone()),
+            imaged,
             ask_cause: AskCause::Other,
         };
         // Whether the image's tails and the projection's stale records are
@@ -1889,6 +1900,17 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             self.limits,
         )?;
         state.replayed.recovery_replay = started.elapsed();
+        // The key index of the retained event rows (task-d105), as they are
+        // at the projection's stamp, before the replay lowers into it.
+        let started = Instant::now();
+        let keys = {
+            let snapshot = state.reader.snapshot()?;
+            let map = state.gate.recovery().clone();
+            crate::kv_index::KvIndex::build(&WithRecovery::new(&snapshot, &map))?
+        };
+        state.replayed.key_versions = keys.versions();
+        state.gate.install_kv_index(keys);
+        state.replayed.key_index = started.elapsed();
         let started = Instant::now();
         Self::replay(
             self.journal.as_ref().expect(HELD),
@@ -2084,7 +2106,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 last = record.digest();
             }
             let mut delta = assigner.into_delta();
-            delta.recovery = lowered.take_recovery();
+            delta.recovery = lowered.take_recovery(&recovery, recovery.events().from())?;
             drop(recovery);
             drop(index);
             domain.gate.publish_index(delta, StoreSeq::from_journal(at));
@@ -2831,9 +2853,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         })
     }
 
-    /// Segments of `domain`'s executed history that are due to be written
-    /// (task-d117, step 4), if any are and none is being: a job for a thread
-    /// other than this one. [`Self::take_history`] takes what it wrote.
+    /// Segments of `domain`'s executed history or event log that are due to be
+    /// written (task-d117, step 4), if any are and none is being: a job for a
+    /// thread other than this one. [`Self::take_history`] takes what it wrote.
     pub fn history_job(&mut self, domain: DomainId) -> Option<HistoryJob> {
         let state = self.domains.get_mut(&domain)?;
         if state.status != DomainStatus::Ready {
@@ -2872,7 +2894,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         &mut self,
         domain: DomainId,
         represented: LocalJournalSeq,
-        segments: Segments,
+        segments: ImageSegments,
     ) -> Result<(), JournaledError> {
         let state = self
             .domains
@@ -5040,6 +5062,7 @@ fn project<E: LocalEngine>(
     // written, and would wait out this lowering for the gate's lock.
     let recovery = gate.recovery().clone();
     let mut lowered = Lowered::diverting(recovery.stamp());
+    let mut events_from = recovery.events().from();
     // Guards read the durable accepted state inside this very
     // transaction, never a cached copy.
     match DurableMeta::read(&tx) {
@@ -5093,19 +5116,29 @@ fn project<E: LocalEngine>(
             tx.apply_updates(lowered.updates())?;
             // A GC batch rides after the records (task-d114). Its rows
             // are event rows below the floor and the GC's own meta keys,
-            // which no record writes, so each is read as the transaction
-            // holds it, and the key index takes the batch's removals with
+            // which no record writes, so each is read as the commit
+            // leaves it, and the key index takes the batch's removals with
             // the records' changes.
             if !pending.is_empty() && !maintenance.is_empty() {
                 for update in maintenance {
-                    assigner.observe_kv(update, |key| tx.get(update.collection, key))?;
+                    assigner.observe_kv(update, |key| {
+                        match lowered.recovery_row(update.collection, key) {
+                            Some(row) => Ok(row),
+                            None => WithRecovery::new(&tx, &recovery).get(update.collection, key),
+                        }
+                    })?;
                 }
-                tx.apply_updates(maintenance)?;
+                let collected = recovery.events().collect(maintenance)?;
+                tx.apply_updates(&collected.projection)?;
+                for update in collected.log {
+                    lowered.keep(update);
+                }
+                events_from = collected.from;
             }
         }
     }
     let mut delta = assigner.into_delta();
-    delta.recovery = lowered.take_recovery();
+    delta.recovery = lowered.take_recovery(&recovery, events_from)?;
     drop(recovery);
     drop(index);
     if failure.is_some() {
