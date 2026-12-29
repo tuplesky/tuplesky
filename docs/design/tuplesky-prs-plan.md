@@ -115,15 +115,15 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d118"></a>[task-d118](../tuplesky-beta-prs-plan.md#task-d118) | Switch a replicated limit at a position in the command order | task-d99 |
 | <a id="task-d131"></a>[task-d131](../tuplesky-beta-prs-plan.md#task-d131) | Drop the execution ordinals of forgotten commands | task-d27 |
 | <a id="task-d143"></a>[task-d143](../tuplesky-beta-prs-plan.md#task-d143) | Retire safety tests property by property | task-d33, task-d132, task-d142 |
-| <a id="task-t01"></a>[task-t01](../tuplesky-beta-prs-plan.md#task-t01) | Specify the multi-domain node contracts and formats | task-02, task-03, task-42, task-43, task-56, task-m01 |
-| <a id="task-t02"></a>[task-t02](../tuplesky-beta-prs-plan.md#task-t02) | Route one endpoint's connections and frames by domain | task-t01, task-31, task-32, task-42, task-d03 |
+| <a id="task-t01"></a>[task-t01](../tuplesky-beta-prs-plan.md#task-t01) | Specify the multi-domain node contracts and formats | task-02, task-03, task-41, task-42, task-43, task-d121, task-m01 |
+| <a id="task-t02"></a>[task-t02](../tuplesky-beta-prs-plan.md#task-t02) | Route one endpoint's connections and frames by domain | task-t01, task-31, task-32, task-42, task-d03, task-d122, task-d171 |
 | <a id="task-t03"></a>[task-t03](../tuplesky-beta-prs-plan.md#task-t03) | Share one journal and store across a node's domains | task-t01, task-j04, task-j08 |
-| <a id="task-t04"></a>[task-t04](../tuplesky-beta-prs-plan.md#task-t04) | Host several domains in one coordd process | task-t02, task-t03, task-d02, task-d03 |
+| <a id="task-t04"></a>[task-t04](../tuplesky-beta-prs-plan.md#task-t04) | Host several domains in one coordd process | task-t02, task-t03, task-41, task-d02, task-d03 |
 | <a id="task-t05"></a>[task-t05](../tuplesky-beta-prs-plan.md#task-t05) | Place and move leadership per hosted domain | task-t01, task-t04, task-d01 |
 | <a id="task-t06"></a>[task-t06](../tuplesky-beta-prs-plan.md#task-t06) | Address several domains from one Rust SDK process | task-t01, task-34, task-37, task-j10 |
 | <a id="task-t07"></a>[task-t07](../tuplesky-beta-prs-plan.md#task-t07) | Select domains in coordctl and report them from coordd | task-t05, task-t06, task-40 |
 | <a id="task-t08"></a>[task-t08](../tuplesky-beta-prs-plan.md#task-t08) | Qualify multi-domain nodes on separate hosts | task-t05, task-t07, task-t09, task-d04 |
-| <a id="task-t09"></a>[task-t09](../tuplesky-beta-prs-plan.md#task-t09) | Isolate domain failures and attach domains at run time | task-t04 |
+| <a id="task-t09"></a>[task-t09](../tuplesky-beta-prs-plan.md#task-t09) | Isolate domain failures and attach domains at run time | task-t04, task-d13 |
 | <a id="task-q01"></a>[task-q01](../tuplesky-beta-prs-plan.md#task-q01) | Produce the combined durable WAN/Kine qualification report | task-j07, task-j08, task-o06, task-m05, task-63, task-64, task-d45, task-d46, task-d47, task-d48, task-d49, task-d51, task-d52, task-d53, task-t08 |
 
 ### Finished tasks
