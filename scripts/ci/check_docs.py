@@ -8,10 +8,14 @@ by the lightweight CI job. Checks:
   ``#anchor`` resolves to an explicit ``<a id="...">`` or a heading slug.
 * Every ``task-*`` identifier mentioned anywhere in the design package refers
   to a task specified in the plan (or to an explicitly retired identifier).
-* The plan's review index and task specifications agree: same task set, same
-  titles, same direct prerequisites; prerequisites exist; the graph is a DAG;
-  the stated task count matches; ``**Design:**`` section references resolve
-  to anchors in the design document.
+* The plan's review index and the task specifications agree: same task set,
+  same titles, same direct prerequisites; prerequisites exist; the graph is a
+  DAG; the stated task count matches; ``**Design:**`` section references
+  resolve to anchors in the design document. The index is on the plan's page,
+  and the specifications are in the beta plan (open tasks) and the archive
+  (finished ones). Each index row carries its task's anchor, so a link through
+  the plan's page outlives a move, and links to the file that holds the
+  specification.
 * Every ```mermaid`` block has a known diagram type, balanced quotes and, in
   sequence diagrams, no unescaped ``;`` inside messages (Section 12.4). With
   ``--render``, each block is also rendered with the pinned mermaid-cli.
@@ -33,7 +37,10 @@ LINK_RE = re.compile(r"(?<!\!)\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 ANCHOR_RE = re.compile(r"<a\s+id=\"([^\"]+)\"\s*></a>")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 TASK_ID_RE = re.compile(r"\btask-(?:[a-z]\d{2}|\d{2})\b")
-INDEX_ROW_RE = re.compile(r"^\|\s*\[(task-[a-z0-9]+)\]\(#(task-[a-z0-9]+)\)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*$")
+INDEX_ROW_RE = re.compile(
+    r"^\|\s*<a id=\"(task-[a-z0-9]+)\"></a>\[(task-[a-z0-9]+)\]\(([^)\s#]+)#(task-[a-z0-9]+)\)"
+    r"\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*$"
+)
 SPEC_HEADING_RE = re.compile(r"^###\s+(task-[a-z0-9]+):\s+(.*?)\s*$")
 PREREQ_RE = re.compile(r"^\*\*Prerequisites:\*\*\s*(.*?)\.?\s*$")
 DESIGN_REF_RE = re.compile(r"^\*\*Design:\*\*\s*Sections?\s+(.*?)\.?\s*$")
@@ -45,6 +52,7 @@ MERMAID_TYPES = (
     "requirementDiagram", "C4Context", "xychart-beta", "block-beta", "sankey-beta",
 )
 RETIRED_TASKS = {"task-s05", "task-s06", "task-s07", "task-s08"}
+SPEC_FILES = ("docs/tuplesky-beta-prs-plan.md", "docs/archive/tuplesky-alpha-prs-plan.md")
 SKIP_DIRS = {".git", "target", "node_modules", ".cargo"}
 
 
@@ -124,72 +132,80 @@ def check_links(root: Path, files: list[Path], report: Report) -> None:
                         report.error(path, lineno, f"missing anchor {target!r}")
 
 
-def parse_plan(plan_path: Path, report: Report):
+def parse_plan(plan_path: Path, spec_paths: list[Path], report: Report):
     text = plan_path.read_text(encoding="utf-8")
-    lines = text.splitlines()
     index: dict[str, tuple[str, list[str]]] = {}
-    for lineno, line in enumerate(lines, 1):
+    links: dict[str, tuple[int, Path]] = {}
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if m := SPEC_HEADING_RE.match(line):
+            report.error(plan_path, lineno, f"{m.group(1)} is specified on the index page, not in a specification file")
         m = INDEX_ROW_RE.match(line)
         if not m:
             continue
-        task, anchor, title, prereqs = m.groups()
-        if task != anchor:
-            report.error(plan_path, lineno, f"index row {task} links to #{anchor}")
+        own, task, target, anchor, title, prereqs = m.groups()
+        if not own == task == anchor:
+            report.error(plan_path, lineno, f"index row {task} has the anchor {own} and links to #{anchor}")
         prereq_ids = [] if prereqs.strip().lower() == "none" else TASK_ID_RE.findall(prereqs)
         if prereqs.strip().lower() != "none" and not prereq_ids:
             report.error(plan_path, lineno, f"index row {task} has unparsable prerequisites {prereqs!r}")
         if task in index:
             report.error(plan_path, lineno, f"duplicate index row for {task}")
         index[task] = (title, prereq_ids)
+        links[task] = (lineno, (plan_path.parent / target).resolve())
 
-    specs: dict[str, tuple[str, list[str], int]] = {}
-    spec_anchors: dict[str, int] = {}
-    current: str | None = None
-    design_refs: list[tuple[int, str]] = []
-    for lineno, line in enumerate(lines, 1):
-        a = ANCHOR_RE.search(line)
-        if a and a.group(1).startswith("task-"):
-            spec_anchors[a.group(1)] = lineno
-        m = SPEC_HEADING_RE.match(line)
-        if m:
-            current = m.group(1)
-            if current in specs:
-                report.error(plan_path, lineno, f"duplicate specification for {current}")
-            specs[current] = (m.group(2), [], lineno)
-            if spec_anchors.get(current) != lineno - 1:
-                report.error(plan_path, lineno, f"specification {current} is not preceded by its anchor")
-            continue
-        p = PREREQ_RE.match(line.strip())
-        if p and current:
-            ids = [] if p.group(1).strip().lower() == "none" else TASK_ID_RE.findall(p.group(1))
-            if p.group(1).strip().lower() != "none" and not ids:
-                report.error(plan_path, lineno, f"{current} has unparsable prerequisites {p.group(1)!r}")
-            title, _, at = specs[current]
-            specs[current] = (title, ids, at)
-        d = DESIGN_REF_RE.match(line.strip())
-        if d and current:
-            design_refs.append((lineno, d.group(1)))
+    specs: dict[str, tuple[str, list[str], Path, int]] = {}
+    design_refs: list[tuple[Path, int, str]] = []
+    for path in spec_paths:
+        spec_anchors: dict[str, int] = {}
+        current: str | None = None
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            a = ANCHOR_RE.search(line)
+            if a and a.group(1).startswith("task-"):
+                spec_anchors[a.group(1)] = lineno
+            m = SPEC_HEADING_RE.match(line)
+            if m:
+                current = m.group(1)
+                if current in specs:
+                    _t, _p, first, at = specs[current]
+                    report.error(path, lineno, f"duplicate specification for {current}, also at {first}:{at}")
+                specs[current] = (m.group(2), [], path, lineno)
+                if spec_anchors.get(current) != lineno - 1:
+                    report.error(path, lineno, f"specification {current} is not preceded by its anchor")
+                continue
+            p = PREREQ_RE.match(line.strip())
+            if p and current:
+                ids = [] if p.group(1).strip().lower() == "none" else TASK_ID_RE.findall(p.group(1))
+                if p.group(1).strip().lower() != "none" and not ids:
+                    report.error(path, lineno, f"{current} has unparsable prerequisites {p.group(1)!r}")
+                title, _, _, at = specs[current]
+                specs[current] = (title, ids, path, at)
+            d = DESIGN_REF_RE.match(line.strip())
+            if d and current:
+                design_refs.append((path, lineno, d.group(1)))
 
     for task, (title, prereqs) in index.items():
+        row, linked = links[task]
         if task not in specs:
-            report.error(plan_path, None, f"index lists {task} but no specification exists")
+            report.error(plan_path, row, f"index lists {task} but no specification exists")
             continue
-        stitle, sprereqs, at = specs[task]
+        stitle, sprereqs, path, at = specs[task]
+        if linked != path.resolve():
+            report.error(plan_path, row, f"index row {task} links to {linked.name}, but its specification is at {path}:{at}")
         if stitle != title:
-            report.error(plan_path, at, f"{task} title differs between index ({title!r}) and specification ({stitle!r})")
+            report.error(path, at, f"{task} title differs between index ({title!r}) and specification ({stitle!r})")
         if sprereqs != prereqs:
-            report.error(plan_path, at, f"{task} prerequisites differ between index {prereqs} and specification {sprereqs}")
-    for task, (_t, _p, at) in specs.items():
+            report.error(path, at, f"{task} prerequisites differ between index {prereqs} and specification {sprereqs}")
+    for task, (_t, _p, path, at) in specs.items():
         if task not in index:
-            report.error(plan_path, at, f"specification {task} is missing from the review index")
+            report.error(path, at, f"specification {task} is missing from the review index")
 
-    graph = {task: prereqs for task, (_t, prereqs, _a) in specs.items()}
+    graph = {task: prereqs for task, (_t, prereqs, _path, _at) in specs.items()}
     for task, prereqs in graph.items():
         for p in prereqs:
             if p not in graph:
-                report.error(plan_path, specs[task][2], f"{task} requires unknown task {p}")
+                report.error(*specs[task][2:], f"{task} requires unknown task {p}")
             if p == task:
-                report.error(plan_path, specs[task][2], f"{task} requires itself")
+                report.error(*specs[task][2:], f"{task} requires itself")
     # Cycle detection (iterative DFS).
     state: dict[str, int] = {}
     for start in graph:
@@ -207,7 +223,7 @@ def parse_plan(plan_path: Path, report: Report):
             if nxt not in graph:
                 continue
             if state.get(nxt) == 1:
-                report.error(plan_path, specs[node][2], f"prerequisite cycle through {node} -> {nxt}")
+                report.error(*specs[node][2:], f"prerequisite cycle through {node} -> {nxt}")
             elif not state.get(nxt):
                 state[nxt] = 1
                 stack.append((nxt, iter(graph[nxt])))
@@ -246,13 +262,13 @@ def check_task_references(files: list[Path], known: set[str], report: Report) ->
                     report.error(path, lineno, f"reference to unknown task {task}")
 
 
-def check_design_refs(plan_path: Path, design_path: Path, refs: list[tuple[int, str]], report: Report) -> None:
+def check_design_refs(design_path: Path, refs: list[tuple[Path, int, str]], report: Report) -> None:
     anchors = anchors_of(design_path.read_text(encoding="utf-8"))
-    for lineno, spec in refs:
+    for path, lineno, spec in refs:
         for number in SECTION_NUM_RE.findall(spec):
             anchor = "s" + number.replace(".", "-")
             if anchor not in anchors:
-                report.error(plan_path, lineno, f"design section {number} (anchor #{anchor}) does not exist")
+                report.error(path, lineno, f"design section {number} (anchor #{anchor}) does not exist")
 
 
 def mermaid_blocks(text: str) -> list[tuple[int, str]]:
@@ -316,6 +332,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
     parser.add_argument("--plan", default="docs/design/tuplesky-prs-plan.md")
+    parser.add_argument("--spec", action="append", help=f"a specification file; default: {', '.join(SPEC_FILES)}")
     parser.add_argument("--design", default="docs/design/tuplesky-design.md")
     parser.add_argument("--render", action="store_true", help="render every mermaid block with mmdc")
     parser.add_argument("--mmdc", default="mmdc")
@@ -329,10 +346,14 @@ def main(argv=None) -> int:
     plan_path = root / args.plan
     design_path = root / args.design
     known: set[str] = set()
+    spec_paths = [root / spec for spec in args.spec or SPEC_FILES]
+    for path in spec_paths:
+        if not path.exists():
+            report.error(path, None, "specification file missing")
     if plan_path.exists():
-        known, refs = parse_plan(plan_path, report)
+        known, refs = parse_plan(plan_path, [path for path in spec_paths if path.exists()], report)
         if design_path.exists():
-            check_design_refs(plan_path, design_path, refs, report)
+            check_design_refs(design_path, refs, report)
         else:
             report.error(design_path, None, "design document missing")
     else:

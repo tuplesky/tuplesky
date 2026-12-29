@@ -330,8 +330,8 @@ const _: () = assert!(MAX_REPORT_ENTRIES == max_report_entries(MAX_TABLE_CAPACIT
 /// command after every dependency that is itself an entry (task-d21).
 ///
 /// A cycle among the entries is not reachable (see
-/// `docs/tuplesky-impl-notes.md`, "A recovery cycle is an invariant
-/// violation"): every entry is an acceptance or commit whose dependencies
+/// `docs/archive/tuplesky-alpha-impl-notes.md`, "A recovery cycle is an
+/// invariant violation"): every entry is an acceptance or commit whose dependencies
 /// were at least accepted where it was, a commit's only at commit, and
 /// every acceptance at the source ballot carries its leader's order. So a
 /// cycle means an invariant the protocol rests on was broken, and it is

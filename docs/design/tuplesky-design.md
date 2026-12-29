@@ -3436,7 +3436,7 @@ task-s04 is early local storage evaluation; later WAN/Kine harnesses reuse fresh
 <a id="s23"></a>
 ## 23. Implementation gates and review plan
 
-The [89-task plan](tuplesky-prs-plan.md) partitions delivery with direct prerequisites, bounded scope and explicit acceptance; task IDs are backlog labels, not existing GitHub PR numbers. Independent work may run concurrently, but cannot land before prerequisites. Existing IDs remain stable; task-s05 through task-s08 are retired, not reused.
+The [task plan](tuplesky-prs-plan.md) partitions delivery with direct prerequisites, bounded scope and explicit acceptance; task IDs are backlog labels, not existing GitHub PR numbers. Independent work may run concurrently, but cannot land before prerequisites. Existing IDs remain stable; task-s05 through task-s08 are retired, not reused.
 
 | Gate | Evidence and allowed exposure |
 |---|---|
