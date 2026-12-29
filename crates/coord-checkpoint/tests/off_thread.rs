@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use coord_checkpoint::local::{LocalLimits, export_local};
 use coord_checkpoint::store::LocalCheckpointStore;
-use coord_checkpoint::{BaselineError, LocalBaseline, Written};
+use coord_checkpoint::{BaselineError, ImagePace, LocalBaseline, Written};
 use coord_checkpoint_faultkit as ckit;
 use coord_core::effect::{BootId, PersistBatch, StoreUpdate};
 use coord_core::outbox::BarrierAllocator;
@@ -227,6 +227,65 @@ fn an_image_written_off_the_thread_is_the_one_written_on_it() {
         expected.represented,
         "C is what the pin represented, not what was committed since"
     );
+}
+
+/// A paced image takes the time its pace gives it, is the same image, and
+/// is still abandoned at its deadline rather than when its next bytes are
+/// due.
+#[test]
+fn a_paced_image_takes_its_time_and_is_the_same_image() {
+    let mut barriers = BarrierAllocator::new(inc(), BOOT);
+    let mut domain = open(ModelJournal::new(), ModelEngine::new());
+    for i in 0..64u32 {
+        let row = format!("row-{i:03}");
+        protocol(&mut domain, &mut barriers, row.as_bytes(), &[7; 512]);
+    }
+    let on_dir = tempfile::tempdir().unwrap();
+    let expected = image_now(&domain, &LocalCheckpointStore::open(on_dir.path()).unwrap());
+    let bytes: usize = files(on_dir.path()).iter().map(|(_, b)| b.len()).sum();
+    let limits = LocalLimits {
+        chunk_target_bytes: 1024,
+        ..LocalLimits::default()
+    };
+    // All of it in about a third of a second, at a rate that stays put.
+    let pace = |a_second: usize| ImagePace {
+        bytes_a_second: (a_second as u64).try_into().unwrap(),
+        doubles_every: Duration::from_secs(1 << 20),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let images = LocalCheckpointStore::open(dir.path()).unwrap();
+    let pinned = domain.pin_local().unwrap().expect("something to represent");
+    let started = Instant::now();
+    let written = pinned
+        .paced(Some(pace(bytes * 3)))
+        .write(&images, &limits, None)
+        .expect("written");
+    assert!(started.elapsed() >= Duration::from_millis(250), "not paced");
+    assert_eq!(written.pointer.represented, expected.represented);
+    assert_eq!(
+        images.load(&written.pointer).unwrap().manifest.collections,
+        LocalCheckpointStore::open(on_dir.path())
+            .unwrap()
+            .load(&expected)
+            .unwrap()
+            .manifest
+            .collections,
+        "the same rows"
+    );
+
+    // At a byte a second it would take an hour or more.
+    let pinned = domain.pin_local().unwrap().expect("still unselected");
+    let started = Instant::now();
+    let outcome = pinned.paced(Some(pace(1))).write(
+        &images,
+        &limits,
+        Some(started + Duration::from_millis(100)),
+    );
+    assert!(
+        matches!(outcome, Err(BaselineError::Abandoned)),
+        "{outcome:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
 }
 
 /// A crash after the image was written and before its pointer: the

@@ -205,7 +205,7 @@ struct ToFiles<'a, F> {
     write: Duration,
 }
 
-impl<F: FnMut() -> Result<(), LocalError>> ChunkSink for ToFiles<'_, F> {
+impl<F: FnMut(usize) -> Result<(), LocalError>> ChunkSink for ToFiles<'_, F> {
     type Error = StreamedError;
 
     fn sealed(&mut self, chunk: ChunkV1, encoded: &[u8]) -> Result<(), StreamedError> {
@@ -216,7 +216,7 @@ impl<F: FnMut() -> Result<(), LocalError>> ChunkSink for ToFiles<'_, F> {
         self.fs
             .write_synced(&self.pending.join(chunk_name(chunk.ordinal)), encoded)?;
         self.write += started.elapsed();
-        (self.after)()?;
+        (self.after)(encoded.len())?;
         Ok(())
     }
 }
@@ -417,7 +417,7 @@ impl LocalCheckpointStore {
         origin: RecordOrigin,
         represented: LocalJournalSeq,
         limits: &LocalLimits,
-        after: impl FnMut() -> Result<(), LocalError>,
+        after: impl FnMut(usize) -> Result<(), LocalError>,
     ) -> Result<StreamedImage, StreamedError> {
         let chunks = self.stream_chunks(view, origin, represented, limits, after);
         chunks.seal()
@@ -429,8 +429,8 @@ impl LocalCheckpointStore {
     /// returns, and nothing about it is kept, so the caller can release
     /// its snapshot before the manifest's and the directories' syncs.
     ///
-    /// `after` runs after each chunk is written; an error from it
-    /// abandons the export (the caller's deadline). A failure is carried
+    /// `after` runs after each chunk is written, with its bytes; an error
+    /// from it abandons the export (the caller's deadline). A failure is carried
     /// in the result, and [`StreamedChunks::seal`] removes
     /// the pending directory for it.
     ///
@@ -442,7 +442,7 @@ impl LocalCheckpointStore {
         origin: RecordOrigin,
         represented: LocalJournalSeq,
         limits: &LocalLimits,
-        after: impl FnMut() -> Result<(), LocalError>,
+        after: impl FnMut(usize) -> Result<(), LocalError>,
     ) -> StreamedChunks {
         let started = Instant::now();
         let pending = match self.create_pending(represented) {
