@@ -86,13 +86,20 @@ fi
 
 rc=0
 stall_pid=""
-if [ "${CELL:-}" = stall ] || [ "${CELL:-}" = severe ]; then
-  export JEPSEN_CLOCK_MARKER="${JEPSEN_CPU_SAMPLES}.start"
-  test ! -e "$JEPSEN_CLOCK_MARKER"
+export JEPSEN_CLOCK_MARKER="${JEPSEN_CPU_SAMPLES}.start"
+test ! -e "$JEPSEN_CLOCK_MARKER" || exit 1
+if [ "$CELL" = stall ] || [ "$CELL" = long ]; then
   sudo python3 -Es "$(dirname "$0")/stall_trace.py" "$JEPSEN_CLOCK_MARKER" "$GITHUB_RUN_ID" "$TIME_LIMIT" "$RUNNER_TEMP/pause.so" "$CELL" &
   stall_pid=$!
 fi
-timeout -k 60 "$bound" "$@" || rc=$?
+python3 "$(dirname "$0")/isolated_cpu.py" "$JEPSEN_CLOCK_MARKER" "$TIME_LIMIT" "$SIDE" &
+observer=$!
+# Task affinity is inherited by Leiningen, its JVM and the client subprocesses.
+# Docker's node processes are launched separately in the server cpuset.
+timeout -k 60 "$bound" taskset -c "$LOAD_CPUS" "$@" >"${JEPSEN_CPU_SAMPLES%/*}/launcher.out" 2>&1 || rc=$?
+echo "EXIT $SIDE $rc"
+if [ "$rc" != 0 ]; then tail -30 "${JEPSEN_CPU_SAMPLES%/*}/launcher.out"; fi
+wait "$observer" || { echo "::error::isolation audit failed"; rc=1; }
 if [ -n "$stall_pid" ]; then
   wait "$stall_pid" || { echo "::error::storage replay failed"; rc=1; }
 fi

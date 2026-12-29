@@ -221,7 +221,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cell: [stall, severe]
+        cell: [stall, normal, cpu, net, smooth, slow25, long, budget]
     name: jepsen profile ${{ matrix.cell }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -485,7 +485,7 @@ jobs:
         # device under it with its write cache, and an fdatasync's latency
         # there while the disk is idle (scripts/ci/disk_probe.py). Run for
         # tmpfs too, so every job says what disk its runner has.
-        if: matrix.cell != 'stall' && matrix.cell != 'severe'
+        if: contains(fromJSON('["normal","cpu","net","budget"]'), matrix.cell)
         continue-on-error: true
         run: |
           root=$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
@@ -493,15 +493,19 @@ jobs:
           sudo rmdir "$root/tuplesky-disk-probe" || true
           { echo "**Runner's disk** (store $STORE; Docker's data root $root):"; echo; sed 's/^/- /' "$RUNNER_TEMP/disk-probe.txt"; echo; } >> "$GITHUB_STEP_SUMMARY"
       - name: Set up a private delayed-flush filesystem for all three systems
-        if: matrix.cell == 'stall' || matrix.cell == 'severe'
+        if: contains(fromJSON('["stall","smooth","slow25","long"]'), matrix.cell)
         env:
-          DELAY_MS: 5
+          DELAY_MS: ${{ matrix.cell == 'slow25' && '25' || '5' }}
         run: |
           test "$STORE" = disk-barrier
           test "$NODES" = 5
           test -z "$FILL_DISK"
           gcc -Wall -Wextra -Werror -fPIC -shared -O2 tuplesky/scripts/ci/pause.c -o "$RUNNER_TEMP/pause.so"
-          bash tuplesky/scripts/ci/slow.sh
+          if [ "$CELL" = long ]; then
+            bash tuplesky/scripts/ci/direct.sh
+          else
+            bash tuplesky/scripts/ci/slow.sh
+          fi
           sudo python3 -Es tuplesky/scripts/ci/disk_probe.py "$RUNNER_TEMP/slow/probe-dir" --count 250 | tee "$RUNNER_TEMP/disk-probe.txt"
           echo "STORE_SUFFIX=, private ext4, write barriers on, dm-delay $DELAY_MS ms on flush" >> "$GITHUB_ENV"
           sed -i 's|docker run -d --name|docker run -d --volume "$RUNNER_TEMP/slow/$node:/opt" --name|' jepsen/tuplesky/docker/up.sh
@@ -531,7 +535,7 @@ jobs:
           jepsen/tuplesky/docker/up.sh --nodes "$NODES" --dir "$RUNNER_TEMP/cluster" \
             ${up[@]+"${up[@]}"}
       - name: Check every node's storage mount
-        if: matrix.cell == 'stall' || matrix.cell == 'severe'
+        if: contains(fromJSON('["stall","smooth","slow25","long"]'), matrix.cell)
         run: |
           for node in n{1..5}; do
             source=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt"}}{{.Source}}{{end}}{{end}}' "$node")
@@ -543,14 +547,22 @@ jobs:
         run: |
           echo "CELL $CELL $TIME_LIMIT $IN_WAN $WAN $WAN_CLIENTS"
           if [ "$CELL" = net ]; then test "$WAN" = 5 && test "$WAN_CLIENTS" = local || exit 1; fi
-          if [ "$CELL" = cpu ]; then
-            for node in n{1..5}; do
-              docker update --cpuset-cpus=0 "$node"
-              cpu=$(docker inspect --format '{{.HostConfig.CpusetCpus}}' "$node")
-              echo "PIN $node $cpu"
-              test "$cpu" = 0
-            done
-          fi
+          test "$SWEEP" = "30 60 120"
+          test "$IN_PAIRS" = 3
+          test "$IN_PAIR_BASE" = 57c51187ddb082cf9a6c979652a7ce8a885e8ab8
+          test "$PROFILE" = replay
+          test "$ETCD_HEADLINE" = tls
+          test "$STORE" = disk-barrier
+          test "$RATE" = 0
+          python3 tuplesky/scripts/ci/isolated_cpu.py plan | tee "$RUNNER_TEMP/layout.txt"
+      - name: Pin the five voters to the same CPU set for every build
+        run: |
+          for node in n{1..5}; do
+            docker update --cpuset-cpus="$SERVER_CPUS" "$node"
+            cpu=$(docker inspect --format '{{.HostConfig.CpusetCpus}}' "$node")
+            echo "PIN $node $cpu" | tee -a "$RUNNER_TEMP/layout.txt"
+            test "$(taskset -c "$cpu" python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))')" = "$SERVER_CPUS"
+          done
       - name: Read the nodes' CPU quota
         # Each node container's cgroup CPU limit and its throttling so far
         # (cgroup v2's cpu.max and cpu.stat): a quota would hold a voter's
@@ -829,6 +841,7 @@ jobs:
             # verdict: a run that failed, was cut short or isn't
             # `:valid? true` gives no ratio (jepsen_summary.eligibility).
             echo "$status" > "$store/test-exit"
+            echo "$CONCURRENCY $LOAD_COUNT" > "$store/isolated-settings"
             cp "$dir"/cpu-samples* "$store"/ 2>/dev/null || true
             python3 "$ci/jepsen_summary.py" "$store" --nodes-file "$RUNNER_TEMP/cluster/nodes" \
               --title "etcd $ETCD_VERSION${ETCD_JEPSEN:+ on Jepsen $ETCD_JEPSEN}${snapshots:+ at --snapshot-count $snapshots}${secure:+ with $secure}: $WORKLOAD, $NEMESIS$TITLE_SUFFIX$STORE_SUFFIX: $label" || true
@@ -862,6 +875,7 @@ jobs:
             fi
             swiftpaxos_previous=$store swiftpaxos_store=$store
             echo "$status" > "$store/test-exit"
+            echo "$CONCURRENCY $LOAD_COUNT" > "$store/isolated-settings"
             cp "$dir"/cpu-samples* "$store"/ 2>/dev/null || true
             python3 "$ci/jepsen_summary.py" "$store" --nodes-file "$RUNNER_TEMP/cluster/nodes" \
               --title "SwiftPaxos: register, none, at $clients clients: $label" || true
@@ -1101,6 +1115,7 @@ jobs:
             fi
             previous=$store
             echo "$status" > "$store/test-exit"
+            echo "$CONCURRENCY $LOAD_COUNT" > "$store/isolated-settings"
             cp "$dir"/cpu-samples* "$dir"/leader-profile*.txt "$dir"/follower-profile*.txt "$dir"/transport-profile*.txt "$dir"/materializer-profile*.txt "$dir"/appender-profile*.txt "$store"/ 2>/dev/null || true
             for db in "$store"/n*/domain.redb; do
               [ -e "$db" ] || continue
@@ -1113,163 +1128,85 @@ jobs:
               --title "TupleSky: $WORKLOAD, $NEMESIS$TITLE_SUFFIX$STORE_SUFFIX$PROFILE_SUFFIX$CHECKPOINT_SUFFIX$WORKERS_SUFFIX$TUPLESKY_SUFFIX: $where, $side ($name)" || true
             runs+=("$label=$store")
           }
-          if [ -n "$SWEEP" ]; then
-            # Each step in turn: TupleSky (the head, and where the base
-            # runs at this step, both twice, in both orders: base, head,
-            # head, base at odd steps and head, base, base, head at even
-            # ones, so a drift of the runner over the step cancels out of
-            # the head against the base) and etcd, TupleSky first at odd
-            # steps and etcd first at even ones, so neither system always
-            # runs on the runner the other just warmed or heated; then
-            # SwiftPaxos. A side's second run at a step is labelled #2.
-            # The etcd baseline (with TLS, ETCD_HEADLINE=tls, or plain) and
-            # then its side rows (ETCD_SIDE_ROWS). At a step without the
-            # base, TupleSky and the baseline each run twice in both orders
-            # too: TupleSky, baseline, side rows, baseline, TupleSky at odd
-            # steps, the mirror at even ones.
-            i=0
-            # $1: which round of the step this is, 1 or 2, so the runs'
-            # labels go on from the first round's.
-            tuplesky_step() {
-              local side runs_head=$(( ${1:-1} - 1 )) runs_base=$(( ${1:-1} - 1 )) nth
-              for side in $sides; do
-                if [ "$side" = head ]; then runs_head=$((runs_head + 1)); nth=$runs_head
-                else runs_base=$((runs_base + 1)); nth=$runs_base; fi
-                if [ "$nth" = 1 ]; then
-                  one_side "$side" "$graph" "step $step" "$side@$step"
-                else
-                  one_side "$side" "$graph" "step $step, run $nth" "$side@$step#$nth"
-                fi
-              done
-            }
-            # The baseline once; $1 its round at the step.
-            etcd_headline() {
-              [ "$ETCD_BESIDE" = true ] || return 0
-              local round=${1:-1} label=etcd mark=""
-              if [ -n "${ETCD_HEADLINE:-}" ]; then label="etcd-${ETCD_HEADLINE//+/}"; fi
-              if [ "$round" != 1 ]; then mark="#$round"; fi
-              n=$((n + 1))
-              if etcd_one "$RUNNER_TEMP/run-$n" "step $step${mark:+, run $round}${ETCD_HEADLINE:+, $ETCD_HEADLINE}" "" "${ETCD_HEADLINE:-}"; then
-                runs+=("$label@$step$mark=$etcd_store")
-              fi
-            }
-            # The rows beside the baseline, once a step.
-            etcd_sides() {
-              [ "$ETCD_BESIDE" = true ] || return 0
-              # etcd-version .../COUNT: etcd again at that snapshot count.
-              if [ -n "${ETCD_SNAPSHOT_EXTRA:-}" ]; then
-                n=$((n + 1))
-                if etcd_one "$RUNNER_TEMP/run-$n" "step $step, --snapshot-count $ETCD_SNAPSHOT_EXTRA" "$ETCD_SNAPSHOT_EXTRA" "${ETCD_HEADLINE:-}"; then
-                  runs+=("etcd-snap$ETCD_SNAPSHOT_EXTRA@$step=$etcd_store")
-                fi
-              fi
-              # etcd-version VERSION+tls or +tls+auth: plain etcd, and etcd
-              # with TLS and auth, beside the baseline with TLS.
-              local row
-              for row in ${ETCD_SIDE_ROWS:-}; do
-                n=$((n + 1))
-                if [ "$row" = plain ]; then
-                  if etcd_one "$RUNNER_TEMP/run-$n" "step $step, plain"; then runs+=("etcd@$step=$etcd_store"); fi
-                elif etcd_one "$RUNNER_TEMP/run-$n" "step $step, $row" "" "$row"; then
-                  runs+=("etcd-${row//+/}@$step=$etcd_store")
-                fi
-              done
-            }
-            # A step CLIENTS@RATE offers RATE operations a second to its
-            # clients, both systems alike; CLIENTS@SHARE offers that share
-            # of the head's completions a second at the last step without
-            # @ (capacity). Its runs are labelled CLIENTS@RATE as offered.
-            capacity="" offered_labels=" "
-            for step in $SWEEP; do
-              i=$((i + 1))
-              CONCURRENCY=${step%%@*} STEP_RATE=""
-              sides=head paired=false
-              if [ -n "$IN_PAIR_BASE" ] && [[ " $SWEEP_BASE_STEPS " == *" $step "* ]]; then
-                paired=true
-                if [ $((i % 2)) = 1 ]; then sides="base head head base"; else sides="head base base head"; fi
-              fi
-              case $step in
-                *@*.*)
-                  if [ -z "$capacity" ]; then
-                    echo "::error::step $step: no capacity was measured before it (the step before ran no head that completed); skipped"
-                    rc=1; continue
-                  fi
-                  STEP_RATE=$(awk -v s="${step#*@}" -v c="$capacity" 'BEGIN { r = int(s * c + 0.5); print (r < 1 ? 1 : r) }') ;;
-                *@*) STEP_RATE=${step#*@} ;;
-              esac
-              if [ -n "$STEP_RATE" ]; then
-                # Two steps that come to one rate get apart by a unit, so
-                # their runs keep their own labels.
-                while [[ $offered_labels == *" $CONCURRENCY@$STEP_RATE "* ]]; do STEP_RATE=$((STEP_RATE + 1)); done
-                offered_labels+="$CONCURRENCY@$STEP_RATE "
-                echo "step $step: $CONCURRENCY clients offered $STEP_RATE operations a second${capacity:+ (capacity $capacity/s)}"
-                step=$CONCURRENCY@$STEP_RATE
-              fi
-              graph=flat; if [ "$IN_LEADER_PROFILE" = call-graph ] && [ "$i" = 1 ]; then graph=graph; fi
-              if [ "$paired" = true ] || [ "$ETCD_BESIDE" != true ]; then
-                if [ $((i % 2)) = 1 ]; then
-                  tuplesky_step; etcd_headline; etcd_sides
-                else
-                  etcd_headline; etcd_sides; tuplesky_step
-                fi
-              elif [ $((i % 2)) = 1 ]; then
-                tuplesky_step 1; etcd_headline 1; etcd_sides; etcd_headline 2; tuplesky_step 2
-              else
-                etcd_headline 1; tuplesky_step 1; etcd_sides; tuplesky_step 2; etcd_headline 2
-              fi
-              # SwiftPaxos at this step's clients, raised as a register
-              # step is (SWIFTPAXOS_STEPS, one a step, in order).
-              if [ "$SWIFTPAXOS_BESIDE" = true ]; then
-                n=$((n + 1))
-                read -ra sp_steps <<< "$SWIFTPAXOS_STEPS"
-                sp=${sp_steps[$((i - 1))]}
-                if swiftpaxos_one "$RUNNER_TEMP/run-$n" "step $step" "$sp"; then runs+=("swiftpaxos@$step=$swiftpaxos_store"); fi
-              fi
-              # The capacity a later @SHARE step offers its share of.
-              if [ -z "$STEP_RATE" ]; then
-                capacity=$(python3 "$ci/jepsen_sweep.py" --capacity "$step" ${runs[@]+"${runs[@]}"} 2>/dev/null || true)
-                if [ -n "$capacity" ]; then echo "capacity at step $step: the head completed $capacity operations a second"; fi
-              fi
-            done
-            compared=0
-            python3 "$ci/jepsen_sweep.py" \
-              ${ETCD_HEADLINE:+--baseline "etcd-${ETCD_HEADLINE//+/}"} \
-              --title "TupleSky sweep: $head_sha (head)${base_name:+ and $base_name (base)}$beside, $WORKLOAD, $NEMESIS$TITLE_SUFFIX$STORE_SUFFIX$PROFILE_SUFFIX$CHECKPOINT_SUFFIX$WORKERS_SUFFIX$TUPLESKY_SUFFIX" \
-              ${runs[@]+"${runs[@]}"} || compared=$?
-            qualified "$compared" "the sweep"
-            barriers ${runs[@]+"${runs[@]}"} || rc=1
-            # Every key on its whole group of threads, and no thread
-            # stopped early: a run that isn't fails the job.
-            key_groups ${runs[@]+"${runs[@]}"} || rc=1
-            exit $rc
-          fi
-          # Paired: base and head in turn, the order alternating from pair
-          # to pair, then the head's difference from the base pair by pair.
-          for i in $(seq 1 "$IN_PAIRS"); do
-            case $((i%3)) in
-              1) order="base head etcd" ;;
-              2) order="head etcd base" ;;
-              0) order="etcd base head" ;;
+          # Keep original pair ordinals in every export.
+          export GITHUB_STEP_SUMMARY="$RUNNER_TEMP/complete-summary.md"
+          exec > >(python3 -u "$ci/measure_extract.py" | tee "$RUNNER_TEMP/measure.txt") 2>&1
+          echo "CELL $CELL $TIME_LIMIT $IN_WAN $WAN $WAN_CLIENTS"
+          echo "ISOLATION $SERVER_CPUS $CLIENT_CPUS $head_sha"
+          suffix_all=$TITLE_SUFFIX
+          steps=(30 60 120)
+          run_block() {
+            local i=$1 turn=$2 side order LOAD_COUNT=2
+            export CONCURRENCY=$3 LOAD_CPUS=$4
+            if [[ $LOAD_CPUS != *,* ]]; then LOAD_COUNT=1; fi
+            TITLE_SUFFIX=${suffix_all/30, 60, 120/$CONCURRENCY}
+            case $turn in
+              0) order="base head etcd" ;;
+              1) order="head etcd base" ;;
+              2) order="etcd base head" ;;
             esac
             for side in $order; do
-              echo "SLOT $CELL $i $side"
+              export SIDE=$side
+              echo "SLOT $CELL $i $side $CONCURRENCY $LOAD_CPUS"
               if [ "$side" = etcd ]; then
-                test "$ETCD_BESIDE" = true
                 n=$((n + 1))
-                if etcd_one "$RUNNER_TEMP/run-$n" "pair $i${ETCD_HEADLINE:+, $ETCD_HEADLINE}" "" "${ETCD_HEADLINE:-}"; then runs+=("etcd#$i=$etcd_store"); fi
+                if etcd_one "$RUNNER_TEMP/run-$n" "pair $i, $ETCD_HEADLINE" "" "$ETCD_HEADLINE"; then
+                  runs+=("etcd#$i=$etcd_store")
+                else
+                  rc=1
+                fi
               else
                 one_side "$side" flat "pair $i" "$side#$i"
               fi
             done
+          }
+          for r in 0 1 2; do
+            if [ "$CELL" = budget ]; then
+              # At 30 callers, change only the client CPU budget. Reverse
+              # the order on the second repetition.
+              budgets=("${CLIENT_CPUS%%,*}" "$CLIENT_CPUS")
+              for k in 0 1; do
+                run_block "$((2*r+k+1))" "$r" 30 "${budgets[(k+r)%2]}"
+              done
+            else
+              # Rotate client count and build independently.
+              for k in 0 1 2; do
+                run_block "$((3*r+k+1))" "$(((2*r+k)%3))" "${steps[(r+k)%3]}" "$CLIENT_CPUS"
+              done
+            fi
           done
-          compared=0
-          python3 "$ci/jepsen_pairs.py" \
-            --title "TupleSky pairs: $head_sha (head) against $base_name (base)$beside, $WORKLOAD, $NEMESIS$TITLE_SUFFIX$STORE_SUFFIX$PROFILE_SUFFIX$CHECKPOINT_SUFFIX$WORKERS_SUFFIX$TUPLESKY_SUFFIX" \
-            ${runs[@]+"${runs[@]}"} || compared=$?
-          qualified "$compared" "the pairs"
-          barriers ${runs[@]+"${runs[@]}"} || rc=1
-          key_groups ${runs[@]+"${runs[@]}"} || rc=1
-          exit $rc
+          test "${#runs[@]}" -eq "$n" || rc=1
+          # Build summaries separately per client count and budget.
+          for client_count in 30 60 120; do
+            for budget in 1 2; do
+              group=()
+              for item in "${runs[@]}"; do
+                store=${item#*=}
+                if [ "$(cat "$store/isolated-settings")" = "$client_count $budget" ]; then group+=("$item"); fi
+              done
+              if [ "${#group[@]}" -eq 0 ]; then continue; fi
+              compared=0
+              python3 "$ci/jepsen_pairs.py" --title "Isolated $CELL at $client_count clients with $budget client CPUs" "${group[@]}" || compared=$?
+              qualified "$compared" "the pairs"
+            done
+          done
+          barriers "${runs[@]}" || rc=1
+          key_groups "${runs[@]}" || rc=1
+          exit "$rc"
+      - name: Upload isolated CPU measurements
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: isolated-${{ matrix.cell }}
+          path: |
+            ${{ runner.temp }}/layout.txt
+            ${{ runner.temp }}/measure.txt
+            ${{ runner.temp }}/disk-probe.txt
+            ${{ runner.temp }}/run-*/cpu-samples.csv
+            ${{ runner.temp }}/run-*/cpu-samples-host.txt
+            ${{ runner.temp }}/run-*/cpu-samples.csv.affinity.json
+          retention-days: 14
+          if-no-files-found: error
       - name: Read how far each voter executed
         if: always() && env.CPU_MISS != 'true' && env.IN_PAIR_BASE == '' && env.SWEEP == ''
         # Each voter's highest executed position at the end, from its store
@@ -1709,25 +1646,3 @@ jobs:
       - name: Take the cluster down
         if: always()
         run: jepsen/tuplesky/docker/down.sh --dir "$RUNNER_TEMP/cluster"
-
-  results:
-    if: always()
-    needs: jepsen
-    permissions:
-      actions: read
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
-        with:
-          persist-credentials: false
-      - name: Save the three-way summaries and actual traces
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.name | startswith("jepsen profile ")) | .id'); do
-            echo "Run $id"
-            gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" | python3 scripts/ci/measure_extract.py
-          done

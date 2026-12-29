@@ -3602,6 +3602,15 @@ def summarize(store: str, nodes: list[str], title: str, profile: str | None = No
             until = "the final heal" if heal is not None else "the last operation"
             peak = max(buckets.values(), default=0) / BUCKET_S
             n_done, busy = occupancy(client, heal)
+            every = sorted(ms for values in latencies.values() for ms in values)
+            if every:
+                out.append("WINDOW " + json.dumps(dict(
+                    seconds=secs, completed=n_done, ok=n_ok, busy=busy / secs,
+                    p50=percentile(every, .5), p99=percentile(every, .99),
+                    threads=len({o.thread for o in client}), observations=len(every),
+                    mix=dict(collections.Counter(o.f for o in done)),
+                )))
+                out.append("")
             out.append(
                 f"**Throughput:** {n_ok} `ok` in {secs:.0f} s until {until}, "
                 f"{n_ok / secs:.1f} `ok`/s (best {BUCKET_S} s: {peak:.1f}/s); "
