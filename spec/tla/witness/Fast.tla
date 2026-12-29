@@ -1132,6 +1132,12 @@ D178Release ==
 D178Released == Done => /\ sync[3] = 2 /\ rec[3][2] = NoRec /\ rpath[3][2] = <<>>
                         /\ rec[3][1].ph = PRE /\ 2 \notin pending[3]
 
+\* The same with 2 still waiting for its payload at node 3: the marker
+\* releases the entry, and 2's payload is not taken while it is in flight.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Waiting == SubSeq(D178Release, 1, 8) \o << St("Marker", 3, 2, 0) >>
+D178NotTaken == Done => mark[3].rel = {2} /\ ~ENABLED PreAccept(3, 1, 2)
+
 \* Node 3 pre-accepted 2 at b0 under b1's dependencies: that row stands for
 \* the entry whose batch was refused (`row_current` leaves the phase out),
 \* so 1's payload doesn't write 2 again, and a crash gives the
@@ -1151,6 +1157,16 @@ D178Current ==
        St("Restart", 3, 0, 0) >>
 D178Stands == Done => /\ rec[3][2].ph = PRE /\ 2 \in pending[3]
                       /\ rec[3][1].ph = PRE /\ rec[3][1].deps = {2}
+
+\* The entry is installed again before the payload comes
+\* (`sync_reinstall`): its batch follows the promise, so it is kept, and a
+\* crash gives b1's acceptance back.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Again ==
+    SubSeq(D178Current, 1, 9)
+        \o << St("InstallEntry", 3, 0, 2), St("PreAccept", 3, 1, 1), St("Restart", 3, 0, 0) >>
+D178Accepted == Done => /\ rec[3][2] = [ph |-> ACC, deps |-> {}, bal |-> 1] /\ 2 \notin pending[3]
+                        /\ rec[3][1].ph = PRE /\ rec[3][1].deps = {2}
 
 \* b1 decides 2 at nodes 0, 1 and 2, and node 3 learns it over an entry
 \* whose batch was refused. A commit writes no row, so a crash before 2

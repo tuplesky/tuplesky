@@ -1760,6 +1760,22 @@ config = "witness/marker-commit.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "marker-again"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-again.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-waiting"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-waiting.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "mexp-d78-on"
 set = "pr"
 tool = "tlc"
