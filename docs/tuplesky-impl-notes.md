@@ -11599,6 +11599,19 @@ p99 of puts:
 The resident set is about 20 MiB more in each (147 → 170 MiB for 30
 writers; etcd 110).
 
+**The loop must not wait for the materializer.** With each voter on a disk
+of its own held to 3,000 writes a second and 125 MB/s, a trace of the
+scheduler at 120 writers showed the domain loop asleep in
+`Frontier::due_history`, 28 ms in every second and up to 10 ms at a time.
+The loop asks at every turn whether a segment is due, which takes the
+recovery map for writing, and a projection commit held it for reading all
+the while it lowered. The commit now lowers over a copy, a pointer a
+table, and the question is never waited for. The waits are gone from the
+trace; three rounds gave 1.04x the operations (1.01 to 1.07) and a p99 of
+83 ms against 97. etcd's there is 38 ms. What is left of the difference
+is mostly CPU: five voters need 2.7 of the 3 CPUs they have, and each is
+runnable without one for about as long as it runs.
+
 What grows with a run now is `events_v1`: about 590 B a write (the value
 before and after, and their metadata), kept until compaction and copied
 into every image. It was 97% of an image after two minutes of writes, 158
