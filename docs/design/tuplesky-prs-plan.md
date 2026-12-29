@@ -2,12 +2,12 @@
 
 **Status:** Index of the plan. The task specifications are in two files, one for open work and one for finished work.  
 **Companion:** [TupleSky implementation design](tuplesky-design.md).  
-**Scope:** 261 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
+**Scope:** 270 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
 
 | File | What it holds |
 |---|---|
 | This page | How to use the plan, the release gates, and the index of every task with its prerequisites |
-| [Beta plan](../tuplesky-beta-prs-plan.md) | The 40 open tasks, grouped by when they come up |
+| [Beta plan](../tuplesky-beta-prs-plan.md) | The 49 open tasks, grouped by when they come up |
 | [Alpha plan, archived](../archive/tuplesky-alpha-prs-plan.md) | The 221 finished tasks, and the record of why tasks were added |
 
 ## How to use this plan
@@ -39,6 +39,7 @@ Reference single-store and fixed-membership compositions are early increments, n
 | task-j01 through task-j10 | Shared journal, materialization, local checkpoint, runtime composition and multi-group qualification | task-j06 separately optional |
 | task-o01 through task-o06 | Finalized streams, regional observers/relays, Kine watch/read integration | Capability-specific gates |
 | task-m01 through task-m05 | Authoritative discovery, full-client Kine and integrated membership | Operational production requirement |
+| task-t01 through task-t09 | Multi-domain nodes: many domains per process over one endpoint per plane and one journal, per-domain leadership, SDK and CLI domain selection | Required before task-j07 and task-q01 |
 | task-q01 | Combined durable WAN/Kine qualification | Required before task-66 |
 
 ```mermaid
@@ -56,6 +57,9 @@ flowchart TD
     L --> M["Client-aware membership integration"]
     O --> M
     J --> Q["Combined qualification task-q01"]
+    D --> T["Multi-domain nodes"]
+    J --> T
+    T --> Q
     O --> Q
     M --> Q
     Q --> R["Production release task-66"]
@@ -76,7 +80,7 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-64"></a>[task-64](../tuplesky-beta-prs-plan.md#task-64) | Run mixed-fault qualification and automatic minimization | task-09, task-27, task-32, task-40, task-48, task-53, task-57, task-58, task-60, task-d01, task-d03, task-d05, task-d06, task-d07, task-d08, task-d09, task-d10, task-d11, task-d12, task-d14, task-d15, task-d18, task-d19, task-d20, task-d21, task-d22, task-d23, task-d24, task-d25, task-d26, task-d27, task-d28, task-d29, task-d30, task-d31, task-d32, task-d33, task-d34, task-d35, task-d36, task-d37, task-d38, task-d39, task-d40, task-d41, task-d42, task-d43, task-d44, task-d45, task-d46, task-d47, task-d48, task-d49, task-d51, task-d52, task-d53, task-d56 |
 | <a id="task-65"></a>[task-65](../tuplesky-beta-prs-plan.md#task-65) | Package and qualify supported deployment targets | task-43, task-48, task-59, task-60, task-61, task-d02, task-d04 |
 | <a id="task-66"></a>[task-66](../tuplesky-beta-prs-plan.md#task-66) | Close security, supply-chain and production release gates | task-58, task-59, task-60, task-63, task-64, task-65, task-d02, task-q01 |
-| <a id="task-j07"></a>[task-j07](../tuplesky-beta-prs-plan.md#task-j07) | Validate multi-group batching and resource isolation | task-j03, task-j05, task-31 |
+| <a id="task-j07"></a>[task-j07](../tuplesky-beta-prs-plan.md#task-j07) | Validate multi-group batching and resource isolation | task-j03, task-j05, task-31, task-t04 |
 | <a id="task-o01"></a>[task-o01](../tuplesky-beta-prs-plan.md#task-o01) | Specify finalized frames and observer capabilities | task-02, task-03, task-28, task-49 |
 | <a id="task-o02"></a>[task-o02](../tuplesky-beta-prs-plan.md#task-o02) | Build MVCC observer install, catch-up and serving lifecycle | task-o01, task-j03, task-50 |
 | <a id="task-o03"></a>[task-o03](../tuplesky-beta-prs-plan.md#task-o03) | Add regional relays, bounded fan-out and source failover | task-o02, task-31 |
@@ -111,7 +115,16 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d118"></a>[task-d118](../tuplesky-beta-prs-plan.md#task-d118) | Switch a replicated limit at a position in the command order | task-d99 |
 | <a id="task-d131"></a>[task-d131](../tuplesky-beta-prs-plan.md#task-d131) | Drop the execution ordinals of forgotten commands | task-d27 |
 | <a id="task-d143"></a>[task-d143](../tuplesky-beta-prs-plan.md#task-d143) | Retire safety tests property by property | task-d33, task-d132, task-d142 |
-| <a id="task-q01"></a>[task-q01](../tuplesky-beta-prs-plan.md#task-q01) | Produce the combined durable WAN/Kine qualification report | task-j07, task-j08, task-o06, task-m05, task-63, task-64, task-d45, task-d46, task-d47, task-d48, task-d49, task-d51, task-d52, task-d53 |
+| <a id="task-t01"></a>[task-t01](../tuplesky-beta-prs-plan.md#task-t01) | Specify the multi-domain node contracts and formats | task-02, task-03, task-41, task-42, task-43, task-d121, task-m01 |
+| <a id="task-t02"></a>[task-t02](../tuplesky-beta-prs-plan.md#task-t02) | Route one endpoint's connections and frames by domain | task-t01, task-31, task-32, task-42, task-d03, task-d122, task-d171 |
+| <a id="task-t03"></a>[task-t03](../tuplesky-beta-prs-plan.md#task-t03) | Share one journal and store across a node's domains | task-t01, task-j04, task-j08 |
+| <a id="task-t04"></a>[task-t04](../tuplesky-beta-prs-plan.md#task-t04) | Host several domains in one coordd process | task-t02, task-t03, task-41, task-d02, task-d03 |
+| <a id="task-t05"></a>[task-t05](../tuplesky-beta-prs-plan.md#task-t05) | Place and move leadership per hosted domain | task-t01, task-t04, task-d01 |
+| <a id="task-t06"></a>[task-t06](../tuplesky-beta-prs-plan.md#task-t06) | Address several domains from one Rust SDK process | task-t01, task-34, task-37, task-j10 |
+| <a id="task-t07"></a>[task-t07](../tuplesky-beta-prs-plan.md#task-t07) | Select domains in coordctl and report them from coordd | task-t05, task-t06, task-40 |
+| <a id="task-t08"></a>[task-t08](../tuplesky-beta-prs-plan.md#task-t08) | Qualify multi-domain nodes on separate hosts | task-t05, task-t07, task-t09, task-d04 |
+| <a id="task-t09"></a>[task-t09](../tuplesky-beta-prs-plan.md#task-t09) | Isolate domain failures and attach domains at run time | task-t04, task-d13 |
+| <a id="task-q01"></a>[task-q01](../tuplesky-beta-prs-plan.md#task-q01) | Produce the combined durable WAN/Kine qualification report | task-j07, task-j08, task-o06, task-m05, task-63, task-64, task-d45, task-d46, task-d47, task-d48, task-d49, task-d51, task-d52, task-d53, task-t08 |
 
 ### Finished tasks
 

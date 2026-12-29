@@ -1,12 +1,13 @@
 # TupleSky beta task plan
 
-The 40 open tasks, split out of the [task plan](design/tuplesky-prs-plan.md) on 2026-12-29. That page has the index, the release gates and how to use the plan. Finished tasks are in the [alpha archive](archive/tuplesky-alpha-prs-plan.md).
+The 49 open tasks, split out of the [task plan](design/tuplesky-prs-plan.md) on 2026-12-29. That page has the index, the release gates and how to use the plan. Finished tasks are in the [alpha archive](archive/tuplesky-alpha-prs-plan.md).
 
 | Section | Tasks | Tracked in |
 |---|---|---|
 | [For beta](#for-beta) | The rest of task-d143, and milestone 2 | [#427](https://github.com/tuplesky/tuplesky/issues/427), [#481](https://github.com/tuplesky/tuplesky/issues/481) |
 | [Not scheduled](#not-scheduled) | Seven tasks on the single domain that nobody has placed before or after beta | Here only |
 | [After beta: voter replacement and held items](#after-beta-voter-replacement-and-held-items) | Replacing a voter, trimming history, and the rest of protocol state in the journal | [#480](https://github.com/tuplesky/tuplesky/issues/480) |
+| [After beta: multi-domain nodes](#after-beta-multi-domain-nodes) | One node process that hosts many domains (design Section 3.4) | Here only |
 | [After beta: production](#after-beta-production) | Observers, regional membership, qualification and packaging | Gates G5 and G6 |
 
 [Left over from finished tasks](#left-over-from-finished-tasks) lists the small items that archived entries still owe.
@@ -606,13 +607,157 @@ Serving is not voting: nothing here counts toward a quorum.
 
 **Implement:** Integrate modeled seal/terminal/activation with non-voter readiness, shared journal/certificates, authoritative notifications and finalized-stream epoch links. Support replacement and 3→5/5→3. Installing an activated membership into a running daemon is task-d40's, and replacing one voter, without observers, is task-d41's; this task builds on both and adds observer staging, the in-place key rotation's overlap, finalized-stream epoch links, authoritative client notifications and resizing.
 
-Carry a voter's in-place voting-key rotation (Section 20.4) as the same committed transition: a successor configuration that differs from its predecessor in exactly one voter's key, sealed, certified and activated through the same handoff, with no manifest edit and no restart as the mechanism, using task-d40's install of the activated membership into the running daemon. What this task adds is the rotation's overlap: a bound peer that no longer classifies as `Renewal` because its key rotated is re-armed or disconnected by `RenewalPolicy::retire_at`, not by its leaf's `notAfter`. Re-enable task-58's ignored end-to-end replacement tests here: they replace a node's key in place and keep its state, which is this rotation.
+Carry a voter's in-place voting-key rotation (Section 20.4) as the same committed transition: a successor configuration that differs from its predecessor in exactly one voter's key, sealed, certified and activated through the same handoff, with no manifest edit and no restart as the mechanism, using task-d40's install of the activated membership into the running daemon. What this task adds is the rotation's overlap: a bound peer that no longer classifies as `Renewal` because its key rotated is re-armed or disconnected by `RenewalPolicy::retire_at`, not by its leaf's `notAfter`. A node that hosts several domains (design Section 3.4) rotates its key by one transition in each, and holds a leaf for each key until the last of them activates. Re-enable task-58's ignored end-to-end replacement tests here: they replace a node's key in place and keep its state, which is this rotation.
 
 A learner's certificate stops binding, by design, once its node is committed as a voter: a non-voter role holds a committed voter's name only while a prepared transition names that incarnation (design Section 10.1, task-d39), none does once the node is activated, and the binder refuses it at any generation. So activation moves the promoted node to its Voter certificate and drops the link it held as a learner; it does not carry that link over.
 
 **Acceptance:** Staged replica cannot vote early; common snapshot/current KV not local protocol recovery. Old disk stays fenced; preserve requests/revisions/leases/policy/lineage and delayed voting obligations. Physical copies may exceed five while each active voter set respects cap. A running node's voting key is replaced with the same command identifier and outcome afterwards; the retired credential is refused, `inspect` reports it stale against the committed incarnation, and a peer still bound under the retired key is disconnected by `retire_at`, not by its leaf's `notAfter`. The replaced node keeps its journal stream, checkpoints and epoch metadata.
 
 **Review boundary:** No ad hoc dual-majority algorithm, rollback after seal without authority or self-promoted observer majority-loss rescue.
+
+## After beta: multi-domain nodes
+
+Design [Section 3.4](design/tuplesky-design.md#s3-4) states how one node process hosts many domains, and task-t01 through task-t09 deliver it. Nothing here is built: `coordd` serves one domain per process. task-t04 is a prerequisite of task-j07, whose many-group measurements need a process that hosts many groups, and task-t08 is one of task-q01. Cross-domain transactions and transparent sharding stay deferred.
+
+<a id="task-t01"></a>
+### task-t01: Specify the multi-domain node contracts and formats
+
+**Prerequisites:** task-02, task-03, task-41, task-42, task-43, task-d121, task-m01.  
+**Design:** Sections 3.3, 3.4, 10.1, 10.2, 11.2, 20.4, 22.1.
+
+**Implement:** Freeze what the rest of the workstream builds against, as types, codecs, vectors and schema, with no runtime behavior. Today a peer evidence frame (`KIND_PEER_EVIDENCE`, version 1) wraps a protocol message that names no domain, `Ballot` carries only epoch, number and leader, and epochs overlap across domains, so only the connection says which domain a frame belongs to.
+
+- **The frame.** A peer evidence frame version that names its `DomainId`, and a `Hello` capability that says a peer connection carries several domains. Without the capability a connection carries exactly the one domain its `HelloV1` names, frame for frame as today, so a domain whose voters run mixed builds keeps working.
+- **The leaf.** A leaf names one identity URI for each domain it reaches (design Section 3.4), all with the same cluster, node, role and key, each with its own incarnation. Define how a leaf is read into that set, and refuse a leaf whose URIs disagree on the cluster, node or role, or name one domain twice. A build from before this task reads only the first URI, so a one-domain node keeps a leaf with one. Define the server name by which a dialer asks a node that holds several leaves for the one it needs.
+- **The observer's key.** `ObserverEntryV1` names node, incarnation, region, addresses and capabilities, and no key. Add `ObserverEntryV2` with the observer's public key, encoded as `VoterRecordV1` encodes a voter's, and `ObserverCatalogV2`, whose attested message covers it. Discovery pages keep their `V1` entries, since a client needs no observer's key. No daemon produces or reads a catalog yet, so nothing stored has to be converted.
+- **The allowed-domain rule,** as a pure function of the leaf's identities, the presented key, the bound role and each hosted domain's records, following the table of design Section 3.4:
+  - a voter, from `GroupConfigurationV1`: node, incarnation and key;
+  - an observer or event relay, from a verified `ObserverCatalogV2`: node, incarnation and key;
+  - a staging learner, from the successors of the domain's open prepared transition: node, incarnation and key. The function takes them as an input. The record that names them is task-d42's, and until it exists the input is empty and no learner is admitted;
+  - a node's own frontend as a collector, from whichever of the configuration and the catalog names the node: node and incarnation. Its key is under no record, so the check says so rather than comparing it with the node's;
+  - an external collector, whose node no record of the domain names: the one domain its handshake names, until task-m02 defines its grant.
+
+  The rule also applies the committed-voter rule of Section 10.1 in each domain, and gives a connection without the capability at most the domain its `Hello` names.
+- **The configuration.** A `[[domain]]` array in the daemon configuration (manifest, endpoint catalog, projection root, checkpoint directories, grants and policy per domain). The listeners, identity and journal root are process-wide, and the current flat form is the one-domain case. Limits follow design Section 19.3: replicated semantic limits, such as the request byte bound and the command-table capacity (task-d05), belong to the domain; lanes, receive budgets, caches and dial budgets are process-wide, each with the per-domain share task-t02 enforces.
+- **The genesis leader.** An optional `initial_leader` in the genesis manifest, under its signature. A build that does not know the field would drop it, pin another digest and start from another ballot, so a manifest that names one carries a new protocol version, as `features` and `restores` do (design Section 10.2).
+
+**Acceptance:** Golden vectors round-trip both frame versions, a leaf with one URI and with several, and the `V2` catalog. A domain-naming frame on a connection not negotiated for it is a protocol violation. The allowed-domain function:
+
+- returns {A, B} for a voter committed in A and B but not C under a leaf that names all three, and {A} when the leaf names only A;
+- admits a voter whose committed incarnations in A and B differ, each under its own URI;
+- excludes a wrong incarnation, a wrong key and a wrong role;
+- returns {A} for an observer listed only in A's catalog, and nothing for the same node and incarnation under a different key. With the comparison of keys removed, that case is admitted (negative control);
+- returns nothing for an observer from a `V1` catalog, from one whose attestation does not verify, or from one whose key was changed after it was attested;
+- returns {B} for a learner that only B's prepared transition names, nothing for the same learner under a different key, and nothing when no transition is open;
+- gives no observer or learner a domain from a voter configuration, and refuses one whose node is a committed voter in that domain;
+- returns, for a node's own frontend, the domains among its leaf's in which the node is a voter or an observer at that incarnation, whatever key the collector's leaf certifies, and nothing in a domain that has the node at another incarnation;
+- returns at most the `Hello`'s domain without the capability, with the same key check.
+
+Configuration rejects unknown fields, duplicate domain identities, and two domains sharing a projection root or a checkpoint directory. A manifest naming an `initial_leader` that is not a voter fails verification, as does one that names a leader at an older protocol version, and a build from before the field refuses the new version. A manifest without the field verifies to the same digest and genesis ballot as today. The existing one-domain configuration parses unchanged.
+
+**Review boundary:** No routing, issuance, storage sharing or runtime change. Nothing inside a domain's protocol changes. A certificate still reaches only the domains it names (design Section 20.4).
+
+<a id="task-t02"></a>
+### task-t02: Route one endpoint's connections and frames by domain
+
+**Prerequisites:** task-t01, task-31, task-32, task-42, task-d03, task-d122, task-d171.  
+**Design:** Sections 3.3, 3.4, 11.3, 19.2, 19.4.
+
+**Implement:** The endpoint holds one domain and refuses any other at the handshake; `LinkKey::Replica` names a node and incarnation but no domain; `PeerBinder` holds one committed configuration and one domain, and reads only a leaf's first identity URI; and transport events carry no domain.
+
+- **The hosted set.** Give the endpoint a hosted-domain set that can change while it runs. An API connection is accepted for any hosted domain, and its events are tagged with that domain for the runtime to route. Before the caller is authenticated, the refusal for an unhosted domain is indistinguishable from an unauthorized one. The bind check the transport makes before the runtime sees a caller (task-d122) uses the named domain's own verification settings and its own "fresh until" instant, so a domain whose policy may be stale refuses binds alone.
+- **The binder.** It becomes a map from domain to each role's authority source, and computes each connection's allowed-domain set (task-t01) at the handshake and again whenever a source changes in any hosted domain: a configuration install, an observer catalog, a prepared transition opened or closed, or a collector grant. The dialing end applies the same rule to the leaf it is shown.
+- **Links.** On the peer plane a pair of nodes keeps one connection set for each bound role, carrying every domain both host in that role. Identity is keyed on the transport's connection handle, never on addresses or QUIC connection-ID bytes. The link of a voter is keyed by its node and key and no longer by one incarnation, since the domains may have different ones.
+- **Routing.** An incoming peer frame is routed by the domain it names after one lookup in the set, with the provenance of the incarnation the leaf names there; outside the set it is dropped and counted by reason. An outgoing frame names its domain in the frame and as its fair-queue group.
+- **Budgets.** The group caps of the lanes (64, and 16 on bulk), the receive budget and the connections' windows (task-d171) stay node-wide, with a per-domain share, so a domain over its share is refused and other domains are not.
+
+**Acceptance:** Two domains between the same two nodes use one connection set, counted. A peer committed in A and B that sends a frame for C has it dropped and counted while A and B continue on the same connection. Installing a configuration that removes the peer from B stops B's frames at once and leaves A's flowing, although its leaf still names B. An observer listed in A only receives A's finalized frames and has its B frames dropped; a second credential for it at the same incarnation under another key reaches neither; and a catalog that gives it a new key stops the old one's connection without waiting for its leaf to expire. A learner that B's prepared transition names reaches B's staging path and nothing in A. An API client naming an unhosted domain and one naming a hosted domain it may not use see the same refusal. One domain saturating its share does not delay another domain's control frames, and one domain's stale policy does not refuse another's binds. Negative controls: routing before the allowed-set lookup admits the C frame; a connection keyed by address breaks under migration in the packet simulation (task-32).
+
+**Review boundary:** No per-frame cryptography or address-based identity. A connection on the API plane, a collector's included, still binds one domain. What evidence is counted, and when a command is established, are unchanged.
+
+<a id="task-t03"></a>
+### task-t03: Share one journal and store across a node's domains
+
+**Prerequisites:** task-t01, task-j04, task-j08.  
+**Design:** Sections 3.4, 17.3, 17.15, 17.16.
+
+**Implement:** The storage core is already multi-stream: `JournaledStore` keeps a map of domains, `append_pending` groups one record per stream into one synced write, and a test shows two domains sharing that write. The serving composition is not. `JournaledDomain` owns the store by value, and flushing returns every domain's events to whichever domain asked. A barrier is told apart by incarnation, boot and sequence. The voter, the runtime and the applier each allocate from a fixed range of sequences that starts afresh at every boot (`BarrierAllocator`), so two domains in one boot issue the same barriers and collide in a grouped write as `DuplicateBarrier`. `LocalCheckpointStore::reclaim` deletes every image in its directory except the one it keeps, and the shared images of a forgetting floor (`SharedImageStore`) are kept in one directory too. Genesis initialization refuses a journal that already maps any stream. Add domain-scoped handles over one shared writer, routing each domain's flushed events and frontiers to it alone; barriers unique across the process, by one boot identity for the process and one allocator for each range that every domain draws from, so no start can issue an earlier boot's barrier; a separate redb root and separate checkpoint directories per domain, enforced at open; an attach intent that verifies a new domain's genesis and adds its stream to an existing node journal without re-initializing it; and enumeration at startup that cross-checks attached streams against configuration, reporting and keeping a mapped stream with no configured domain rather than deleting it.
+
+**Acceptance:** N domains are grouped into one synced write with distinct barriers. Each domain observes only its own events, frontiers and watch progress. A crash between the grouped write and materialization recovers every domain to its durable head, under the replay profile (the default) and under strict. One domain's checkpoint reclamation leaves every other domain's images in place. A domain is attached to a journal already serving another. A journal fail-stop stops every domain on it and reports the list, and so does a failed write of one domain's projection. After a restart no barrier equals one an earlier boot issued on any stream. Negative controls: per-applier allocators produce `DuplicateBarrier` in a grouped write; a shared checkpoint directory is refused at open.
+
+**Review boundary:** No shard-set routing or writer pool, which is task-j07's. No repair or restart of one domain's storage while the others serve: a storage failure stops the process. No change to journal-first ordering or durability within a domain, and no cross-domain snapshot or checkpoint.
+
+<a id="task-t04"></a>
+### task-t04: Host several domains in one coordd process
+
+**Prerequisites:** task-t02, task-t03, task-41, task-d02, task-d03.  
+**Design:** Sections 3.4, 10.1, 13, 20.4, 22.1, 22.3.
+
+**Implement:** `coordd` places one configuration and builds one store, voter, frontend, peer plane and serving task. Its serving loop already runs one domain as one task. Extract the per-domain open path (verified genesis, placement, attach, recovery, frontend, peer resolution) and run one task per configured domain under a supervisor that owns the process-wide parts: node identity and leaf renewal (task-d02), the endpoint and its routing (task-t02), re-dial per peer rather than per domain (task-d03), the shared store (task-t03) and diagnostics. The node issuer grants a leaf for several domains, each through that domain's own rule (design Section 10.1), and a renewal keeps every domain the leaf names; today it signs one domain a leaf, and the node refuses a renewal that names another. The node's own leaf has to name every configured domain, and `coordd` refuses to start where it does not. The admin socket serves the process, and a request on it names its domain. The domain set is fixed at start, and the process may still exit when any domain task fails; failure isolation and run-time attach are task-t09's. Startup, status and diagnostic lines carry `domain=`. Metrics map domains onto the bounded shard labels in place of the hard-coded shard zero, never onto per-domain labels. `init`, `backup`, `restore` and `inspect` take `--domain` when a node hosts more than one.
+
+**Acceptance:** One process serves three domains through one API port and one peer port. One leaf renewal serves every domain. The issuer refuses a request in which one of the domains has no rule for the workload, and signs nothing narrower in its place. A node whose leaf lacks a configured domain does not start, and says which. A peer hosting two of the domains is re-dialled once, not once per domain. An idle domain holds no worker pool or full cache of its own, and metric label cardinality is bounded independent of domain count. The one-domain configuration and the existing CLI tests pass with only the `domain=` prefix added.
+
+**Review boundary:** Failure isolation and run-time attach and detach are task-t09's, leadership placement is task-t05's, and the SDK and CLI are task-t06's and task-t07's. Rotating the key of a node that hosts several domains is task-m03's. No cross-domain command, and no change inside a domain's protocol or storage rules.
+
+<a id="task-t09"></a>
+### task-t09: Isolate domain failures and attach domains at run time
+
+**Prerequisites:** task-t04, task-d13.  
+**Design:** Sections 3.4, 13, 17.15, 22.1.
+
+**Implement:** After task-t04 any domain task's end ends the process, so one tenant's divergence takes every tenant on the node down, and the domain set is fixed at start. Give each hosted domain its own lifecycle under the supervisor. A domain task that ends fenced or diverged is stopped, its listeners' routing for that domain is withdrawn with a named reason, and it is reported; the other domains keep serving. The process exits only on a process-wide failure: a storage failure, whether of the journal or of any domain's own store, an expired node leaf or a failed supervisor. A diverged domain stays stopped across a restart by task-d13's marker, which is then the domain's and not the node's. Adding a domain while the process runs is an explicit operator action. It first obtains a leaf that names the domain, presents it, and re-dials the peers that share the domain, since a connection made under the earlier leaf does not reach it. Then it attaches the domain through task-t03's attach path and task-t04's open path, and adds it to the endpoint's hosted set only once it is ready. Detaching one withdraws it from the hosted set, stops its task and deletes nothing; its journal stream and redb root stay for inspection or re-attach. Readiness and diagnostics report each domain's lifecycle separately from the process's.
+
+**Acceptance:** Of three hosted domains, one made to diverge is stopped while the other two keep serving requests and elections, and its clients receive the named refusal rather than a hang. After a restart it is still stopped, and the other two serve. A storage failure, in the journal or in one domain's projection, still ends the process and names every domain it stopped. A domain attached at run time serves without a restart and without a ballot change in the others; a detached domain stops serving, its data remains, and re-attaching it recovers from its durable head. Negative control: with isolation removed, the divergence ends the process.
+
+**Review boundary:** Lifecycle and supervision only. No cross-domain recovery, no automatic re-attach of a stopped domain, and no deletion of a domain's data, which stays an explicit operator step outside this task.
+
+<a id="task-t05"></a>
+### task-t05: Place and move leadership per hosted domain
+
+**Prerequisites:** task-t01, task-t04, task-d01.  
+**Design:** Sections 3.4, 4.2, 10.2, 10.3.1.
+
+**Implement:** The genesis ballot's leader is the lowest-identity voter of every domain (`genesis_ballot` in `coordd`), so domains that share voters all start led from one node. Election jitter is keyed by replica alone (`Election::new`'s salt), which would then hand every domain of a failed leader to the same survivor. Honor the genesis manifest's `initial_leader` (task-t01) for the genesis ballot, derived identically on voters and frontends from the committed configuration. Derive election jitter from the domain as well as the replica. Make the operator's campaign request (task-d01) name a domain, as a request on the node's admin socket; `SIGUSR1`, which names none, stays only where the process hosts one domain. Report each domain's current leader.
+
+**Acceptance:** Three domains on nodes a, b and c with initial leaders c, b and a come up led that way. Stopping c starts recovery in its domain alone; the other two change no ballot and keep serving. With identical voter sets and no initial leaders, repeated seeded failovers do not place every domain on one survivor. A campaign request for one domain on one node moves that domain only. A manifest without `initial_leader` behaves exactly as today.
+
+**Review boundary:** No automatic rebalancing or latency-driven placement (task-m04), and no quorum table (task-m01). Recovery and promise rules stay task-26's.
+
+<a id="task-t06"></a>
+### task-t06: Address several domains from one Rust SDK process
+
+**Prerequisites:** task-t01, task-34, task-37, task-j10.  
+**Design:** Sections 3.4, 6.5, 11.5, 19.4.
+
+**Implement:** The SDK binds one domain per `ClientInstance` and one pool per endpoint, and an API connection binds one domain in its handshake. Add a multi-domain client over the existing lifecycle: one credential source shared by every domain, and, per domain, a client instance, session binding (task-37), stable invocation state and a bounded pool keyed by endpoint and domain, under an aggregate bound so adding domains cannot multiply connections without limit. Resolve a domain's endpoints from its signed catalog or bootstrap response. Return typed errors for a domain unknown locally, a domain refused by the node, and a session not established. Persisted instance state stays per domain, and restoring one domain's state into another is refused.
+
+**Acceptance:** One process sends requests to two domains hosted on the same nodes, and each keeps its own invocation identities, retry floors and resolution. A retry presented to the wrong domain is refused locally. Revoking the session in one domain leaves the other serving. Connections stay within the aggregate bound as domains are added. Beyond each domain's session binding there is no token exchange per request or per domain.
+
+**Review boundary:** No cross-domain request, transaction or ordering, and no implicit default domain.
+
+<a id="task-t07"></a>
+### task-t07: Select domains in coordctl and report them from coordd
+
+**Prerequisites:** task-t05, task-t06, task-40.  
+**Design:** Sections 3.4, 8.2, 20.3, 22.1.
+
+**Implement:** `coordctl` has login, refresh, logout and status against a broker, and the operator commands `feature`, `state`, `session` and `catch-up`, which reach one node through its admin socket and act on the one domain it hosts. Add a `--domain` argument, required by every domain-scoped command and never defaulted to the first configured domain. An operator command that names no domain keeps working against a node that hosts one, and is refused by a node that hosts several. Keep per-domain session state in the secure store keyed by broker and domain, beside the broker-level login and its refresh family. `status` shows per-domain session state without secrets. `domains` lists the domains the caller's bootstrap catalogs name. `leader campaign --domain D` asks the node behind the admin socket to campaign, through task-t05's per-domain trigger. Like the other operator commands it is local, and open only to whoever the socket's permissions admit; it is logged with its domain, not replicated, and refused where the node is not a voter of D. Add `coordd domains`, listing a node's hosted domains with each one's phase, role and leader.
+
+**Acceptance:** One browser login serves sessions in two domains; broker-level refresh stays serialized as task-40 requires. A domain-scoped command without `--domain` is refused with a named error. A campaign request is refused at a node that does not host the domain or does not vote in it, and leaves the node's other domains' ballots alone. No network listener takes one. No token or key appears in arguments, output or logs. Login, refresh, logout and status behave as before for a caller that names no domain.
+
+**Review boundary:** No policy bypass for operators, no plaintext credential store, and no membership change from the CLI, which is task-m03's.
+
+<a id="task-t08"></a>
+### task-t08: Qualify multi-domain nodes on separate hosts
+
+**Prerequisites:** task-t05, task-t07, task-t09, task-d04.  
+**Design:** Sections 3.4, 13, 21.5, 22.2.
+
+**Implement:** Extend `coord-harness provision` with `--domains` (distinct domain identities, a signed genesis per domain, optional initial leaders and voter subsets) over task-d04's `--hosts`. Add a multi-domain section to `docs/operations/multi-host-test.md`. Run a schedule of three nodes and three domains with leaders on distinct nodes: stop each node in turn, make one domain diverge, send a peer frame for a domain its sender is not committed in, and dial as an observer under a second key at a listed incarnation. Replacing a node in one domain's configuration is added once task-d41 lands, and listed as pending until then.
+
+**Acceptance:** Every domain on a node uses the same single API port and single peer port. Stopping a node starts recovery only in the domains it led, and the others serve throughout. The unauthorized peer frame is dropped and counted on real daemons, the second observer key is admitted to no domain, and the diverged domain does not affect the other two. Journal syncs per committed command across three domains are recorded against a three-process baseline, and the measurement feeds task-j07 rather than asserting a fixed ratio. The runbook is followed once on three real hosts.
+
+**Review boundary:** Test tooling and evidence only; `coord-harness` stays test-only. No throughput claim beyond what was measured.
 
 ## After beta: production
 
@@ -624,7 +769,7 @@ What is already on `main`:
 <a id="task-j07"></a>
 ### task-j07: Validate multi-group batching and resource isolation
 
-**Prerequisites:** task-j03, task-j05, task-31.  
+**Prerequisites:** task-j03, task-j05, task-31, task-t04.  
 **Design:** Sections 1, 17.3.3–17.3.4, 17.15, 11, 21.
 
 **Implement:** Many sparse plus hot groups on bounded shard set; scheduling/sync/queue/materialization/checkpoint/index/rewrite/rejection metrics. Node-wide budgets prevent per-idle-domain full caches/threads. Evaluate explicit versus internal grouping without extra idle timers.
@@ -786,7 +931,7 @@ The rows still recorded as not run, and any reference result published again, wa
 <a id="task-q01"></a>
 ### task-q01: Produce the combined durable WAN/Kine qualification report
 
-**Prerequisites:** task-j07, task-j08, task-o06, task-m05, task-63, task-64, task-d45, task-d46, task-d47, task-d48, task-d49, task-d51, task-d52, task-d53.  
+**Prerequisites:** task-j07, task-j08, task-o06, task-m05, task-63, task-64, task-d45, task-d46, task-d47, task-d48, task-d49, task-d51, task-d52, task-d53, task-t08.  
 **Design:** Sections 14.3, 21, 23.1.
 
 **Implement:** Fixed/changing membership, realistic Kine object churn, replicated native leases, current/historical reads, observer watches, snapshots and actual auth. Collect complete build/config/source identifiers, raw measurements, model/trace coverage, history checks, limits and supported deployments. Include all upstream-issue schedules and post-completion observer source failover.
