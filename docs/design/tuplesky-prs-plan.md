@@ -3832,10 +3832,11 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Implement.**
 - **One record for every such row.** `durability::as_written`: the table's record, demoted if the marker in flight demotes it. The rows a vote carries, the ledger's note of them, a row written over a nothing and a rebind's row all take it.
+- **No row of a command the marker releases.** The table drops it once the marker is durable, so a row carried in between outlived it: the ledger and the disk kept the earlier ballot's acceptance, reported at the new one. A vote doesn't carry it, and a payload row owed from a failed batch waits.
 
-**Acceptance:** `a_vote_that_carries_what_a_sync_marker_in_flight_demotes_writes_it_demoted` drives a voter through the history, and fails without the change. The simulator keeps the seed. The proof of `as_written` and `stage` says which record is written, with a mutant that drops the demotion. A sweep of every row with answers on release at 1,000 seeds passes. The recovery model has the marker written and durable in two steps (`spec/tla`, `Env`'s `"marker"`): with the fix off the seed's campaign stops there too (`d178-off`), and with it on the script runs to its end (`d178-on`).
+**Acceptance:** `a_vote_that_carries_what_a_sync_marker_in_flight_demotes_writes_it_demoted` drives a voter through the history, and `a_vote_that_names_what_a_sync_marker_in_flight_releases_writes_no_row_of_it` through a release; each fails without its change. The simulator keeps the seed. The proof of `as_written` and `stage` says which record is written, with a mutant that drops the demotion. A sweep of every row with answers on release at 1,000 seeds passes. The recovery model has the marker written and durable in two steps (`spec/tla`, `Env`'s `"marker"`): with the fix off the seed's campaign stops there too (`d178-off`), and a released acceptance stays (`marker-released-off`); with it on both scripts run to their end (`d178-on`, `marker-released`).
 
-**Review boundary:** What a follower's batch writes of a record that a Sync marker in flight demotes. No change to what is demoted, to selection or to the wire.
+**Review boundary:** What a follower's batch writes of a record that a Sync marker in flight demotes or releases. No change to what is demoted or released, to selection or to the wire.
 
 <a id="task-q01"></a>
 ### task-q01: Produce the combined durable WAN/Kine qualification report
