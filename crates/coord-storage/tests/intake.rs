@@ -151,7 +151,7 @@ fn rows<V: OrderedRead>(view: &V, collection: Collection) -> Vec<(Vec<u8>, Vec<u
 /// (task-d117, step 2).
 enum Rows {
     Projection(<Raw as SnapshotSource>::View),
-    WithMap(WithRecovery<<Raw as SnapshotSource>::View>),
+    WithMap(Box<WithRecovery<<Raw as SnapshotSource>::View>>),
 }
 
 impl OrderedRead for Rows {
@@ -390,10 +390,10 @@ impl Store {
     fn rows(&self) -> Rows {
         let view = self.raw().snapshot().unwrap();
         match self {
-            Store::Journaled { store, .. } => Rows::WithMap(WithRecovery::new(
+            Store::Journaled { store, .. } => Rows::WithMap(Box::new(WithRecovery::new(
                 view,
                 store.as_ref().unwrap().reader(A).unwrap().recovery_map(),
-            )),
+            ))),
             Store::Worker { .. } => Rows::Projection(view),
         }
     }
@@ -1025,7 +1025,7 @@ fn a_store_of_the_other_layout_is_refused_with_the_reason() {
         assert!(
             refused
                 .diagnostic
-                .contains(&format!("store format {format} is not this build's (6)")),
+                .contains(&format!("store format {format} is not this build's (7)")),
             "{refused:?}"
         );
     }

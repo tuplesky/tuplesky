@@ -33,10 +33,12 @@
 //! node's obligations.
 
 use std::fmt;
+use std::sync::Arc;
 
 use coord_core::effect::CollectionId;
 use coord_journal_api::frontier::LOCAL_CHECKPOINT_FORMAT_V1;
 use coord_journal_api::record::RecordOrigin;
+use coord_storage::history::{HISTORY, HistoryImageV1, SegmentStore};
 use coord_storage::journaled::RecoveryImage;
 use coord_storage::lowering::{DurableMeta, ExecutionFrontier};
 use coord_storage::recovery_map::diverted;
@@ -89,13 +91,17 @@ pub struct LocalManifestV1 {
     pub collections: Vec<CollectionSummaryV1>,
     /// Chunk descriptors in ordinal order.
     pub chunks: Vec<ChunkDescriptorV1>,
+    /// The segments the image's rows of executed history lie over, each
+    /// durable since before the image was pinned, and the rows of theirs
+    /// that are deleted (task-d117, step 4).
+    pub history: HistoryImageV1,
     /// Root digest over everything above.
     pub root: Digest32,
 }
 
 impl LocalManifestV1 {
     /// The root: format, origin, represented sequence, pin, collection
-    /// summaries and chunk descriptors. Row contents enter only through
+    /// summaries, chunk descriptors and history. Row contents enter only through
     /// the chunk digests.
     ///
     /// Under its own hash domain, so a local root can never be mistaken
@@ -125,6 +131,33 @@ impl LocalManifestV1 {
             part.extend_from_slice(&d.digest.0);
             parts.push(part);
         }
+        for s in &self.history.segments {
+            let mut part = Vec::with_capacity(20);
+            part.extend_from_slice(&s.first.to_be_bytes());
+            part.extend_from_slice(&s.last.to_be_bytes());
+            part.extend_from_slice(&s.generation.to_be_bytes());
+            parts.push(part);
+        }
+        for (collection, position) in &self.history.deleted {
+            let mut part = Vec::with_capacity(10);
+            part.extend_from_slice(&collection.to_be_bytes());
+            part.extend_from_slice(&position.to_be_bytes());
+            parts.push(part);
+        }
+        // How many of each kind of part there are, so that no part of one
+        // list can stand for one of another.
+        let counts = [
+            self.collections.len(),
+            self.chunks.len(),
+            self.history.segments.len(),
+            self.history.deleted.len(),
+        ];
+        parts.push(
+            counts
+                .iter()
+                .flat_map(|n| (*n as u64).to_be_bytes())
+                .collect(),
+        );
         let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
         HashDomain::LocalCheckpointRoot.digest(&refs)
     }
@@ -183,8 +216,14 @@ impl LocalCheckpointV1 {
     /// What the attach rebuilds the recovery map from (task-d117, steps 2
     /// and 3; design Section 17.17, point 6): the image's protocol rows,
     /// pending payloads and retry window, at the stamp it was pinned at, which is the
-    /// sequence it represents.
-    pub fn recovery_image(&self) -> Result<RecoveryImage, LocalError> {
+    /// sequence it represents. Its executed history is the rows here over
+    /// the segments the image names, which are in `segments` (step 4); an
+    /// image that names some is refused without them, and one of a store
+    /// that keeps its history in memory needs none.
+    pub fn recovery_image(
+        &self,
+        segments: Option<Arc<SegmentStore>>,
+    ) -> Result<RecoveryImage, LocalError> {
         let manifest = &self.manifest;
         if manifest.represented != manifest.pin.applied.journal_seq() {
             return Err(LocalError::NotAtItsPin);
@@ -202,7 +241,12 @@ impl LocalCheckpointV1 {
             .flat_map(|chunk| chunk.rows.iter())
             .map(|row| (CollectionId(row.collection), &row.key, &row.value))
             .filter(|(collection, _, _)| diverted(*collection));
-        Ok(RecoveryImage::of_rows(meta, rows)?)
+        let image = RecoveryImage::of_rows(meta, rows)?;
+        match segments {
+            Some(segments) => Ok(image.keep_history_in(segments, &manifest.history)?),
+            None if manifest.history == HistoryImageV1::default() => Ok(image),
+            None => Err(LocalError::History),
+        }
     }
 }
 
@@ -274,6 +318,9 @@ pub enum LocalError {
     /// one that is not in the registry is present. A local checkpoint is
     /// complete or it is not a local checkpoint.
     Incomplete,
+    /// The segments of executed history the image names leave a gap, or
+    /// are not at hand to lay its rows over (task-d117, step 4).
+    History,
     /// The image represents a sequence other than the stamp it was pinned
     /// at: its recovery map is at the stamp, and the records after the
     /// sequence it represents would be laid over the map twice or not at
@@ -411,8 +458,14 @@ pub fn export_local<V: OrderedRead>(
     represented: LocalJournalSeq,
     limits: &LocalLimits,
 ) -> Result<LocalCheckpointV1, LocalError> {
-    let (manifest, Buffered(chunks)) =
-        export_into(view, origin, represented, limits, Buffered(Vec::new()))?;
+    let (manifest, Buffered(chunks)) = export_into(
+        view,
+        &HistoryImageV1::default(),
+        origin,
+        represented,
+        limits,
+        Buffered(Vec::new()),
+    )?;
     Ok(LocalCheckpointV1 { manifest, chunks })
 }
 
@@ -420,8 +473,13 @@ pub fn export_local<V: OrderedRead>(
 /// than keeping it (task-d126). The rows, the chunks and the manifest are
 /// the same for the same view, whatever the sink. Returns the manifest
 /// and the sink; on an error, what the sink was given is no image.
+///
+/// `history` is what the view's rows of executed history lie over
+/// ([`GatedView::for_image`](coord_storage::GatedView::for_image)): nothing
+/// for a view that gives every one of them.
 pub(crate) fn export_into<V: OrderedRead, S: ChunkSink>(
     view: &V,
+    history: &HistoryImageV1,
     origin: RecordOrigin,
     represented: LocalJournalSeq,
     limits: &LocalLimits,
@@ -464,6 +522,7 @@ pub(crate) fn export_into<V: OrderedRead, S: ChunkSink>(
         pin,
         collections: summaries,
         chunks: chunker.descriptors,
+        history: history.clone(),
         root: Digest32([0; 32]),
     };
     manifest.root = manifest.compute_root();
@@ -582,6 +641,16 @@ pub(crate) fn check_manifest(manifest: &LocalManifestV1, chunks: usize) -> Resul
     }
     if manifest.chunks.len() != chunks {
         return Err(LocalError::Chunks);
+    }
+    // A run of segments with no gap, and tombstones of history alone.
+    let segments = &manifest.history.segments;
+    let run = segments.iter().all(|s| 0 < s.first && s.first <= s.last)
+        && segments
+            .windows(2)
+            .all(|two| two[0].last.checked_add(1) == Some(two[1].first));
+    let ours = |id: u16| HISTORY.iter().any(|c| c.id().0 == id);
+    if !run || !manifest.history.deleted.iter().all(|(id, _)| ours(*id)) {
+        return Err(LocalError::History);
     }
     Ok(())
 }

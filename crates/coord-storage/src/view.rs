@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 use coord_store_api::engine::{EngineError, OrderedRead, SnapshotSource};
 use coord_store_api::seq::StoreSeq;
 
+use crate::history::History;
 use crate::intake::{IndexDelta, IntakeIndex};
 use crate::kv_index::KvIndex;
 use crate::recovery_map::{RecoveryMap, WithRecovery};
@@ -154,6 +155,33 @@ impl Frontier {
         map.publish(delta, stamp);
     }
 
+    /// Take the segments a job wrote of the executed history (task-d117,
+    /// step 4). The map's rows are the same before and after, so it stays
+    /// at its stamp, and the versions kept beside it stand.
+    pub(crate) fn install_history(
+        &self,
+        written: crate::history::HistoryWritten,
+    ) -> Result<(), EngineError> {
+        self.recovery_mut().history_mut().install(written)
+    }
+
+    /// Segments of the executed history that are due to be written, if any
+    /// are and none is being.
+    pub(crate) fn due_history(&self) -> Option<crate::history::HistoryJob> {
+        self.recovery_mut().history_mut().due()
+    }
+
+    /// The write of the last [`Self::due_history`] failed.
+    pub(crate) fn give_up_history(&self) {
+        self.recovery_mut().history_mut().give_up();
+    }
+
+    /// Write, here, the segments that are due: an attach's replay, before
+    /// the domain serves anything.
+    pub(crate) fn write_history(&self) -> Result<usize, EngineError> {
+        self.recovery_mut().history_mut().write_due()
+    }
+
     /// Whether the recovery map stands in for the projection's rows of
     /// its collections (the journaled store).
     pub fn diverting(&self) -> bool {
@@ -257,6 +285,22 @@ pub struct GatedView<V> {
     /// The gate it came through, whose index by command it may ask about
     /// executed commands (rule (c)); `None` for a view made without one.
     gate: Option<Arc<Frontier>>,
+}
+
+impl<V> GatedView<WithRecovery<V>> {
+    /// The view a local image is exported from: its rows of executed
+    /// history are those no segment holds, and the history they lie over is
+    /// beside it (task-d117, step 4).
+    pub fn for_image(self) -> (Self, History) {
+        let (view, map) = self.view.into_parts();
+        let history = map.history().settled();
+        let map = map.over(history.tail_alone());
+        let view = GatedView {
+            view: WithRecovery::new(view, map),
+            ..self
+        };
+        (view, history)
+    }
 }
 
 impl<V: OrderedRead> GatedView<V> {

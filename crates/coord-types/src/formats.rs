@@ -174,11 +174,12 @@ impl Format {
             // 2 (task-d113, step 2): executed rows and executed payloads
             // by execution position, pending payloads and decided records
             // node-private. An image of the layout before is refused, not
-            // converted (#243 review).
+            // converted (#243 review). 3 (task-d117, step 4): executed history
+            // is the segments the image names and the rows it has over them.
             Format::LocalCheckpoint => Window {
-                oldest: 2,
-                current: 2,
-                newest: 2,
+                oldest: 3,
+                current: 3,
+                newest: 3,
             },
             Format::Backup => Window {
                 oldest: 1,

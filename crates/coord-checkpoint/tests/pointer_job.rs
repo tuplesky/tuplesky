@@ -161,7 +161,7 @@ fn recover(
     open_at(
         journal,
         engine,
-        checkpoint.recovery_image().expect("pinned at C"),
+        checkpoint.recovery_image(None).expect("pinned at C"),
     )
 }
 

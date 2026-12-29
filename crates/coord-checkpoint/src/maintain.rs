@@ -51,6 +51,7 @@ use coord_journal_api::RecordOrigin;
 use coord_journal_api::frontier::CheckpointPointerV1;
 use coord_journal_api::stream::{ShardId, StorageStreamId};
 use coord_storage::JournaledDomain;
+use coord_storage::history::{History, HistoryImageV1, HistoryJob, HistoryWritten, Segments};
 use coord_storage::journaled::{
     JournaledError, JournaledStore, PublishPhases, Published, RecoveryImage,
 };
@@ -206,6 +207,9 @@ impl ImagePace {
 /// is produced, and a deadline bounds how long that may take.
 pub struct Pinned<V> {
     view: GatedView<V>,
+    /// The executed history the view's rows of it lie over (task-d117,
+    /// step 4).
+    history: History,
     origin: RecordOrigin,
     represented: LocalJournalSeq,
     pin: Duration,
@@ -245,10 +249,16 @@ impl<V: OrderedRead> Pinned<V> {
     ) -> Result<Written, BaselineError> {
         let started = Instant::now();
         let mut written = 0;
+        let history = self.history.image();
         let (chunks, abandoned) = {
             let bounded = Bounded::new(self.view.view(), deadline);
-            let chunks =
-                images.stream_chunks(&bounded, self.origin, self.represented, limits, |bytes| {
+            let chunks = images.stream_chunks(
+                &bounded,
+                &history,
+                self.origin,
+                self.represented,
+                limits,
+                |bytes| {
                     written += bytes as u64;
                     if let Some(pace) = &self.pace {
                         let due = started + pace.due(written);
@@ -256,7 +266,8 @@ impl<V: OrderedRead> Pinned<V> {
                         std::thread::sleep(until.saturating_duration_since(Instant::now()));
                     }
                     bounded.check().map_err(LocalError::from)
-                });
+                },
+            );
             (chunks, bounded.exceeded.get())
         };
         // Nothing reads the snapshot past the last chunk, so the engine
@@ -274,6 +285,7 @@ impl<V: OrderedRead> Pinned<V> {
         // is the rest of it, so the two still add up to the step.
         Ok(Written {
             pointer: image.pointer,
+            segments: self.history.segments().clone(),
             pin: self.pin,
             export: took.saturating_sub(image.write),
             write: image.write,
@@ -283,10 +295,12 @@ impl<V: OrderedRead> Pinned<V> {
 
 /// An image written and not yet selected: what [`Pinned::write`] hands
 /// back to the thread that owns the store.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Written {
     /// The pointer that would select it.
     pub pointer: CheckpointPointerV1,
+    /// The segments it names, whose files stay while they are held.
+    pub segments: Segments,
     /// How long the pin took.
     pub pin: Duration,
     /// How long producing the image took, and waiting where it was paced.
@@ -298,7 +312,7 @@ pub struct Written {
 /// An image whose pointer is queued for the store's journal worker
 /// (task-d66): what [`LocalBaseline::queue_local`] hands back, and what
 /// [`LocalBaseline::take_local`] turns into the publication.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct QueuedPointer {
     /// The image whose pointer is queued.
     pub written: Written,
@@ -413,6 +427,18 @@ pub trait LocalBaseline {
     /// pointer is taken back; `None` while that group waits or is out.
     fn take_local(&mut self, queued: &QueuedPointer) -> Option<Result<Publication, BaselineError>>;
 
+    /// Segments of executed history that are due to be written (task-d117,
+    /// step 4), if any are and none is being: a job for another thread.
+    /// [`LocalBaseline::take_history`] takes what it wrote.
+    fn history_job(&mut self) -> Option<HistoryJob>;
+
+    /// Take what the last [`LocalBaseline::history_job`] wrote. If it
+    /// failed, its rows stay in memory and are due again.
+    fn take_history(
+        &mut self,
+        written: Result<HistoryWritten, EngineError>,
+    ) -> Result<(), BaselineError>;
+
     /// Run the publication cycle once, every step on this thread.
     ///
     /// `Ok(None)` when there is nothing new to represent, as for
@@ -446,14 +472,17 @@ pub fn attach_at_baseline<J: JournalEngine, E: LocalEngine>(
     shard: ShardId,
     engine: E,
 ) -> Result<StorageStreamId, BaselineError> {
+    let segments = images.segments(store.identity(), domain)?;
     let image = match store.recovery_baseline(domain)? {
         // `load` checks the image against its pointer; one not pinned at
         // what it represents is an invalid image, as `load` reports one.
         Some(pointer) => images
             .load(&pointer)?
-            .recovery_image()
+            .recovery_image(Some(segments))
             .map_err(|e| BaselineError::Image(StoreError::Invalid(e)))?,
-        None => RecoveryImage::initial(),
+        None => RecoveryImage::initial()
+            .keep_history_in(segments, &HistoryImageV1::default())
+            .map_err(JournaledError::Engine)?,
     };
     Ok(store.attach_with_image(domain, shard, engine, image)?)
 }
@@ -527,8 +556,10 @@ where
             .ok_or(BaselineError::Unattached)?
             .recovery_snapshot()?;
         let represented = view.meta().stamp.journal_seq();
+        let (view, history) = view.for_image();
         Ok(Some(Pinned {
             view,
+            history,
             origin,
             represented,
             pin: started.elapsed(),
@@ -563,6 +594,9 @@ where
         if self.store().origin(domain) != Some(written.pointer.origin) {
             return Err(BaselineError::Superseded);
         }
+        // The image's segments stay from here on: the pointer may be in the
+        // journal whatever the append says.
+        hold_segments(self, &written)?;
         // Step 3 and step 4, in that order and inside the journal.
         let published = self
             .store_mut()
@@ -579,9 +613,23 @@ where
         if self.store().origin(domain) != Some(written.pointer.origin) {
             return Err(BaselineError::Superseded);
         }
+        hold_segments(self, &written)?;
         self.store_mut()
             .queue_checkpoint(domain, &written.pointer)?;
         Ok(QueuedPointer { written })
+    }
+
+    fn history_job(&mut self) -> Option<HistoryJob> {
+        let domain = self.domain();
+        self.store_mut().history_job(domain)
+    }
+
+    fn take_history(
+        &mut self,
+        written: Result<HistoryWritten, EngineError>,
+    ) -> Result<(), BaselineError> {
+        let domain = self.domain();
+        Ok(self.store_mut().take_history(domain, written)?)
     }
 
     fn take_local(&mut self, queued: &QueuedPointer) -> Option<Result<Publication, BaselineError>> {
@@ -593,6 +641,16 @@ where
                 .map_err(BaselineError::from),
         )
     }
+}
+
+/// Keep the segments the image `written` names.
+fn hold_segments<J: JournalEngine, E: LocalEngine>(
+    domain: &mut JournaledDomain<J, E>,
+    written: &Written,
+) -> Result<(), JournaledError> {
+    let of = domain.domain();
+    let (at, segments) = (written.pointer.represented, written.segments.clone());
+    domain.store_mut().hold_history(of, at, segments)
 }
 
 /// The publication of the image `written`, its pointer published.

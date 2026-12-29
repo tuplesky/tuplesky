@@ -244,10 +244,10 @@ enum Mode {
     #[default]
     Projection,
     /// The recovery map's rows (protocol rows, pending payloads, the retry
-    /// window) to the recovery map, the rest to the projection.
+    /// window, executed history) to the recovery map, the rest to the
+    /// projection.
     Diverting,
-    /// The recovery map's rows (protocol rows, pending payloads, the retry
-    /// window) to the recovery map, and nothing else: the records between the local image and the
+    /// The recovery map's rows to the recovery map, and nothing else: the records between the local image and the
     /// projection's stamp, whose other rows the projection holds already
     /// (Section 17.17, boot step 5).
     MemoryOnly,
@@ -333,20 +333,13 @@ impl Lowered {
             };
             if self.mode != Mode::MemoryOnly {
                 assigner.observe_kv(update, |key| overlay(update.collection, key))?;
-            } else if update.collection == Collection::ExecutedV1.id() && update.value.is_none() {
-                // Memory-only, the executed rows are read at `M`, after
-                // every record lowered here: a command un-executed between
-                // would read as never executed to the records before it
-                // (#d117 review). No writer deletes an executed row, so
-                // a record that does is refused rather than guessed at.
-                return Err(EngineError::new(
-                    ErrorClass::Corrupt,
-                    "a record between the local image and the projection un-executes a command",
-                ));
             }
             let assigned = assigner.assign(seq, ordinal, update, overlay)?;
             match assigned {
-                Assigned::AsIs => self.keep(update.clone()),
+                Assigned::AsIs => {
+                    under_a_position(update)?;
+                    self.keep(update.clone());
+                }
                 Assigned::Key(key) => self.keep(StoreUpdate {
                     collection: update.collection,
                     key,
@@ -355,6 +348,7 @@ impl Lowered {
                 Assigned::Skip => {}
                 Assigned::Writes(writes) => {
                     for write in writes {
+                        under_a_position(&write)?;
                         self.keep(write);
                     }
                 }
@@ -408,6 +402,20 @@ impl Lowered {
     pub fn updates(&self) -> &[StoreUpdate] {
         &self.writes
     }
+}
+
+/// A row of executed history is under its command's position, and nothing
+/// else is kept as one (task-d117, step 4).
+fn under_a_position(update: &StoreUpdate) -> Result<(), EngineError> {
+    if crate::history::column(update.collection).is_some()
+        && crate::recovery_map::position(&update.key).is_none()
+    {
+        return Err(EngineError::new(
+            ErrorClass::Corrupt,
+            "a row of executed history that is not under a position",
+        ));
+    }
+    Ok(())
 }
 
 /// Lower one update into the transaction, under its own key.
