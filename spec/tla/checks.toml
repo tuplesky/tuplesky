@@ -5,7 +5,7 @@
 # `minutes` is the run's limit; README.md records each run's time.
 
 [typecheck]
-modules = ["Recovery.tla"]
+modules = ["Recovery.tla", "FrameLog.tla"]
 
 # The scripts calibration pairs (calibration.toml): each variant's module and
 # script, once. An off or on run of a variant must load that module and bind
@@ -1915,3 +1915,248 @@ tool = "tlc"
 module = "Fast"
 config = "witness/d150-off.cfg"
 expect = "violates:D150Vote"
+
+# The frame log (TIP-0003, docs/tip-0003-perf2.md): each bound that holds is
+# its whole state graph. The runs after them each leave out or replace one
+# rule of the design.
+[[check]]
+name = "frame-slow"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-slow.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
+name = "frame-fast"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-fast.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
+name = "frame-learn"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-learn.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
+name = "frame-learn-fast"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-learn-fast.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
+name = "frame-no-label-order"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-no-label-order.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-slot-rule"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-slot-rule.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-old-label"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-old-label.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-kept-past-sync"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-kept-past-sync.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-label-before-bytes"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-label-before-bytes.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-tail-dropped"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-tail-dropped.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-vote-before-durable"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-vote-before-durable.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-leader-resumes"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-leader-resumes.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-vote-after-promise"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-vote-after-promise.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-read-unconfirmed"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-read-unconfirmed.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-read-below-sync"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-read-below-sync.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+# No rule left out: a read may wait for the leader's commit alone only where
+# followers learn from the leader alone, as in frame-reads.
+[[check]]
+name = "frame-read-peer-learned"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-read-peer-learned.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-fast-crash"
+set = "weekly"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-fast-crash.cfg"
+parallel = true
+minutes = 10
+expect = "holds"
+
+[[check]]
+name = "frame-crashes"
+set = "weekly"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-crashes.cfg"
+parallel = true
+minutes = 10
+expect = "holds"
+
+[[check]]
+name = "frame-reads"
+set = "weekly"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-reads.cfg"
+parallel = true
+minutes = 10
+expect = "holds"
+
+[[check]]
+name = "frame-reads-end"
+set = "weekly"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-reads-end.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "frame-five-one"
+set = "weekly"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-five-one.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "frame-five-fast"
+set = "weekly"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-five-fast.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "frame-frontier"
+set = "weekly"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-frontier.cfg"
+parallel = true
+minutes = 25
+expect = "holds"
+
+[[check]]
+name = "frame-fast-ballots"
+set = "weekly"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-fast-ballots.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
