@@ -11650,3 +11650,61 @@ until they are gone, so the log only grew. Now four go for each that comes
 servers' CPU at 120 writers, so taking those out as well could save about
 that much CPU and some 9 KiB of the bytes an operation (inferred from the
 sizes), for a store of our own under every current read. Not taken.
+
+**Where it stands against etcd.** Milestone 2's readings (#481) of
+`78c846d6`, built with `scripts/build/pgo.sh` and with `worker_threads = 0`:
+three pairs of 60 s each, five voters on one disk and three CPUs
+(`etcd-parity` runs 52540093140 to 52540112516 on the fork). Throughput
+against etcd's, and the p99 of every operation with etcd's in brackets:
+
+| runner | mixed, 30 | writes, 30 | mixed, 120 | writes, 120 |
+|---|---|---|---|---|
+| EPYC 7763 | 1.33x, 14 ms (20) | 1.14x, 16 (18) | 1.03x, 42 (50) | 0.84x, 53 (53) |
+| Xeon 6975P-C, three | 1.03 to 1.07x, 9 to 10 (11 to 12) | 0.86 to 0.90x, 11 to 12 (11) | 0.81 to 0.84x, 26 to 29 (28 to 30) | 0.64 to 0.68x, 33 to 37 (29 to 31) |
+| EPYC 9V45, two | 0.93 to 1.01x, 11 to 12 (11 to 12) | 0.79 to 0.81x, 13 to 15 (10 to 11) | 0.73 to 0.76x, 29 to 34 (27 to 29) | 0.61x, 38 to 43 (27 to 32) |
+
+At one caller it does 1.10 to 1.56x etcd's operations, at 0.67 to 0.91 of
+its p50. The target is 1.0x in every cell on two CPU models, so it is
+**not met**: 120 callers miss it on the newer CPUs, and so do 30 writers.
+
+With a disk for each voter, as separate machines have, each held to 3,000
+writes a second and 125 MB/s (one 4-CPU machine, five voters on three
+CPUs, three rounds; alpha.2 at its defaults). The p99 is of puts, and the
+memory is a voter's resident set:
+
+| load | alpha.2 | this | with the profile | etcd |
+|---|---|---|---|---|
+| 30, mixed | 0.53x, 35 ms, 148 MiB | 0.89x, 19 ms, 114 MiB | 1.06x, 16 ms, 119 MiB | 15 ms, 114 MiB |
+| 30 writers | 0.45x, 58 ms, 150 MiB | 0.75x, 25 ms, 113 MiB | 0.84x, 23 ms, 118 MiB | 17 ms, 95 MiB |
+| 120, mixed | 0.46x, 86 ms, 152 MiB | 0.70x, 66 ms, 121 MiB | 0.76x, 66 ms, 121 MiB | 35 ms, 130 MiB |
+| 120 writers | 0.44x, 106 ms, 160 MiB | 0.63x, 89 ms, 123 MiB | 0.69x, 71 ms, 127 MiB | 51 ms, 103 MiB |
+
+By what limits it (`perf-lab` run 52540117101; short runs, three rounds,
+four runners a row: one arm64 and three x86_64 of the Neoverse-N2 and V3,
+6975P-C, 6973P-C, 8370C, EPYC 7763, 9V74 and 9V45). The median runner's
+throughput against etcd's and the range, and the p99 of puts. Writes here
+are puts alone:
+
+| limit | load | alpha.2 | this, with the profile | p99, ms: alpha.2, this, etcd |
+|---|---|---|---|---|
+| CPU | mixed, 30 | 0.78x (0.69 to 0.82) | 1.13x (1.00 to 1.27) | 12, 10, 12 |
+| CPU | mixed, 120 | 0.66x (0.63 to 0.71) | 0.97x (0.90 to 1.10) | 34, 30, 33 |
+| CPU | writes, 30 | 0.62x (0.55 to 0.66) | 0.87x (0.77 to 0.98) | 13, 11, 12 |
+| CPU | writes, 120 | 0.49x (0.45 to 0.51) | 0.72x (0.68 to 0.86) | 41, 40, 34 |
+| the runner's disk | mixed, 30 | 0.79x (0.76 to 1.09) | 1.20x (1.17 to 1.39) | 51, 90, 90 |
+| the runner's disk | writes, 120 | 0.49x (0.47 to 0.64) | 0.76x (0.72 to 1.05) | 169, 118, 132 |
+| a flush of 5 ms | mixed, 30 | 1.43x (1.25 to 1.56) | 2.11x (1.87 to 2.32) | 19, 14, 33 |
+| a flush of 5 ms | mixed, 120 | 0.91x (0.82 to 1.23) | 1.34x (1.32 to 1.78) | 39, 32, 41 |
+| a flush of 5 ms | writes, 120 | 0.66x (0.62 to 0.74) | 0.99x (0.90 to 1.23) | 51, 37, 44 |
+| 5 ms round trip | mixed, 120 | 0.76x (0.74 to 0.88) | 0.98x (0.97 to 1.08) | 30, 25, 23 |
+| 40 ms round trip | mixed, 120 | 1.28x (1.28 to 1.30) | 1.30x (1.30 to 1.30) | 86, 83, 84 |
+| 40 ms round trip | writes, 120 | 0.95x (0.94 to 0.97) | 0.99x (0.98 to 0.99) | 89, 84, 84 |
+
+A voter's memory in these short runs is 42 to 70 MiB, against 71 to 129
+for alpha.2 and 49 to 62 for etcd. The p99 of the runner's disk is mostly
+that of the two 9V74 runners, whose disk stalled every side.
+
+**What is left is CPU,** 441 to 535 µs an operation against 289 to 330 for
+120 writers on the newer CPUs. The profile of the loop is flat, and the
+disk's floor (above) does not reach etcd there either. So the rest is in
+how much work the protocol has each voter do for a command.
