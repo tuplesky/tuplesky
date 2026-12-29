@@ -341,7 +341,7 @@ which the model leaves out.
 
 ### Calibration (#383 review)
 
-[`calibration.toml`](calibration.toml) holds one entry for each of the 141
+[`calibration.toml`](calibration.toml) holds one entry for each of the 142
 seeds in protocol_sim's `seeds.json`, in its order, bound to the seed's whole
 record by a digest (`fixture`): what its failure showed, the fix, and
 whether the model has it. Every seed is replayed in Rust by
@@ -427,9 +427,9 @@ What the model does not reach is left to the Rust replay, as each entry's
   (task-d123), 5/3/822 and 14/3/11 (task-d71) each need a third command
   behind the fast candidate. Three commands past ten steps is beyond a
   local run; the Rust replay keeps them.
-- **Not represented (125).** The seed's history needs what the model
+- **Not represented (126).** The seed's history needs what the model
   leaves out: payloads (44), the fast path and possible-fast rule (22, below),
-  storage durability, the fence and the journal (26: a batch that failed or
+  storage durability, the fence and the journal (27: a batch that failed or
   was fenced, a staged execution batch, a promise's durability, or a row in
   flight apart from its record; `Env`'s `"storage"` keeps executions durable
   behind the executed order and crash prefixes of them, not these), catch-up donors that

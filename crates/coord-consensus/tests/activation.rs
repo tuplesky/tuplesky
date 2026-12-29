@@ -19,7 +19,7 @@ use coord_core::capability::{
 };
 use coord_core::effect::{BarrierId, BootId, Effect, PeerId, PersistBatch};
 use coord_core::event::{
-    AdmittedRequest, AuthenticatedPeerMessage, Event, PeerProvenance, StorageEvent,
+    AdmittedRequest, AuthenticatedPeerMessage, Event, PeerProvenance, StorageError, StorageEvent,
 };
 use coord_core::machine::DeterministicMachine;
 use coord_sim::storage::StorageModel;
@@ -10795,6 +10795,101 @@ fn a_payload_arriving_while_a_sync_marker_is_in_flight_installs_nothing() {
         entry.is_none_or(|e| e.phase < Phase::Accept),
         "b1's entry installed at b2: {entry:?}"
     );
+}
+
+/// task-d178 (found by the protocol simulator, row 10, five voters, seed
+/// 949, with answers on release): a vote that carries the rows of an
+/// acceptance the Sync marker in flight demotes writes it demoted.
+///
+/// z was accepted at b1, but its batch failed, so the next vote that names
+/// it carries its rows. b2's Sync has z under other dependencies, and its
+/// marker's demotion of z reaches the table only once the marker is
+/// durable. A vote between the two copied z from the table, still at
+/// ACCEPT, into a batch journaled after the marker: the row undid the
+/// demotion, and after a restart b1's acceptance was reported as b2's, so
+/// a campaign that read it beside a real one of b2 stopped as
+/// `IncompatibleAccepted`.
+#[test]
+fn a_vote_that_carries_what_a_sync_marker_in_flight_demotes_writes_it_demoted() {
+    let (b1, b2) = (ballot(1, 2), ballot(2, 0));
+    let (mut f, x) = follower_with_x_promised(b1);
+    let (z, admit_z) = admission(2, 2);
+    let sync = |ballot, source_ballot, deps: &[CommandId], reproposed| {
+        ProtocolMessage::Sync(SyncDecision {
+            ballot,
+            source_ballot,
+            entries: BTreeMap::from([(x, selected(x, &[])), (z, selected(z, deps))]),
+            reproposed,
+            counted: Default::default(),
+            nothing: Default::default(),
+        })
+    };
+    let older = sync(b1, ballot(0, 0), &[x], BTreeSet::new());
+    drive_durable(&mut f, peer_event(r(2), older));
+    // z's payload installs it at b1. b2's promise fences that batch.
+    let install = f.step(peer_event(
+        r(0),
+        ProtocolMessage::PayloadResponse {
+            command: z,
+            payload: payload_record(admit_z),
+        },
+    ));
+    let (rows, _) = rows_written(&install);
+    assert_eq!(rows[&z].phase, Phase::Accept);
+    let promise = ProtocolMessage::NewLeader {
+        ballot: b2,
+        executed: ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    let promised = f.step(peer_event(r(0), promise));
+    // b2 has z after w, which it proposes again, so z isn't installed again
+    // once the marker is durable. The Sync comes before the promise is
+    // durable, and the marker is staged as it is, before z's batch fails:
+    // z's payload row counts as in flight, and the marker leaves it out.
+    let (w, admit_w) = admission(3, 2);
+    let newer = sync(b2, b1, &[w], BTreeSet::from([w]));
+    let held = f.step(peer_event(r(0), newer));
+    assert!(durable_events(&held).is_empty(), "{held:?}");
+    let marker: Vec<_> = durable_events(&promised)
+        .into_iter()
+        .flat_map(|e| f.step(e))
+        .collect();
+    assert_eq!(f.ballots().promised(), b2);
+    let (rows, syncs) = rows_written(&marker);
+    assert_eq!(syncs.len(), 1, "the marker is in flight");
+    assert_eq!(rows[&z].phase, Phase::PreAccept);
+    for e in &install {
+        if let Effect::Persist(batch) = e {
+            f.step(Event::Storage(StorageEvent::Failed {
+                barrier_id: batch.barrier,
+                error: StorageError::NoSpace,
+            }));
+        }
+    }
+    // w's payload arrives from a peer before that, and its record names z.
+    let vote = f.step(peer_event(
+        r(2),
+        ProtocolMessage::PayloadResponse {
+            command: w,
+            payload: payload_record(admit_w),
+        },
+    ));
+    let (rows, _) = rows_written(&vote);
+    assert!(rows[&w].deps.contains(&z), "{rows:?}");
+    assert_eq!(
+        rows[&z].phase,
+        Phase::PreAccept,
+        "the vote writes b1's acceptance of z over the marker's demotion"
+    );
+    for e in durable_events(&marker)
+        .into_iter()
+        .chain(durable_events(&vote))
+    {
+        f.step(e);
+    }
+    assert_eq!(f.ballots().synced(), b2);
+    assert_eq!(f.table().record(&z).unwrap().phase, Phase::PreAccept);
+    assert_eq!(f.ledger().record(&z).unwrap().phase, Phase::PreAccept);
 }
 
 /// task-d24 review: a payload for a command the in-flight Sync marker

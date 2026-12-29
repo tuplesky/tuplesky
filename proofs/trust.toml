@@ -1009,9 +1009,10 @@ why = "the invariants of the payload rows in flight, the table, the ledger, the 
 "RowsHere<'_>::payload_row" = "self.inv()"
 "RowsHere<'_>::rests_on" = "self.inv()"
 "RowsHere<'_>::unwritten" = "self.inv()"
+as_written = "table.inv(), btree_set_inv(demoting)"
 land = "old(in_flight).inv(), old(history).inv()"
 rows_due = "table.inv(), ledger.inv(), btree_set_inv(old(unwritten))"
-stage = "table.inv(), old(ledger).inv(), old(in_flight).inv(), forall|i: int| 0 <= i < carried@.len() ==> table@.records.contains_key(#[trigger] carried@[i])"
+stage = "table.inv(), old(ledger).inv(), old(in_flight).inv(), btree_set_inv(demoting), forall|i: int| 0 <= i < carried@.len() ==> table@.records.contains_key(#[trigger] carried@[i])"
 
 [[trust]]
 file = "crates/coord-consensus/src/follower/restart.rs"

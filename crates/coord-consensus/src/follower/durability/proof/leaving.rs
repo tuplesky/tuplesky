@@ -28,17 +28,18 @@ pub open spec fn is_newest_batch(ledger: Ledger, b: BarrierId) -> bool {
 }
 
 /// `after` is `here` with the rows of `command` and of `carried` in the batch
-/// `b`, as `stage` leaves it.
+/// `b`, as `stage` leaves it while a marker takes back `demoting`.
 pub open spec fn writes_in(
     here: Here,
     b: BarrierId,
+    demoting: Set<CommandId>,
     own: (CommandId, CommandRecord),
     with_payload: bool,
     carried: Seq<CommandId>,
     after: Here,
 ) -> bool {
     &&& after == Here { ledger: after.ledger, writing: after.writing, ..here }
-    &&& stages(here.ledger, b, here.table, carried, own, after.ledger)
+    &&& stages(here.ledger, b, here.table, demoting, carried, own, after.ledger)
     &&& after.writing == queued_all(
         here.writing,
         b,
@@ -184,6 +185,7 @@ proof fn lemma_newest_after(ledger: Ledger, b: BarrierId, rows: Batch, c: Comman
 pub proof fn theorem_a_batch_settles_what_it_names(
     here: Here,
     b: BarrierId,
+    demoting: Set<CommandId>,
     own: (CommandId, CommandRecord),
     with_payload: bool,
     carried: Seq<CommandId>,
@@ -191,7 +193,7 @@ pub proof fn theorem_a_batch_settles_what_it_names(
 )
     requires
         carries(here, own.0, own.1.deps@, carried),
-        writes_in(here, b, own, with_payload, carried, after),
+        writes_in(here, b, demoting, own, with_payload, carried, after),
         is_newest_batch(here.ledger, b),
         !here.failed.contains(b),
         here.table.records.contains_key(own.0),
@@ -207,7 +209,7 @@ pub proof fn theorem_a_batch_settles_what_it_names(
             is_named(here, own.1.deps@, carried, c) ==> after.is_covered(c),
 {
     let copied = choose|rows: Batch| #[trigger]
-        copies(here.table, carried, rows) && after.ledger == staged_all(
+        copies(here.table, demoting, carried, rows) && after.ledger == staged_all(
             here.ledger,
             b,
             rows.push(own),
@@ -320,6 +322,7 @@ pub open spec fn is_closed(here: Here) -> bool {
 pub proof fn theorem_a_batch_leaves_nothing_owed(
     here: Here,
     b: BarrierId,
+    demoting: Set<CommandId>,
     own: (CommandId, CommandRecord),
     with_payload: bool,
     carried: Seq<CommandId>,
@@ -328,7 +331,7 @@ pub proof fn theorem_a_batch_leaves_nothing_owed(
     requires
         is_closed(here),
         carries(here, own.0, own.1.deps@, carried),
-        writes_in(here, b, own, with_payload, carried, after),
+        writes_in(here, b, demoting, own, with_payload, carried, after),
         is_newest_batch(here.ledger, b),
         !here.failed.contains(b),
         here.table.records.contains_key(own.0),
@@ -337,9 +340,9 @@ pub proof fn theorem_a_batch_leaves_nothing_owed(
     ensures
         is_closed(after),
 {
-    theorem_a_batch_settles_what_it_names(here, b, own, with_payload, carried, after);
+    theorem_a_batch_settles_what_it_names(here, b, demoting, own, with_payload, carried, after);
     let copied = choose|rows: Batch| #[trigger]
-        copies(here.table, carried, rows) && after.ledger == staged_all(
+        copies(here.table, demoting, carried, rows) && after.ledger == staged_all(
             here.ledger,
             b,
             rows.push(own),

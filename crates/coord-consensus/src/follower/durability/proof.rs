@@ -14,6 +14,7 @@ use crate::catch_up::PulledEntry;
 use crate::commands::NOTHING_ADMISSION;
 pub use crate::commands::proof::{Table, lemma_listed_push, same_record};
 pub use crate::forgetting::proof::*;
+use crate::graph::proof::Root;
 pub use crate::summary::proof::{
     Batch, held, last_write, lemma_staged_one, newest_staged, stages_newest, walks_keys,
 };
@@ -683,12 +684,40 @@ pub proof fn lemma_joined(a: Seq<CommandId>, b: Seq<CommandId>, c: CommandId)
 }
 
 // ---- What a batch stages ----
-/// `rows` are the records of `listed`, copied.
-pub open spec fn copies(table: Table, listed: Seq<CommandId>, rows: Batch) -> bool {
+/// `row` is what a batch submitted now writes of `c`: its record, as the
+/// marker in flight leaves it if that marker takes it back.
+pub open spec fn written_as(
+    table: Table,
+    demoting: Set<CommandId>,
+    c: CommandId,
+    row: CommandRecord,
+) -> bool {
+    let record = table.records[c];
+    if demoting.contains(c) && record.payload is Some && (record.phase == Phase::PreAccept
+        || record.phase == Phase::Accept) {
+        same_record(
+            CommandRecord { phase: Phase::PreAccept, path: Root::Demoted.digest(), ..record },
+            row,
+        )
+    } else {
+        same_record(record, row)
+    }
+}
+
+/// `rows` are the records of `listed`, each as a batch submitted now writes
+/// it.
+pub open spec fn copies(
+    table: Table,
+    demoting: Set<CommandId>,
+    listed: Seq<CommandId>,
+    rows: Batch,
+) -> bool {
     &&& rows.len() == listed.len()
     &&& forall|i: int|
-        0 <= i < rows.len() ==> (#[trigger] rows[i]).0 == listed[i] && same_record(
-            table.records[listed[i]],
+        0 <= i < rows.len() ==> (#[trigger] rows[i]).0 == listed[i] && written_as(
+            table,
+            demoting,
+            listed[i],
             rows[i].1,
         )
 }
@@ -707,12 +736,13 @@ pub open spec fn stages(
     ledger: Ledger,
     b: BarrierId,
     table: Table,
+    demoting: Set<CommandId>,
     carried: Seq<CommandId>,
     own: (CommandId, CommandRecord),
     after: Ledger,
 ) -> bool {
     exists|rows: Batch| #[trigger]
-        copies(table, carried, rows) && after == staged_all(ledger, b, rows.push(own))
+        copies(table, demoting, carried, rows) && after == staged_all(ledger, b, rows.push(own))
 }
 
 pub(in crate::follower::durability) proof fn lemma_staged_none(ledger: Ledger, b: BarrierId)
