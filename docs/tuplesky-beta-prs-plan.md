@@ -174,7 +174,7 @@ The 40 open tasks, split out of the [task plan](design/tuplesky-prs-plan.md) on 
 The owner put voter replacement outside beta on 2026-12-27, and holds task-d117's step 4 ([#480](https://github.com/tuplesky/tuplesky/issues/480)). What is already on `main`:
 
 - **task-d117:** steps 1 to 3. Step 4, executed history in segments, is held.
-- **task-d115:** the design step, [the batching rule](design/tuplesky-batching-rule.md). The frame decision's reading is in, after task-d117's step 4 ([the notes](tuplesky-impl-notes.md#the-projections-share-of-the-disk), 2026-12-29): it is past the rule's go line, and its steps 3 to 5 wait for the owner, as do option 3 and the leader log.
+- **task-d115:** the design step, [the batching rule](design/tuplesky-batching-rule.md). The frame decision's reading is in, after task-d117's step 4 ([the notes](tip-0003-m2-notes.md#the-projections-share-of-the-disk), 2026-12-29): it is past the rule's go line, and its steps 3 to 5 wait for the owner, as do option 3 and the leader log.
 - **task-d27:** the forgetting floor is agreed in `coordd`, off by default. The trim waits for task-d32 and task-d41, and takes in task-d131.
 
 <a id="task-d117"></a>
