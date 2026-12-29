@@ -96,7 +96,7 @@ def observe(leg,side,begin):
                     totals[name]+=int(a[11])+int(a[12])
             except (FileNotFoundError,ProcessLookupError,PermissionError): pass
         return [round((mclock()-begin)/1e9,5),totals,masks.ticks()]
-    cpu=[]; seen=[]; reports=[]
+    cpu=[]; seen=[]; reports=[]; workers=[]
     expected='etcd' if side=='etcd' else 'coordd'
     for i in range(limit+1):
         when=min(max(i,.2),limit-.2)
@@ -106,6 +106,14 @@ def observe(leg,side,begin):
             ps,th,wrong=masks.sample(targets)
             good=not wrong and (ps['etcd']+ps['coordd']==(5 if role=='server' else 0))
             if role=='server':
+                if side!='etcd':
+                    pool=0
+                    for root in Path('/proc').glob('[0-9]*'):
+                        try:
+                            if (root/'comm').read_text().strip()=='coordd':
+                                pool+=sum(f.read_text().strip()=='tokio-rt-worker' for f in (root/'task').glob('*/comm'))
+                        except (FileNotFoundError,ProcessLookupError,PermissionError): pass
+                    workers.append(pool)
                 good=good and ps[expected]==5 and ps['coord-jepsen']==0 and ps['java']==0
             else:
                 good=good and ps['java']>0 and ((ps['coord-jepsen']>0)==(side!='etcd'))
@@ -120,7 +128,7 @@ def observe(leg,side,begin):
     costs={n:(last[1][n]-first[1][n])/hz for n in names}
     data=dict(role=role,leg=leg,side=side,cpus=sorted(cpus),hz=hz,process_seconds=costs,elapsed=dur,
               cores=sum(costs.values())/dur,active=[util(c) for c in sorted(cpus)],checked=len(reports),
-              good=sum(reports),start_late_ms=round((first[0]-.2)*1000,2))
+              good=sum(reports),network_workers=workers,start_late_ms=round((first[0]-.2)*1000,2))
     save(f'{leg}-usage.json',dict(summary=data,observations=seen,samples=cpu))
     print('OBSERVED',json.dumps(data),flush=True)
     assert all(reports) and dur>=limit-1

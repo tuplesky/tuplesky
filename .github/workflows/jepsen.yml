@@ -330,7 +330,7 @@ jobs:
         test "$NODES" = 5
         test -z "$FILL_DISK"
         gcc -Wall -Wextra -Werror -fPIC -shared -O2 tuplesky/scripts/ci/pause.c -o "$RUNNER_TEMP/pause.so"
-        if [ "$CELL" = long ]; then
+        if [[ "$CELL" = long || "$CELL" = stall ]]; then
           bash tuplesky/scripts/ci/direct.sh
         else
           bash tuplesky/scripts/ci/slow.sh
@@ -959,6 +959,8 @@ jobs:
           esac
           for side in $order; do
             export SIDE=$side
+                unset COORD_HARNESS_SINGLE_THREAD
+                if [ "$SIDE" = head ]; then export COORD_HARNESS_SINGLE_THREAD=true; fi
             echo "SLOT $CELL $i $side $CONCURRENCY $LOAD_CPUS"
             if [ "$side" = etcd ]; then
               n=$((n + 1))
