@@ -599,6 +599,10 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
 /// least time between publications (`checkpoint_after_seconds = 0`),
 /// which is 30 s under the replay profile, so the trigger is by records
 /// alone under either profile.
+///
+/// It cuts executed history into small segments too (task-d117, step 4),
+/// so that a node of a few commands writes some, and one killed often is
+/// killed while it does.
 fn checkpoint_after(config: &Path, after: u64) {
     let mut text = std::fs::read_to_string(config).expect("read config");
     text.push_str(&format!(
@@ -608,7 +612,8 @@ fn checkpoint_after(config: &Path, after: u64) {
          max_outstanding_per_session = 256\n\
          max_live_subscriptions = 4096\n\
          checkpoint_after_records = {after}\n\
-         checkpoint_after_seconds = 0\n"
+         checkpoint_after_seconds = 0\n\
+         history_segment_positions = 8\n"
     ));
     std::fs::write(config, text).expect("write config");
 }

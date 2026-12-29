@@ -34,6 +34,11 @@
 //!   (Section 17.17, point 6). The shared image carries the retry window
 //!   as its rows, as before.
 //!
+//! * **Executed history too, over its segments** (step 4): a command's
+//!   execution record, payload and decided record under its position. The
+//!   map holds them until a segment does ([`crate::history`]), and reads
+//!   the segments for a row it doesn't hold.
+//!
 //! The reference store ([`crate::worker::StoreWorker`]) has no journal to
 //! recover from, so it keeps its rows, and its views read them there.
 
@@ -49,9 +54,12 @@ use coord_store_api::engine::{
 use coord_store_api::registry::Collection;
 use imbl::OrdMap;
 
+use crate::history::{self, HISTORY, History};
+
 /// The collections the journaled store keeps in the recovery map rather
 /// than in the projection, in the order of their ids: the live protocol
-/// state (step 2) and the retry window (step 3).
+/// state (step 2) and the retry window (step 3). Executed history
+/// ([`HISTORY`], step 4) is beside them.
 const DIVERTED: [Collection; 4] = [
     Collection::ProtocolV1,
     Collection::RetryV1,
@@ -67,12 +75,18 @@ fn slot(collection: CollectionId) -> Option<usize> {
 /// Whether the journaled store keeps `collection` in the recovery map
 /// rather than in the projection.
 pub fn diverted(collection: CollectionId) -> bool {
-    slot(collection).is_some()
+    slot(collection).is_some() || history::column(collection).is_some()
 }
 
 /// The collections the map keeps, in the order of their ids.
 pub fn diverted_collections() -> impl Iterator<Item = Collection> {
-    DIVERTED.into_iter()
+    let ours = |c: &Collection| diverted(c.id());
+    Collection::ALL.into_iter().filter(ours)
+}
+
+/// The position a row of executed history is under, if its key is one.
+pub(crate) fn position(key: &[u8]) -> Option<u64> {
+    key.try_into().ok().map(u64::from_be_bytes)
 }
 
 type Bytes = Arc<[u8]>;
@@ -86,7 +100,9 @@ type Table = OrdMap<Bytes, Bytes>;
 pub struct RecoveryMap {
     /// One table a collection, as [`DIVERTED`] orders them.
     tables: [Table; 4],
-    /// Key and value bytes held (diagnostic).
+    /// Executed history.
+    history: History,
+    /// Key and value bytes held in the tables (diagnostic).
     bytes: usize,
     /// The journal sequence of the last commit published into it.
     stamp: u64,
@@ -94,7 +110,7 @@ pub struct RecoveryMap {
 
 impl PartialEq for RecoveryMap {
     fn eq(&self, other: &Self) -> bool {
-        self.stamp == other.stamp && self.tables == other.tables
+        self.stamp == other.stamp && self.tables == other.tables && self.history == other.history
     }
 }
 
@@ -125,9 +141,87 @@ impl RecoveryMap {
                     "a recovery map row of a collection the projection keeps",
                 ));
             }
+            if history::column(collection).is_some() && position(key.as_ref()).is_none() {
+                return Err(EngineError::new(
+                    ErrorClass::Corrupt,
+                    "a row of executed history that is not under a position",
+                ));
+            }
             map.put(collection, key.as_ref(), Some(value.as_ref()));
         }
         Ok(map)
+    }
+
+    /// Take the rows a restore wrote into a projection at the initial
+    /// stamp (task-59): the retry window, bounded by the backup's retained
+    /// results (task-d26), and executed history, whose segments are written
+    /// as it is read, where there is a place for them.
+    pub(crate) fn restore<V: OrderedRead>(&mut self, view: &V) -> Result<(), EngineError> {
+        let retry = [Collection::RetryV1, Collection::RetryFloorV1];
+        let history = [Collection::ExecutionV1];
+        for collection in retry.into_iter().chain(history) {
+            let mut request = ScanRequest::all(1024, 1 << 24);
+            loop {
+                let page = view.scan_page(collection.id(), &request)?;
+                let last = page.rows.last().map(|row| row.key.clone());
+                for row in page.rows {
+                    self.put(collection.id(), &row.key, Some(&row.value));
+                    if collection != Collection::ExecutionV1 {
+                        continue;
+                    }
+                    for beside in [Collection::PayloadV1, Collection::DecidedV1] {
+                        if let Some(value) = view.get(beside.id(), &row.key)? {
+                            self.put(beside.id(), &row.key, Some(&value));
+                        }
+                    }
+                }
+                self.history.write_due()?;
+                match last {
+                    Some(last) if !page.exhausted => request.resume_after = Some(last),
+                    _ => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// With its executed history over `segments`, and the rows a local
+    /// image says are deleted: `rows` of an image are the tail alone.
+    pub fn over_history(
+        mut self,
+        segments: history::Segments,
+        deleted: &[(u16, u64)],
+    ) -> Result<Self, EngineError> {
+        let mut over = History::over(segments);
+        for (column, _) in HISTORY.iter().enumerate() {
+            for (position, value) in self.history.rows(column) {
+                over.put(column, position, Some(value));
+            }
+        }
+        for (collection, position) in deleted {
+            let column = history::column(CollectionId(*collection)).ok_or_else(|| {
+                EngineError::new(ErrorClass::Corrupt, "a deleted row that is not history's")
+            })?;
+            over.put(column, *position, None);
+        }
+        self.history = over;
+        Ok(self)
+    }
+
+    /// Executed history.
+    pub const fn history(&self) -> &History {
+        &self.history
+    }
+
+    /// Executed history, to write its segments and take them. Its rows are
+    /// the same after either.
+    pub(crate) const fn history_mut(&mut self) -> &mut History {
+        &mut self.history
+    }
+
+    /// The map with `history` in place of its own.
+    pub(crate) fn over(self, history: History) -> Self {
+        RecoveryMap { history, ..self }
     }
 
     /// The journal sequence of the last commit published into it.
@@ -137,12 +231,15 @@ impl RecoveryMap {
 
     /// Rows held, over every collection.
     pub fn len(&self) -> usize {
-        self.tables.iter().map(OrdMap::len).sum()
+        self.tables.iter().map(OrdMap::len).sum::<usize>() + self.history.len()
     }
 
     /// Rows held of `collection` (diagnostic).
     pub fn len_of(&self, collection: Collection) -> usize {
-        self.table(collection.id()).map_or(0, OrdMap::len)
+        match history::column(collection.id()) {
+            Some(column) => self.history.len_of(column),
+            None => self.table(collection.id()).map_or(0, OrdMap::len),
+        }
     }
 
     /// Whether it holds no row.
@@ -152,7 +249,7 @@ impl RecoveryMap {
 
     /// Key and value bytes held (diagnostic).
     pub const fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.history.bytes()
     }
 
     fn table(&self, collection: CollectionId) -> Option<&Table> {
@@ -163,13 +260,22 @@ impl RecoveryMap {
         slot(collection).map(|i| &mut self.tables[i])
     }
 
-    /// The row under `key`, if it holds one.
+    /// The row under `key`, if it holds one, of a collection other than
+    /// executed history's.
     pub fn row(&self, collection: CollectionId, key: &[u8]) -> Option<&[u8]> {
         self.table(collection)?.get(key).map(|v| &**v)
     }
 
     /// Put `value` under `key`, or delete the row under it.
     fn put(&mut self, collection: CollectionId, key: &[u8], value: Option<&[u8]>) {
+        if let Some(column) = history::column(collection) {
+            // The lowering refuses any other key before it is staged.
+            debug_assert!(position(key).is_some(), "history not under a position");
+            if let Some(position) = position(key) {
+                self.history.put(column, position, value);
+            }
+            return;
+        }
         let Some(table) = self.table_mut(collection) else {
             debug_assert!(false, "a row of a collection the projection keeps");
             return;
@@ -198,6 +304,7 @@ impl RecoveryMap {
             delta.base,
             self.stamp
         );
+        self.history.settle_a_commit(delta.rows.len());
         for ((collection, key), value) in delta.rows {
             self.put(collection, &key, value.as_deref());
         }
@@ -224,15 +331,10 @@ impl RecoveryMap {
         *self = RecoveryMap::default();
     }
 
-    /// Every row, by collection then key: what the local image carries.
-    pub fn rows(&self) -> impl Iterator<Item = (CollectionId, &[u8], &[u8])> + '_ {
-        DIVERTED
-            .iter()
-            .zip(&self.tables)
-            .flat_map(|(collection, table)| {
-                let id = collection.id();
-                table.iter().map(move |(k, v)| (id, &**k, &**v))
-            })
+    /// The rows of `collection`, one other than executed history's.
+    pub fn rows_of(&self, collection: Collection) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let table = self.table(collection.id());
+        table.into_iter().flatten().map(|(k, v)| (&**k, &**v))
     }
 
     /// One page of `collection`'s rows, under the engines' paging contract:
@@ -244,6 +346,9 @@ impl RecoveryMap {
         collection: CollectionId,
         request: &ScanRequest,
     ) -> Result<RowPage, EngineError> {
+        if let Some(column) = history::column(collection) {
+            return self.history_page(column, request);
+        }
         let Some(table) = self.table(collection) else {
             return Ok(RowPage {
                 rows: Vec::new(),
@@ -270,38 +375,125 @@ impl RecoveryMap {
             Direction::Forward => Box::new(range),
             Direction::Reverse => Box::new(range.rev()),
         };
-        let mut out = Vec::new();
-        let mut bytes = 0usize;
+        let mut page = Page::new(request);
         for (key, value) in rows {
-            if out.len() >= request.max_rows.get() as usize {
-                return Ok(RowPage {
-                    rows: out,
-                    exhausted: false,
-                });
+            if !page.take(key, value)? {
+                return Ok(page.end(false));
             }
-            let cost = key.len() + value.len();
-            if bytes + cost > request.max_bytes.get() as usize {
-                if out.is_empty() {
-                    return Err(EngineError::new(
-                        ErrorClass::Limit,
-                        "next row exceeds page byte budget",
-                    ));
-                }
-                return Ok(RowPage {
-                    rows: out,
-                    exhausted: false,
-                });
-            }
-            bytes += cost;
-            out.push(Row {
-                key: key.to_vec(),
-                value: value.to_vec(),
-            });
         }
-        Ok(RowPage {
-            rows: out,
-            exhausted: true,
-        })
+        Ok(page.end(true))
+    }
+
+    /// [`Self::page`] of a column of executed history: the tail's rows and
+    /// the segments' under them, in one order.
+    fn history_page(&self, column: usize, request: &ScanRequest) -> Result<RowPage, EngineError> {
+        let back = request.direction == Direction::Reverse;
+        let (mut lower, mut upper) = (bound(&request.lower), bound(&request.upper));
+        if let Some(cursor) = request.resume_after.as_deref() {
+            match request.direction {
+                Direction::Forward => lower = tighter_lower(lower, cursor),
+                Direction::Reverse => upper = tighter_upper(upper, cursor),
+            }
+        }
+        let mut page = Page::new(request);
+        let (Some(first), Some(last)) = (first_position(lower), last_position(upper)) else {
+            return Ok(page.end(true));
+        };
+        let mut at = if back { last } else { first };
+        while let Some(position) = self.history.next_held(column, at, back)
+            && (first..=last).contains(&position)
+        {
+            if let Some(value) = self.history.row(column, position)?
+                && !page.take(&position.to_be_bytes(), &value)?
+            {
+                return Ok(page.end(false));
+            }
+            let next = if back {
+                position.checked_sub(1)
+            } else {
+                position.checked_add(1)
+            };
+            let Some(next) = next else { break };
+            at = next;
+        }
+        Ok(page.end(true))
+    }
+}
+
+/// The first position whose key `lower` lets in.
+fn first_position(lower: Bound<&[u8]>) -> Option<u64> {
+    let (Bound::Included(key) | Bound::Excluded(key)) = lower else {
+        return Some(0);
+    };
+    let (at, whole) = position_near(key);
+    // A key longer than a position's is past the one it starts with, and a
+    // shorter one before every position that starts with it.
+    let past = key.len() > whole || key.len() == whole && matches!(lower, Bound::Excluded(_));
+    if past { at.checked_add(1) } else { Some(at) }
+}
+
+/// The last position whose key `upper` lets in.
+fn last_position(upper: Bound<&[u8]>) -> Option<u64> {
+    let (Bound::Included(key) | Bound::Excluded(key)) = upper else {
+        return Some(u64::MAX);
+    };
+    let (at, whole) = position_near(key);
+    let before = key.len() < whole || key.len() == whole && matches!(upper, Bound::Excluded(_));
+    if before { at.checked_sub(1) } else { Some(at) }
+}
+
+/// The position `key` starts, or is a start of, and a position key's length.
+fn position_near(key: &[u8]) -> (u64, usize) {
+    let mut at = [0; 8];
+    let len = key.len().min(at.len());
+    at[..len].copy_from_slice(&key[..len]);
+    (u64::from_be_bytes(at), at.len())
+}
+
+/// A page being filled, held to its request's budgets.
+struct Page<'a> {
+    request: &'a ScanRequest,
+    rows: Vec<Row>,
+    bytes: usize,
+}
+
+impl<'a> Page<'a> {
+    const fn new(request: &'a ScanRequest) -> Self {
+        Page {
+            request,
+            rows: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Take the next row, or say it is the next page's.
+    fn take(&mut self, key: &[u8], value: &[u8]) -> Result<bool, EngineError> {
+        let bytes = self.bytes + key.len() + value.len();
+        if self.rows.len() >= self.request.max_rows.get() as usize {
+            return Ok(false);
+        }
+        if bytes > self.request.max_bytes.get() as usize {
+            if self.rows.is_empty() {
+                return Err(EngineError::new(
+                    ErrorClass::Limit,
+                    "next row exceeds page byte budget",
+                ));
+            }
+            return Ok(false);
+        }
+        self.bytes = bytes;
+        self.rows.push(Row {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        });
+        Ok(true)
+    }
+
+    fn end(self, exhausted: bool) -> RowPage {
+        RowPage {
+            rows: self.rows,
+            exhausted,
+        }
     }
 }
 
@@ -342,7 +534,13 @@ fn empty_interval(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
 
 impl OrderedRead for RecoveryMap {
     fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
-        Ok(self.row(collection, key).map(<[u8]>::to_vec))
+        match history::column(collection) {
+            Some(column) => match position(key) {
+                Some(position) => self.history.row(column, position),
+                None => Ok(None),
+            },
+            None => Ok(self.row(collection, key).map(<[u8]>::to_vec)),
+        }
     }
 
     fn scan_page(
@@ -605,5 +803,211 @@ mod tests {
         assert_eq!(with.get(protocol(), b"k").unwrap(), Some(b"map".to_vec()));
         assert_eq!(with.get(Collection::KvCurrentV1.id(), b"k").unwrap(), None);
         assert!(RecoveryMap::from_rows(1, [(Collection::KvCurrentV1.id(), b"k", b"v")]).is_err());
+    }
+
+    /// Bits that look random, the same every run.
+    struct Bits(u64);
+
+    impl Bits {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) % n
+        }
+    }
+
+    /// Executed history beside a table of the same rows, which knows no
+    /// segments.
+    #[derive(Clone)]
+    struct Beside {
+        map: RecoveryMap,
+        /// Each column's rows, kept as three collections of the map's tables.
+        table: RecoveryMap,
+    }
+
+    const TABLES: [Collection; history::COLUMNS] = [
+        Collection::ProtocolV1,
+        Collection::RetryV1,
+        Collection::PendingPayloadV1,
+    ];
+
+    impl Beside {
+        fn commit(&mut self, rows: &[(usize, u64, Option<Vec<u8>>)]) {
+            let at = self.map.stamp();
+            for (map, collections) in [(&mut self.map, HISTORY), (&mut self.table, TABLES)] {
+                let mut delta = RecoveryDelta::over(at);
+                for (column, position, value) in rows {
+                    delta.keep(StoreUpdate {
+                        collection: collections[*column].id(),
+                        key: position.to_be_bytes().to_vec(),
+                        value: value.clone(),
+                    });
+                }
+                map.publish(delta, at + 1);
+            }
+        }
+
+        /// Pages of random bounds, directions, cursors and budgets, and
+        /// rows by key: the same from both.
+        fn check(&self, bits: &mut Bits, last: u64) {
+            for _ in 0..12 {
+                let column = bits.below(3) as usize;
+                let key = |bits: &mut Bits| {
+                    let mut key = bits.below(last + 3).to_be_bytes().to_vec();
+                    // A bound need not be a position.
+                    match bits.below(6) {
+                        0 => key.truncate(bits.below(8) as usize),
+                        1 => key.push(0),
+                        _ => {}
+                    }
+                    key
+                };
+                let bound = |bits: &mut Bits| match bits.below(4) {
+                    0 => Bound::Unbounded,
+                    1 => Bound::Excluded(key(bits)),
+                    _ => Bound::Included(key(bits)),
+                };
+                let (lower, upper) = (bound(bits), bound(bits));
+                let request = ScanRequest {
+                    lower,
+                    upper,
+                    direction: [Direction::Forward, Direction::Reverse][bits.below(2) as usize],
+                    resume_after: (bits.below(2) == 0)
+                        .then(|| bits.below(last + 3).to_be_bytes().to_vec()),
+                    ..ScanRequest::all(1 + bits.below(40) as u32, 40 + bits.below(4000) as u32)
+                };
+                let (ours, plain) = (
+                    self.map.scan_page(HISTORY[column].id(), &request),
+                    self.table.scan_page(TABLES[column].id(), &request),
+                );
+                assert_eq!(ours.is_err(), plain.is_err(), "{request:?}");
+                if let (Ok(ours), Ok(plain)) = (ours, plain) {
+                    assert_eq!(ours, plain, "column {column} {request:?}");
+                }
+                let at = bits.below(last + 3).to_be_bytes();
+                assert_eq!(
+                    self.map.get(HISTORY[column].id(), &at).unwrap(),
+                    self.table.get(TABLES[column].id(), &at).unwrap()
+                );
+            }
+        }
+
+        /// Every row, from both.
+        fn check_all(&self) {
+            for (ours, plain) in HISTORY.into_iter().zip(TABLES) {
+                let all = ScanRequest::all(u32::MAX, u32::MAX);
+                assert_eq!(
+                    self.map.scan_page(ours.id(), &all).unwrap(),
+                    self.table.scan_page(plain.id(), &all).unwrap()
+                );
+            }
+        }
+    }
+
+    /// Commits, segments written while more commits come, failed writes,
+    /// segments written again over changed and deleted records, pinned
+    /// versions and boots from an image, in a random order: the rows read
+    /// are always those of a table that has no segments.
+    #[test]
+    fn history_over_segments_reads_as_one_table() {
+        for seed in 1..=60u64 {
+            let bits = &mut Bits(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let files = Arc::new(history::MemorySegments::default());
+            let mark = coord_types::identity::Digest32([seed as u8; 32]);
+            let cut = 1 + bits.below(30);
+            let open = || history::SegmentStore::cut_at(files.clone(), mark, cut);
+            let mut now = Beside {
+                map: RecoveryMap::at(0)
+                    .over_history(history::Segments::in_store(open()), &[])
+                    .unwrap(),
+                table: RecoveryMap::at(0),
+            };
+            // History need not begin at the first position.
+            let mut last = bits.below(50);
+            let (mut job, mut pinned) = (None, Vec::new());
+            let (mut written, mut again, mut boots, mut most) = (0, 0, 0, 0);
+            for _ in 0..400 {
+                match bits.below(20) {
+                    0..=9 => {
+                        let mut rows = Vec::new();
+                        for _ in 0..=bits.below(3) {
+                            last += 1;
+                            let size = 1 + bits.below(60) as usize;
+                            let value = |tag: u64| Some(vec![(last + tag) as u8; size]);
+                            rows.push((1, last, value(0)));
+                            if bits.below(5) > 0 {
+                                rows.push((0, last, value(1)));
+                                rows.push((2, last, value(2)));
+                            }
+                        }
+                        now.commit(&rows);
+                    }
+                    // A decided record changes or goes after its execution.
+                    10..=11 if last > 0 => {
+                        let at = 1 + last.saturating_sub(bits.below(80)).min(last - 1);
+                        let value = (bits.below(3) > 0).then(|| vec![bits.below(256) as u8; 9]);
+                        if now.map.history().row(1, at).unwrap().is_some() {
+                            now.commit(&[(2, at, value)]);
+                        }
+                    }
+                    // A thread starts writing, or ends, or fails.
+                    12..=14 if job.is_none() => job = now.map.history_mut().due(),
+                    12..=14 => {
+                        let job = job.take().expect("just seen");
+                        if bits.below(8) > 0 {
+                            let done = job.run().unwrap();
+                            written += 1;
+                            again += usize::from(done.segments() > 1);
+                            now.map.history_mut().install(done).unwrap();
+                        } else {
+                            now.map.history_mut().give_up();
+                        }
+                    }
+                    15 => pinned.push(now.clone()),
+                    16 if !pinned.is_empty() => {
+                        let at = bits.below(pinned.len() as u64) as usize;
+                        pinned.swap_remove(at).check_all();
+                    }
+                    // A boot from the image of what was committed: its rows
+                    // are the tail's, and the segments are its names.
+                    17 if bits.below(4) == 0 => {
+                        job = None;
+                        pinned.clear();
+                        let history = now.map.history();
+                        let image = history.image();
+                        let rows = HISTORY.into_iter().enumerate().flat_map(|(column, c)| {
+                            let rows = history.rows(column);
+                            rows.map(move |(at, row)| (c.id(), at.to_be_bytes(), row.to_vec()))
+                        });
+                        let map = RecoveryMap::from_rows(now.map.stamp(), rows).unwrap();
+                        let store = open();
+                        store.remove_others(&image.segments).unwrap();
+                        let segments = history::Segments::open(store, &image.segments).unwrap();
+                        let map = map.over_history(segments, &image.deleted).unwrap();
+                        assert_eq!(map.history(), now.map.history());
+                        now.map = map;
+                        boots += 1;
+                        now.check_all();
+                    }
+                    _ => now.check(bits, last),
+                }
+                most = most.max(now.map.history().len());
+            }
+            now.check_all();
+            for pinned in &pinned {
+                pinned.check_all();
+            }
+            assert!(written > 0 && boots > 0, "seed {seed}: {written} {boots}");
+            assert!(seed > 1 || again > 0, "no segment was written again");
+            // Whatever is held once nothing is due is under a segment's worth
+            // and what lies over the segments.
+            if job.take().is_some() {
+                now.map.history_mut().give_up();
+            }
+            now.map.history_mut().write_due().unwrap();
+            let history = now.map.history();
+            assert!(history.len_of(1) < cut as usize, "seed {seed}");
+        }
     }
 }

@@ -355,7 +355,7 @@ fn a_crash_before_the_pointer_leaves_the_previous_baseline() {
     let mut domain = open_at(
         journal,
         fresh,
-        checkpoint.recovery_image().expect("pinned at C"),
+        checkpoint.recovery_image(None).expect("pinned at C"),
     );
     protocol(&mut domain, &mut barriers, b"vote-c2", b"accepted");
     let next = domain

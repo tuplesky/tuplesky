@@ -11530,3 +11530,58 @@ goes idle makes the last commits durable with a sync of its own. There are
 now up to a second of them (14 to 33 MB at 1,000 to 3,000 commands a
 second, in a simulation of redb's tables), so that sync runs on the materializer's thread: on the domain's,
 as it did, a request that came in that moment would wait for it.
+
+**The syncs and the images in between** (runs 52460193115 and 52463259774
+to 52463271382 on `vicaya/tuplesky-perf`). A 2 s interval alone made the
+p99 worse on the EPYC runners: a sync of tens of megabytes, or an image
+of every voter at once, held the journals' writes back for seconds. So a
+sync goes to the device in pieces of 256 KiB in file order
+(`coord-writeback`; 32 to 256 KiB made no difference), voters that share
+a clock make their projections durable at turns of their own, and an image
+is written at 16 MiB/s, doubled every 5 s. A page the kernel failed to
+write in a piece fails that sync and every later one, since a later
+`fdatasync` would not report it. TupleSky against etcd, by runner, with
+the settings of alpha.2 and with all of these:
+
+| runner | writes, 30 callers | p99, ms (etcd) | writes, 120 callers |
+|---|---|---|---|
+| EPYC 7763 | 0.91 → 1.08x | 36 → 20 (19) | 0.71 → 0.77x |
+| EPYC 9V74 | 0.60 → 0.91x | 42 → 17 (16) | 0.52 → 0.69x |
+| Xeon 6973P-C | 0.58 → 0.81x | 42 → 17 (12) | 0.50 → 0.63x |
+| Xeon 6975P-C | 0.72 → 0.85x | 36 → 18 (11) | 0.57 → 0.63x |
+| Neoverse-N2 | 0.82 → 1.03x | 33 → 16 (16) | 0.60 → 0.73x |
+| Neoverse-V3 | 0.43 → 0.72x | 49 → 17 (8) | 0.36 → 0.60x |
+
+**The least a write can cost the disk** (run 52475135478, nine runners,
+two rounds of five sides). Medians over the runners, for writes and for
+the mix of puts, reads and contended transactions, all five voters:
+
+| build | writes, 30: of etcd's ops/s | p99, ms | KiB an op | server CPU, µs an op | writes, 120 | mix, 120 |
+|---|---|---|---|---|---|---|
+| before step 4 | 0.77x | 26 | 36 | 606 | 0.63x | 0.75x |
+| history in segments, compressed | 0.77x | 21 | 31 | 595 | 0.67x | 0.81x |
+| and no redo of the execution in the journal | 0.82x | 20 | 24 | 555 | 0.68x | 0.83x |
+| and nothing durable but the journal | 0.90x | 18 | 18 | 555 | 0.71x | 0.87x |
+| etcd | 1.00x | 12 | 14.5 | 478 | 1.00x | 1.00x |
+
+The last three are throwaway builds, on the fork's `perf/floor`; only the
+first part of the second row is built. So the journal alone, with one
+copy of each command and one of its result, is 18 KiB a write, about 1.25
+times etcd's, and the floor for this protocol without a change to what a
+voter journals. **At 120 callers the disk is not what is left:** the
+floor's build is still at 0.71 and 0.87x, on 508 and 393 µs of CPU an
+operation against etcd's 390 and 398. Compression saved 1 KiB a write
+with random values, so segments are not compressed.
+
+**Executed history in segments** (task-d117, step 4). On a 4-CPU machine,
+30 writers for 200 s: 49.8 → 39.1 KiB an operation at the device, p99
+26.1 → 22.9 ms. 120 writers for 150,000 operations: 1.06x the operations
+(1.01 to 1.11), 809 → 758 µs of server CPU an operation, and the resident
+set 126 → 136 MiB, since the map holds up to two segments' rows.
+
+What grows with a run now is `events_v1`: about 590 B a write (the value
+before and after, and their metadata), kept until compaction and copied
+into every image. It was 97% of an image after two minutes of writes, 158
+MB. Without it the device's bytes an operation stay flat, at 28 KiB,
+where they rise past 36 with it. It is a log by revision, as history is
+one by position, so it can go to segments the same way.

@@ -186,7 +186,11 @@ impl Collection {
 /// `6` (task-d117, step 3): nor any `retry_v1` or `retry_floor_v1` row.
 /// The retry window is kept in the same recovery map, carried by both
 /// images and rebuilt as the protocol rows are.
-pub const STORE_FORMAT_VERSION: u32 = 6;
+///
+/// `7` (task-d117, step 4): nor any `payload_v1`, `execution_v1` or
+/// `decided_v1` row. Executed history is kept in the recovery map until a
+/// segment, a file beside the projection, holds it.
+pub const STORE_FORMAT_VERSION: u32 = 7;
 
 /// ASCII field names used as keys inside `meta_v1`.
 pub mod meta_fields {

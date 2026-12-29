@@ -64,6 +64,15 @@ pub struct Limits {
     /// replay a restart does, which is at most an interval's records.
     #[serde(default)]
     pub checkpoint_after_seconds: Option<u64>,
+    /// Executed commands a segment of history holds at most (task-d117,
+    /// step 4), 1 to 65,536, and so how many a voter keeps in memory
+    /// before it writes the next. Unset, 4,096.
+    ///
+    /// A local setting: a store reads segments of any size. Fewer is less
+    /// memory and a file, with its syncs, more often; the tests cut them
+    /// small, to kill a voter while it writes one.
+    #[serde(default)]
+    pub history_segment_positions: Option<u64>,
     /// Commands a voter's command table holds at once (task-d05): the
     /// ones it still owes work on, and the executed ones it has not
     /// retired yet.
@@ -225,6 +234,10 @@ pub const MIN_COMMAND_TABLE_CAPACITY: usize = 32;
 /// `the_largest_table_gives_a_sync_that_fits_a_row_and_a_frame`).
 pub const MAX_COMMAND_TABLE_CAPACITY: usize = coord_consensus::MAX_TABLE_CAPACITY;
 
+/// The most `limits.history_segment_positions` may be: every one of them
+/// waits in memory for its segment.
+pub const MAX_HISTORY_SEGMENT_POSITIONS: u64 = 65_536;
+
 const fn default_command_table_capacity() -> usize {
     DEFAULT_COMMAND_TABLE_CAPACITY
 }
@@ -238,6 +251,7 @@ impl Default for Limits {
             max_live_subscriptions: 4096,
             checkpoint_after_records: None,
             checkpoint_after_seconds: None,
+            history_segment_positions: None,
             command_table_capacity: default_command_table_capacity(),
             max_admitted_per_second: default_max_admitted_per_second(),
             max_domain_admitted_per_second: None,
@@ -1219,6 +1233,15 @@ impl Config {
                 max: MAX_COMMAND_TABLE_CAPACITY as u64,
             });
         }
+        if let Some(positions) = self.limits.history_segment_positions
+            && !(1..=MAX_HISTORY_SEGMENT_POSITIONS).contains(&positions)
+        {
+            return Err(ConfigError::OutOfRange {
+                field: "limits.history_segment_positions",
+                min: 1,
+                max: MAX_HISTORY_SEGMENT_POSITIONS,
+            });
+        }
         if self.limits.max_admitted_per_second == 0 {
             return Err(ConfigError::OutOfRange {
                 field: "limits.max_admitted_per_second",
@@ -1453,6 +1476,20 @@ allow_insecure_loopback = {allow}
         // Deserialized without validating, so each build's answer can be
         // asked for from the one build the tests run in.
         toml::from_str(&text).expect("the fixture parses")
+    }
+
+    /// A segment holds a position at least, and no more than memory should.
+    #[test]
+    fn the_history_segments_size_is_bounded() {
+        let mut config = with_renewal(true);
+        for (positions, valid) in [(0, false), (1, true), (65_536, true), (65_537, false)] {
+            config.limits.history_segment_positions = Some(positions);
+            assert_eq!(
+                config.validate_as(Build::Test).is_ok(),
+                valid,
+                "{positions}"
+            );
+        }
     }
 
     /// task-d170: no domain rate unless one is named, and a named rate

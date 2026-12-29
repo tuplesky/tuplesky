@@ -544,10 +544,8 @@ impl Fold {
 
 /// The map's tails rows (not the mark), by key.
 pub fn kept_rows(map: &RecoveryMap) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
-    let protocol = Collection::ProtocolV1.id();
-    map.rows()
-        .filter(move |(collection, key, _)| *collection == protocol && is_tail_row(key))
-        .map(|(_, key, value)| (key, value))
+    map.rows_of(Collection::ProtocolV1)
+        .filter(|(key, _)| is_tail_row(key))
 }
 /// A key and its tails, each with its record's decided value.
 pub type KeyTails = (Vec<u8>, Vec<(Tail, Vec<u8>)>);

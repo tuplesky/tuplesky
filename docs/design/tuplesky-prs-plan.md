@@ -6237,7 +6237,7 @@ Proposal 2 of [the batching rule](tuplesky-batching-rule.md#41-proposal-2-protoc
 1. **`meta_v1` once a commit.** No format change. Built: `Lowered::keep` writes each `meta_v1` key once a commit, with its last value.
 2. **Live protocol state in the recovery map,** the image's recovery section and the recovery replay. Node-private only. It waits for task-j05's composed matrix (#212) on the carry.
 3. **The retry window in memory,** with the request beside each result. It changes `retry_v1` in the common hash and both images.
-4. **Executed history in segments,** with the history digest in the floor's root in place of `payload_v1` and `execution_v1`.
+4. **Executed history in segments,** with the history digest in the floor's root in place of `payload_v1` and `execution_v1`. Built but for that digest and step 3's request beside each result, which change every node's root at once: executed history is out of the projection, in the recovery map until an immutable segment holds it (Section 17.17, point 3, "Built"; store format 7, local image format 3).
 
 **Size** (Section 17.17, point 9, on the batching rule's terms): net about −155 to −165 µs a command over five voters, −0.10 to −0.11 ms an operation locally and −0.14 to −0.15 on the 7763. By step: −0.007, −0.032 to −0.039, −0.033 and −0.028 locally. Every figure is from row counts and the materializer's profile shares, not a pair.
 

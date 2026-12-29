@@ -42,8 +42,10 @@ use coord_session::{
     AuthorizationBarrier, BindError, BindingConfig, BoundFrontend, Delivered, Ingress, PolicyError,
     PolicySource, StorePolicySource, ViewPolicySource,
 };
+use coord_storage::history::HistoryWritten;
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, Persistence};
+use coord_store_api::{EngineError, ErrorClass};
 use coord_transport::{Responder, Transport, TransportEvent};
 use coord_types::ids::{NamespaceId, ReplicaId, SessionId};
 use coord_types::wire_v1::{Frame, MessageV1, decode};
@@ -1035,6 +1037,9 @@ pub struct Domain<P: Persistence> {
     frontend: Frontend,
     /// This node's own recovery baseline, where it keeps one.
     housekeeping: Option<Housekeeping>,
+    /// Segments of executed history being written off this thread, and
+    /// when to try again after a failure (task-d117, step 4).
+    history: HistoryWriter,
     /// When a durable projection commit is next asked for under the
     /// replay-backed profile (task-j06). `None` under the strict profile.
     durable_projection: Option<DurableTurns>,
@@ -2121,6 +2126,19 @@ impl Job {
     }
 }
 
+/// The thread writing segments of executed history (task-d117, step 4). Not
+/// the checkpoint's: an image is paced over many seconds, and the rows wait
+/// in memory for their segment.
+#[derive(Default)]
+struct HistoryWriter {
+    out: Option<std::thread::JoinHandle<Result<HistoryWritten, EngineError>>>,
+    /// A write failed: none before this.
+    not_before: Option<std::time::Instant>,
+}
+
+/// How long after a failed write of history's segments the next is tried.
+const HISTORY_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Run step 5 on a thread of its own: removing an image is a directory
 /// tree's worth of unlinks and a sync, tens of milliseconds at 65,536
 /// records, and nothing on the domain thread waits for it.
@@ -2176,6 +2194,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             backing,
             frontend,
             housekeeping: None,
+            history: HistoryWriter::default(),
             durable_projection: None,
             gc: coord_storage::compaction::GcDriver::default(),
             plane: None,
@@ -4744,6 +4763,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             store.request_durable_projection();
         }
         self.collect();
+        self.keep_history();
         let Some(mut housekeeping) = self.housekeeping.take() else {
             return;
         };
@@ -4759,6 +4779,53 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     fn collect(&mut self) {
         if let Err(e) = self.gc.turn(self.backing.applier_mut().store_mut()) {
             eprintln!("the GC pass failed: {e}");
+        }
+    }
+
+    /// The turn of executed history (task-d117, step 4): take the segments
+    /// a thread has written, or start it on those that are due. Neither is
+    /// waited for. A failure is said and tried again: the rows stay in
+    /// memory, in the journal and in the images, so nothing is lost by it,
+    /// and memory grows until one succeeds.
+    fn keep_history(&mut self) {
+        let store = self.backing.applier_mut().store_mut();
+        let taken = match self.history.out.take() {
+            Some(out) if !out.is_finished() => {
+                self.history.out = Some(out);
+                return;
+            }
+            Some(out) => store.take_history(out.join().unwrap_or_else(|_| {
+                Err(EngineError::new(
+                    ErrorClass::Io,
+                    "the thread writing them panicked",
+                ))
+            })),
+            None => Ok(()),
+        };
+        let now = std::time::Instant::now();
+        let started = taken.map_err(|e| e.to_string()).and_then(|()| {
+            if self.history.not_before.is_some_and(|at| now < at) {
+                return Ok(());
+            }
+            self.history.not_before = None;
+            let Some(job) = store.history_job() else {
+                return Ok(());
+            };
+            let writer = std::thread::Builder::new().name("history".into());
+            match writer.spawn(move || job.run()) {
+                Ok(out) => {
+                    self.history.out = Some(out);
+                    Ok(())
+                }
+                Err(e) => {
+                    let e = EngineError::new(ErrorClass::Io, format!("no thread for them: {e}"));
+                    store.take_history(Err(e)).map_err(|e| e.to_string())
+                }
+            }
+        });
+        if let Err(e) = started {
+            self.history.not_before = Some(now + HISTORY_RETRY);
+            eprintln!("this node could not write segments of its executed history: {e}");
         }
     }
 

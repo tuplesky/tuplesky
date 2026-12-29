@@ -3,6 +3,29 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: executed history is kept in files of its own
+
+A voter kept three rows of every command it executed in its projection: the
+result, the request and how it was ordered. They were the larger part of what
+it wrote, though only a peer that catches up reads them. They now stay in
+memory until 4,096 commands or 8 MiB have gathered, and are then written once
+to a file that never changes, in `history-*` under the checkpoints directory.
+
+- **A new store format.** 7, from 6, and 3, from 2, for a voter's own
+  checkpoints. A store written by an earlier build is refused at start, as at
+  the format changes before this one: a domain starts fresh, or is restored
+  from a backup.
+- **What to expect.** Fewer bytes to the disk, the more so the longer a load
+  runs, since each checkpoint copied the whole history. More throughput and a
+  lower p99 where the disk is what limits them.
+- **What it costs.** About 10 to 15 MiB of memory a voter, and more files:
+  about one for each 4,096 commands, which stay as long as the history does.
+- **The files belong to the checkpoint.** A voter whose latest checkpoint
+  names a file that is missing or damaged refuses to start and says which.
+  Copy the checkpoints directory whole or not at all.
+- **Setting it.** `history_segment_positions` in `[limits]`, the commands a
+  file holds at most, 4,096 by default. Fewer is less memory and more files.
+
 ## After alpha.2: the projection is made durable every 2 s
 
 Under the default profile, `journaled-replay-v1`, a voter's projection

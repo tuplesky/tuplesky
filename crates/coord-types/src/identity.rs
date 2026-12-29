@@ -113,6 +113,9 @@ pub enum HashDomain {
     /// attested facts (task-d121). No admission receipt is under this
     /// domain, so no presentation can equal it.
     DecidedNothing,
+    /// Digest of a block, or of the index, of a segment of executed
+    /// history (task-d117).
+    HistorySegment,
 }
 
 impl HashDomain {
@@ -147,6 +150,7 @@ impl HashDomain {
             HashDomain::ConfigurationBallot => "tuplesky coord.v1 2026-09 configuration-ballot",
             HashDomain::ConfigurationCatalog => "tuplesky coord.v1 2026-09 configuration-catalog",
             HashDomain::DecidedNothing => "tuplesky coord.v1 2026-11 decided-nothing",
+            HashDomain::HistorySegment => "tuplesky coord.v1 2026-12 history-segment",
         }
     }
 

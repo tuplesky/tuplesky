@@ -48,6 +48,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`link.rs`](../crates/coord-consensus/src/link.rs) | That real reports which say what the model's do meet the premises above, and that what the code selects is a step of the model. |
 | [`recovery/premises.rs`](../crates/coord-consensus/src/recovery/premises.rs) | Those premises as functions that the tests and the simulator run on real reports. |
 | [`outcome/proof.rs`](../crates/coord-collector/src/outcome/proof.rs) | That all that settles a command at its collector says one outcome; [`trusted.rs`](../crates/coord-collector/src/outcome/trusted.rs) is what it assumes of the answer to a nothing. |
+| [`history/layer/proof.rs`](../crates/coord-storage/src/history/layer/proof.rs) | That executed history reads as one table while immutable segments of it are written and its rows leave memory; [`file.rs`](../crates/coord-storage/src/history/file.rs) is what it takes on trust of a segment, [`rows.rs`](../crates/coord-storage/src/history/rows.rs) of an ordered map. |
 | [`reads/rounds/proof.rs`](../crates/coord-daemon/src/reads/rounds/proof.rs), [`reads/wait/proof.rs`](../crates/coord-daemon/src/reads/wait/proof.rs) | That a read the leader answers was confirmed by a slow quorum after it arrived, and at what position it is answered. |
 
 ## What is proved of the identifiers
@@ -1361,6 +1362,35 @@ Not covered:
   is tested, and not proved. Nor is it proved here that every row of the epoch is read.
 - **What the rows say.** That a voter writes the payload's row no later than the record that
   claims it is proved of the follower and the leader, above.
+
+## What is proved of executed history in segments
+
+The rows of what a voter executed are in memory until an immutable file, a *segment*, holds
+them, and the files are written beside the commits that go on adding rows and changing them.
+`coord-storage`'s `history/layer.rs` has the two parts laid one over the other.
+
+- **A history reads as one table** (`theorem_history_is_one_table`). Over any order of rows
+  put, writes of segments begun, given up and taken, and rows let go of, each collection shows
+  at each position the last row put there, or none if it was deleted. Only a put changes what
+  is shown, and only at its place.
+- **A boot reads the same** (`theorem_a_boot_reads_the_same`). A history laid over an image
+  that shows the same rows, and given the same rows since, shows what the first one does,
+  whatever segments either of them wrote.
+- **What each function does.** A row is let go of only when a segment taken holds that same
+  row (`settle_one`). A write taken is the one that was begun, its segments follow those there
+  are with no gap and no overlap, or replace one by a later generation, and anything else is
+  refused with nothing changed (`take`). A reader's next row at or after a position is the
+  next one shown: none is left out (`next_held`).
+
+Not covered:
+
+- **The files.** That a segment gives back the rows its draft was given is what the proofs
+  take on trust of `history/file.rs`. `publication_crash.rs` cuts the power at each operation
+  of a write, `history_segments.rs` damages each byte of one, and the unit tests read rows back.
+- **The ordered map in memory**, `imbl`'s, behind `history/rows.rs`.
+- **When a file may go.** That the image a crash would boot from keeps its segments' files
+  (`Imaged`) is tested, with a negative control.
+- **Which rows are put**, from which records of the journal: the lowering's.
 
 ## What is proved of the whole system
 

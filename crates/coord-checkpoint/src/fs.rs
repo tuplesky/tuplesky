@@ -10,12 +10,14 @@
 //!
 //! The operations are the stores' own, not a general file system: a
 //! file is only ever written whole and synced ([`ImageFs::write_synced`]),
-//! because an image's files are written once and never appended to, and a
-//! file is only ever read whole and bounded ([`ImageFs::read_bounded`]).
+//! because an image's files are written once and never appended to. An
+//! image's file is only ever read whole and bounded
+//! ([`ImageFs::read_bounded`]), and a segment's of executed history, whose
+//! length its own index gives, a range at a time ([`ImageFs::read_range`]).
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// One entry of a directory listing.
@@ -51,6 +53,12 @@ pub trait ImageFs: fmt::Debug + Send + Sync {
     /// The file `path`'s bytes, at most `bound + 1` of them: one byte over
     /// is read deliberately, so a file that is too long is seen as such.
     fn read_bounded(&self, path: &Path, bound: u64) -> io::Result<Vec<u8>>;
+    /// The file `path`'s length.
+    fn file_len(&self, path: &Path) -> io::Result<u64>;
+    /// `len` bytes of the file `path` from `offset`; fewer is an error.
+    fn read_range(&self, path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>>;
+    /// Remove the file `path`.
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
     /// Whether anything is at `path`.
     fn exists(&self, path: &Path) -> bool;
     /// Whether a directory is at `path`.
@@ -111,6 +119,22 @@ impl ImageFs for RealFs {
             .take(bound.saturating_add(1))
             .read_to_end(&mut bytes)?;
         Ok(bytes)
+    }
+
+    fn file_len(&self, path: &Path) -> io::Result<u64> {
+        Ok(fs::metadata(path)?.len())
+    }
+
+    fn read_range(&self, path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = vec![0; len];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
     }
 
     fn exists(&self, path: &Path) -> bool {
