@@ -841,13 +841,22 @@ fn a_read_whose_group_is_still_being_journaled_waits_for_the_append_and_not_the_
     );
 }
 
+/// When [`a_put_executed_and_not_journaled`] turns the release rule on:
+/// before the put is submitted, once it is learned and not executed, or
+/// once it is executed and its group is open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TurnedOn {
+    First,
+    Learned,
+    Staged,
+}
+
 /// The leader of [`held_lone_leader`] with a manual appender, its put
 /// executed and handed off, and the group not in the journal: its append
-/// is out, or held for a larger one. `release` turns on the release rule
-/// (task-d90) and `held` has the put unexecuted when it is.
+/// is out, or held for a larger one. `release` says when the release rule
+/// (task-d90) was turned on, if it was.
 fn a_put_executed_and_not_journaled(
-    release: bool,
-    held: bool,
+    release: Option<TurnedOn>,
 ) -> (
     Voter<Journaled>,
     coord_storage::ManualHandle<ModelEngine>,
@@ -863,7 +872,7 @@ fn a_put_executed_and_not_journaled(
         records: std::num::NonZeroU32::new(8).unwrap(),
         wait: std::time::Duration::from_secs(3600),
     });
-    if release && !held {
+    if release == Some(TurnedOn::First) {
         voter.node_mut().set_release_at_execution(true);
     }
     submit_put(&mut voter);
@@ -877,10 +886,13 @@ fn a_put_executed_and_not_journaled(
         }
     }
     assert!(voter.node().can_execute(), "the put is learned");
-    if release && held {
+    if release == Some(TurnedOn::Learned) {
         voter.node_mut().set_release_at_execution(true);
     }
     voter.flush().expect("staged");
+    if release == Some(TurnedOn::Staged) {
+        voter.node_mut().set_release_at_execution(true);
+    }
     voter.finish().expect("handed off");
     assert_eq!(voter.node().executed, 1);
     (voter, handle, appends)
@@ -894,7 +906,7 @@ fn a_put_executed_and_not_journaled(
 #[test]
 fn with_the_release_rule_a_read_sees_an_execution_before_it_is_journaled() {
     use coord_storage::Persistence as _;
-    let (mut voter, handle, appends) = a_put_executed_and_not_journaled(true, false);
+    let (mut voter, handle, appends) = a_put_executed_and_not_journaled(Some(TurnedOn::First));
     let store = voter.node().applier().store();
     assert!(!store.appending(), "nothing waits for the put's record");
     assert!(voter.append_due().is_some(), "it waits for a larger append");
@@ -927,12 +939,23 @@ fn with_the_release_rule_a_read_sees_an_execution_before_it_is_journaled() {
 }
 
 /// A command this node held unexecuted when the rule was switched on keeps
-/// its group's release, so its record is not held, and no read sees it
-/// before the journal has it.
+/// its group's release, and so does one executed whose group was still open
+/// then. So its record is not held, and no read sees it before the journal
+/// has it.
 #[test]
 fn a_command_kept_to_its_groups_release_is_kept_from_reads_too() {
-    let (mut voter, _handle, appends) = a_put_executed_and_not_journaled(true, true);
-    assert_eq!(voter.append_due(), None, "its result waits for its record");
+    for when in [TurnedOn::Learned, TurnedOn::Staged] {
+        a_command_is_kept_from_reads(when);
+    }
+}
+
+fn a_command_is_kept_from_reads(when: TurnedOn) {
+    let (mut voter, _handle, appends) = a_put_executed_and_not_journaled(Some(when));
+    assert_eq!(
+        voter.append_due(),
+        None,
+        "{when:?}: its result waits for its record"
+    );
     let t0 = MonotonicMillis::ZERO;
     let out = voter.on_read(&read(2), Origin::Connection(9), t0);
     assert!(out.reads.is_empty(), "a read saw what no release disclosed");
@@ -950,7 +973,7 @@ fn a_command_kept_to_its_groups_release_is_kept_from_reads_too() {
 #[test]
 fn without_the_release_rule_an_execution_is_journaled_at_once() {
     use coord_storage::Persistence as _;
-    let (mut voter, _handle, _appends) = a_put_executed_and_not_journaled(false, false);
+    let (mut voter, _handle, _appends) = a_put_executed_and_not_journaled(None);
     assert!(voter.node().applier().store().appending());
     let out = voter.on_read(&read(2), Origin::Connection(9), MonotonicMillis::ZERO);
     assert!(out.reads.is_empty());

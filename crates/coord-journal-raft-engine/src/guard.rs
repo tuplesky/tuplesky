@@ -382,8 +382,10 @@ const REWRITE_SUFFIX: &str = ".rewrite";
 /// nothing was ever written and a read finds zeroes already. A crash that
 /// keeps any part of them leaves what one that keeps none does, so the tail
 /// after the last synced group is still zeroes or the one write in flight,
-/// as the module's rules have it. They are part of no group: writing them
-/// can fail no append ([`GuardedWriter::write_ahead`]).
+/// as the module's rules have it. They are part of no group: a write of
+/// them that fails is no append's failure ([`GuardedWriter::write_ahead`]).
+/// One the device refuses later fails the next sync, as any of the file's
+/// pages would.
 pub struct GuardedWriter<F: FileSystem> {
     inner: F::Writer,
     sync_each_write: Option<(Arc<F::Handle>, Arc<AtomicBool>)>,

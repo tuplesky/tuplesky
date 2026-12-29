@@ -870,9 +870,17 @@ impl<P: Persistence> Applier<P> {
     /// journal. Then a group handed off from here on may be read from its
     /// hand-off ([`Applier::read_view`]), and its append may wait for one
     /// that something waits on ([`crate::journaled::AppendHold`]).
+    ///
+    /// What executed before the switch keeps the rule it executed under:
+    /// its results wait for its group. So a group open now is kept from
+    /// reads too, and nothing queued is held.
     pub fn release_at_execution(&mut self, on: bool) {
         self.release_at_execution = on;
         self.store.hold_executions(on);
+        if on {
+            self.withhold_group();
+            self.store.request_append();
+        }
     }
 
     /// The open group holds a command whose result waits for the group to
