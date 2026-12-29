@@ -1116,6 +1116,7 @@ or replace one rule (`Broken`):
 | `frame-label-before-bytes` | A voter takes a Sync's label before it has the log. |
 | `frame-tail-dropped` | A selection leaves the tails out. |
 | `frame-vote-before-durable` | The leader's vote leaves before its journal has the frame. |
+| `frame-start-digest` | A follower takes a frame that agrees with its log where the frame starts, and compares no further. |
 | `frame-leader-resumes` | A leader goes on with its ballot after a restart. |
 | `frame-vote-after-promise` | A voter votes after it promised a higher ballot. |
 | `frame-read-unconfirmed` | A read is answered with no majority behind the leader. |

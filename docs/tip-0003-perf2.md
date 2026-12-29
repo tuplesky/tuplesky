@@ -51,7 +51,10 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 ### Normal operation
 
 2. **The leader** puts each command at the end of its log, once, and sends frames at once, before its own journal has them. Its own vote counts only when that write is durable.
-3. **A follower** at the ballot takes a frame if it starts where the follower's log ends or within it, and the digest there agrees. It writes one row, the frame as received, and acknowledges the position it is durable through. One acknowledgement covers all before it.
+3. **A follower** at the ballot takes a frame if it starts where the follower's log ends or within it, and the two logs agree at the last position that both have. To see that, the follower chains the frame's entries from the digest at the frame's start. If they differ there, it takes nothing of the frame and acknowledges nothing.
+   - **Agreeing where the frame starts is not enough.** A follower can catch up with what a later ballot decided while it still follows the old one. A late frame of the old ballot may then start where the two agree, and differ from what the follower executed.
+   - **What it writes:** one row, the frame as received. If the frame ends within the log, the log stays as it is.
+   - **What it acknowledges:** the frame's end, once that is durable. One acknowledgement covers all before it.
 4. **The tail after a frame.** If the frame agrees with the tail, the follower drops from the tail what the frame covers. The row then names the range and carries no payload again. If they disagree, the whole tail goes, and the row carries the frame's payloads and facts.
 5. **The fast path.** A follower in the fast set that gets a command from its collector first puts it at the end of its tail. It votes for the digest of its whole log through that command once that is durable. A command is decided fast when the leader's durable log and every other fast-set member's vote have the same digest at its position.
 6. **Decided** means that a majority holds the log durably at one ballot, or rule 5. Everything before a decided position is decided with it. The leader counts, and tells the others its frontier as a position and a digest. A voter executes as far as it knows the log to be decided. It takes missing positions from any voter that executed them.
@@ -90,18 +93,18 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 **The proof** is `crates/coord-consensus/src/frame_log`, about 2,400 lines, and CI runs it. Today's protocol takes 12,100 (`system`), which also cover a voter whose memory is ahead of its journal, and clients' histories. It shows, for any run:
 - all that is decided, at any time and ballot, is one log (`theorem_one_log`), and every voter executes starts of it (`theorem_one_order_ever`);
 - no command stands at two positions, under the same admission facts or others (`theorem_once`);
-- a read misses nothing decided before it came, by whoever's count (`theorem_read`);
-- the steps are possible: one run decides a command fast, loses its leader and decides the command again at the same position (`witness_takeover`).
+- a read misses nothing decided before it came, by whoever's count, and nothing executed before it came, though every voter that did has restarted since and forgotten it (`theorem_read`);
+- the steps are possible: one run decides a command fast, loses its leader and decides the command again at the same position (`witness_takeover`). In another, two voters hold one command as two admissions, and neither is decided until the next leader picks one (`witness_two_admissions`).
 
 **The model** is [`spec/tla/FrameLog.tla`](../spec/tla/FrameLog.tla). A run that holds has searched every state its constants allow, with no bound on depth. It also checks what the proof does not: from any state, any majority can elect a leader from its own reports, so no loss of a minority blocks a domain for good. Runs and times are in [its README](../spec/tla/README.md).
 
-**Rules broken one at a time.** 22 mutants of the proof and 13 runs of the model must fail in CI. Rules 5, 6 and 9 have none of their own yet:
+**Rules broken one at a time.** 22 mutants of the proof and 14 runs of the model must fail in CI. Rules 5, 6 and 9 have none of their own yet:
 
 | Rule | Broken how | Proof | Model |
 |---|---|---|---|
 | 1 | A leader proposes a command its log has; or has under other admission facts | yes | |
 | 2 | The leader's vote leaves before its journal has the frame | yes | yes |
-| 3 | A follower takes a frame that does not follow what it holds | yes | |
+| 3 | A follower takes a frame that does not follow what it holds, though the two agree where the frame starts | yes | yes |
 | 4 | A tail is kept past a disagreement | yes | |
 | 7 | A vote after a higher promise | yes | yes |
 | 7 | A report before its writes are durable; a deposed leader goes on | yes | |
@@ -147,14 +150,21 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 
 **There is no ordered switch, and none is needed.** Each store turns a feature on at its own time ([design](design/tuplesky-design.md), "No ordered switch"), so a candidate that has not yet done so may come after a frame ballot. The newest label among its majority's reports says what it does:
 - **A frame ballot:** it selects by rule 8 and leads a frame ballot itself, active in its store or not. Every voter supports it by then.
-- **A per-command ballot:** it selects by today's rules. A reporter with an older label supplies only what it executed, whichever kind that label is.
+- **A per-command ballot:** it selects by today's rules. From a reporter with an older label, it takes as decided:
+  - if that label is a per-command ballot, its records at COMMIT, executed or not, as today's source rule takes them (task-d12). The rest of what it reports is proposed again, as now;
+  - if that label is a frame ballot, what it executed. No majority installed that ballot, so nothing else in its log was decided there.
 
 So a per-command ballot can only follow a frame ballot that no majority installed. If a majority had, the candidate would have met one of its voters, or a later ballot that did, and led by frame. A ballot that no majority installed decided nothing, so nothing is lost by passing over it.
 
 **The first frame ballot's candidate:**
 1. selects by today's rules, since the newest label it reads is a per-command ballot;
 2. executes as far as any reporter in its majority had, by catch-up, as now;
-3. starts the log there, and lays the selection out after it: the recovered order, then what it proposes again. Positions are today's execution positions.
+3. starts the log there, and lays out after it what of the selection is not executed yet, in the order in which today's takeover proposes it (`takeover::plan`). Positions are today's execution positions.
+
+**The order after the start** follows the dependencies, and is not the selected entries first with the re-proposals after them:
+- **Commits that nobody executed** are in it, from any reporter that supplies them. The start covers only what was executed.
+- **An entry that depends on a command proposed again comes after that command** (task-d34, the simulator's row 10, seed 58). The other entries come first, in dependency order, then the commands proposed again, each with the entries that wait for it.
+- **What the start covers is left out,** and every other command stands once.
 
 **The start's digest** is a hash of the domain and the start's position, and of nothing else. Two candidates that start at one position so give it the same digest, and equal digests after it mean equal logs from there. If they start at different positions, nothing compares the two: digests are compared only within one ballot or one label, and both name one Sync. A Sync names its start, a voter that installs it takes that start with it, and every later frame ballot keeps it.
 
@@ -166,7 +176,7 @@ So a per-command ballot can only follow a frame ballot that no majority installe
 
 **No way back** once a majority has installed a frame ballot. Until a leader leads one, a domain is untouched.
 
-**What today's rules have to give:** a selection that holds all that a lower ballot may still decide, in one order. The whole-system proof (`system`) shows that today's decisions never conflict. That its selection has the form rule 8 starts from still has to be proved, and is part of phase F4, with this section's own model.
+**What today's rules have to give:** a selection that holds all that a lower ballot may still decide, in one order. The whole-system proof (`system`) shows that today's decisions never conflict. That its selection, laid out as above, has the form rule 8 starts from still has to be proved, and is part of phase F4, with this section's own model.
 
 ## 8. Phases
 
@@ -179,7 +189,7 @@ Each has its own changes and notes file. No phase starts paid runs.
 | **F2** | Journal and wire kinds, readers only: the frame row, the marker, the report, the frame request. Format version and decoders one release ahead of writers | Old and new builds read each other's stores and streams |
 | **F3** | The machine in frame ballots, behind the feature: leader, follower, takeover, catch-up, reads. The simulator starts domains at a frame ballot, and its traces are checked against the model | The simulator's rows and the crash matrix pass at three and five voters |
 | **F3 gate** | Milestone 2's runs on the fork | At least half of B3's saving over today, and no p50 rise at 1 and 5 callers. If not, stop and report |
-| **F4** | The first frame ballot with its model and proof, mixed versions, and a voter that joins across it | Jepsen, LazyFS and the activation under load pass |
+| **F4** | The first frame ballot with its model and proof, mixed versions, and a voter that joins across it | The layout's own cases pass: with an executed start, a commit nobody executed, and an entry E that depends on a command D proposed again, the log goes on with the commit, D and E in dependency order, each once. Jepsen, LazyFS and the activation under load pass |
 | **F5** | Storage: executed history cut from frames, checkpoints, reinstall. A change of voters | A domain can trim, reinstall and change voters in frame ballots |
 | **F6** | Milestone 2's full reading, on two CPU models, then the feature on by default for new domains | The milestone's target |
 
