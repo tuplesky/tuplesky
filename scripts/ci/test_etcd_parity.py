@@ -1,5 +1,6 @@
 """Tests for etcd_parity.py: what it reads from a run, which runs count, and
 what the pairs say of the milestone."""
+import argparse
 import contextlib
 import io
 import json
@@ -184,6 +185,38 @@ class Verdict(unittest.TestCase):
         cell = parity.cells(runs)[0]
         self.assertEqual(cell["ratio"], 0.5)
         self.assertEqual(cell["ratio_range"], [0.5, 0.5])
+
+
+# Stands for coord-harness: notes how it was called, and on `up` leaves what
+# the script waits for.
+HARNESS = """#!/bin/sh
+echo "$1 single=${COORD_HARNESS_SINGLE_THREAD-unset} args=$*" >> "$PARITY_TEST_CALLS"
+if [ "$1" = up ]; then
+  for i in 1 2 3 4 5; do mkdir -p "$3/n$i"; echo phase=live > "$3/n$i/coordd.log"; done
+  : > "$3/harness.pids"
+fi
+"""
+
+
+class Provisioning(unittest.TestCase):
+    def test_the_arguments_choose_the_runtime_whatever_the_environment_says(self):
+        for runtime in parity.RUNTIMES:
+            with self.subTest(runtime), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                (tmp / "state").mkdir()
+                (tmp / "coord-harness").write_text(HARNESS)
+                (tmp / "coord-harness").chmod(0o755)
+                args = argparse.Namespace(bin=tmp, profile="replay", runtime=runtime, server_cpus="0")
+                exported = {"COORD_HARNESS_SINGLE_THREAD": "true", "PARITY_TEST_CALLS": str(tmp / "calls")}
+                side = parity.TupleSky(args, tmp / "state", tmp)
+                with mock.patch.dict(os.environ, exported):
+                    side.up()
+                side.down()
+                calls = (tmp / "calls").read_text().splitlines()
+                self.assertEqual([call.split()[:2] for call in calls],
+                                 [["provision", "single=unset"], ["up", "single=unset"]])
+                for call in calls:
+                    self.assertEqual("--single-thread" in call, runtime == "single")
 
 
 class Schedule(unittest.TestCase):

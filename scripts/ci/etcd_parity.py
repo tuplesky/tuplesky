@@ -416,6 +416,13 @@ def window_file(report: Path) -> Path:
     return report.with_suffix(".window.json")
 
 
+def harness_environment() -> dict:
+    """This process's environment without the harness's own settings: a
+    `COORD_HARNESS_*` left exported would change the voters behind the
+    arguments, and `facts.json` records the arguments."""
+    return {name: value for name, value in os.environ.items() if not name.startswith("COORD_HARNESS_")}
+
+
 class TupleSky:
     def __init__(self, args, state: Path, logs: Path):
         self.args, self.state, self.logs = args, state, logs
@@ -426,13 +433,13 @@ class TupleSky:
                  "--journal-profile", self.args.profile, "--max-admitted-per-second", "100000"]
         if self.args.runtime == "single":
             shape.append("--single-thread")
-        harness = self.args.bin / "coord-harness"
+        harness, env = self.args.bin / "coord-harness", harness_environment()
         with open(self.logs / "provision.log", "w") as log:
-            subprocess.run([harness, "provision", *shape], check=True, stdout=log, stderr=log)
+            subprocess.run([harness, "provision", *shape], check=True, stdout=log, stderr=log, env=env)
         with open(self.logs / "harness.log", "w") as log:
             self.processes.append(subprocess.Popen(
                 ["taskset", "-c", self.args.server_cpus, harness, "up", *shape, "--coordd", self.args.bin / "coordd"],
-                stdout=log, stderr=log))
+                stdout=log, stderr=log, env=env))
         voters = [self.state / f"n{i}" / "coordd.log" for i in range(1, MEMBERS + 1)]
         wait_for("not every voter was live", lambda: all(
             log.exists() and "phase=live" in log.read_text(errors="replace") for log in voters))

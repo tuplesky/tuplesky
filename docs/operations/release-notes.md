@@ -22,6 +22,9 @@ timers, so neither has to wake the other. The store's threads stay their own.
   leader with cores to spare can take falls, by about a fifth by its thread's
   CPU. Leave it off on a host with cores of its own. At 120 callers p99 rose
   by a quarter to a third in the same runs, where throughput gained least.
+- **A slow disk.** Under replay an idle voter makes its projection durable on
+  this thread, so a commit that stalls also stalls its keep-alives. They go
+  every 5 s and a connection idles out at 30 s.
 - **With `worker_threads`.** The two rule each other out, and a configuration
   with both is refused.
 - **Upgrading.** Nothing to do. An older build refuses the setting, so take it

@@ -9630,6 +9630,18 @@ async fn a_voter_restarted_late_under_load_catches_up_in_pages() {
     );
 }
 
+/// The tokio workers a node runs. tokio names its workers' threads; the
+/// blocking pool's are named apart, and the domain loop and store workers
+/// are threads of their own.
+#[cfg(target_os = "linux")]
+fn tokio_workers(node: &Running) -> usize {
+    std::fs::read_dir(format!("/proc/{}/task", node.child.id()))
+        .expect("the daemon's threads")
+        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+        .filter(|name| name.trim() == "tokio-rt-worker")
+        .count()
+}
+
 /// A node whose configuration sets the runtime's worker count runs that
 /// many tokio workers and serves with its peers; one that doesn't runs
 /// tokio's default (task-d91).
@@ -9669,25 +9681,22 @@ async fn the_runtime_runs_the_configured_number_of_workers() {
             node.said()
         );
     }
-    // tokio names its workers' threads; the blocking pool's are named
-    // apart, and the domain loop and store workers are threads of their
-    // own.
-    let workers = |node: &Running| -> usize {
-        let pid = node.child.id();
-        std::fs::read_dir(format!("/proc/{pid}/task"))
-            .expect("the daemon's threads")
-            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
-            .filter(|name| name.trim() == "tokio-rt-worker")
-            .count()
-    };
-    assert_eq!(workers(&running[0]), 1, "the setting beats the variable");
-    assert_eq!(workers(&running[1]), 2, "the variable, with no setting");
+    assert_eq!(
+        tokio_workers(&running[0]),
+        1,
+        "the setting beats the variable"
+    );
+    assert_eq!(
+        tokio_workers(&running[1]),
+        2,
+        "the variable, with no setting"
+    );
     // tokio's own default, which its environment variable overrides.
     let default = std::env::var("TOKIO_WORKER_THREADS")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    assert_eq!(workers(&running[2]), default);
+    assert_eq!(tokio_workers(&running[2]), default);
 }
 
 /// Voters configured to run on one thread have no tokio worker, whatever
@@ -9715,12 +9724,7 @@ async fn voters_on_a_single_thread_run_no_worker_and_reach_each_other() {
             "{}",
             node.said()
         );
-        let workers = std::fs::read_dir(format!("/proc/{}/task", node.child.id()))
-            .expect("the daemon's threads")
-            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
-            .filter(|name| name.trim() == "tokio-rt-worker")
-            .count();
-        assert_eq!(workers, 0, "a worker beside the single thread");
+        assert_eq!(tokio_workers(node), 0, "a worker beside the single thread");
     }
 }
 

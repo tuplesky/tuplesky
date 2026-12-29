@@ -36,7 +36,8 @@ and the same mix:
 
 `--runtime single` runs each TupleSky voter's network and domain loop on one
 thread (`[runtime] single_thread`, task-d175), which is how voters that share
-cores are best run. The summary names the runtime a reading used.
+cores are best run. The summary names the runtime a reading used. The
+script drops any `COORD_HARNESS_*` variable, so only its arguments choose.
 
 The servers run on CPUs 0 to 2 and the client on CPU 3 of a four-CPU runner.
 Every run has a fresh cluster and a warm-up that isn't measured. A pair is one
