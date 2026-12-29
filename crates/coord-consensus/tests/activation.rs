@@ -10892,6 +10892,90 @@ fn a_vote_that_carries_what_a_sync_marker_in_flight_demotes_writes_it_demoted() 
     assert_eq!(f.ledger().record(&z).unwrap().phase, Phase::PreAccept);
 }
 
+/// task-d178 (internal review of PR 485): a vote taken in while a Sync
+/// marker is in flight writes no row of a command that the marker releases.
+///
+/// z waits for its payload as an entry of b1, and the report for b2 names
+/// it so. The payload comes after that promise, whose fence refuses the
+/// batch that installs z: z is in the table with no row. b2's Sync leaves z
+/// out, so the table drops it once the marker is durable. A vote between
+/// the two carried z's rows, as those of any record it names that has none.
+/// They landed after the marker, and the ledger and the disk kept b1's
+/// acceptance of z, reported as b2's.
+#[test]
+fn a_vote_that_names_what_a_sync_marker_in_flight_releases_writes_no_row_of_it() {
+    let (b1, b2) = (ballot(1, 2), ballot(2, 0));
+    let (mut f, x) = follower_with_x_promised(b1);
+    let (z, admit_z) = admission(2, 2);
+    let (w, admit_w) = admission(3, 2);
+    let sync = |ballot, source_ballot, entries, reproposed| {
+        ProtocolMessage::Sync(SyncDecision {
+            ballot,
+            source_ballot,
+            entries,
+            reproposed,
+            counted: Default::default(),
+            nothing: Default::default(),
+        })
+    };
+    let older = BTreeMap::from([(x, selected(x, &[])), (z, selected(z, &[x]))]);
+    let older = sync(b1, ballot(0, 0), older, BTreeSet::new());
+    drive_durable(&mut f, peer_event(r(2), older));
+    let promise = ProtocolMessage::NewLeader {
+        ballot: b2,
+        executed: ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    drive_durable(&mut f, peer_event(r(0), promise));
+    assert!(
+        f.report(b2).entries.iter().any(|e| e.command == z),
+        "z is in the report the release is cut from"
+    );
+    let install = f.step(peer_event(
+        r(2),
+        ProtocolMessage::PayloadResponse {
+            command: z,
+            payload: payload_record(admit_z),
+        },
+    ));
+    let (rows, _) = rows_written(&install);
+    assert_eq!(rows[&z].phase, Phase::Accept);
+    let newer = BTreeMap::from([(x, selected(x, &[]))]);
+    let newer = sync(b2, b1, newer, BTreeSet::from([w]));
+    let marker = f.step(peer_event(r(0), newer));
+    assert_eq!(rows_written(&marker).1.len(), 1, "the marker is in flight");
+    for e in &install {
+        if let Effect::Persist(batch) = e {
+            f.step(Event::Storage(StorageEvent::Failed {
+                barrier_id: batch.barrier,
+                error: StorageError::NoSpace,
+            }));
+        }
+    }
+    let vote = f.step(peer_event(
+        r(2),
+        ProtocolMessage::PayloadResponse {
+            command: w,
+            payload: payload_record(admit_w),
+        },
+    ));
+    let (rows, _) = rows_written(&vote);
+    assert!(rows.contains_key(&w), "{rows:?}");
+    assert!(
+        !rows.contains_key(&z),
+        "the vote writes z after the batch that releases it: {rows:?}"
+    );
+    for e in durable_events(&marker)
+        .into_iter()
+        .chain(durable_events(&vote))
+    {
+        f.step(e);
+    }
+    assert_eq!(f.ballots().synced(), b2);
+    assert_eq!(f.table().phase_of(&z), None, "z kept its slot");
+    assert!(f.ledger().record(&z).is_none(), "the ledger kept z");
+}
+
 /// task-d24 review: a payload for a command the in-flight Sync marker
 /// releases is not taken. Taken, z's payload and dependency rows landed
 /// after the batch that deleted them; at durability the table and the

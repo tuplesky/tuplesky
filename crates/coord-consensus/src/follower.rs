@@ -3313,7 +3313,7 @@ impl Follower {
         for c in pending_payloads {
             if self.payload_row(&c).is_some() || !self.history.payloads.contains_key(&c) {
                 self.payload_unwritten.remove(&c);
-            } else if self.history.ledger.written(&c) && !due.contains(&c) {
+            } else if self.history.ledger.written(&c) && !due.contains(&c) && !self.leaves(&c) {
                 payloads_due.push(c);
             }
         }
@@ -6499,7 +6499,14 @@ impl Follower {
         deps: &[CommandId],
         updates: &mut Vec<StoreUpdate>,
     ) -> Option<Vec<CommandId>> {
-        let carried = self.rows().unwritten(command, deps);
+        // Not one the marker in flight releases: its rows would land after
+        // the marker's batch and outlive the record.
+        let carried: Vec<CommandId> = self
+            .rows()
+            .unwritten(command, deps)
+            .into_iter()
+            .filter(|d| !self.leaves(d))
+            .collect();
         for d in &carried {
             let record = self.as_written(d)?;
             // The row before the payload (task-d121).
@@ -6510,6 +6517,14 @@ impl Follower {
             }
         }
         Some(carried)
+    }
+
+    /// Whether the table drops `command` once the Sync marker in flight is
+    /// durable: the marker releases it, and it is still undecided, as
+    /// [`install::take_back`] requires. No batch submitted meanwhile writes
+    /// a row of it (task-d178).
+    fn leaves(&self, command: &CommandId) -> bool {
+        self.sync_released.contains(command) && self.table.phase_of(command) < Some(Phase::Commit)
     }
 
     /// The record of `command` that a batch submitted now writes
