@@ -9418,6 +9418,13 @@ async fn the_last_recovered_voter_takes_the_lead_and_every_state_digest_agrees()
         put(n, format!("k{n}").as_bytes(), b"while it was down").await;
     }
     running.push(start(&cluster.configs[2]));
+    // Its admin socket is the last run's until it opens its own, which it
+    // does before it links to its peers.
+    assert!(
+        running[2].waits_to_say("voters submittable=2 of 2"),
+        "{}",
+        running[2].said()
+    );
     let caught_up = agreed_digest(&dir, 60).await;
     assert_ne!(before, caught_up);
 
