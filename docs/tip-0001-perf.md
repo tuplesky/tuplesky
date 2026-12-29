@@ -1,6 +1,6 @@
 # TIP-0001: Single-Domain Throughput, Tail-Latency, and Memory Optimization
 
-**Status:** Accepted (merged in #365); tasks in [`tuplesky-prs-plan.md`](design/tuplesky-prs-plan.md#gate-checklist-and-deferred-work) (TIP-0001 amendment)  
+**Status:** Accepted (merged in #365); tasks in [`tuplesky-alpha-prs-plan.md`](archive/tuplesky-alpha-prs-plan.md#tip-0001-amendment) (TIP-0001 amendment)  
 **Tracking issue:** [tuplesky/tuplesky#364](https://github.com/tuplesky/tuplesky/issues/364)  
 **Related PR:** [tuplesky/tuplesky#363](https://github.com/tuplesky/tuplesky/pull/363) (`task-d117` step 3, merged at `7d13b1b3`)  
 **Benchmark baseline:** `main` (`b233be1a`)  

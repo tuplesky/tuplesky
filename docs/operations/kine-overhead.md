@@ -166,7 +166,7 @@ were not being answered, while the Go arms connect to one endpoint and
 did not meet it. Two defects were behind it -- a catch-up path that
 flooded the bulk lane its own answers travelled on, and a drive loop
 whose peer plane starved the caller's plane -- and both are closed, in
-[the implementation notes](../tuplesky-impl-notes.md).
+[the implementation notes](../archive/tuplesky-alpha-impl-notes.md).
 
 The rows above are re-run against that fix. The native arm now loses
 nothing in five of its six rows, and 2 of 400 in the sixth, at a p99 of
@@ -200,7 +200,7 @@ the whole reason this number is reported separately from the write.
 ## What the defects the arms found cost, and what they cost this page
 
 Two things came out of running this, and both are written up in [the
-implementation notes](../tuplesky-impl-notes.md) with their regression
+implementation notes](../archive/tuplesky-alpha-impl-notes.md) with their regression
 tests.
 
 The Go result decoder did not know `Outcome::ErrRejected`, so the
