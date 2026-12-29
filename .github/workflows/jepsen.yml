@@ -246,14 +246,37 @@ jobs:
       run: |-
         set -eu
         cd "$RUNNER_TEMP"
-        suite=$GITHUB_RUN_ID
-        if [[ "$REUSE" = true ]];then
-          test "$HEAD_REF" = 2b5a1b4c5af7454d6130b6efaf007d44f70cc650
-          test "$BASE_REF" = 57c51187ddb082cf9a6c979652a7ce8a885e8ab8
-          suite=52428692066
+        if [ "$REUSE" = true ]; then
+          pinned() {
+            local id=$1 digest=$2 dir=$3
+            mkdir -p "$dir"
+            (
+              cd "$dir"
+              gh api "/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > pinned.zip
+              echo "$digest  pinned.zip" | sha256sum -c
+              unzip -qq pinned.zip suite.tar.gz
+              tar xzf suite.tar.gz
+              sha256sum -c identity
+            )
+          }
+          test "$HEAD_REF" = b9883aa03ca75ff4b6ef2455fe51edeaa53ae1d8
+          pinned 18107581534 194f1bb4375ee409bc49916822fa8cc4ab241cc4af561e513b8946720a58d046 candidate
+          test "$(head -1 candidate/revisions)" = "$HEAD_REF"
+          cp -a candidate/head-bin head-bin
+          if [ "$BASE_REF" = 2b5a1b4c5af7454d6130b6efaf007d44f70cc650 ]; then
+            pinned 18106346791 65a3283250a02ebee2057c33621c99ad58d33cce33d913fa6b1ea30a6d42453d prior
+            test "$(head -1 prior/revisions)" = "$BASE_REF"
+            cp -a prior/head-bin base-bin
+          else
+            test "$(tail -1 candidate/revisions)" = "$BASE_REF"
+            cp -a candidate/base-bin base-bin
+          fi
+          sha256sum head-bin/* base-bin/* > identity
+          printf '%s\n' "$HEAD_REF" "$BASE_REF" > revisions
+        else
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" -n suite
+          tar xzf suite.tar.gz
         fi
-        gh run download "$suite" --repo "$GITHUB_REPOSITORY" -n suite
-        tar xzf suite.tar.gz
         sha256sum --check identity
         test "$(head -1 revisions)" = "$HEAD_REF"
         test "$(tail -1 revisions)" = "$BASE_REF"
