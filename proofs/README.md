@@ -45,6 +45,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
 | [`follower/binding/proof.rs`](../crates/coord-consensus/src/follower/binding/proof.rs) | What a candidate refuses to bind, and that what it binds loses no slow decision. |
 | [`system.rs`](../crates/coord-consensus/src/system.rs) | All voters together, on both paths, with their journals: one decision for each command, one order that all execute, reads that miss nothing, and one history for clients. |
+| [`frame_log.rs`](../crates/coord-consensus/src/frame_log.rs) | The design of [TIP-0003](../docs/tip-0003-perf2.md), all voters together: one log that every ballot goes on with, no command in it twice, and reads that miss nothing. No code implements it yet. |
 | [`link.rs`](../crates/coord-consensus/src/link.rs) | That real reports which say what the model's do meet the premises above, and that what the code selects is a step of the model. |
 | [`recovery/premises.rs`](../crates/coord-consensus/src/recovery/premises.rs) | Those premises as functions that the tests and the simulator run on real reports. |
 | [`outcome/proof.rs`](../crates/coord-collector/src/outcome/proof.rs) | That all that settles a command at its collector says one outcome; [`trusted.rs`](../crates/coord-collector/src/outcome/trusted.rs) is what it assumes of the answer to a nothing. |

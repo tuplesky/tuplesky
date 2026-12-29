@@ -115,6 +115,13 @@ measured = [
     { file = "crates/coord-consensus/src/system/delay.rs" },
     { file = "crates/coord-consensus/src/system/memory.rs" },
     { file = "crates/coord-consensus/src/system/witness.rs" },
+    { file = "crates/coord-consensus/src/frame_log/model.rs" },
+    { file = "crates/coord-consensus/src/frame_log/invariant.rs" },
+    { file = "crates/coord-consensus/src/frame_log/keeps.rs" },
+    { file = "crates/coord-consensus/src/frame_log/takeover.rs" },
+    { file = "crates/coord-consensus/src/frame_log/reads.rs" },
+    { file = "crates/coord-consensus/src/frame_log/once.rs" },
+    { file = "crates/coord-consensus/src/frame_log/witness.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -8668,3 +8675,270 @@ file = "link.rs"
 old = "    t.all_on(cfg, b, c, path) && ((t.b(b).acc)(c).contains(leader) || (t.b(b).path)(leader, c)\n        == path)\n"
 new = "    t.all_on(cfg, b, c, path)\n"
 fails = ["link::theorem_a_fast_decision_is_recorded"]
+
+[[mutant]]
+name = "frame-log-longest-log-wins"
+what = "a candidate takes the longest log, whatever its label"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+q.contains(m) ==> said(w, b, m).label <= r.label && (said(w, b, m).label == r.label
+            ==> said(w, b, m).acc.len() <= r.acc.len())
+'''
+new = '''
+q.contains(m) ==> said(w, b, m).acc.len() <= r.acc.len()
+'''
+fails = ["frame_log::takeover::lemma_selects"]
+
+[[mutant]]
+name = "frame-log-any-log-of-the-label"
+what = "a candidate takes any log of the newest label"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+q.contains(m) ==> said(w, b, m).label <= r.label && (said(w, b, m).label == r.label
+            ==> said(w, b, m).acc.len() <= r.acc.len())
+'''
+new = '''
+q.contains(m) ==> said(w, b, m).label <= r.label
+'''
+fails = ["frame_log::takeover::lemma_selects"]
+
+[[mutant]]
+name = "frame-log-no-tails"
+what = "a candidate leaves out what fast-set members took before the frame"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& if exists|m: Voter| goes_on(cfg, w, b, q, r.label, r.acc, m) {
+'''
+new = '''
+    &&& if false && exists|m: Voter| goes_on(cfg, w, b, q, r.label, r.acc, m) {
+'''
+fails = ["frame_log::takeover::lemma_fast"]
+
+[[mutant]]
+name = "frame-log-any-tail"
+what = "a candidate goes on with the tail of a voter outside the fast set"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& (cfg.fast)(from).contains(m)
+'''
+new = ""
+fails = ["frame_log::takeover::lemma_fast"]
+
+[[mutant]]
+name = "frame-log-tail-off-the-log"
+what = "a candidate goes on with a tail that is not on the accepted log"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& starts(f, said(w, b, m).full())
+'''
+new = ""
+fails = ["frame_log::takeover::lemma_selects"]
+
+[[mutant]]
+name = "frame-log-minority-of-reports"
+what = "a candidate selects from fewer reports than a majority"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    let r = said(w, b, top);
+    &&& cfg.majority(q)
+'''
+new = '''
+    let r = said(w, b, top);
+    &&& q.subset_of(cfg.voters)
+'''
+fails = ["frame_log::takeover::lemma_selects"]
+
+[[mutant]]
+name = "frame-log-vote-after-promise"
+what = "a voter votes at a ballot after it promised a higher one"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = "(w.v)(v).label == b && (w.v)(v).prom == b"
+new = "(w.v)(v).label == b && (w.v)(v).prom >= b"
+fails = ["frame_log::keeps::lemma_accept", "frame_log::keeps::lemma_pre_accept"]
+
+[[mutant]]
+name = "frame-log-frames-past-the-sync"
+what = "a voter that installs a Sync keeps its frames past its end"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    let acc = longer(log, s.com);
+'''
+new = '''
+    let acc = if starts(log, s.acc) {
+        s.acc
+    } else {
+        longer(log, s.com)
+    };
+'''
+fails = ["frame_log::takeover::lemma_install"]
+
+[[mutant]]
+name = "frame-log-label-before-bytes"
+what = "a voter takes the label of a Sync whose log it does not hold"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    let acc = longer(log, s.com);
+'''
+new = '''
+    let acc = s.com;
+'''
+fails = ["frame_log::takeover::lemma_install"]
+
+[[mutant]]
+name = "frame-log-sync-over-executed"
+what = "a voter installs a Sync that leaves out what it executed"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& agree((w.v)(v).com, (w.b)(b).sync->0)
+'''
+new = ""
+fails = ["frame_log::takeover::lemma_install"]
+
+[[mutant]]
+name = "frame-log-vote-before-durable"
+what = "a leader's own vote leaves before its journal has the frame"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+        BallotState { prop: log, ..(w.b)(b) },
+'''
+new = '''
+        BallotState { prop: log, ack: |u: Voter| if u == l { log } else { ((w.b)(b).ack)(u) }, ..(w.b)(b) },
+'''
+fails = ["frame_log::keeps::lemma_propose"]
+
+[[mutant]]
+name = "frame-log-restarted-leader"
+what = "a leader that restarted goes on with its ballot"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    stops_leading(cfg, with_voter(w, v, back), v)
+'''
+new = '''
+    with_voter(w, v, back)
+'''
+fails = ["frame_log::keeps::lemma_restart"]
+
+[[mutant]]
+name = "frame-log-deposed-leader"
+what = "a leader that promised a higher ballot goes on with its own"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    let next = stops_leading(cfg, with_voter(w, v, VoterState { prom: b, ..s }), v);
+'''
+new = '''
+    let next = with_voter(w, v, VoterState { prom: b, ..s });
+'''
+fails = ["frame_log::keeps::lemma_promise"]
+
+[[mutant]]
+name = "frame-log-promise-before-durable"
+what = "a voter promises before its journal has what it reports"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& (w.v)(v).durable == (w.v)(v).acc.len()
+'''
+new = ""
+fails = ["frame_log::keeps::lemma_promise"]
+
+[[mutant]]
+name = "frame-log-frame-off-the-log"
+what = "a follower takes a frame that does not follow what it holds"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& agree((w.v)(v).acc, (w.b)(b).prop.take(j as int))
+'''
+new = ""
+fails = ["frame_log::keeps::lemma_accept"]
+
+[[mutant]]
+name = "frame-log-tail-past-a-disagreement"
+what = "a follower keeps its tail past a frame that disagrees with it"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    if starts(acc, full) {
+'''
+new = '''
+    if acc.len() <= full.len() {
+'''
+fails = ["frame_log::takeover::lemma_learn"]
+
+[[mutant]]
+name = "frame-log-propose-twice"
+what = "a leader proposes a command that its log has"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& !(w.b)(b).prop.contains(c)
+'''
+new = ""
+fails = ["frame_log::once::lemma_full_once"]
+
+[[mutant]]
+name = "frame-log-read-without-majority"
+what = "a read is answered without a majority behind the leader"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/reads.rs"
+old = '''
+        cfg.majority(q),
+        forall|m: Voter| #[trigger]
+            q.contains(m) ==> i'''
+new = '''
+        forall|m: Voter| #[trigger]
+            q.contains(m) ==> i'''
+fails = ["frame_log::reads::theorem_read"]
+
+[[mutant]]
+name = "frame-log-read-confirmed-before"
+what = "a read counts confirmations from before it came"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/reads.rs"
+old = "q.contains(m) ==> i <= when(m) <= j"
+new = "q.contains(m) ==> 0 <= when(m) <= j"
+fails = ["frame_log::reads::theorem_read"]
+
+[[mutant]]
+name = "frame-log-read-too-low"
+what = "a read does not wait for what the leader had proposed"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/reads.rs"
+old = '''
+        (h[i].b)(b).prop.len() <= (h[j].v)(v).com.len(),
+'''
+new = ""
+fails = ["frame_log::reads::theorem_read"]
