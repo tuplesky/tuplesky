@@ -1,0 +1,130 @@
+//! That the steps can be taken: a run of three voters in which a command is
+//! decided fast, its leader falls silent, and the next leader finds the command
+//! only in a tail and decides it again at the same place.
+use super::invariant::*;
+use super::model::*;
+use super::takeover::*;
+use vstd::prelude::*;
+
+verus! {
+
+/// Three voters; voter `b % 3` leads ballot `b`, and the one after it is the
+/// other member of its fast set.
+pub open spec fn three() -> Config {
+    Config {
+        voters: set![0nat, 1nat, 2nat],
+        leader: |b: Ballot| (b % 3) as nat,
+        fast: |b: Ballot| set![(b % 3) as nat, ((b + 1) % 3) as nat],
+    }
+}
+
+pub proof fn lemma_three()
+    ensures
+        three().ok(),
+        three().majority(set![1nat, 2nat]),
+{
+    let cfg = three();
+    assert(cfg.voters.len() == 3);
+    assert(set![1nat, 2nat].len() == 2);
+    assert forall|b: Ballot| #[trigger]
+        cfg.majority((cfg.fast)(b)) && (cfg.fast)(b).contains((cfg.leader)(b)) by {
+        let x = (b % 3) as nat;
+        let y = ((b + 1) % 3) as nat;
+        assert(x != y);
+        assert(set![x, y].len() == 2);
+        assert(set![x, y].subset_of(cfg.voters));
+    }
+}
+
+/// One step more.
+pub proof fn lemma_push(cfg: Config, h: Seq<World>, w: World)
+    requires
+        run(cfg, h),
+        step(cfg, h.last(), w),
+    ensures
+        run(cfg, h.push(w)),
+{
+    let g = h.push(w);
+    assert forall|i: int| 0 <= i < g.len() - 1 implies step(cfg, #[trigger] g[i], g[i + 1]) by {
+        if i < h.len() - 1 {
+            assert(step(cfg, h[i], h[i + 1]));
+        }
+    }
+}
+
+pub proof fn witness_takeover()
+    ensures
+        exists|h: Seq<World>|
+            {
+                &&& #[trigger] run(three(), h)
+                &&& exists|i: int|
+                    0 <= i < h.len() && decided_fast(three(), #[trigger] h[i], 0, seq![7int])
+                        && !decided_slow(three(), h[i], 0, seq![7int])
+                &&& decided_slow(three(), h.last(), 1, seq![7int])
+            },
+{
+    lemma_three();
+    let cfg = three();
+    let x = seq![7int];
+    let none = Seq::<int>::empty();
+    assert(none.push(7) =~= x);
+    let w0 = init(cfg);
+    let h0 = seq![w0];
+    assert(run(cfg, h0));
+    // The leader proposes; voter 1 has the command from its collector.
+    let w1 = proposed(cfg, w0, 0, 7);
+    assert(propose(cfg, w0, 0, 7, w1));
+    lemma_push(cfg, h0, w1);
+    let h1 = h0.push(w1);
+    assert((w1.v)(1).full() =~= none);
+    let w2 = pre_accepted(w1, 1, 0, 7);
+    assert((cfg.fast)(0).contains(1nat));
+    assert(pre_accept(cfg, w1, 1, 0, 7, w2));
+    lemma_push(cfg, h1, w2);
+    let h2 = h1.push(w2);
+    let w3 = led(cfg, w2, 0);
+    assert(leader_durable(cfg, w2, 0, w3));
+    lemma_push(cfg, h2, w3);
+    let h3 = h2.push(w3);
+    assert(decided_fast(cfg, w3, 0, x));
+    assert(!decided_slow(cfg, w3, 0, x)) by {
+        if decided_slow(cfg, w3, 0, x) {
+            let q = choose|q: Set<Voter>| #[trigger]
+                cfg.majority(q) && forall|m: Voter| #[trigger]
+                    q.contains(m) ==> starts(x, ((w3.b)(0).ack)(m));
+            let m = lemma_meet(cfg, q, set![1nat, 2nat]);
+            assert(((w3.b)(0).ack)(m).len() == 0);
+        }
+    }
+    // Voters 1 and 2 promise ballot 1. Voter 2 holds nothing.
+    let w4 = promised(cfg, w3, 1, 1);
+    assert(promise(cfg, w3, 1, 1, w4));
+    lemma_push(cfg, h3, w4);
+    let h4 = h3.push(w4);
+    let w5 = promised(cfg, w4, 2, 1);
+    assert(promise(cfg, w4, 2, 1, w5));
+    lemma_push(cfg, h4, w5);
+    let h5 = h4.push(w5);
+    // Voter 1 finds the command in its own tail, and leads with it.
+    let q = set![1nat, 2nat];
+    let r1 = said(w5, 1, 1);
+    assert(r1.acc =~= none && r1.tail =~= x && r1.label == 0);
+    assert(said(w5, 1, 2).acc =~= none && said(w5, 1, 2).label == 0);
+    assert(r1.full() =~= x);
+    assert(goes_on(cfg, w5, 1, q, 0, r1.acc, 1));
+    assert(selects(cfg, w5, 1, q, 1, x));
+    let w6 = bound(cfg, w5, 1, x);
+    assert(bind(cfg, w5, 1, q, 1, x, w6));
+    lemma_push(cfg, h5, w6);
+    let h6 = h5.push(w6);
+    let w7 = installed(w6, 2, 1);
+    assert(install(cfg, w6, 2, 1, w7));
+    lemma_push(cfg, h6, w7);
+    let h7 = h6.push(w7);
+    assert(cfg.majority(q));
+    assert(decided_slow(cfg, w7, 1, x));
+    assert(h7[3] == w3);
+    assert(h7.last() == w7);
+}
+
+} // verus!

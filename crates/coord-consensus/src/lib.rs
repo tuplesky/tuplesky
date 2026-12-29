@@ -138,6 +138,8 @@ pub mod feature;
 pub mod floor;
 pub mod follower;
 mod forgetting;
+#[cfg(verus_keep_ghost)]
+mod frame_log;
 pub mod graph;
 pub mod handoff;
 #[cfg(kani)]
