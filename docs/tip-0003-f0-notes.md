@@ -41,6 +41,22 @@ any code. Rule numbers are the TIP's.
 - **A restart can lose any part of the leader's undurable log,** not all or
   nothing, since a journal group can cut between frames.
 
+## Larger bounds, run once
+
+CI's weekly run has no room for these, so they are not in `checks.toml`. Each
+is `FrameLogMC.tla` with the constants below, the fast path on and nothing
+broken, on a four-core runner of the fork (run 52608704267, 2026-12-29). All
+hold `Safety`, `LabelTrue` and `AnyMajorityLeads` over the whole state graph.
+
+| Voters, commands, ballots, restarts | With | States | Time |
+|---|---|---|---|
+| 3, 3, 0-2, 1 | no learning | 13.77M | 34 min |
+| 3, 2, 0-2, 1 | learning by one's own count | 9.89M | 51 min |
+| 3, 2, 0-2, 0 | a read at the leader's commit, learning from the leader | 17.92M | 56 min |
+
+Four more had no outcome yet when this was written: ballots 0-4 on the slow path
+at three voters, and three bounds at five voters.
+
 ## Sizes
 
 - **The model:** `spec/tla/FrameLog.tla`. Its bounds, states and times are in

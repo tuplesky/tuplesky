@@ -153,8 +153,8 @@ witnesses (TLC replays each script; Apalache checks seeds 19/3/507 and
 19/3/2564's shapes symbolically) and the short bounds, split over three
 jobs (`model (TLA+) K/3`) the same way: one job of 75 minutes no longer
 held it once the fast path's bound joined it. The weekly full run
-(`full: true`) runs every set, the deeper bounds included, split over four
-jobs (`model (TLA+) K/4`, `check_model.py --shard K/4`): each takes the
+(`full: true`) runs every set, the deeper bounds included, split over seven
+jobs (`model (TLA+) K/7`, `check_model.py --shard K/7`): each takes the
 runs `shards()` gives it, balanced by each run's limit in `checks.toml`, and
 the type check runs in the first. One job of 300 minutes no longer held the
 set once task-d134's storage bounds joined it. The README records each run's states and time.
