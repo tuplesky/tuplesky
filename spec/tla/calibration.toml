@@ -1617,3 +1617,15 @@ witnesses = ["seed2564-off", "seed2564-on", "seed2564-off-apalache", "seed2564-o
 checker = "model and replay"
 result = "fix off: `seed2564-off` and its Apalache run violate Safety; fix on: the `-on` runs hold"
 case = "d125"
+
+[[seed]]
+fixture = "1e7f0d0d8f4460c6"
+row = 10
+voters = 5
+seed = 949
+decide_nothing = false
+observable = "an acceptance reported under a later ballot"
+fix = "task-d178"
+model = "not represented"
+why = "storage: a batch the fence refused, and a vote's batch written over a Sync marker in flight; the model installs a marker in one step"
+checker = "replay"
