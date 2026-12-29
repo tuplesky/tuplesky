@@ -1097,11 +1097,12 @@ the pull-request set, which was run on two cores.
 | `frame-fast-crash` | weekly | 3, 2, 0-2, 1 | the fast path | 0.30M | 1 min |
 | `frame-crashes` | weekly | 3, 2, 0-2, 2 | the fast path | 0.81M | 1 min |
 | `frame-fast-ballots` | weekly | 3, 2, 0-3, 1 | the fast path | 5.91M | 11 min |
-| `frame-frontier` | weekly | 3, 2, 0-2, 1 | the fast path, learning from the leader | 4.18M | 8 min |
+| `frame-frontier` | weekly | 3, 2, 0-2, 1 | the fast path, learning from the leader | 4.20M | 9 min |
 | `frame-five-one` | weekly | 5, 1, 0-2, 1 | the fast path | 2.00M | 7 min |
 | `frame-five-fast` | weekly | 5, 2, 0-1, 1 | the fast path | 3.13M | 7 min |
-| `frame-reads` | weekly | 3, 1, 0-2, 1 | a read at the leader's commit, learning from the leader | 1.40M | 3 min |
-| `frame-reads-end` | weekly | 3, 1, 0-2, 1 | a read at the log's end, learning by one's own count | 3.11M | 6 min |
+| `frame-reads` | weekly | 3, 1, 0-2, 1 | a read at the leader's commit, learning from the leader | 1.40M | 2 min |
+| `frame-reads-end` | weekly | 3, 1, 0-2, 1 | a read at the log's end, learning by one's own count | 3.12M | 9 min |
+| `frame-reads-collector` | weekly | 3, 1, 0-2, 0 | a read at the log's end, a collector that answers on its own count | 0.42M | 1 min |
 
 These must violate `Safety`, each within seconds. All but the last two leave out
 or replace one rule (`Broken`):
