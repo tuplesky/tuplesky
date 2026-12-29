@@ -1010,6 +1010,7 @@ dependencies = [
  "coord-store-api",
  "coord-store-testkit",
  "coord-types",
+ "coord-writeback",
  "postcard",
  "redb",
  "serde",
@@ -1170,6 +1171,14 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "coord-writeback"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

@@ -15,6 +15,7 @@ role = "production"
 coord-types.workspace = true
 coord-core.workspace = true
 coord-store-api.workspace = true
+coord-writeback.workspace = true
 redb.workspace = true
 serde = { workspace = true, features = ["std"] }
 postcard.workspace = true
