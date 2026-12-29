@@ -121,6 +121,17 @@ class DocsChecks(unittest.TestCase):
         self.tree.plan.write_text(PLAN.replace("| Second | task-01 |", "| Second | None |"))
         self.assertEqual(self.tree.run(), 1)
 
+    def test_three_digit_prerequisite_mismatch_fails(self):
+        # Only the three-digit id differs between the row and the entry.
+        self.tree.beta.write_text(
+            BETA.replace("**Prerequisites:** task-01.", "**Prerequisites:** task-01, task-d142.")
+        )
+        self.assertEqual(self.tree.run(), 1)
+
+    def test_unknown_three_digit_task_reference_fails(self):
+        self.tree.design.write_text(DESIGN + "\nSee task-d999.\n")
+        self.assertEqual(self.tree.run(), 1)
+
     def test_title_mismatch_fails(self):
         self.tree.beta.write_text(BETA.replace("### task-02: Second", "### task-02: Other"))
         self.assertEqual(self.tree.run(), 1)
