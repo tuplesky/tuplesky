@@ -2,10 +2,13 @@
 import ipaddress, json, os, pathlib, re, socket, struct, subprocess, sys, time
 
 env=os.environ
-role=env['ROLE']
-other={'server':'client','client':'server'}[role]
-here=1 if role=='server' else 2
-peer=3-here
+slot=int(env['SLOT'])
+slots=json.loads(env['SLOTS'])
+plans=env['PLANS'].split(',')
+assert 1<=slot<=len(slots)<=18 and len(plans)*2<=len(slots)
+assert all(re.fullmatch(r'(normal|cpu|net|long|stall|slow25|smooth):(30|60|120)',s) for s in plans)
+def addr(i):
+    return f'10.32.81.{i}'
 work=pathlib.Path(env['RUNNER_TEMP'])/'duet'
 work.mkdir(exist_ok=True,mode=0o700)
 port=51820
@@ -46,28 +49,80 @@ if sys.argv[1]=='prepare':
     ip,po=address()
     assert ipaddress.IPv4Address(ip).is_global
     print('Public mapping preserves UDP port',po==port,flush=True)
-    (work/'endpoint.json').write_text(json.dumps(dict(ip=ip,port=po,public=public,role=role,run=env['GITHUB_RUN_ID'])))
-elif sys.argv[1]=='join':
-    folder=work/'peer'
-    name='endpoint-'+env['PAIR']+'-'+other
-    for _ in range(48):
-        p=subprocess.run(['gh','run','download',env['GITHUB_RUN_ID'],'--repo',env['GITHUB_REPOSITORY'],
-            '-n',name,'-D',str(folder)],stderr=subprocess.DEVNULL)
-        if not p.returncode: break
-        time.sleep(5)
-    else: raise RuntimeError('peer endpoint unavailable')
-    obj=json.loads((folder/'endpoint.json').read_text())
-    assert obj['run']==env['GITHUB_RUN_ID'] and obj['role']==other
+    (work/'endpoint.json').write_text(json.dumps(dict(ip=ip,port=po,public=public,slot=slot,run=env['GITHUB_RUN_ID'])))
+
+from concurrent.futures import ThreadPoolExecutor
+import statistics
+
+def collect(kind):
+    dest=work/kind
+    for _ in range(60):
+        try:
+            rows=json.loads(out('gh','api',f"/repos/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}/artifacts?per_page=100"))['artifacts']
+            if all(any(a['name']==f'{kind}-{i}' for a in rows) for i in slots):
+                run('gh','run','download',env['GITHUB_RUN_ID'],'--repo',env['GITHUB_REPOSITORY'],
+                    '-p',kind+'-*','-D',str(dest))
+                return {i:json.loads((dest/f'{kind}-{i}'/(kind+'.json')).read_text()) for i in slots}
+        except subprocess.CalledProcessError:
+            pass
+        time.sleep(6)
+    raise RuntimeError('incomplete runner set')
+
+def public(i):
+    obj=json.loads((work/'endpoint'/f'endpoint-{i}'/'endpoint.json').read_text())
+    assert obj['run']==env['GITHUB_RUN_ID'] and obj['slot']==i
     assert ipaddress.IPv4Address(obj['ip']).is_global and 1024<=obj['port']<=65535
     assert re.fullmatch(r'[A-Za-z0-9+/]{43}=',obj['public'])
+    return obj['public']
+
+def ping(i):
+    for _ in range(24):
+        r=subprocess.run(['ping','-n','-c','1','-W','1',addr(i)],capture_output=True)
+        if r.returncode==0:
+            p=subprocess.run(['ping','-n','-c','12','-i','0.2','-W','1',addr(i)],capture_output=True,text=True)
+            t=[float(x) for x in re.findall(r'time[=<]([\d.]+) ms',p.stdout)]
+            if len(t)>=10: return statistics.median(t)
+        time.sleep(.5)
+    return 1e6
+
+if sys.argv[1]=='join':
+    endpoints=collect('endpoint')
     run('sudo','ip','link','add','bench0','type','wireguard')
-    run('sudo','ip','addr','add',f'10.32.81.{here}/30','dev','bench0')
-    run('sudo','wg','set','bench0','listen-port',str(port),'private-key',str(work/'private'),
-        'peer',obj['public'],'allowed-ips',f'10.32.81.{peer}/32','endpoint',f"{obj['ip']}:{obj['port']}",
-        'persistent-keepalive','5')
+    run('sudo','ip','addr','add',addr(slot)+'/24','dev','bench0')
+    run('sudo','wg','set','bench0','listen-port',str(port),'private-key',str(work/'private'))
+    peers=[i for i in slots if i!=slot]
+    for i in peers:
+        run('sudo','wg','set','bench0','peer',public(i),'allowed-ips',addr(i)+'/32',
+            'endpoint',f"{endpoints[i]['ip']}:{endpoints[i]['port']}",'persistent-keepalive','5')
     run('sudo','ip','link','set','bench0','mtu','1400','up')
-    for _ in range(18):
-        if subprocess.run(['ping','-q','-c','1','-W','1',f'10.32.81.{peer}'],stdout=subprocess.DEVNULL).returncode==0: break
-        time.sleep(1)
-    else: raise RuntimeError('no handshakes between runners')
-    run('ping','-q','-c','20','-i','0.15',f'10.32.81.{peer}')
+    with ThreadPoolExecutor(max_workers=len(peers)) as pool:
+        times=dict(zip(peers,pool.map(ping,peers)))
+    print('Edge RTT ms',times)
+    (work/'rates.json').write_text(json.dumps(times))
+if sys.argv[1]=='select':
+    table=collect('rates')
+    edges=sorted((max(table[i][str(j)],table[j][str(i)]),i,j) for i in slots for j in slots if i<j)
+    match=[]
+    used=set()
+    for d,i,j in edges:
+        if i not in used and j not in used and d<100 and len(match)<len(plans):
+            used.update((i,j))
+            match.append((plans[len(match)],i,j,d))
+    print('Plan, server, client, RTT ms',match)
+    assert len(match)==len(plans)
+    val={'ROLE':'unused'}
+    keep=None
+    for plan,i,j,d in match:
+        if slot not in (i,j): continue
+        cell,count=plan.split(':')
+        keep=j if slot==i else i
+        val=dict(ROLE='server' if slot==i else 'client',CELL=cell,COUNT=count,SERVER=addr(i),
+                 CLIENT=addr(j),PEER_SLOT=keep,RTT=d,PAIR=plan.replace(':','-'),IN_WAN='5@local' if cell=='net' else 'none')
+    for i in slots:
+        if i not in (slot,keep):
+            run('sudo','wg','set','bench0','peer',public(i),'remove')
+    if keep:
+        (work/'peer.pub').write_text(public(keep))
+        (work/'selection.json').write_text(json.dumps(dict(match=match,rates=table,slot=slot,env=val)))
+    with open(env['GITHUB_ENV'],'a') as f:
+        for k,v in val.items(): print(k,'=',v,sep='',file=f)

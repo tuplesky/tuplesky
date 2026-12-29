@@ -88,11 +88,7 @@ rc=0
 stall_pid=""
 export JEPSEN_CLOCK_MARKER="${JEPSEN_CPU_SAMPLES}.start"
 test ! -e "$JEPSEN_CLOCK_MARKER" || exit 1
-if [ "$CELL" = stall ] || [ "$CELL" = long ]; then
-  sudo python3 -Es "$(dirname "$0")/stall_trace.py" "$JEPSEN_CLOCK_MARKER" "$GITHUB_RUN_ID" "$TIME_LIMIT" "$RUNNER_TEMP/pause.so" "$CELL" &
-  stall_pid=$!
-fi
-python3 "$(dirname "$0")/isolated_cpu.py" "$JEPSEN_CLOCK_MARKER" "$TIME_LIMIT" "$SIDE" &
+python3 "$(dirname "$0")/duet.py" agent "$JEPSEN_CLOCK_MARKER" "$SIDE" &
 observer=$!
 # Task affinity is inherited by Leiningen, its JVM and the client subprocesses.
 # Docker's node processes are launched separately in the server cpuset.

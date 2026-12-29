@@ -2,7 +2,7 @@
 import re
 import sys
 
-lines = ("SLOT ", "AFFINITY ", "WINDOW ", "STALL ", "EXIT ", "ISOLATION ", "CELL ",
+lines = ("OBSERVED ", "SLOT ", "AFFINITY ", "WINDOW ", "STALL ", "EXIT ", "ISOLATION ", "CELL ",
          "## TupleSky:", "## etcd ", "**Verdict", "**Throughput:", "**Barrier", "**Runner CPU",
          "::error::", "::warning::", "##[error]", "OSError:", "RuntimeError:", "AssertionError:",
          "PermissionError:", "Traceback ", "FileNotFoundError:", "ValueError:", "taskset:")
