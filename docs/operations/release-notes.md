@@ -17,6 +17,11 @@ for it.
   change little.
 - **When.** Once the domain has activated `release-at-execution`. Until then
   a result waits for the execution's record, and nothing is held.
+- **What a stopped voter's own store can lack.** The last 20 ms of writes it
+  answered, where that was the time of one sync before. The cluster loses
+  nothing by it: a voter that restarts gets them from the quorum. A backup
+  taken from the stopped store does. The disaster recovery runbook now says
+  what to ask the voter before you stop it.
 - **Turning it off.** `append_hold_ms = 0` in `[journal]`. The default, 20,
   is the longest a record waits when no write comes and nothing asks for
   it.
