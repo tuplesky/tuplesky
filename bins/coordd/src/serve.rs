@@ -4762,16 +4762,18 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // asked to be durable, which costs nothing: whichever thread
         // makes it, a busy domain makes it soon. A request still waiting
         // at the next half has met no commit at all, so the domain is
-        // idle, and the projection is made durable here -- one empty
-        // durable commit on a thread with nothing else to do. Either way
-        // a working commit is durable within the interval.
+        // idle, and the materializer makes the projection durable with an
+        // empty commit: it writes up to half an interval of load, which
+        // this thread's next votes must not wait for. Either way a working
+        // commit is durable within the interval, and the time that takes.
         if let Some(turns) = &mut self.durable_projection
             && turns.take(std::time::Instant::now())
         {
             let store = self.backing.applier_mut().store_mut();
-            // A failure is said and left, as at the stop: the journal
-            // holds every record, and the next commit says whether
-            // the engine can still commit at all.
+            // A failure is said, a turn late where the materializer met
+            // it, and left, as at the stop: the journal holds every
+            // record, and the next commit says whether the engine can
+            // still commit at all.
             if let Err(e) = store.sync_idle_projections() {
                 eprintln!("the idle projection could not be made durable: {e}");
             }
