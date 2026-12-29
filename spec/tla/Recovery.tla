@@ -904,7 +904,7 @@ PreAccept(v, b, c) ==
        IN
        mark' = IF MarkerDone(v) THEN [mark EXCEPT ![v] = RowsWritten(v, D)]
                ELSE [mark EXCEPT ![v].late = @ \cup W,
-                                 ![v].com = @ \cup decided,
+                                 ![v].com = IF RowGhosts THEN @ \cup decided ELSE @,
                                  ![v].rel = @ \ decided,
                                  ![v].dem = @ \ decided,
                                  ![v].behind = IF RowGhosts THEN @ \cup {c} ELSE @]
