@@ -38,10 +38,9 @@ use std::sync::Arc;
 use coord_core::effect::CollectionId;
 use coord_journal_api::frontier::LOCAL_CHECKPOINT_FORMAT_V1;
 use coord_journal_api::record::RecordOrigin;
-use coord_storage::history::{HISTORY, HistoryImageV1, SegmentStore};
+use coord_storage::history::{HISTORY, HistoryImageV1, SegmentName, SegmentStore};
 use coord_storage::journaled::RecoveryImage;
 use coord_storage::lowering::{DurableMeta, ExecutionFrontier};
-use coord_storage::recovery_map::diverted;
 use coord_store_api::engine::{EngineError, OrderedRead, ScanRequest};
 use coord_store_api::envelope::AppliedStamp;
 use coord_store_api::registry::Collection;
@@ -131,7 +130,12 @@ impl LocalManifestV1 {
             part.extend_from_slice(&d.digest.0);
             parts.push(part);
         }
-        for s in &self.history.segments {
+        for s in self
+            .history
+            .segments
+            .iter()
+            .chain(&self.history.events.over.segments)
+        {
             let mut part = Vec::with_capacity(20);
             part.extend_from_slice(&s.first.to_be_bytes());
             part.extend_from_slice(&s.last.to_be_bytes());
@@ -144,6 +148,11 @@ impl LocalManifestV1 {
             part.extend_from_slice(&position.to_be_bytes());
             parts.push(part);
         }
+        let events = &self.history.events;
+        parts.push(events.from.key().to_vec());
+        for revision in &events.over.deleted {
+            parts.push(revision.to_be_bytes().to_vec());
+        }
         // How many of each kind of part there are, so that no part of one
         // list can stand for one of another.
         let counts = [
@@ -151,6 +160,8 @@ impl LocalManifestV1 {
             self.chunks.len(),
             self.history.segments.len(),
             self.history.deleted.len(),
+            events.over.segments.len(),
+            events.over.deleted.len(),
         ];
         parts.push(
             counts
@@ -240,11 +251,11 @@ impl LocalCheckpointV1 {
             .iter()
             .flat_map(|chunk| chunk.rows.iter())
             .map(|row| (CollectionId(row.collection), &row.key, &row.value))
-            .filter(|(collection, _, _)| diverted(*collection));
+            .filter(|(collection, key, _)| manifest.history.recovers(*collection, key));
         let image = RecoveryImage::of_rows(meta, rows)?;
         match segments {
             Some(segments) => Ok(image.keep_history_in(segments, &manifest.history)?),
-            None if manifest.history == HistoryImageV1::default() => Ok(image),
+            None if !manifest.history.is_over_segments() => Ok(image),
             None => Err(LocalError::History),
         }
     }
@@ -458,9 +469,28 @@ pub fn export_local<V: OrderedRead>(
     represented: LocalJournalSeq,
     limits: &LocalLimits,
 ) -> Result<LocalCheckpointV1, LocalError> {
-    let (manifest, Buffered(chunks)) = export_into(
+    export_local_over(
         view,
         &HistoryImageV1::default(),
+        origin,
+        represented,
+        limits,
+    )
+}
+
+/// [`export_local`] of a view whose rows of executed history and of the event
+/// log lie over what `history` says
+/// ([`GatedView::for_image`](coord_storage::GatedView::for_image)).
+pub fn export_local_over<V: OrderedRead>(
+    view: &V,
+    history: &HistoryImageV1,
+    origin: RecordOrigin,
+    represented: LocalJournalSeq,
+    limits: &LocalLimits,
+) -> Result<LocalCheckpointV1, LocalError> {
+    let (manifest, Buffered(chunks)) = export_into(
+        view,
+        history,
         origin,
         represented,
         limits,
@@ -643,13 +673,18 @@ pub(crate) fn check_manifest(manifest: &LocalManifestV1, chunks: usize) -> Resul
         return Err(LocalError::Chunks);
     }
     // A run of segments with no gap, and tombstones of history alone.
-    let segments = &manifest.history.segments;
-    let run = segments.iter().all(|s| 0 < s.first && s.first <= s.last)
-        && segments
-            .windows(2)
-            .all(|two| two[0].last.checked_add(1) == Some(two[1].first));
+    let history = &manifest.history;
+    let run = |segments: &[SegmentName]| {
+        segments.iter().all(|s| 0 < s.first && s.first <= s.last)
+            && segments
+                .windows(2)
+                .all(|two| two[0].last.checked_add(1) == Some(two[1].first))
+    };
     let ours = |id: u16| HISTORY.iter().any(|c| c.id().0 == id);
-    if !run || !manifest.history.deleted.iter().all(|(id, _)| ours(*id)) {
+    if !run(&history.segments)
+        || !run(&history.events.over.segments)
+        || !history.deleted.iter().all(|(id, _)| ours(*id))
+    {
         return Err(LocalError::History);
     }
     Ok(())
@@ -949,6 +984,7 @@ pub fn install_local<E: coord_store_api::engine::LocalEngine>(
     let mut pending_rows = 0u32;
     let mut pending_bytes = 0usize;
     let mut txn = engine.begin_write()?;
+    let history = &checkpoint.manifest.history;
     for chunk in &checkpoint.chunks {
         for row in &chunk.rows {
             let collection = Collection::from_id(CollectionId(row.collection)).ok_or(
@@ -959,7 +995,8 @@ pub fn install_local<E: coord_store_api::engine::LocalEngine>(
             // The protocol rows, pending payloads and retry window are
             // the recovery map's, which the attach rebuilds from the
             // image: the projection holds none (task-d117, steps 2, 3).
-            if diverted(collection.id()) {
+            // Nor any event row from where the event log begins on (step 4).
+            if !history.installs(collection.id(), &row.key) {
                 continue;
             }
             txn.put(collection.id(), &row.key, &row.value)?;

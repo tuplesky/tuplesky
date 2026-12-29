@@ -11612,9 +11612,41 @@ trace; three rounds gave 1.04x the operations (1.01 to 1.07) and a p99 of
 is mostly CPU: five voters need 2.7 of the 3 CPUs they have, and each is
 runnable without one for about as long as it runs.
 
-What grows with a run now is `events_v1`: about 590 B a write (the value
-before and after, and their metadata), kept until compaction and copied
-into every image. It was 97% of an image after two minutes of writes, 158
-MB. Without it the device's bytes an operation stay flat, at 28 KiB,
-where they rise past 36 with it. It is a log by revision, as history is
-one by position, so it can go to segments the same way.
+**The event log in segments** (task-d117, step 4). What grew with a run
+after that was `events_v1`: about 590 B a write (the value before and
+after, and their metadata), kept until compaction and copied into every
+image. It was 97% of an image after two minutes of writes, 158 MB. It is a
+log by revision, as history is one by position, so it is kept the same way.
+Run 52522236791, nine runners (two 6973P-C, 6975P-C, 8573C, EPYC 9V45 and
+9V74, three Neoverse-N2), three rounds, medians over the runners of the
+ratio to etcd, the p99 of puts, the bytes at the device an operation and
+the resident set:
+
+| load | history alone in segments | the event log too | etcd |
+|---|---|---|---|
+| 30 writers | 0.85x, 20 ms, 37 KiB, 222 MiB | 0.91x, 15 ms, 31 KiB, 204 MiB | 14 ms, 14 KiB, 178 MiB |
+| 30, mixed | 1.03x, 15 ms, 26 KiB, 163 MiB | 1.07x, 13 ms, 22 KiB, 143 MiB | 13 ms, 12 KiB, 221 MiB |
+| 120 writers | 0.65x, 49 ms, 33 KiB, 231 MiB | 0.69x, 43 ms, 28 KiB, 210 MiB | 38 ms, 8 KiB, 171 MiB |
+| 120, mixed | 0.83x, 40 ms, 23 KiB, 228 MiB | 0.85x, 35 ms, 19 KiB, 205 MiB | 34 ms, 7 KiB, 276 MiB |
+
+30 mixed callers are ahead of etcd on every one of the nine (1.03 to
+1.27x). At 120 the difference that is left is CPU: 554 µs an operation
+against 418 for writes.
+
+With each voter on a disk of its own held to 3,000 writes a second and 125
+MB/s, on one machine: 30 writers 1.16x the operations of the build before
+(two rounds) and a p99 of 18 ms against 62; 120 writers 1.14x and 67 against
+123 (etcd's 38). With a `Compact` every 25,000 puts: 1.13x (three rounds,
+1.08 to 1.19) and 36 against 66 ms, at the same CPU.
+
+The first build of it was wrong about memory: 201 MiB after 300,000 writes
+where the one before had 171. A heap profile had 47 MiB of event rows in
+memory, some 60,000 where 8,000 were expected. The rows a segment holds
+left at the rate new ones came, one for one, and the next segment waits
+until they are gone, so the log only grew. Now four go for each that comes
+(145 MiB), and a test runs a load that never stops.
+
+**What is left in the projection** is the current rows. redb is 4.6% of the
+servers' CPU at 120 writers, so taking those out as well could save about
+that much CPU and some 9 KiB of the bytes an operation (inferred from the
+sizes), for a store of our own under every current read. Not taken.

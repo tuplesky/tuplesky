@@ -209,6 +209,47 @@ pub(super) proof fn lemma_taken(before: Segments, after: Segments, segment: Arc<
     }
 }
 
+/// `after` is what is left of `before` with some segments gone, each of
+/// which ends before `end`.
+pub open spec fn left_from(
+    before: Map<u64, Arc<Segment>>,
+    after: Map<u64, Arc<Segment>>,
+    end: u64,
+) -> bool {
+    &&& forall|f: u64| #[trigger]
+        after.contains_key(f) ==> before.contains_key(f) && after[f] == before[f]
+    &&& forall|f: u64| #[trigger]
+        before.contains_key(f) && !after.contains_key(f) ==> before[f].named().last < end
+}
+
+/// From `end` on, what is left shows what there was.
+pub(super) proof fn lemma_left_shows_the_same(before: Segments, after: Segments, end: u64)
+    requires
+        before.inv(),
+        after.inv(),
+        left_from(before.by_first@, after.by_first@, end),
+    ensures
+        forall|c: int, p: u64|
+            #![trigger after.shown(c, p)]
+            p >= end ==> after.shown(c, p) == before.shown(c, p),
+{
+    assert forall|c: int, p: u64| #![trigger after.shown(c, p)] p >= end implies after.shown(c, p)
+        == before.shown(c, p) by {
+        assert forall|f: u64|
+            held_by(before.by_first@, f, p) == #[trigger] held_by(after.by_first@, f, p) by {
+            if held_by(before.by_first@, f, p) {
+                assert(before.by_first@.contains_key(f));
+            }
+        }
+        if exists|f: u64| held_by(before.by_first@, f, p) {
+            let f = choose|f: u64| held_by(before.by_first@, f, p);
+            before.lemma_one_holds(f, p);
+            assert(held_by(after.by_first@, f, p));
+            after.lemma_one_holds(f, p);
+        }
+    }
+}
+
 /// `r` is `position` or past it, on the side a walk goes to.
 pub open spec fn next_of(r: Option<u64>, position: u64, back: bool) -> bool {
     r matches Some(at) ==> if back {
@@ -256,6 +297,14 @@ pub open spec fn alike(a: Layer, b: Layer) -> bool {
         #![trigger a.shown(c, p)]
         #![trigger b.shown(c, p)]
         0 <= c < COLUMNS ==> a.shown(c, p) == b.shown(c, p)
+}
+
+/// A reader that asks for nothing before `first` sees the same in both.
+pub open spec fn alike_from(a: Layer, b: Layer, first: u64) -> bool {
+    forall|c: int, p: u64|
+        #![trigger a.shown(c, p)]
+        #![trigger b.shown(c, p)]
+        0 <= c < COLUMNS && p >= first ==> a.shown(c, p) == b.shown(c, p)
 }
 
 /// Where `now` has no word, it shows what `from` does.
@@ -375,9 +424,12 @@ pub ghost enum Step {
     Put(int, u64, Option<Seq<u8>>),
     /// A write of segments begins, fails or is taken, or rows are let go of.
     Inside,
+    /// What lies before a position is forgotten: nobody asks for it again.
+    Forget(u64),
 }
 
-/// What a reader sees after `step`: nothing `Inside` shows.
+/// What a reader sees after `step`: nothing `Inside` shows, and nothing
+/// from its position on does of `Forget`.
 pub open spec fn stepped(before: Layer, after: Layer, step: Step) -> bool {
     match step {
         Step::Put(column, position, row) => forall|c: int, p: u64|
@@ -388,6 +440,22 @@ pub open spec fn stepped(before: Layer, after: Layer, step: Step) -> bool {
                 before.shown(c, p)
             }),
         Step::Inside => alike(after, before),
+        Step::Forget(first) => alike_from(after, before, first),
+    }
+}
+
+/// The position before which something was forgotten: nothing, at zero.
+pub open spec fn forgotten(steps: Seq<Step>) -> u64
+    decreases steps.len(),
+{
+    if steps.len() == 0 {
+        0
+    } else {
+        let before = forgotten(steps.drop_last());
+        match steps.last() {
+            Step::Forget(first) if first > before => first,
+            _ => before,
+        }
     }
 }
 
@@ -410,7 +478,7 @@ pub open spec fn table(start: spec_fn(int, u64) -> Option<Seq<u8>>, steps: Seq<S
                 } else {
                     before(c, p)
                 },
-            Step::Inside => before,
+            Step::Inside | Step::Forget(_) => before,
         }
     }
 }
@@ -436,14 +504,14 @@ pub open spec fn runs_through(states: Seq<Layer>, steps: Seq<Step>) -> bool {
 }
 
 /// A history reads as the one table its puts make, whatever was written,
-/// taken and let go of between them.
+/// taken and let go of between them, from where nothing was forgotten on.
 pub proof fn theorem_history_is_one_table(states: Seq<Layer>, steps: Seq<Step>)
     requires
         runs_through(states, steps),
     ensures
         forall|c: int, p: u64|
             #![trigger states.last().shown(c, p)]
-            0 <= c < COLUMNS ==> states.last().shown(c, p) == table(
+            0 <= c < COLUMNS && p >= forgotten(steps) ==> states.last().shown(c, p) == table(
                 |c: int, p: u64| states[0].shown(c, p),
                 steps,
             )(c, p),
@@ -478,7 +546,8 @@ proof fn lemma_only_puts_count(start: spec_fn(int, u64) -> Option<Seq<u8>>, step
 
 /// A boot reads what the node it follows did: a history laid from an image
 /// that shows the same, and given the same rows from the journal, whatever
-/// either wrote to segments meanwhile.
+/// either wrote to segments meanwhile, from where neither forgot anything
+/// on.
 pub proof fn theorem_a_boot_reads_the_same(
     lived: Seq<Layer>,
     lived_steps: Seq<Step>,
@@ -491,7 +560,15 @@ pub proof fn theorem_a_boot_reads_the_same(
         alike(lived[0], booted[0]),
         puts(lived_steps) == puts(booted_steps),
     ensures
-        alike(lived.last(), booted.last()),
+        alike_from(
+            lived.last(),
+            booted.last(),
+            if forgotten(lived_steps) > forgotten(booted_steps) {
+                forgotten(lived_steps)
+            } else {
+                forgotten(booted_steps)
+            },
+        ),
 {
     theorem_history_is_one_table(lived, lived_steps);
     theorem_history_is_one_table(booted, booted_steps);

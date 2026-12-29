@@ -10,8 +10,9 @@ use coord_store_api::seq::StoreSeq;
 use coord_types::identity::{Digest32, HashDomain};
 use coord_types::ids::{ConfigurationEpoch, ExecutionPosition};
 
+use crate::history::events::EventAt;
 use crate::intake::{Assigned, Assigner};
-use crate::recovery_map::{RecoveryDelta, diverted};
+use crate::recovery_map::{RecoveryDelta, RecoveryMap, diverted};
 use serde::{Deserialize, Serialize};
 
 /// Digest of one batch bound to its guard context.
@@ -296,10 +297,27 @@ impl Lowered {
         }
     }
 
-    /// The changes to the recovery map lowered so far, taken.
-    pub fn take_recovery(&mut self) -> RecoveryDelta {
+    /// The changes to the recovery map lowered so far, taken: `map` is the
+    /// one they were lowered over, whose event log begins at `events_from`
+    /// after them.
+    pub(crate) fn take_recovery(
+        &mut self,
+        map: &RecoveryMap,
+        events_from: EventAt,
+    ) -> Result<RecoveryDelta, EngineError> {
         let base = RecoveryDelta::over(0);
-        std::mem::replace(&mut self.recovery, base)
+        std::mem::replace(&mut self.recovery, base).staged(map, events_from)
+    }
+
+    /// The row under `key` as this commit left it, if it is the recovery
+    /// map's and the commit changed it.
+    pub(crate) fn recovery_row(
+        &self,
+        collection: CollectionId,
+        key: &[u8],
+    ) -> Option<Option<Vec<u8>>> {
+        let row = self.recovery.row(collection, key)?;
+        Some(row.map(<[u8]>::to_vec))
     }
 
     /// Lower the record at `seq` as [`lower_record`] does, reading `base`
@@ -367,7 +385,7 @@ impl Lowered {
     /// Rows under other keys never depend on where a meta row stands, so
     /// the commit leaves the same rows; the key index saw every one of
     /// them as it was assigned, before it got here.
-    fn keep(&mut self, update: StoreUpdate) {
+    pub(crate) fn keep(&mut self, update: StoreUpdate) {
         match self.mode {
             Mode::Projection => {}
             Mode::Diverting | Mode::MemoryOnly if diverted(update.collection) => {

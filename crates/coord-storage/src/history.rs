@@ -27,6 +27,9 @@
 //! own. The earlier file goes when nothing names it: neither a view nor the
 //! local image the journal's pointer selects.
 //!
+//! The event rows are kept in the same way, in segments of their own by
+//! revision ([`events`]).
+//!
 //! What a reader sees never changes by a segment being written, taken or
 //! written again: [`layer`] is that part, and Verus proves it. [`file`] is
 //! what its proofs take on trust of a segment on disk.
@@ -47,6 +50,7 @@ use coord_store_api::registry::Collection;
 use coord_types::LocalJournalSeq;
 use serde::{Deserialize, Serialize};
 
+pub mod events;
 pub mod file;
 pub mod layer;
 pub mod rows;
@@ -81,17 +85,29 @@ pub(crate) fn column(collection: CollectionId) -> Option<usize> {
     HISTORY.iter().position(|c| c.id() == collection)
 }
 
+/// The segments a local image names, of executed history and of the event
+/// log: while they are held, their files stay.
+#[derive(Clone, Debug)]
+pub struct ImageSegments([Segments; 2]);
+
+impl ImageSegments {
+    /// What the rows in memory of both lie over.
+    pub(crate) fn under(history: &History, events: &events::EventLog) -> Self {
+        ImageSegments([history, events.revisions()].map(|log| log.segments().clone()))
+    }
+}
+
 /// The segments under each local image a crash now may boot from, by the
 /// sequence the image represents: the published one's, and those of images
 /// whose pointer may be in the journal. Holding them keeps their files.
 #[derive(Debug)]
 pub(crate) struct Imaged {
-    held: Vec<(LocalJournalSeq, Segments)>,
+    held: Vec<(LocalJournalSeq, ImageSegments)>,
 }
 
 impl Imaged {
     /// The segments of the image an attach was made from.
-    pub(crate) fn from(represented: LocalJournalSeq, segments: Segments) -> Self {
+    pub(crate) fn from(represented: LocalJournalSeq, segments: ImageSegments) -> Self {
         let mut imaged = Imaged { held: Vec::new() };
         imaged.hold(represented, segments);
         imaged
@@ -99,7 +115,7 @@ impl Imaged {
 
     /// Hold those of an image at `represented`, whose pointer may be in the
     /// journal from here on.
-    pub(crate) fn hold(&mut self, represented: LocalJournalSeq, segments: Segments) {
+    pub(crate) fn hold(&mut self, represented: LocalJournalSeq, segments: ImageSegments) {
         if cfg!(feature = "negative-control-forget-an-images-segments") {
             return;
         }
@@ -117,7 +133,7 @@ impl Imaged {
 /// next attach is made from.
 impl Drop for Imaged {
     fn drop(&mut self) {
-        for (_, segments) in &self.held {
+        for segments in self.held.iter().flat_map(|(_, held)| &held.0) {
             if let Some(store) = segments.store() {
                 store.close();
             }
@@ -182,6 +198,43 @@ pub struct HistoryImageV1 {
     pub segments: Vec<SegmentName>,
     /// The tombstones in memory: a collection and a position each.
     pub deleted: Vec<(u16, u64)>,
+    /// The event log's.
+    pub events: events::EventsImageV1,
+}
+
+impl HistoryImageV1 {
+    /// Whether the image's row of `collection` under `key` is one of the
+    /// projection's that an install writes. An image that says nothing of an
+    /// event log has every event row there is, and an install writes them
+    /// all.
+    pub fn installs(&self, collection: CollectionId, key: &[u8]) -> bool {
+        if collection == Collection::EventsV1.id() {
+            self.events == events::EventsImageV1::default() || !self.logs(key)
+        } else {
+            !crate::recovery_map::diverted(collection)
+        }
+    }
+
+    /// Whether the image's row of `collection` under `key` is one of the
+    /// recovery map's.
+    pub fn recovers(&self, collection: CollectionId, key: &[u8]) -> bool {
+        if collection == Collection::EventsV1.id() {
+            self.logs(key)
+        } else {
+            crate::recovery_map::diverted(collection)
+        }
+    }
+
+    /// Whether the event row under `key` is from where the log begins on.
+    fn logs(&self, key: &[u8]) -> bool {
+        key >= self.events.from.key().as_slice()
+    }
+
+    /// Whether its rows lie over any segment.
+    pub fn is_over_segments(&self) -> bool {
+        let logs = [&self.segments, &self.events.over.segments];
+        logs.iter().any(|segments| !segments.is_empty())
+    }
 }
 
 /// Segments to write, off the loop: [`History::due`] made it, and
@@ -303,6 +356,7 @@ impl History {
         HistoryImageV1 {
             segments: self.segments().names(),
             deleted: deleted.collect(),
+            events: events::EventsImageV1::default(),
         }
     }
 
@@ -320,6 +374,11 @@ impl History {
     /// Put `value` at `position`, or a tombstone.
     pub(crate) fn put(&mut self, column: usize, position: u64, value: Option<&[u8]>) {
         self.put_row(column, position, value.map(Arc::from));
+    }
+
+    /// Whether a job that [`Self::due`] made is out.
+    pub(crate) const fn is_writing(&self) -> bool {
+        self.writing.is_some()
     }
 
     /// Segments to write, if enough of the memory's rows are past the last:
@@ -573,8 +632,9 @@ mod tests {
         assert_eq!(segments.row(0, 3).unwrap(), Some(vec![1]));
         // So does an image's hold, until a later image is published.
         let at = |n| LocalJournalSeq::new(n).unwrap();
-        let mut imaged = Imaged::from(at(3), pinned);
-        imaged.hold(at(5), segments.clone());
+        let held = |segments| ImageSegments([segments, Segments::none(None)]);
+        let mut imaged = Imaged::from(at(3), held(pinned));
+        imaged.hold(at(5), held(segments.clone()));
         assert_eq!(
             files.list().unwrap().len(),
             2,

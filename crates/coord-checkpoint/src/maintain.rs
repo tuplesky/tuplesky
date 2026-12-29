@@ -51,7 +51,7 @@ use coord_journal_api::RecordOrigin;
 use coord_journal_api::frontier::CheckpointPointerV1;
 use coord_journal_api::stream::{ShardId, StorageStreamId};
 use coord_storage::JournaledDomain;
-use coord_storage::history::{History, HistoryImageV1, HistoryJob, HistoryWritten, Segments};
+use coord_storage::history::{HistoryImageV1, HistoryJob, HistoryWritten, ImageSegments};
 use coord_storage::journaled::{
     JournaledError, JournaledStore, PublishPhases, Published, RecoveryImage,
 };
@@ -207,9 +207,11 @@ impl ImagePace {
 /// is produced, and a deadline bounds how long that may take.
 pub struct Pinned<V> {
     view: GatedView<V>,
-    /// The executed history the view's rows of it lie over (task-d117,
-    /// step 4).
-    history: History,
+    /// What the view's rows of executed history and of the event log lie
+    /// over (task-d117, step 4).
+    history: HistoryImageV1,
+    /// The segments that names.
+    segments: ImageSegments,
     origin: RecordOrigin,
     represented: LocalJournalSeq,
     pin: Duration,
@@ -249,12 +251,11 @@ impl<V: OrderedRead> Pinned<V> {
     ) -> Result<Written, BaselineError> {
         let started = Instant::now();
         let mut written = 0;
-        let history = self.history.image();
         let (chunks, abandoned) = {
             let bounded = Bounded::new(self.view.view(), deadline);
             let chunks = images.stream_chunks(
                 &bounded,
-                &history,
+                &self.history,
                 self.origin,
                 self.represented,
                 limits,
@@ -285,7 +286,7 @@ impl<V: OrderedRead> Pinned<V> {
         // is the rest of it, so the two still add up to the step.
         Ok(Written {
             pointer: image.pointer,
-            segments: self.history.segments().clone(),
+            segments: self.segments,
             pin: self.pin,
             export: took.saturating_sub(image.write),
             write: image.write,
@@ -300,7 +301,7 @@ pub struct Written {
     /// The pointer that would select it.
     pub pointer: CheckpointPointerV1,
     /// The segments it names, whose files stay while they are held.
-    pub segments: Segments,
+    pub segments: ImageSegments,
     /// How long the pin took.
     pub pin: Duration,
     /// How long producing the image took, and waiting where it was paced.
@@ -556,10 +557,11 @@ where
             .ok_or(BaselineError::Unattached)?
             .recovery_snapshot()?;
         let represented = view.meta().stamp.journal_seq();
-        let (view, history) = view.for_image();
+        let (view, history, segments) = view.for_image();
         Ok(Some(Pinned {
             view,
             history,
+            segments,
             origin,
             represented,
             pin: started.elapsed(),

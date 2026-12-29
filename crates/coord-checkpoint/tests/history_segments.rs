@@ -7,6 +7,7 @@
 //! image names. Crashes at each operation of a write are
 //! `publication_crash.rs`'s.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,13 +20,17 @@ use coord_core::outbox::BarrierAllocator;
 use coord_journal_api::stream::ShardId;
 use coord_journal_raft_engine::{JournalIdentity, JournalOptions, RaftEngineJournal};
 use coord_redb_faultkit as rkit;
+use coord_state::{KvEntry, KvEventKind};
 use coord_storage::JournaledDomain;
+use coord_storage::codecs;
+use coord_storage::compaction::{GcBudget, GcDriver, GcTurn};
 use coord_storage::journaled::{
     DurableCadence, JournalLimits, JournaledStore, Submission, TransitionKind,
 };
+use coord_storage::kv_index::KvIndex;
 use coord_storage_redb::RedbEngine;
-use coord_store_api::engine::{EngineError, ErrorClass, OrderedRead};
-use coord_store_api::registry::Collection;
+use coord_store_api::engine::{EngineError, ErrorClass, OrderedRead, ScanRequest};
+use coord_store_api::registry::{Collection, meta_fields};
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::*;
@@ -43,6 +48,8 @@ struct Node {
     dir: tempfile::TempDir,
     /// What the projection's last boot left of it, in memory.
     projection: Arc<rkit::Shared>,
+    /// What of its writes since its last sync the next boot finds.
+    tail: rkit::Tail,
     boots: u64,
 }
 
@@ -58,6 +65,7 @@ impl Node {
         Node {
             dir: tempfile::tempdir().unwrap(),
             projection: rkit::FaultBackend::new(Vec::new(), rkit::FaultPlan::default()).1,
+            tail: rkit::Tail::All,
             boots: 0,
         }
     }
@@ -91,7 +99,7 @@ impl Node {
         } else {
             RaftEngineJournal::open_existing(&root, identity, &options).unwrap()
         };
-        let left = self.projection.volatile();
+        let left = self.projection.crash_image(self.tail);
         let (backend, projection) = rkit::FaultBackend::new(left, rkit::FaultPlan::default());
         self.projection = projection;
         let engine = if self.boots == 1 {
@@ -134,7 +142,9 @@ fn ballot() -> Ballot {
 }
 
 fn command(at: u64) -> CommandId {
-    CommandId(Digest32([at as u8; 32]))
+    let mut id = [at as u8; 32];
+    id[..8].copy_from_slice(&at.to_be_bytes());
+    CommandId(Digest32(id))
 }
 
 fn payload(at: u64) -> Vec<u8> {
@@ -145,6 +155,13 @@ impl Boot {
     /// Execute the commands at `positions`, one flush each.
     fn execute(&mut self, positions: std::ops::RangeInclusive<u64>) {
         for at in positions {
+            self.execute_with(at, Vec::new());
+        }
+    }
+
+    /// Execute the command at `at`, which also writes `more`.
+    fn execute_with(&mut self, at: u64, more: Vec<StoreUpdate>) {
+        {
             let store = self.domain.store_mut();
             let base = store.application_base(A).unwrap();
             let position = ExecutionPosition::new(at).unwrap();
@@ -169,7 +186,7 @@ impl Boot {
                     batch: PersistBatch {
                         barrier: self.barriers.allocate(),
                         base: Some(base),
-                        updates: vec![
+                        updates: [
                             update(Collection::KvCurrentV1, b"key".to_vec(), payload(at)),
                             update(
                                 Collection::PayloadV1,
@@ -177,7 +194,10 @@ impl Boot {
                                 payload(at),
                             ),
                             executed.unwrap(),
-                        ],
+                        ]
+                        .into_iter()
+                        .chain(more)
+                        .collect(),
                     },
                 })
                 .unwrap();
@@ -422,4 +442,240 @@ fn a_failed_write_leaves_its_rows_and_is_tried_again() {
     boot.publish();
     drop(boot);
     node.start().unwrap().check(20);
+}
+
+/// Where an event row is: its revision and ordinal.
+type At = (u64, u32);
+
+/// The event rows of a store that never compacted one, with the key and the
+/// byte put there, or none for a delete.
+#[derive(Default)]
+struct Events {
+    rows: BTreeMap<At, (Vec<u8>, Option<u8>)>,
+    floor: u64,
+}
+
+const NAMESPACE: NamespaceId = NamespaceId([9; 16]);
+
+impl Events {
+    /// The next command's rows: a few keys', most often one.
+    fn write(&mut self, at: u64, bits: &mut impl FnMut(u64) -> u64) -> Vec<StoreUpdate> {
+        let revision = KvRevision::new(at).unwrap();
+        let mut updates = vec![StoreUpdate {
+            collection: Collection::MetaV1.id(),
+            key: meta_fields::KV_REVISION.to_vec(),
+            value: Some(codecs::encode_counter(at).unwrap()),
+        }];
+        let (first, count) = (bits(7), [1, 1, 1, 0, 5][bits(5) as usize]);
+        for ordinal in 0..count {
+            let key = vec![b'a' + ((first + u64::from(ordinal)) % 7) as u8];
+            let value = (bits(5) > 0).then_some(at as u8);
+            let entry = value.map(|value| KvEntry {
+                value: vec![value; 30],
+                create_revision: revision,
+                mod_revision: revision,
+                version: 1,
+                lease: None,
+                lease_generation: None,
+            });
+            let record = codecs::EventRecordV1 {
+                kind: if entry.is_some() {
+                    KvEventKind::Put
+                } else {
+                    KvEventKind::Delete
+                },
+                namespace: NAMESPACE,
+                key: key.clone(),
+                entry,
+                prev: None,
+            };
+            updates.push(StoreUpdate {
+                collection: Collection::EventsV1.id(),
+                key: codecs::event_key(revision, ordinal),
+                value: Some(codecs::encode_event(&record).unwrap()),
+            });
+            self.rows.insert((at, ordinal), (key, value));
+        }
+        if bits(8) == 0 {
+            // A `Compact`, to somewhere before.
+            self.floor = self.floor.max(bits(at));
+            updates.push(StoreUpdate {
+                collection: Collection::MetaV1.id(),
+                key: meta_fields::RETENTION_FLOOR.to_vec(),
+                value: Some(codecs::encode_counter(self.floor).unwrap()),
+            });
+        }
+        updates
+    }
+
+    /// The newest row of each key before `end`.
+    fn newest(&self, end: u64) -> BTreeMap<&[u8], (&At, Option<u8>)> {
+        let before = self.rows.range(..(end, 0));
+        let newest = before.map(|(at, (key, value))| (key.as_slice(), (at, *value)));
+        newest.collect()
+    }
+
+    /// `boot` has every row a read from the floor on needs, none that was
+    /// never written, and once it has `collected` to the floor no other
+    /// below it. Its key index is the one its rows make.
+    fn check(&self, boot: &Boot, collected: bool, case: &str) {
+        let gated = boot.domain.store().reader(A).unwrap().snapshot().unwrap();
+        let mut there = BTreeMap::new();
+        let mut request = ScanRequest::all(5, 1 << 20);
+        loop {
+            let page = gated.view().scan_page(Collection::EventsV1.id(), &request);
+            let page = page.unwrap();
+            request.resume_after = page.rows.last().map(|row| row.key.clone());
+            for row in page.rows {
+                let (revision, ordinal) = codecs::decode_event_key(&row.key).unwrap();
+                let record = codecs::decode_event(&row.value).unwrap();
+                let value = record.entry.map(|entry| {
+                    assert_eq!(entry.value, vec![entry.value[0]; 30], "{case}");
+                    entry.value[0]
+                });
+                there.insert((revision.get(), ordinal), (record.key, value));
+            }
+            if page.exhausted {
+                break;
+            }
+        }
+        for (at, row) in &there {
+            assert_eq!(self.rows.get(at), Some(row), "{case}: {at:?}");
+        }
+        for at in self.rows.range((self.floor, 0)..).map(|(at, _)| at) {
+            assert!(there.contains_key(at), "{case}: {at:?} above the floor");
+        }
+        for (at, value) in self.newest(self.floor + 1).values() {
+            let read = value.is_none() || there.contains_key(*at);
+            assert!(read, "{case}: {at:?}, what a read at the floor finds");
+        }
+        if collected {
+            let kept = self.newest(self.floor);
+            for at in there.range(..(self.floor, 0)).map(|(at, _)| at) {
+                let one = kept
+                    .values()
+                    .any(|(kept, value)| *kept == at && value.is_some());
+                assert!(one, "{case}: {at:?} is kept for nobody");
+            }
+        }
+        let built = KvIndex::build(gated.view()).unwrap();
+        assert_eq!(
+            gated.with_kv_index(KvIndex::clone).unwrap(),
+            built,
+            "{case}"
+        );
+    }
+}
+
+/// Commands, compactions in small steps, segments written while more commit,
+/// images, and crashes that leave the projection anywhere back to the last
+/// image, in a random order: the event rows are always what a store that
+/// keeps every one would answer from, and what compaction is done with is
+/// gone, files and all.
+#[test]
+fn compaction_moves_the_event_log_on_and_a_crash_leaves_every_row_a_read_needs() {
+    let (mut crashes, mut moved, mut collections) = (0, 0, 0);
+    for seed in 1..=24u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut bits = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % n
+        };
+        let budget = GcBudget {
+            max_deletes: 1 + bits(6) as usize,
+            max_revisions: 1 + bits(9) as usize,
+            max_kept_bytes: 1 + bits(900) as usize,
+            ..GcBudget::default()
+        };
+        let mut events = Events::default();
+        let mut node = Node::new();
+        let mut boot = node.start().unwrap();
+        let mut driver = GcDriver::new(budget);
+        let mut last = 0;
+        for turn in 0..160 {
+            let case = format!("seed {seed} turn {turn}");
+            match bits(16) {
+                0..=8 => {
+                    last += 1;
+                    boot.execute_with(last, events.write(last, &mut bits));
+                }
+                9..=11 => {
+                    driver.turn(&mut boot.domain).unwrap();
+                }
+                12..=13 => {
+                    if let Some(job) = boot.domain.history_job() {
+                        // More commits while it writes.
+                        last += 1;
+                        boot.execute_with(last, events.write(last, &mut bits));
+                        boot.domain.take_history(job.run()).unwrap();
+                    }
+                }
+                14 if last > 0 => {
+                    let images = LocalLimits::default();
+                    boot.domain.publish_local(&boot.images, &images).unwrap();
+                }
+                _ if bits(3) == 0 => {
+                    drop(boot);
+                    node.tail = [rkit::Tail::All, rkit::Tail::None, rkit::Tail::Seeded(seed)]
+                        [bits(3) as usize];
+                    boot = node.start().unwrap();
+                    driver = GcDriver::new(budget);
+                    crashes += 1;
+                }
+                _ => {}
+            }
+            events.check(&boot, false, &case);
+        }
+        // Compact all there is.
+        events.floor = last;
+        for turn in 0.. {
+            assert!(turn < 2000, "seed {seed}: the collection never ends");
+            last += 1;
+            let mut updates = events.write(last, &mut |_| 3);
+            updates.push(StoreUpdate {
+                collection: Collection::MetaV1.id(),
+                key: meta_fields::RETENTION_FLOOR.to_vec(),
+                value: Some(codecs::encode_counter(events.floor).unwrap()),
+            });
+            boot.execute_with(last, updates);
+            boot.write_segments();
+            if let GcTurn::Done(at) = driver.turn(&mut boot.domain).unwrap()
+                && at.get() == events.floor
+            {
+                break;
+            }
+        }
+        collections += 1;
+        events.check(&boot, true, &format!("seed {seed} at the end"));
+        let begins = |boot: &Boot| {
+            let reader = boot.domain.store().reader(A).unwrap();
+            reader.recovery_map().events().from().revision
+        };
+        assert!(begins(&boot) >= events.floor, "seed {seed}");
+        moved += events.newest(events.floor).len();
+        // Its files are those of the rows from there on, once neither the
+        // published image nor a view of the commits before names others.
+        boot.publish();
+        for _ in 0..20 {
+            last += 1;
+            boot.execute_with(last, events.write(last, &mut |_| 3));
+        }
+        let files = node.segments().into_iter();
+        let files = files.filter(|path| name(path).starts_with("events-"));
+        for path in files {
+            let end = name(&path).split(['-', '.']).nth(2).unwrap();
+            assert!(end.parse::<u64>().unwrap() >= events.floor, "{path:?}");
+        }
+        drop(boot);
+        node.tail = rkit::Tail::None;
+        let boot = node.start().unwrap();
+        events.check(&boot, false, &format!("seed {seed} started again"));
+        assert!(begins(&boot) >= events.floor, "seed {seed}");
+    }
+    assert!(
+        crashes > 40 && moved > 40,
+        "{crashes} {moved} {collections}"
+    );
 }

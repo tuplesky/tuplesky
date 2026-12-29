@@ -204,6 +204,7 @@ fn the_driver_collects_below_a_raised_floor_on_the_commits_of_later_records() {
         max_examined: 4,
         max_deletes: 3,
         max_revisions: 5,
+        ..GcBudget::default()
     });
 
     // At boot the floor is zero: one pass finds nothing, then it sleeps.
@@ -353,6 +354,7 @@ fn a_failed_pass_does_not_read_as_done() {
         max_examined: 4,
         max_deletes: 4,
         max_revisions: 1,
+        ..GcBudget::default()
     });
     assert_eq!(
         driver.turn(domain.store_mut()).unwrap(),
@@ -369,14 +371,15 @@ fn a_failed_pass_does_not_read_as_done() {
     client.put(&mut domain, b"rider", b"1");
     assert!(!domain.store().maintenance_out());
 
-    // The next pass's scan fails: no completion, and no pass until the
-    // floor rises.
+    // The next pass fails: no completion, and no pass until the floor
+    // rises. (At its snapshot: the rows it scans are the event log's, in
+    // memory here.)
     domain
         .store()
         .store()
         .projection(DOMAIN)
         .unwrap()
-        .inject_iterator_error(0);
+        .inject_snapshot_error(coord_store_api::engine::ErrorClass::Io);
     assert!(driver.turn(domain.store_mut()).is_err());
     assert_eq!(driver.done_at(), Some(KvRevision::ZERO));
     assert_eq!(driver.turn(domain.store_mut()).unwrap(), GcTurn::Idle);

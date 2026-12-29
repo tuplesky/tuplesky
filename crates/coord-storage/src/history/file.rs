@@ -506,6 +506,14 @@ impl SegmentStore {
         self.positions
     }
 
+    /// The store of the same domain's event log ([`super::events`]), in the
+    /// same place: its files' names begin differently and carry another mark.
+    pub(crate) fn of_events(&self) -> Arc<Self> {
+        let origin = HashDomain::HistorySegment.digest(&[&self.origin.0, EVENTS.as_bytes()]);
+        let files = Arc::new(EventFiles(self.files.clone()));
+        Self::cut_at(files, origin, self.positions)
+    }
+
     /// Remove every file but those `named`: what a crash left of segments
     /// no image names. Their rows are the image's, or the journal's above
     /// it, and are written again.
@@ -515,6 +523,10 @@ impl SegmentStore {
         };
         let mut removed = 0;
         for file in self.files.list().map_err(io)? {
+            if file.starts_with(EVENTS) {
+                // The event log's store's to say.
+                continue;
+            }
             if SegmentName::parse(&file).is_none_or(|name| !named.contains(&name)) {
                 self.files.remove(&file).map_err(io)?;
                 removed += 1;
@@ -623,6 +635,44 @@ impl Segment {
         kept.truncate(BLOCKS_KEPT - 1);
         kept.push_front((name, column, at, read.clone()));
         Ok((block.first, read))
+    }
+}
+
+/// How the event log's files' names begin.
+const EVENTS: &str = "events-";
+
+/// The event log's files, beside executed history's.
+#[derive(Debug)]
+struct EventFiles(Arc<dyn SegmentFiles>);
+
+impl EventFiles {
+    fn name(name: &str) -> String {
+        format!("{EVENTS}{name}")
+    }
+}
+
+impl SegmentFiles for EventFiles {
+    fn store(&self, name: &str, bytes: &[u8], over: Duration) -> io::Result<()> {
+        self.0.store(&Self::name(name), bytes, over)
+    }
+
+    fn len(&self, name: &str) -> io::Result<u64> {
+        self.0.len(&Self::name(name))
+    }
+
+    fn read(&self, name: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.0.read(&Self::name(name), offset, len)
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        let files = self.0.list()?.into_iter();
+        Ok(files
+            .filter_map(|file| Some(file.strip_prefix(EVENTS)?.to_owned()))
+            .collect())
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(&Self::name(name))
     }
 }
 

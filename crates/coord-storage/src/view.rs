@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 use coord_store_api::engine::{EngineError, OrderedRead, SnapshotSource};
 use coord_store_api::seq::StoreSeq;
 
-use crate::history::History;
+use crate::history::{HistoryImageV1, ImageSegments};
 use crate::intake::{IndexDelta, IntakeIndex};
 use crate::kv_index::KvIndex;
 use crate::recovery_map::{RecoveryMap, WithRecovery};
@@ -178,11 +178,11 @@ impl Frontier {
         written: crate::history::HistoryWritten,
     ) -> Result<(), EngineError> {
         let _changing = self.changing();
-        self.recovery_mut().history_mut().install(written)
+        self.recovery_mut().install(written)
     }
 
-    /// Segments of the executed history that are due to be written, if any
-    /// are and none is being. While another thread has the map none are:
+    /// Segments of the executed history or the event log that are due to be
+    /// written, if any are and none is being. While another thread has the map none are:
     /// the caller asks at every turn, and waits for nobody.
     pub(crate) fn due_history(&self) -> Option<crate::history::HistoryJob> {
         use std::sync::TryLockError;
@@ -196,20 +196,20 @@ impl Frontier {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        map.history_mut().due()
+        map.due()
     }
 
     /// The write of the last [`Self::due_history`] failed.
     pub(crate) fn give_up_history(&self) {
         let _changing = self.changing();
-        self.recovery_mut().history_mut().give_up();
+        self.recovery_mut().give_up();
     }
 
     /// Write, here, the segments that are due: an attach's replay, before
     /// the domain serves anything.
     pub(crate) fn write_history(&self) -> Result<usize, EngineError> {
         let _changing = self.changing();
-        self.recovery_mut().history_mut().write_due()
+        self.recovery_mut().write_due()
     }
 
     /// Whether the recovery map stands in for the projection's rows of
@@ -325,17 +325,16 @@ pub struct GatedView<V> {
 
 impl<V> GatedView<WithRecovery<V>> {
     /// The view a local image is exported from: its rows of executed
-    /// history are those no segment holds, and the history they lie over is
-    /// beside it (task-d117, step 4).
-    pub fn for_image(self) -> (Self, History) {
+    /// history and of the event log are those no segment holds, and what they
+    /// lie over is beside it (task-d117, step 4), with the hold on its files.
+    pub fn for_image(self) -> (Self, HistoryImageV1, ImageSegments) {
         let (view, map) = self.view.into_parts();
-        let history = map.history().settled();
-        let map = map.over(history.tail_alone());
+        let (map, history, segments) = map.for_image();
         let view = GatedView {
             view: WithRecovery::new(view, map),
             ..self
         };
-        (view, history)
+        (view, history, segments)
     }
 }
 

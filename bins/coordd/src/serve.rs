@@ -4799,7 +4799,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         }
     }
 
-    /// The turn of executed history (task-d117, step 4): take the segments
+    /// The turn of executed history and the event log (task-d117, step 4): take the segments
     /// a thread has written, or start it on those that are due. Neither is
     /// waited for. A failure is said and tried again: the rows stay in
     /// memory, in the journal and in the images, so nothing is lost by it,
@@ -4843,7 +4843,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         });
         if let Err(e) = started {
             self.history.not_before = Some(now + HISTORY_RETRY);
-            eprintln!("this node could not write segments of its executed history: {e}");
+            eprintln!("this node could not write segments of its history: {e}");
         }
     }
 
