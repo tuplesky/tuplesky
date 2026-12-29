@@ -1,13 +1,12 @@
 //! A hook on the projection file's writes and syncs (task-j05 step 6).
 //!
 //! A process that sets one ([`set_io_hook`]) has every generation it then
-//! creates or opens run over [`HookedBackend`]: redb's own file backend,
-//! with the hook called before each write, length change and sync reaches
-//! the kernel. A test that kills the process from the hook kills it at a
+//! creates or opens run over `HookedBackend`: the file backend every
+//! projection runs over (`paced`), with the hook called before each
+//! write, length change and sync reaches the kernel. A test that kills the process from the hook kills it at a
 //! chosen point among the projection's writes, as `coord-journal-raft-engine`'s
 //! `FailpointFs` does for the journal's. A test's knob: `coordd` sets it only
-//! from a test's environment, and only in a debug build. With none set, a
-//! database is opened exactly as before.
+//! from a test's environment, and only in a debug build.
 
 use std::fs::File;
 use std::ops::Bound;
@@ -15,6 +14,8 @@ use std::sync::{Arc, OnceLock};
 
 use redb::backends::FileBackend;
 use redb::{BackendError, StorageBackend};
+
+use crate::paced::Paced;
 
 /// A projection operation about to reach the kernel, as a hook sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,26 +43,23 @@ pub fn set_io_hook(hook: ProjectionIoHook) -> Result<(), ProjectionIoHook> {
 }
 
 /// Open the database file at `path` with `builder`, as redb's own
-/// `create` (with `create`) or `open` does, under this process's hook if
-/// one was set. Every file this crate opens is opened here.
+/// `create` (with `create`) or `open` does, over a backend whose syncs are
+/// paced (`paced`), under this process's hook if one was set.
+/// Every file this crate opens is opened here.
 pub(crate) fn open_file(
     builder: &redb::Builder,
     path: &std::path::Path,
     create: bool,
 ) -> Result<redb::Database, redb::DatabaseError> {
-    match HOOK.get() {
-        Some(hook) => open_hooked(builder, path, create, hook),
-        None if create => builder.create(path),
-        None => builder.open(path),
-    }
+    open_with(builder, path, create, HOOK.get())
 }
 
-/// [`open_file`] under `hook`.
-fn open_hooked(
+/// [`open_file`] under `hook`, if there is one.
+fn open_with(
     builder: &redb::Builder,
     path: &std::path::Path,
     create: bool,
-    hook: &ProjectionIoHook,
+    hook: Option<&ProjectionIoHook>,
 ) -> Result<redb::Database, redb::DatabaseError> {
     let file = File::options()
         .read(true)
@@ -80,13 +78,20 @@ fn open_hooked(
         )
         .into());
     }
-    builder.create_with_backend(HookedBackend::new(file, hook.clone())?)
+    let inner = Paced::over_file(file)?;
+    match hook {
+        Some(hook) => builder.create_with_backend(HookedBackend {
+            inner,
+            hook: hook.clone(),
+        }),
+        None => builder.create_with_backend(inner),
+    }
 }
 
-/// redb's file backend, with a hook before each write, length change and
-/// sync (module docs).
-pub struct HookedBackend {
-    inner: FileBackend,
+/// The projection's file backend, with a hook before each write, length
+/// change and sync (module docs).
+struct HookedBackend {
+    inner: Paced<FileBackend, File>,
     hook: ProjectionIoHook,
 }
 
@@ -95,19 +100,6 @@ impl std::fmt::Debug for HookedBackend {
         f.debug_struct("HookedBackend")
             .field("inner", &self.inner)
             .finish_non_exhaustive()
-    }
-}
-
-impl HookedBackend {
-    /// `file`, opened for reading and writing, under `hook`.
-    ///
-    /// # Errors
-    /// What redb's file backend returns.
-    pub fn new(file: File, hook: ProjectionIoHook) -> Result<Self, redb::DatabaseError> {
-        Ok(HookedBackend {
-            inner: FileBackend::new(file)?,
-            hook,
-        })
     }
 }
 
@@ -172,21 +164,23 @@ impl StorageBackend for HookedBackend {
 mod tests {
     use super::*;
 
-    /// An open under a hook refuses an empty file and leaves it empty:
-    /// redb's `create_with_backend` would have initialized it. (Tested on
-    /// the hooked open itself, without setting the process's hook, which
-    /// would hook every other test in this binary.)
+    /// An open refuses an empty file and leaves it empty, hooked or not:
+    /// redb's `create_with_backend` would have initialized it. (Tested below
+    /// the process's hook, which would hook every other test in this
+    /// binary.)
     #[test]
-    fn a_hooked_open_never_initializes_an_empty_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("empty.redb");
-        File::create(&path).unwrap();
+    fn an_open_never_initializes_an_empty_file() {
         let hook: ProjectionIoHook = Arc::new(|_| {});
-        let refused = open_hooked(&redb::Database::builder(), &path, false, &hook);
-        assert!(refused.is_err(), "an empty file was opened");
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "it was written");
-        // A create on the same empty file initializes it, as redb's own does.
-        drop(open_hooked(&redb::Database::builder(), &path, true, &hook).unwrap());
-        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        for hook in [None, Some(&hook)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("empty.redb");
+            File::create(&path).unwrap();
+            let refused = open_with(&redb::Database::builder(), &path, false, hook);
+            assert!(refused.is_err(), "an empty file was opened");
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "it was written");
+            // A create on the same empty file initializes it, as redb's own does.
+            drop(open_with(&redb::Database::builder(), &path, true, hook).unwrap());
+            assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        }
     }
 }

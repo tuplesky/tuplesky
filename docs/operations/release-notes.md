@@ -10,7 +10,8 @@ commits reach the disk together, on a cadence. It was 100 ms and is now 2 s
 (`projection_durable_ms`, with `projection_durable_commits` at 1,024 and
 `projection_durable_records` at 65,536). Each page changed in between is
 written once, so a write costs the device about a third fewer bytes and two
-thirds fewer writes.
+thirds fewer writes. The larger syncs go to the device in pieces of 256 KiB,
+so that journal syncs get through between them.
 
 - **What to expect.** More throughput and a lower p99 where writes run into
   the disk's limit of writes or bytes a second, as cloud volumes have. With
