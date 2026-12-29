@@ -5019,11 +5019,13 @@ async fn a_node_publishes_its_own_baseline_and_comes_back_on_it(name: &str, prof
     //
     // Images only. A `.pending-` directory is a write that was
     // interrupted, and it is not an image: nothing selects it, and the
-    // next publication reclaims it along with the superseded images.
+    // next publication reclaims it along with the superseded images. A
+    // `history-` directory is a segment of executed history that images
+    // name, not an image either.
     let images: Vec<_> = std::fs::read_dir(dir.join("checkpoints"))
         .expect("the daemon created its checkpoint directory")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .filter(|name| !name.starts_with(".pending-"))
+        .filter(|name| !name.starts_with(".pending-") && !name.starts_with("history-"))
         .collect();
     assert!(
         (1..=2).contains(&images.len()),
