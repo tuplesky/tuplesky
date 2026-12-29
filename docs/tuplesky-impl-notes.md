@@ -9492,8 +9492,9 @@ default, and strict is selected by naming `journaled-strict-v1`.
   database is a durable commit, so a node stopped cleanly loses nothing.
 - **When a commit is durable.** `DurableCadence` makes the next commit
   durable after `commits` working commits or `records` records applied
-  (64 and 4096 by default). `coordd` bounds the time too, at
-  `projection_durable_ms` (100), in two halves: every half interval it
+  (1,024 and 65,536 by default; 64 and 4,096 before "The projection's
+  share of the disk" below). `coordd` bounds the time too, at
+  `projection_durable_ms` (2,000; 100 before), in two halves: every half interval it
   asks for the next commit to be durable, and a request still waiting at
   the next half has met no commit, so the domain is idle and its loop
   makes the projection durable itself (`sync_idle_projections`, one
@@ -11490,3 +11491,41 @@ the frontend forgets records, and in that bound.
 **The stopgap goes.** `c01a397` had the two leader-restart tests present
 a read again while their node answered `Pending` (`read_projected`). It is
 reverted, and the tests read once.
+
+## The projection's share of the disk
+
+The etcd comparison's 60 s readings on GitHub's runners gave TupleSky
+less than the short readings before them had: 0.42 to 0.46x of etcd's
+writes a second at 30 callers on Neoverse-V3 runners, against 0.55x over
+seconds. The disk was the reason. The runners' disks are capped (`fio`:
+19,700 writes/s and 340 MB/s on the Neoverse, 34,700 and 222 MB/s on a
+Xeon 6975P-C), and five voters on one of them sat at the cap: 19,200 to
+19,500 writes/s, or 215 MB/s, where etcd used 11,000 to 12,000 and 72 to
+116 MB/s. A short reading ends before the cap's burst allowance does.
+
+**Where the bytes went.** All five voters, 30 callers, half puts and
+half contended transactions of 256 B, on a disk held to the Neoverse
+runner's cap (cgroup blkio throttle), 60 s a reading:
+
+| `projection_durable_ms` | ops/s | put p99 | device KiB/op | device writes/op |
+|---|---|---|---|---|
+| 100 (64 commits, 4,096 records) | 3,356, 3,384 | 27 ms | 50 | 5.5 |
+| 1,000 | 3,728, 3,819 | 18 ms | 37 | 2.6 |
+| 2,000 | 3,773, 3,798 | 21 ms | 34 | 1.9 |
+| 5,000 | 3,602, 3,748 | 25 ms | 31 | 1.4 |
+| etcd 3 (TLS) | 5,204, 5,483 | 13 ms | 11 | 1.7 |
+
+The journal's part is 13 KiB, half of it the zeroes written ahead of the
+data. The rest is redb's durable commits: each writes every page changed
+since the last one, and most of the pages a second of load changes are
+changed many times in it.
+
+**What a longer interval costs.** Not memory: resident sets were 107 to
+116 MiB at 30 callers whatever the interval, and 116 to 139 at 120. The
+projection's file grew by 5 to 12%. A follower killed under load (`kill
+-9`) replayed 1,813 records in 39 ms at 2 s, against 23 in under a
+millisecond at 100 ms, and served 1.3 to 1.6 s after its restart in
+either case: the start's time goes to reading the journal. A domain that
+goes idle makes the last commits durable on its own thread, as before,
+and there are now up to a second of them, so a request that arrives in
+that moment waits for that sync.

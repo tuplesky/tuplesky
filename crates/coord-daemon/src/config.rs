@@ -498,19 +498,26 @@ pub struct JournalConfig {
     #[serde(default = "one_shard")]
     pub shards: u16,
     /// Under [`JOURNAL_REPLAY_PROFILE`], working projection commits at
-    /// most between durable ones. Ignored under the strict profile.
+    /// most between durable ones. Ignored under the strict profile. The
+    /// default leaves the cadence to
+    /// [`JournalConfig::projection_durable_ms`] under any load a voter
+    /// carries.
     #[serde(default = "projection_durable_commits")]
     pub projection_durable_commits: u32,
     /// Under [`JOURNAL_REPLAY_PROFILE`], journal records at most applied
     /// by working commits between durable ones. A crash makes the next
     /// start replay them, and with them what the projection was still owed:
-    /// 4,096 records or 32 MiB at most.
+    /// 4,096 records or 32 MiB at most. The default is how many records a
+    /// voter journals between checkpoints at the least, which a start may
+    /// have to read anyway.
     #[serde(default = "projection_durable_records")]
     pub projection_durable_records: u32,
     /// Under [`JOURNAL_REPLAY_PROFILE`], milliseconds at most a working
     /// commit waits for a durable one, busy or idle: half way the next
     /// commit is asked to be durable, and a domain that has made none by
-    /// the end is synced by its own loop.
+    /// the end is synced by its own loop. A durable commit writes each page
+    /// changed since the last one once, so a longer interval costs a command
+    /// fewer bytes and device writes, and a start after a crash more replay.
     #[serde(default = "projection_durable_ms")]
     pub projection_durable_ms: u64,
     /// Journal records a projection commit waits for before it goes out
@@ -593,15 +600,15 @@ fn zero_ahead_bytes() -> u32 {
 }
 
 fn projection_durable_commits() -> u32 {
-    64
+    1024
 }
 
 fn projection_durable_records() -> u32 {
-    4096
+    65_536
 }
 
 fn projection_durable_ms() -> u64 {
-    100
+    2000
 }
 
 fn journal_engine() -> String {

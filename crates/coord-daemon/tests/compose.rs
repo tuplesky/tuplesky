@@ -1196,9 +1196,9 @@ fn the_replay_profile_is_the_default_and_its_cadence_is_bounded() {
         replay.journal, unnamed.journal,
         "naming the default changes nothing"
     );
-    assert_eq!(replay.journal.projection_durable_commits, 64);
-    assert_eq!(replay.journal.projection_durable_records, 4096);
-    assert_eq!(replay.journal.projection_durable_ms, 100);
+    assert_eq!(replay.journal.projection_durable_commits, 1024);
+    assert_eq!(replay.journal.projection_durable_records, 65_536);
+    assert_eq!(replay.journal.projection_durable_ms, 2000);
     // The commit hold (task-d86): on under either profile, and zero
     // turns it off rather than being refused.
     assert_eq!(replay.journal.projection_commit_records, 128);

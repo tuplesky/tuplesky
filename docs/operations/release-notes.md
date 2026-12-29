@@ -3,6 +3,29 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: the projection is made durable every 2 s
+
+Under the default profile, `journaled-replay-v1`, a voter's projection
+commits reach the disk together, on a cadence. It was 100 ms and is now 2 s
+(`projection_durable_ms`, with `projection_durable_commits` at 1,024 and
+`projection_durable_records` at 65,536). Each page changed in between is
+written once, so a write costs the device about a third fewer bytes and two
+thirds fewer writes.
+
+- **What to expect.** More throughput and a lower p99 where writes run into
+  the disk's limit of writes or bytes a second, as cloud volumes have. With
+  five voters sharing a disk capped at 19,700 writes a second, 30 writers
+  completed 12% more, with p99 at about 21 ms from 27.
+- **What it costs.** After a crash the voter replays up to 2 s of its journal
+  into the projection, 65,536 records and what the projection was behind at
+  most: about 40 ms for 1,800 records. No acknowledged write depends on the
+  projection. Memory does not change, and the projection's file is 5 to 12%
+  larger.
+- **Going back.** `projection_durable_ms = 100`,
+  `projection_durable_commits = 64` and `projection_durable_records = 4096`
+  in `[journal]`. A configuration that names them keeps its values, and
+  `journaled-strict-v1` ignores all three.
+
 ## After alpha.2: one journal sync a write at low load
 
 A voter journals each write twice, once when it accepts it and once when it
@@ -52,11 +75,6 @@ written.
   device's own counters show what is written.
 - **Turning it off.** `zero_ahead_bytes = 0` in `[journal]`, for a file
   system that never overwrites in place, such as btrfs or ZFS.
-- **Where syncs are slow and the load is mostly writes,**
-  `projection_durable_ms = 500` in `[journal]` gave 120 writers about 6%
-  more on top. The default stays 100: on faster disks 500 raised p99 by 4 to
-  13%. After a crash the voter then replays up to 500 ms of its journal,
-  about 8,000 records at most.
 
 ## After alpha.2: more writes share a journal sync under load
 
