@@ -191,7 +191,7 @@ jobs:
           fi
 
   sweep:
-    name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}${{ inputs.fence_off && ', fence off' || '' }}${{ (inputs.answer-on-release || github.event.schedule == '41 4 * * 5') && ', answers on release' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
+    name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}${{ inputs.fence_off && ', fence off' || '' }}${{ (inputs.answer-on-release || github.event.schedule == '41 4 * * 5') && format(', answers on release {0} ppm', inputs.answer-on-release || '500000') || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
     needs: preflight
     runs-on: ubuntu-24.04
