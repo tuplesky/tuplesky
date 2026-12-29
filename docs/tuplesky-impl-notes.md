@@ -14,10 +14,10 @@ finished work moved to the
 | Notes here | Why they are still here |
 |---|---|
 | [The forgetting floor](#agreeing-a-forgetting-floor-in-coordd), [cost over executed history](#cost-a-command-over-executed-history-r2-for-task-d27) | [task-d27](design/tuplesky-prs-plan.md#task-d27) is open: nothing is trimmed below the floor yet |
-| [The applier's lowerings](#the-appliers-lowerings-and-the-protocols-barriers) | It ends with two open items, one to settle before task-d27's trim lands |
+| [The applier's lowerings](#the-appliers-lowerings-and-the-protocols-barriers) | It ends with two open items, one to settle before task-d27's trim lands ([#488](https://github.com/tuplesky/tuplesky/issues/488)) |
 | [The etcd client's panic](#etcd-client-panics-on-a-progress-notify-after-a-watch-cancel) | The pinned etcd client, v3.7.1, has the defect |
 | [Gate invocations](#gate-invocations-that-differ-from-the-obvious-one), [frozen fixtures](#a-frozen-fixture-can-go-stale-across-a-rebase-without-conflicting) | Working rules that still apply |
-| [Left open in archived notes](#left-open-in-archived-notes) | Small items with no task of their own |
+| [Left open in archived notes](#left-open-in-archived-notes) | Small items with no task of their own, tracked in [#488](https://github.com/tuplesky/tuplesky/issues/488) |
 
 Add an entry when a workaround outlives the change that introduced it, or
 when a future reader would otherwise reasonably ask "why is it done this
@@ -406,14 +406,6 @@ the byte difference is named.
 
 ## Left open in archived notes
 
-As the archived notes record them. Only the lane counters were checked
-against the code again for this list. What an open task already covers is
-in the [beta plan](tuplesky-beta-prs-plan.md) and not repeated here.
-
-| Archived note | What is left |
-|---|---|
-| [Renewed credentials](archive/tuplesky-alpha-impl-notes.md#a-credential-that-is-renewed-early-never-has-to-be-extended) (task-d02) | A staged CA rotation that replaces the trust bundle needs a restart: a running node does not reload it |
-| [A domain whose leader stops](archive/tuplesky-alpha-impl-notes.md#a-domain-whose-leader-stops-has-no-leader) (task-d01) | A promise that failed to persist is not made again by the machine; a restart heals it |
-| The same note | A campaign that is still making progress is replaced at its 16 s ceiling |
-| [The resource contract](archive/tuplesky-alpha-impl-notes.md#the-resource-contract) (task-d26) | The callers' plane also carries this node's collector evidence, so its share of the loop throttles answers along with new requests |
-| [Re-sending a proposal](archive/tuplesky-alpha-impl-notes.md#re-sending-a-proposal-once-its-answer-is-due) (task-d49) | `coordd` still reports its lanes' frames and refusals as `NotInstrumented` |
+[#488](https://github.com/tuplesky/tuplesky/issues/488) tracks what archived notes left open and no task covers, together with
+the two open items of the applier's note above. What an open task already
+covers is in the [beta plan](tuplesky-beta-prs-plan.md).

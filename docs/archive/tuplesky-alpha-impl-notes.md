@@ -7,8 +7,8 @@ needs.
 
 - **The text is as it was written.** "Open", "not built" or "still
   missing" in a note speaks of that time, and a later note or task often
-  closed it. What is still owed and has no task of its own is listed under
-  [Left open in archived notes](../tuplesky-impl-notes.md#left-open-in-archived-notes).
+  closed it. What is still owed and has no task of its own is tracked in
+  [#488](https://github.com/tuplesky/tuplesky/issues/488).
 - **"Above" and "below"** can point at a note that stayed on the other
   page.
 - **A test that a note names and that is no longer there** was replaced by

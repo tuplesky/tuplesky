@@ -835,7 +835,7 @@ Require the named 2-2-1 region-loss schedules and privileged API-server/Kine edg
 
 ## Left over from finished tasks
 
-As the archived entries record them. They were not checked against the code again for this list.
+As the archived entries record them. They were not checked against the code again for this list. What the implementation notes left open is in [#488](https://github.com/tuplesky/tuplesky/issues/488).
 
 | Task | What is left |
 |---|---|
