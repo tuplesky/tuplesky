@@ -159,7 +159,10 @@ impl Caller {
             replica: None,
         };
         let transport = coord_transport::Transport::bind(
-            "127.0.0.1:0".parse().expect("loopback"),
+            std::env::var("NATIVE_BENCH_BIND")
+                .unwrap_or_else(|_| "127.0.0.1:0".to_owned())
+                .parse()
+                .map_err(|_| CallerError::Transport("invalid benchmark bind address".into()))?,
             identity,
             Arc::new(coord_membership::binder::PeerBinder::new(membership)),
             coord_transport::Limits::default(),

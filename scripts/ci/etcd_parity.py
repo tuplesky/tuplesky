@@ -468,12 +468,13 @@ class Etcd:
         openssl("req", "-x509", *new, "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=parity-ca", "-days", 2)
         openssl("req", *new, "-keyout", "node.key", "-out", "node.csr", "-subj", "/CN=parity-node")
         (self.state / "node.ext").write_text(
-            "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\nkeyUsage=digitalSignature\n")
+            f"subjectAltName=IP:127.0.0.1,IP:{os.environ['SERVER']}\nextendedKeyUsage=serverAuth,clientAuth\nkeyUsage=digitalSignature\n")
         openssl("x509", "-req", "-in", "node.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
                 "-out", "node.pem", "-days", 2, "-extfile", "node.ext")
 
     def url(self, member, port):
-        return f"https://127.0.0.1:{12000 + 100 * member + port}"
+        address = os.environ["SERVER"] if port == 79 else "127.0.0.1"
+        return f"https://{address}:{12000 + 100 * member + port}"
 
     def up(self):
         self.certificates()
