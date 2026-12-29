@@ -537,7 +537,7 @@ The leader still sends F the commit frontier, Syncs, read confirmations and feat
 - decided commands that nothing in the Sync depends on. That is a Sync made while the domain was quiet, or one that names nothing. Pages bring them, and with little or no load no run is needed.
 
 **What the Sync names and the old part still holds** (Astra on #301). The hold waits only for what the Sync *leaves out*. Say F keeps a decided command X behind a missing A, and the Sync names X but not A. When A executes, the Sync can be taken before X has drained. X is then in no table, only in the run that `activate` clears, and a Sync entry carries an admission digest but no payload. So F does this in the step that takes the Sync, before it writes the marker:
-- **It fixes the old part's decided end.** A `Committed` of b that comes later no longer moves it.
+- **It fixes the old part's decided end.** A `Committed` of b that comes later, while the marker is being written, no longer moves it. If a higher promise then keeps b′ from being activated, nothing was cleared: F still has the old part whole, and its end moves again. The Sync's entries are held for installation all the same (task-d30), and still get the payloads set aside.
 - **It compares every decided command left in the old part with the Sync's entry for it,** where there is one. If the entry names another admission digest, a nothing among them, F halts as for any second decision (task-d14, task-d121). It has then written no marker, so its rows still say what it held before.
 - **It sets aside the payload of every command in the old part that the Sync names under the same admission digest,** decided or not. The rest of the old part is left to `activate`.
 - **After the activation the installer gets each payload set aside,** as the answer to its own ask for it (`on_payload`), with the checks a fetched one gets. F asks no peer for a payload it has set aside.
@@ -546,7 +546,7 @@ The leader still sends F the commit frontier, Syncs, read confirmations and feat
 - **The order is the Sync's from there.** X runs as the Sync's entry: committed at once if the entry is at COMMIT, and by b′'s frontier or votes if it is at ACCEPT. That X was decided at b is not carried over. F never reported it, and the new leader decides X again as the same command.
 
 **The run's two parts, between the promise and the activation:**
-- **The old part** is b's. It takes no proposal after the promise. Its decided end still moves, because F takes b's `Committed` for as long as it is active at b.
+- **The old part** is b's. It takes no proposal after the promise. Its decided end still moves, because F is active at b and takes b's `Committed`, until F takes the Sync of b′ for writing. That is the cutoff named above.
 - **The new part** is what b′'s leader sends before F activates b′.
   - Today such proposals wait in `awaiting_sync`, up to one table's capacity of messages with no bound in bytes, and those past it are dropped. They go into the run's new part instead. Votes stay in `awaiting_sync`.
   - F also notes the highest `Committed` of b′, which is dropped today before the activation.
