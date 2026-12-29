@@ -221,7 +221,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cell: [stall, normal, cpu, net, smooth, slow25, long, budget]
+        cell: [cpu, long, smooth]
     name: jepsen profile ${{ matrix.cell }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -1156,25 +1156,15 @@ jobs:
                   rc=1
                 fi
               else
-                one_side "$side" flat "pair $i" "$side#$i"
+                one_side "$side" graph "pair $i" "$side#$i"
               fi
             done
           }
-          for r in 0 1 2; do
-            if [ "$CELL" = budget ]; then
-              # At 30 callers, change only the client CPU budget. Reverse
-              # the order on the second repetition.
-              budgets=("${CLIENT_CPUS%%,*}" "$CLIENT_CPUS")
-              for k in 0 1; do
-                run_block "$((2*r+k+1))" "$r" 30 "${budgets[(k+r)%2]}"
-              done
-            else
-              # Rotate client count and build independently.
-              for k in 0 1 2; do
-                run_block "$((3*r+k+1))" "$(((2*r+k)%3))" "${steps[(r+k)%3]}" "$CLIENT_CPUS"
-              done
-            fi
-          done
+          if [ "$CELL" = cpu ]; then
+            run_block 1 0 30 "$CLIENT_CPUS"
+          else
+            run_block 1 0 120 "$CLIENT_CPUS"
+          fi
           test "${#runs[@]}" -eq "$n" || rc=1
           # Build summaries separately per client count and budget.
           for client_count in 30 60 120; do
@@ -1197,7 +1187,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: isolated-${{ matrix.cell }}
+          name: profile-${{ matrix.cell }}
           path: |
             ${{ runner.temp }}/layout.txt
             ${{ runner.temp }}/measure.txt
@@ -1205,6 +1195,9 @@ jobs:
             ${{ runner.temp }}/run-*/cpu-samples.csv
             ${{ runner.temp }}/run-*/cpu-samples-host.txt
             ${{ runner.temp }}/run-*/cpu-samples.csv.affinity.json
+            ${{ runner.temp }}/run-*/*.txt
+            ${{ runner.temp }}/run-*/*.csv
+            ${{ runner.temp }}/complete-summary.md
           retention-days: 14
           if-no-files-found: error
       - name: Read how far each voter executed
