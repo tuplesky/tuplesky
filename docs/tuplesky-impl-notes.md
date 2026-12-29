@@ -11708,3 +11708,70 @@ that of the two 9V74 runners, whose disk stalled every side.
 120 writers on the newer CPUs. The profile of the loop is flat, and the
 disk's floor (above) does not reach etcd there either. So the rest is in
 how much work the protocol has each voter do for a command.
+
+**The frame as the unit of decision, measured** (B2 and B3 of
+[the batching rule](design/tuplesky-batching-rule.md), Section 10.7). A
+scratch build off this branch, on the fork and never to land: one binary,
+with the protocol chosen when a voter starts.
+- **B2:** a follower takes the leader's frame whole. One journal row holds
+  the frame's bytes, one acknowledgement goes back once it is durable, and
+  the leader counts a majority a frame. Each frame names the digest of the
+  chain before it, which the follower checks. Execution and materialization
+  stay a command at a time, at every voter.
+- **B3:** B2, and the leader proposes by frame: one row, one barrier and one
+  encoding for all four followers, without a command's dependency row,
+  record or votes.
+- **What it leaves out:** elections, recovery, catch-up and re-sends know
+  nothing of these rows, so the readings are without faults and the savings
+  are upper bounds. Every voter executed every command in all 450 runs.
+
+Locally, for the go/no-go (Xeon at 2.3 GHz, five voters on three CPUs, on
+tmpfs, no profile, 3 or 4 rounds): servers' CPU an operation in µs, and p99
+in ms. The mix is a third each of reads, puts and contended transactions:
+
+| callers | load | base | B2 | B3 |
+|---|---|---|---|---|
+| 120 | mixed | 513, 44 | 359, 31 | 306, 27 |
+| 120 | puts | 620, 53 | 407, 34 | 359, 31 (B2 beside it: 391, 33) |
+| 30 | puts | 543, 12.7 | 366, 8.5 | 334, 8.2 |
+| 5 | puts | 1,209, 5.4 | 934, 3.8 | 898, 3.8 |
+| 1 | puts | 1,700, 1.7 | 1,480, 1.5 | 1,367, 1.3 |
+
+- **B2 − B1 at 120 callers is −0.15 ms an operation mixed, and −0.21 for
+  puts.** The rule goes at −0.10 or more. This branch's base has B1 already
+  (task-d102's frame batch). Neither p50 nor p99 rises at 1 or 5 callers.
+- **B3 − B2** is −0.03 to −0.05 ms.
+- **Where it comes from:** the audit bounded the loop's part at 0.11 to
+  0.13 ms, and the loop gives 0.12 mixed (0.17 for puts). The materializer
+  and the appender, which that bound left out, give 0.03 more (0.05), with
+  no payload row to move at an execution.
+- **At 120 callers** a follower's loop goes from 84 to 50 µs a command and
+  the leader's from 136 to 105, then to 77 under B3. A lowering holds 17
+  commands at a follower in every build.
+- **One encoding for the four followers, without the protocol change,** is
+  not worth taking: queueing and encoding are 2 to 3% of the leader's loop.
+
+Against etcd (`perf-lab` run 52585393330 on the fork, each build with its
+profile and `worker_threads = 0`, three rounds; EPYC 9V74 and 9V45, Xeon
+8573C, 6975P-C and 8370C, Neoverse-N2, and EPYC 7763 for the disk rows).
+The median runner's throughput against etcd's and the range, then the p99:
+
+| limit | load | runners | this branch | B2 | B3 | p99, ms: branch, B2, B3, etcd |
+|---|---|---|---|---|---|---|
+| CPU | mixed, 1 | 7 | 1.55x (1.25 to 1.76) | 1.81x (1.47 to 1.88) | 1.93x (1.54 to 1.94) | 1.1, 0.8, 0.7, 1.0 |
+| CPU | mixed, 5 | 7 | 1.00x (0.98 to 1.18) | 1.21x (1.20 to 1.35) | 1.29x (1.25 to 1.39) | 2.7, 2.1, 2.1, 3.7 |
+| CPU | mixed, 30 | 7 | 1.01x (0.99 to 1.16) | 1.30x (1.29 to 1.45) | 1.44x (1.41 to 1.54) | 7.9, 5.9, 5.7, 11.4 |
+| CPU | writes, 30 | 7 | 0.78x (0.76 to 0.91) | 1.13x (1.09 to 1.21) | 1.25x (1.23 to 1.37) | 8.6, 6.2, 5.6, 8.6 |
+| CPU | mixed, 120 | 7 | 0.95x (0.89 to 0.99) | 1.33x (1.24 to 1.37) | 1.49x (1.40 to 1.54) | 30, 21, 20, 39 |
+| CPU | writes, 120 | 7 | 0.71x (0.65 to 0.74) | 1.08x (1.02 to 1.12) | 1.26x (1.17 to 1.28) | 39, 24, 22, 33 |
+| the runner's disk | writes, 120 | 4 | 0.79x (0.68 to 0.92) | 1.18x (1.02 to 1.37) | 1.38x (1.21 to 1.55) | 35, 27, 25, 35 |
+| a flush of 5 ms | writes, 120 | 4 | 1.09x (0.95 to 1.16) | 1.43x (1.29 to 1.47) | 1.51x (1.43 to 1.63) | 34, 24, 22, 43 |
+
+- **B2 alone is at or over etcd at every load on every runner,** and its p99
+  is under etcd's in each. A voter's resident memory at 120 callers is 48 to
+  59 MiB under B2 and B3, against 61 to 73 for this branch and 56 to 62 for
+  etcd.
+- **B3 with two of the five voters lazy** (they journal and acknowledge a
+  frame, and don't execute it) is 1.60x etcd (1.50 to 1.67) for 120 writers.
+  Only writes were read: the build has no way to forward a lazy voter's
+  reads.
