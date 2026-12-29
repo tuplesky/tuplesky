@@ -296,6 +296,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`); a Sync COMMIT entry installed and a crash before it runs (`sync-commit-kept`), with a second Sync between (`sync-commit-kept-twice`), and one over the voter's own commit whose execution a crash lost (`sync-commit-requeued`), and one over a commit held in memory, its row written before a crash (`sync-commit-written`) or not (`sync-commit-unwritten`), and executed after the install, the execution lost (`sync-commit-executed`), and written because a later campaign counted the voter's report (`sync-commit-reported`); a report that waits for the acceptance it names to be durable (`reported-unacked`, which stops before the campaign, and `reported-acked`, whose crash keeps it), and the leader's proposal batch durable at PRE-ACCEPT over a lagging prerequisite (`proposal-durable`) but not on an empty key, where it carries the acceptance (`proposal-guarded`, which stops there); a batch durable only after its dependency's (`batch-order`, which stops there, and `batch-order-acked`, whose crash keeps both), and a proposal batch durable at PRE-ACCEPT behind the Sync row queued before it, at once (`immediate-row`) or completed later (`pending-row`); a fast decision waiting for the leader's proposal batch (`fast-own-held`, which stops there, and `fast-own-durable`); an execution group, a window and an acceptance in one journal (`exec-durable-waits`, `window-waits-other` and `adoption-waits-window`, which stop there, `exec-keeps-adoption`, `exec-then-adoption` and `adoption-after-window`) and a report waiting for an open window (`report-waits-window`, which stops there, and `report-after-window`); a sealed window (`window-sealed`, which stops there), an acceptance under a lost window kept (`lost-window-keeps-adoption`), and batches written at once waiting for an execution before them (`immediate-waits`, which stops there, and `immediate-after-durable`); and a later acceptance of a dependency waiting for the proposal batch submitted before it (`fifo-later`, which stops there, `fifo-first` and `fifo-both`); a lagging proposal's acceptance waiting for its proposal batch (`lag-accept-early`, which stops there, and `lag-accept`); and an acceptance pending under a catch-up window ahead of a later one (`caught-fifo-waits`, which stops there, `caught-fifo-lost` and `caught-fifo-kept`); the leader's proposal batch carrying its acceptance where the guard passed, under a catch-up window (`caught-proposal`) and before a kept execution (`held-accept-kept`), and only the proposal where the guard failed (`caught-lagging`); and an install waiting for the batches pending when the voter promised under "payload" (`install-flushed`, which stops there with the batch able to complete), and no promise between the leader's proposal and its acceptance (`promise-waits`, which stops there) | pr | run to their end (`reported-unacked`, `proposal-guarded`, `batch-order`, `fifo-later`, `lag-accept-early`, `caught-fifo-waits`, `fast-own-held`, `exec-durable-waits`, `window-waits-other`, `adoption-waits-window`, `report-waits-window`, `window-sealed`, `immediate-waits`, `install-flushed` and `promise-waits` stop where they wait) | 4 to 22 | 1 s each |
 | A new leader's first re-proposal and an entry waiting for it, on the selections themselves: one entry alone, and `activation.rs`'s four commands (`waiting-anchor`) | pr | holds | 0 | 1 s |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 494 when found | 2 s |
+| Scripts for task-d178, a row written behind a Sync marker in flight: as the table had it (`d178-off`, `FixesOff` {"d178"}) or as the marker leaves it (`d178-on`), and the record behind a marker a crash loses (`marker-lost`); and an entry whose batch was refused and which a later Sync carries alike: no row after a crash (`marker-unwritten`), unless its entry (`marker-entry`) or a payload that names it (`marker-carried`) wrote one; a payload that names what the marker releases, its row written before task-d178 (`marker-released-off`) and not since (`marker-released`), and an entry it releases before its payload came (`marker-waiting`), but not after a restart, which rebuilds the cut from the rows (`marker-rebuilt`); an older row that stands for a refused entry (`marker-settled`), and one installed again (`marker-again`); and a command decided over a refused entry, then a crash (`marker-commit`), or a report first, which waits for its COMMIT row (`marker-flushed`), or a payload's batch that carries it (`marker-decided`), also behind a marker (`marker-together`), where one built before the decision has the acceptance (`marker-before`) | pr | `d178-off` violates `NoIncompatible` and `marker-released-off` `D178Released`; the others run to their end | 10 to 24 | 1 s each |
 | Scripts for the code fixes after task-d142: a re-proposal under the leader's own record's path (`reproposal-path`), task-d148's client retry with the path check gone (`d148-on`) and kept (`d148-off`, `FixesOff` {"d148"}), a re-proposal delivered after its leader moved to a later ballot (`reproposal-late`), a re-proposal's first acceptance waiting for its leader's activation (`reproposal-early`, which stops there) and taking the demoted path after it (`reproposal-active`), and task-d150's fast vote held while a Sync entry waits, with the demoted path (`d150-on`), and cast (`d150-off`) | pr | `reproposal-path`, `reproposal-late`, `reproposal-active` and `d148-on` run to their end (`reproposal-early` stops where it waits); `d148-off` violates `Safety`; `d150-off` violates `D150Vote` | 7 to 63 | 1 s each |
 | Fast-path scripts: a fast decision kept (`fast-kept`) and lost without the rule (`fast-lost`), two pre-acceptances out of order adopted in the member's order (`fast-reordered`); Astra's round 1 on #432: a kept pre-acceptance demoted (`pre-demoted`), an empty takeover (`empty-takeover`), a fast decision committed only where adopted (`fast-commit-adopted`), a duplicate synchronization (`duplicate-sync`) | pr | violates `Safety` for `fast-lost`; the others run to their end | 5 to 10 | 1 s each |
 | `find-d71`: `fast`'s bound with task-d71's two exceptions to the order check off (`FixesOff` {"d71"}) | weekly | holds | 786,472 (742,643 before task-d148's client retry and the re-proposal's wait for its leader) | 361 s on CI (full run, Dec 26) |
@@ -331,6 +332,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.76M (2.67M before task-d148) | 2,185 s on CI (full run, Dec 26) |
 | `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 0.47M (0.43M before task-d148; 2.04M before #456: a held proposal batch takes a step of the depth to be durable) | 165 s on CI (full run, Dec 26) |
 | `fast-payload`: `Env` {fast, payload} | weekly | holds | 6.58M (7.00M before task-d148 and the re-proposal's wait) | 3,098 s on CI (full run, Dec 26) |
+| `fast-marker`: as `fast-payload`, with `Env`'s `"marker"` | weekly | holds | 3.65M | 1,068 s |
 | `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.72M | 789 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it
@@ -348,7 +350,7 @@ whether the model has it. Every seed is replayed in Rust by
 `protocol_sim::every_kept_seed_passes`; the table says which also have a
 checker in the model, and what that checker shows. A calibration check in
 `checks.toml` names its `case` (the fix: `FixesOff`'s `"d77"`, `"d80"`,
-`"d33"`, `"d34"`, `"d71"`, `"d78"`, `"d123"`, or task-d125's check) and its `role` ("off", "on", "search",
+`"d33"`, `"d34"`, `"d71"`, `"d78"`, `"d123"`, `"d178"`, or task-d125's check) and its `role` ("off", "on", "search",
 "related"); an off or on run also names its `variant` and the `seeds` it
 reproduces, and `checks.toml`'s `variants` table gives each variant's module
 and script once (an off run may extend the script, as `D80HeldRestart`
@@ -368,7 +370,7 @@ Apalache check alike; the Apalache runs of seeds 507 and 2564's scripts stay.
 What the model does not reach is left to the Rust replay, as each entry's
 `result` says.
 
-- **Represented (11).**
+- **Represented (12).**
   - Rows 16 and 17, task-d77's five seeds: `d77-off` scripts the shape
     `find-d77` finds unaided at `deep`'s bound. The candidate executed and
     forgot x, a voter behind holds it below the source, and without the
@@ -408,6 +410,13 @@ What the model does not reach is left to the Rust replay, as each entry's
     fast under the leader's dependencies, and b2 re-proposes it
     (`NoReproposalOfDecided`); `d34-on` runs to its end with nothing
     decided fast. `fast`'s bound with the fix off found the shape.
+  - 10/5/949, task-d178: a row written behind a Sync marker in flight
+    (`Env`'s `"marker"`, below). With the fix off (`"d178"`) node 3's row
+    of command 2 is b1's acceptance again after b2's marker, and b4's
+    campaign meets it beside the one node 2 made at b2 (`d178-off`
+    violates `NoIncompatible`); `d178-on` demotes it and b4 carries what
+    b2 accepted. The seed's restart is not needed for it: the report is
+    read from the rows.
 - **Not reached (5).** The possible-fast rule's switches for task-d71's
   two exceptions to the order check (`"d71"`: a candidate and an adopted
   command waiting last on different re-proposals, and the candidate's
@@ -427,9 +436,9 @@ What the model does not reach is left to the Rust replay, as each entry's
   (task-d123), 5/3/822 and 14/3/11 (task-d71) each need a third command
   behind the fast candidate. Three commands past ten steps is beyond a
   local run; the Rust replay keeps them.
-- **Not represented (126).** The seed's history needs what the model
+- **Not represented (125).** The seed's history needs what the model
   leaves out: payloads (44), the fast path and possible-fast rule (22, below),
-  storage durability, the fence and the journal (27: a batch that failed or
+  storage durability, the fence and the journal (26: a batch that failed or
   was fenced, a staged execution batch, a promise's durability, or a row in
   flight apart from its record; `Env`'s `"storage"` keeps executions durable
   behind the executed order and crash prefixes of them, not these), catch-up donors that
@@ -933,6 +942,44 @@ rule the code changed.
   dependencies than an eligible acceptance's, so this switch is not
   exercised. The code's wait for the durable row of a command the
   candidate forgot is not modelled: the model keeps every row.
+
+- **task-d178** (`Env`'s `"marker"`, with `"payload"`). A Sync's marker is
+  written (`MarkerWrite`) and durable (`Install`) in two steps. The table
+  follows it only once it is durable, so between the two the voter still
+  holds the acceptances the marker demotes and the records it releases. It
+  installs, activates and reports nothing then (task-d20, task-d85); it
+  takes payloads in and learns decisions. What the marker's batch copies,
+  releases and demotes is fixed when it is written, and a command decided
+  since stays decided. An ACCEPT entry's batch can be refused by the fence
+  of a later promise (`InstallEntryRefused`): the entry is in memory, with
+  no row and never acknowledged, and it stays pending, to be installed
+  again unless a marker comes first (`marker-again`).
+  - A payload's record that names such an entry carries its rows, and those
+    go durable after the marker. With the fix they are what the marker
+    left; with `"d178"` in `FixesOff` they are the table's, and the
+    acceptance is back under the new ballot (`d178-off`). The model has one
+    record a voter and command, so there it takes the row, which reports
+    and restarts read, where the code's table has the demoted one.
+  - A command the marker releases gets no row from such a batch. Before, it
+    had one, which outlived the release (`marker-released-off`,
+    `marker-released`). The report's cut has the entries that wait to be
+    installed only with `"marker"`, as the code's always has. A restart
+    rebuilds the cut from the rows alone (`marker-rebuilt`; Astra on #485).
+  - A crash before the marker is durable takes back the marker and every
+    record written behind it (`marker-lost`; Astra on #485).
+  - The marker's batch writes the rows of what it demotes and deletes those
+    of what it releases, and no others: an entry with no row which the new
+    Sync carries alike still has none, until its own entry's batch, one
+    that names it or its execution writes it (`marker-unwritten`,
+    `marker-entry`, `marker-carried`, `marker-commit`; Astra on #485). An
+    older row under the same dependencies counts as its row, whatever the
+    phase (`marker-settled`).
+
+  Left out: `"storage"` and catch-up beside it, a marker whose batch fails,
+  a refused COMMIT entry, a refused vote, a promise or an execution made
+  while the marker is in flight (they are made after `Install`, their
+  batches being behind the marker's), and the other two writers of such a row (a row over a nothing,
+  and a rebind).
 
 The leader's own vote for a fast decision is its proposal batch once
 durable (`FastCommit` needs `Storage => c \in pdone[b]`, #456), as the

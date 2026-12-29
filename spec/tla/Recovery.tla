@@ -106,7 +106,10 @@ CONSTANTS
     \* "fast" (part 5), the fast path: followers pre-accept on their own
     \* key log, a fast quorum decides at PRE-ACCEPT, and recovery keeps
     \* what one may have decided by the possible-fast rule; "payload"
-    \* (task-d135, with "fast"), a payload reaching a follower at any time.
+    \* (task-d135, with "fast"), a payload reaching a follower at any time;
+    \* "marker" (task-d178, with "payload"), a Sync's marker written and
+    \* durable in two steps, what a voter writes between them, and an
+    \* entry's batch refused by the voter's later promise.
     \* @type: Set(Str);
     Env
 
@@ -116,9 +119,12 @@ CONSTANTS
 \* none longer; Astra on #441).
 KBound == 4
 ASSUME K <= KBound
-ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123", "d148", "d150", "d151"}
-ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads", "payload"}
+ASSUME FixesOff \subseteq {"d77", "d80", "d33", "d98", "pf", "peers", "confirm", "index", "d34", "d71", "d78", "d123", "d148", "d150", "d151", "d178"}
+ASSUME Env \subseteq {"storage", "early", "bag", "fast", "wipe", "reads", "payload", "marker"}
 ASSUME "payload" \in Env => "fast" \in Env
+\* The split marker is modelled without "storage" so far: every other batch
+\* is durable at once or refused.
+ASSUME "marker" \in Env => "payload" \in Env /\ "storage" \notin Env
 \* A wipe is modelled with the live network and without storage so far.
 ASSUME "wipe" \in Env => "storage" \notin Env /\ "bag" \notin Env /\ "fast" \notin Env
 ASSUME "early" \in Env => "storage" \in Env
@@ -128,6 +134,7 @@ Fix(f) == f \notin FixesOff
 
 Storage == "storage" \in Env
 Payload == "payload" \in Env
+Marker == "marker" \in Env
 Early == "early" \in Env
 Bag == "bag" \in Env
 Fast == "fast" \in Env
@@ -342,6 +349,19 @@ VARIABLES
     \* (`RowReady`).
     \* @type: Int -> Set(Int);
     rowDue,
+    \* Env's "marker". `lost`: the ACCEPT entries of a Sync v installed in
+    \* memory whose batch its later promise fenced, until a batch writes
+    \* their rows, each with the record and path of the row it has (`back`,
+    \* `backp`); a later Sync that carries one alike writes no row of it
+    \* (Astra on #485). `mark`: the ballot whose Sync marker v has
+    \* written and not yet durable, or -1. `late`: the lost entries a batch
+    \* behind that marker carried, `com` those decided by then. `behind`:
+    \* the records new behind it, which a crash that loses the marker loses
+    \* too. `kd`, `dp`, `rel` and
+    \* `dem`: the copy the marker's batch writes, and what it releases and
+    \* demotes, as they were when it was written.
+    \* @type: Int -> {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), com: Set(Int), behind: Set(Int), kd: Int -> Int, dp: Int -> Set(Int), rel: Set(Int), dem: Set(Int)};
+    mark,
     \* Env's "reads" (part 7): one current read at the leader read barrier
     \* (`reads.rs`, task-d50): its stage, ballot and leader, its index (the
     \* commands of its ballot it waits for), the commands some voter had
@@ -355,7 +375,7 @@ VARIABLES
     \* @type: Int -> Set(Int);
     rprop
 
-wipeVars == <<gen, peerRow, counted, comRow, rowDue>>
+wipeVars == <<gen, peerRow, counted, comRow, rowDue, mark>>
 fastVars == <<rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, due, unack, pdone>>
 envVars == <<dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars, wipeVars, rd, rprop>>
 
@@ -421,6 +441,39 @@ WindowSealed(v) ==
     \/ \E d \in Cmds : Unacked(v, d) /\ unack[v][d].aw
     \/ Len(exec[v]) > cwin[v].xpos
 
+\* @type: {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), com: Set(Int), behind: Set(Int), kd: Int -> Int, dp: Int -> Set(Int), rel: Set(Int), dem: Set(Int)};
+NoMark == [lost |-> {}, back |-> [c \in Cmds |-> NoRec], backp |-> [c \in Cmds |-> <<>>],
+           mark |-> -1, late |-> {}, com |-> {}, behind |-> {},
+           kd |-> [c \in Cmds |-> K_NONE], dp |-> [c \in Cmds |-> {}],
+           rel |-> {}, dem |-> {}]
+\* While its marker is in flight a voter installs and activates nothing
+\* (task-d20, task-d85), and a report waits for the marker's batch, which is
+\* ahead (FIFO). It takes payloads in and learns decisions. It also executes
+\* and promises, which are taken after `Install` here: their batches are
+\* behind the marker's, so a crash that loses it loses them, and nothing
+\* `Install` does depends on them.
+MarkerDone(v) == mark[v].mark = -1
+\* Only a restart, or "d178" off, reads which entries have no row.
+RowsMatter == restarts < MaxRestarts \/ ~Fix("d178")
+\* v's `mark` with the rows of S written.
+\* @type: (Int, Set(Int)) => {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), com: Set(Int), behind: Set(Int), kd: Int -> Int, dp: Int -> Set(Int), rel: Set(Int), dem: Set(Int)};
+RowsWritten(v, S) ==
+    [mark[v] EXCEPT !.lost = @ \ S,
+                    !.back = [c \in Cmds |-> IF c \in S THEN NoRec ELSE mark[v].back[c]],
+                    !.backp = [c \in Cmds |-> IF c \in S THEN <<>> ELSE mark[v].backp[c]]]
+\* Whether v holds a row of c as its record has it, whatever the phase
+\* (`RowsHere::is_settled`, `row_current`): where the older row has the
+\* record's dependencies, no batch writes c again.
+Settled(v, c) ==
+    c \notin mark[v].lost \/ (mark[v].back[c].ph # NONE /\ mark[v].back[c].deps = rec[v][c].deps)
+\* A batch whose record names D carries the rows of what D leads to and has
+\* none here (`RowsHere::unwritten`, whose walk stops at a settled command):
+\* a payload's, an adoption's and an entry's (K <= 4).
+\* @type: (Int, Set(Int)) => Set(Int);
+Carried(v, D) ==
+    LET Behind(S) == {d \in S : ~Settled(v, d)}
+        Step(S) == S \cup UNION {rec[v][d].deps : d \in Behind(S)}
+    IN Behind(Step(Step(Step(D))))
 \* @type: {synced: Seq(Int), pending: Seq(Int), pb: Int, ps: Int, ap: Set(Int)};
 NoLog == [synced |-> <<>>, pending |-> <<>>, pb |-> -1, ps |-> 0, ap |-> {}]
 
@@ -539,6 +592,7 @@ Init ==
     /\ counted = [b \in Ballots |-> [w \in Voters |-> -1]]
     /\ comRow = [v \in Voters |-> {}]
     /\ rowDue = [v \in Voters |-> {}]
+    /\ mark = [v \in Voters |-> NoMark]
     /\ rd = NoRead
     /\ rprop = [b \in Ballots |-> {}]
 
@@ -622,6 +676,12 @@ WriteQueued(S) ==
                  THEN [w \in Voters |-> IF w \in S THEN rowDue[w] \ RowReady(w) ELSE rowDue[w]]
                  ELSE rowDue
 
+\* v's COMMIT rows once a batch has written those of what D leads to
+\* (`Carried`): a command decided is written as decided.
+\* @type: (Int, Set(Int)) => Set(Int);
+ComWritten(v, D) ==
+    IF RowGhosts THEN comRow[v] \cup {c \in Carried(v, D) : rec[v][c].ph = COM} ELSE comRow[v]
+
 \* The leader of a bound ballot it is synchronized at proposes a new
 \* command after the last one it ordered (one conflict key: a chain).
 Propose(c) ==
@@ -698,7 +758,7 @@ Propose(c) ==
                        accepted, bound, kind, edeps, reporters, cut, restarts,
                        commitLinkRefusals, incompatible,
                        dur, seen, deposed, caught, prior, rep, fastd, epath, priorPath, cwin, due,
-                       gen, peerRow, counted, rd>>
+                       gen, peerRow, counted, mark, rd>>
 
 \* A voter synchronized at b adopts b's proposal of a new command or a
 \* re-proposal (the slow path's acknowledgement), under guard_accept:
@@ -722,6 +782,7 @@ Accept(v, b, c) ==
     \* With "fast" a re-proposal's path is the one its leader sent once
     \* activated at b (`Leader::repropose`; Astra on #464).
     /\ Fast /\ kind[b][c] # K_NONE /\ ppath[b][c] = NOPATH => LeadsAt(LeaderOf(b), b)
+    /\ mark' = [mark EXCEPT ![v] = RowsWritten(v, Carried(v, pdeps[b][c]))]
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]]
     \* With "fast" and storage an acceptance of a new proposal counts once
     \* its batch is durable (`AcceptDurable`).
@@ -757,7 +818,11 @@ Accept(v, b, c) ==
     \* The acceptance's row is durable at once here, and the journal is
     \* FIFO: every Sync row v had queued before it is written too (Astra on
     \* #445, round 8). With its own batch, once that is (`AcceptDurable`).
-    /\ IF OwnBatch(v, b, c) THEN UNCHANGED <<comRow, rowDue>> ELSE WriteQueued({v})
+    /\ IF OwnBatch(v, b, c) THEN UNCHANGED <<comRow, rowDue>>
+       ELSE /\ comRow' = IF RowGhosts
+                         THEN [comRow EXCEPT ![v] = ComWritten(v, pdeps[b][c]) \cup RowReady(v)]
+                         ELSE comRow
+            /\ rowDue' = IF RowGhosts THEN [rowDue EXCEPT ![v] = @ \ RowReady(v)] ELSE rowDue
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
@@ -769,14 +834,18 @@ Commit(v, b, c) ==
     \* A command decided fast commits, as any, at a voter that adopted it
     \* (`Learner` tries only the table's commands at ACCEPT; Astra on #432).
     /\ rec[v][c].ph = ACC /\ rec[v][c].bal = b
-    /\ c \notin pending[v]
+    \* An entry whose batch was refused is in the table, and pending.
+    /\ c \notin pending[v] \/ (Marker /\ rec[v][c].deps = copyDeps[v][c])
     /\ c \notin ExecSet(v)
     /\ rec' = [rec EXCEPT ![v][c] = [ph |-> COM, deps |-> pdeps[b][c], bal |-> b]]
-    /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+    \* A commit writes no row: one its refused entry left without is written
+    \* before it executes (`Execute`), and a crash until then has none.
+    /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
+    /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone, due, wipeVars, rd, rprop>>
+                   rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone, due, gen, peerRow, counted, comRow, rowDue, mark, rd, rprop>>
 
 \* Env's "fast": a follower synchronized at b pre-accepts b's new command
 \* c when its payload arrives, on its own key log: depending on its key's
@@ -799,6 +868,8 @@ PreAccept(v, b, c) ==
     /\ IF v = LeaderOf(b) THEN b \in deposed ELSE TRUE
     /\ sync[v] = b
     /\ rec[v][c].ph = NONE /\ c \notin ExecSet(v)
+    \* Not one the marker in flight releases (`Sought::releasing`).
+    /\ c \notin mark[v].rel
     /\ LET d == ktail[v] \ {c}
            h == KeyHead(v) \o <<c>>
            \* `Follower::votes_fast`: a fast-set member promised and
@@ -820,11 +891,29 @@ PreAccept(v, b, c) ==
                             \/ /\ kind[b][c] = K_NONE
                                /\ (d = pdeps[b][c] \/ ~Fix("d34")) /\ h = ppath[b][c]
                       THEN [facks EXCEPT ![b][c] = @ \cup {v}] ELSE facks
+    \* Its batch carries the rows of what it names that this voter holds no
+    \* row of, behind a marker in flight. Each is written as that marker
+    \* leaves it (`durability::as_written`, task-d178), and one it releases
+    \* not at all (`Follower::leaves`); before ("d178" in FixesOff), as the
+    \* table had it (`Install`).
+    \* A command decided since is written as decided, after the marker.
+    /\ LET D == Carried(v, ktail[v] \ {c})
+           \* Those a batch behind the marker has not written yet.
+           W == {d \in D \ mark[v].late : ~Fix("d178") \/ d \notin mark[v].rel \/ rec[v][d].ph = COM}
+           decided == {d \in W : rec[v][d].ph = COM}
+       IN
+       mark' = IF MarkerDone(v) THEN [mark EXCEPT ![v] = RowsWritten(v, D)]
+               ELSE [mark EXCEPT ![v].late = @ \cup W,
+                                 ![v].com = IF RowGhosts THEN @ \cup decided ELSE @,
+                                 ![v].rel = @ \ decided,
+                                 ![v].dem = @ \ decided,
+                                 ![v].behind = IF RowGhosts THEN @ \cup {c} ELSE @]
+    /\ comRow' = IF MarkerDone(v) THEN [comRow EXCEPT ![v] = ComWritten(v, ktail[v] \ {c})] ELSE comRow
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, fastd, epath, priorPath, cwin, unack, pdone, due, wipeVars, rd, rprop>>
+                   ppath, pseq, fastd, epath, priorPath, cwin, unack, pdone, due, gen, peerRow, counted, rowDue, rd, rprop>>
 
 \* b's leader, still leading b, learns c decided fast: the fast set's
 \* acknowledgements alike with its proposal, its own counted, make the
@@ -852,6 +941,7 @@ Seen(v, c) ==
     IF Len(exec[v]) >= Len(seen[v]) THEN Append(exec[v], c) ELSE seen[v]
 
 Execute(v, c) ==
+    /\ MarkerDone(v)
     /\ rec[v][c].ph = COM
     /\ c \notin ExecSet(v)
     \* A command catch-up installed runs once its window batch is durable
@@ -862,10 +952,12 @@ Execute(v, c) ==
     /\ row' = [row EXCEPT ![v][c] = rec[v][c].deps]
     /\ dur' = IF Storage THEN dur ELSE [dur EXCEPT ![v] = Len(exec[v]) + 1]
     /\ seen' = [seen EXCEPT ![v] = Seen(v, c)]
+    \* Over a row of its decision, written ahead of it (`carry_stale`).
+    /\ mark' = [mark EXCEPT ![v] = RowsWritten(v, {c})]
     /\ UNCHANGED <<rec, prom, sync, copyKind, copyDeps, pending, propd, pdeps, pnothing,
                    accepted, bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible, deposed, sentEarly, ready, caught, prior,
-                   rep, fastVars, wipeVars, rd, rprop>>
+                   rep, fastVars, gen, peerRow, counted, comRow, rowDue, rd, rprop>>
 
 \* What b's acceptance of c writes: the record and the path (`Accept`).
 AccRec(b, c) == [ph |-> ACC, deps |-> pdeps[b][c], bal |-> b]
@@ -928,7 +1020,7 @@ AcceptDurable(v, b, c) ==
                    pnothing, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, rep, rpath, plog, ktail, ppath,
-                   pseq, facks, fastd, epath, cwin, due, gen, peerRow, counted, rd, rprop>>
+                   pseq, facks, fastd, epath, cwin, due, gen, peerRow, counted, mark, rd, rprop>>
 
 ExecDurable(v) ==
     /\ Storage
@@ -968,6 +1060,7 @@ PageRow(w, c) == row[w][c]
 CatchUpStep(v, w) ==
     /\ CatchUp
     /\ v # w
+    /\ MarkerDone(v)
     /\ Len(exec[v]) < Len(PageOrder(w))
     /\ \A i \in DOMAIN exec[v] : exec[v][i] = PageOrder(w)[i]
     /\ LET pg == PageOrder(w)
@@ -982,6 +1075,7 @@ CatchUpStep(v, w) ==
                /\ dur' = IF Storage THEN dur ELSE [dur EXCEPT ![v] = Len(exec[v]) + 1]
                /\ seen' = [seen EXCEPT ![v] = Seen(v, c)]
        /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
+       /\ mark' = [mark EXCEPT ![v] = RowsWritten(v, {c})]
        /\ caught' = IF Storage \/ Fast THEN [caught EXCEPT ![v] = @ \cup {c}] ELSE caught
        \* A row a restart reloaded stays durable however often it is
        \* pulled again (Astra on #441, round 4).
@@ -1018,7 +1112,7 @@ CatchUpStep(v, w) ==
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps, pnothing, accepted,
                    bound, kind, edeps, reporters, cut, tail, submitted, restarts,
                    commitLinkRefusals, incompatible, deposed, sentEarly, ready, rep,
-                   plog, ppath, pseq, facks, fastd, epath, due, pdone, wipeVars, rd, rprop>>
+                   plog, ppath, pseq, facks, fastd, epath, due, pdone, gen, peerRow, counted, comRow, rowDue, rd, rprop>>
 
 \* With "fast" and storage: v's catch-up window batch becomes durable, all
 \* its commands' dependency and payload rows at once (one `PersistBatch`
@@ -1042,6 +1136,15 @@ WindowDurable(v) ==
 \* command releases (task-d24): one rule for the live rows, the rows a
 \* restart restores and the release.
 IsUndecided(ph) == ph \in {PRE, ACC}
+\* What v's report names and its later Sync may release (`report_cut`). The
+\* code's report names a Sync entry that waits to be installed too, which the
+\* cut has here only with Env's "marker" (task-d178): without it, one that is
+\* installed after the promise is demoted where the code releases it. A
+\* restart rebuilds the cut from the rows alone, before the Sync resumes
+\* (Astra on #485, round 3).
+\* @type: (Int -> {ph: Int, deps: Set(Int), bal: Int}, Set(Int)) => Set(Int);
+CutOf(r, waiting) ==
+    {c \in Cmds : IsUndecided(r[c].ph)} \cup (IF Marker THEN waiting ELSE {})
 
 \* A commit is not written as a row: after a restart a voter holds its
 \* acceptance, and knows the commit only from its Sync row (task-d80).
@@ -1107,9 +1210,16 @@ RestartKeeping(v, k) ==
            \* step yet: the batch has ACCEPT (Astra on #456, round 8).
            heldAcc(c) == /\ Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos < k
                          /\ unack[v][c].acc /\ rec[v][c].ph = PRE
+           \* What has no row but an older one. A COMMIT row written since,
+           \* or at the crash, is one (Astra on #485, round 3).
+           rowless == {c \in mark[v].lost : ~(c \in comRow[v] \cup wrote /\ rec[v][c].ph = COM)}
            r1 == [c \in Cmds |-> IF c \in back THEN IF early(c) THEN DoneRec(v, c) ELSE prior[v][c]
                                  ELSE IF Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos >= k THEN unack[v][c].r
                                  ELSE IF heldAcc(c) THEN DoneRec(v, c)
+                                 \* An entry whose batch was refused has its older row.
+                                 ELSE IF c \in rowless THEN mark[v].back[c]
+                                 \* A record written behind a marker the crash loses.
+                                 ELSE IF c \in mark[v].behind THEN NoRec
                                  ELSE rec[v][c]]
            \* Caught-up rows whose window is durable stay at COMMIT, through
            \* any number of restarts until the execution is durable
@@ -1118,6 +1228,8 @@ RestartKeeping(v, k) ==
            p1 == [c \in Cmds |-> IF c \in back THEN IF early(c) THEN DonePath(v, c) ELSE priorPath[v][c]
                                  ELSE IF Unacked(v, c) /\ ~unack[v][c].win /\ unack[v][c].xpos >= k THEN unack[v][c].p
                                  ELSE IF heldAcc(c) THEN DonePath(v, c)
+                                 ELSE IF c \in rowless THEN mark[v].backp[c]
+                                 ELSE IF c \in mark[v].behind THEN <<>>
                                  ELSE rpath[v][c]]
            still == {c \in rows : \A i \in 1..k : exec[v][i] # c}
            \* The COMMIT record installing a Sync copy's COMMIT entry wrote
@@ -1152,7 +1264,9 @@ RestartKeeping(v, k) ==
           \* not the entry's): the report overlays it at COMMIT again
           \* (Astra on #445).
           /\ pending' = [pending EXCEPT ![v] =
-                           @ \cup {c \in lost \cup {d \in Cmds : LostCommit(v, d)} :
+                           \* An entry with no row of its own is installed again.
+                           @ \cup {c \in rowless : copyKind[v][c] # K_NONE}
+                             \cup {c \in lost \cup {d \in Cmds : LostCommit(v, d)} :
                                                /\ copyKind[v][c] = K_ACC
                                                \* Not a COMMIT record kept (`resume_sync`
                                                \* queues only what is below COMMIT;
@@ -1165,7 +1279,7 @@ RestartKeeping(v, k) ==
                                                 /\ r3[c].ph # COM
                                                 /\ c \notin keptSet}]
           /\ cut' = IF prom[v] # sync[v]
-                    THEN [cut EXCEPT ![v][prom[v]] = {c \in Cmds : IsUndecided(r3[c].ph)}]
+                    THEN [cut EXCEPT ![v][prom[v]] = CutOf(r3, {})]
                     ELSE cut
           \* With "fast" the key index and log come back from the records
           \* (`CommandTable::restore`): the key's last record is the highest
@@ -1200,6 +1314,9 @@ RestartKeeping(v, k) ==
     \* Nor a report it owed (`Follower::restore` restores no report due;
     \* Astra on #445): its own, for its own campaign, is gone with it.
     /\ due' = [due EXCEPT ![v] = -1]
+    \* A marker in flight is lost with what was written behind it; one that
+    \* reached the disk is a crash after `Install`.
+    /\ mark' = [mark EXCEPT ![v] = NoMark]
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<prom, sync, copyKind, copyDeps, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
@@ -1596,6 +1713,7 @@ Record(kn, x, S) ==
 \* another store (C4), and, task-d10, one more than `Window` executions
 \* behind.
 VoterPromises(v, cand, b) ==
+    /\ MarkerDone(v)
     /\ prom[v] < b
     /\ IF v = cand THEN TRUE ELSE StoreOK(v, cand)
     /\ Len(exec[cand]) + Window >= Len(exec[v])
@@ -1687,7 +1805,7 @@ Anchors(cand, kd, ed, t0) ==
       IN own \cup comTails \cup last
 
 \* What v's report names undecided: its records below COMMIT.
-Undecided(v) == {c \in Cmds : IsUndecided(rec[v][c].ph)}
+Undecided(v) == CutOf(rec[v], pending[v])
 
 \* The selection of b by its leader from the reports of the majority Q,
 \* read live (s = LIVE) or as sent (s = b, Env's "bag"), with P the
@@ -1760,7 +1878,7 @@ CampaignFrom(cand, b, Q) ==
                   ELSE counted
     /\ WriteQueued(Q)
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
-                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, rd, rprop>>
+                   restarts, dur, seen, deposed, sentEarly, ready, caught, prior, fastVars, gen, mark, rd, rprop>>
 
 \* Env's "bag": v promises b to its candidate and sends its report, the
 \* rows it holds now and the cut a Sync of b may release (task-d24). A
@@ -1796,7 +1914,7 @@ Promise(v, cand, b) ==
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior,
                    rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone,
-                   gen, peerRow, counted, rd, rprop>>
+                   gen, peerRow, counted, mark, rd, rprop>>
 
 \* Env's "payload": v sends the report it owes for b once every batch
 \* written before its promise is durable (`deliver_due_report`), from its
@@ -1811,6 +1929,7 @@ Later(v, b) == {c \in Cmds : /\ rec[v][c].ph = PRE /\ rep[b][v].ph[c] = NONE
                              /\ \A x \in Ballots : v \notin facks[x][c]}
 Report(v) ==
     /\ due[v] # -1
+    /\ MarkerDone(v)
     /\ Flushed(v)
     /\ LET b == due[v] IN
        /\ prom[v] = b
@@ -1829,7 +1948,7 @@ Report(v) ==
                    restarts, commitLinkRefusals, incompatible, prom,
                    dur, seen, deposed, sentEarly, ready, caught, prior,
                    rpath, plog, ktail, ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone,
-                   gen, peerRow, counted, rd, rprop>>
+                   gen, peerRow, counted, mark, rd, rprop>>
 
 \* The candidate selects from the reports of a majority it holds, its own
 \* among them, while its own promise of b stands. Each report is the
@@ -1881,7 +2000,7 @@ CampaignFast(cand, b, Q) ==
     /\ UNCHANGED <<rec, exec, row, sync, copyKind, copyDeps, pending, accepted, submitted,
                    restarts, dur, seen, deposed, sentEarly, ready, caught, prior,
                    rpath, plog, ktail, ppath, pseq, facks, fastd, priorPath, cwin, unack, pdone, due,
-                   gen, peerRow, counted, rd, rprop>>
+                   gen, peerRow, counted, mark, rd, rprop>>
 
 Campaign(cand, b) == \E Q \in SUBSET Voters : CampaignFrom(cand, b, Q) \/ CampaignFast(cand, b, Q)
 
@@ -1910,7 +2029,7 @@ LateReport(v, b) ==
                    pnothing, accepted, bound, kind, edeps, reporters, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, gen, counted, rd, rprop>>
+                   fastVars, gen, counted, mark, rd, rprop>>
 
 (***************************************************************************)
 (* Installing a Sync.                                                      *)
@@ -1940,7 +2059,7 @@ WaitsOn(v, b, e, d) ==
     /\ d \notin ExecSet(v)
 OmitsUnexecuted(v, b) == \E e, d \in Cmds : WaitsOn(v, b, e, d)
 
-Install(v, b) ==
+InstallReady(v, b) ==
     /\ b \in bound
     /\ prom[v] = b
     /\ sync[v] < b
@@ -1955,6 +2074,63 @@ Install(v, b) ==
     \* row that disagrees is kept (the Sync installs all the same).
     /\ IF PeerStore /\ v # LeaderOf(b)
        THEN peerRow[v][LeaderOf(b)] \in {-1, counted[b][LeaderOf(b)]} ELSE TRUE
+
+\* The copy of b's Sync that v's marker writes, and what its batch releases
+\* and demotes.
+\* @type: (Int, Int) => (Int -> Int);
+CopyKind(v, b) ==
+    LET merged == MergedIn(v, b) IN
+    [c \in Cmds |-> IF kind[b][c] \in {K_ACC, K_COM} THEN kind[b][c]
+                    ELSE IF c \in merged THEN K_COM ELSE K_NONE]
+\* @type: (Int, Int) => (Int -> Set(Int));
+CopyDepsOf(v, b) ==
+    LET merged == MergedIn(v, b) IN
+    [c \in Cmds |-> IF kind[b][c] \in {K_ACC, K_COM} THEN edeps[b][c]
+                    ELSE IF c \in merged
+                         THEN IF c \in pending[v] /\ copyKind[v][c] = K_COM
+                              THEN copyDeps[v][c] ELSE rec[v][c].deps
+                    ELSE {}]
+\* task-d24: only what this voter's report for b named, in the campaign's
+\* majority or not. With Env's "marker", an entry that still waits for its
+\* payload too: the payload is not taken while it is being released.
+\* @type: (Int, Int) => Set(Int);
+ReleasedBy(v, b) ==
+    LET nk == CopyKind(v, b)
+        nd == CopyDepsOf(v, b)
+        named == {c \in Cmds : nk[c] # K_NONE \/ kind[b][c] # K_NONE}
+                 \cup UNION {nd[c] : c \in Cmds}
+    IN {c \in cut[v][b] : /\ \/ IsUndecided(rec[v][c].ph)
+                             \/ Marker /\ rec[v][c].ph = NONE /\ c \in pending[v]
+                          /\ c \notin named}
+\* task-d11: an acceptance the copy does not carry as it stands.
+\* @type: (Int, Int) => Set(Int);
+DemotedBy(v, b) ==
+    LET nk == CopyKind(v, b)
+        nd == CopyDepsOf(v, b)
+    IN {c \in Cmds : /\ ~OwnLabel
+                     /\ c \notin ReleasedBy(v, b)
+                     /\ rec[v][c].ph = ACC
+                     /\ (nk[c] = K_NONE \/ nd[c] # rec[v][c].deps)}
+
+\* Env's "marker": v writes b's Sync marker, which demotes and releases on
+\* disk what `Install` says. The table follows only once that batch is
+\* durable, which is `Install` then: a marker whose batch fails takes
+\* nothing back.
+MarkerWrite(v, b) ==
+    /\ Marker
+    /\ MarkerDone(v)
+    /\ InstallReady(v, b)
+    /\ mark' = [mark EXCEPT ![v].mark = b, ![v].kd = CopyKind(v, b), ![v].dp = CopyDepsOf(v, b),
+                            ![v].rel = ReleasedBy(v, b), ![v].dem = DemotedBy(v, b)]
+    /\ UNCHANGED <<rec, exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
+                   pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
+                   restarts, commitLinkRefusals, incompatible,
+                   dur, seen, deposed, sentEarly, ready, caught, prior, rep, fastVars,
+                   gen, peerRow, counted, comRow, rowDue, rd, rprop>>
+
+Install(v, b) ==
+    /\ InstallReady(v, b)
+    /\ Marker => mark[v].mark = b
     /\ peerRow' = IF PeerStore
                 THEN [peerRow EXCEPT ![v] =
                         [w \in Voters |-> IF w # v /\ peerRow[v][w] = -1 /\ counted[b][w] # -1
@@ -1998,34 +2174,46 @@ Install(v, b) ==
                                 [c \in Cmds |-> IF c \in arrived THEN K_REPROP ELSE kind[b][c]]]
                  /\ tail' = [tail EXCEPT ![b] = IF arrived # {} THEN {Max(arrived)} ELSE after]
        ELSE UNCHANGED <<propd, pdeps, tail, kind>>
-    /\ LET merged == MergedIn(v, b)
-           nk == [c \in Cmds |->
-                    IF kind[b][c] \in {K_ACC, K_COM} THEN kind[b][c]
-                    ELSE IF c \in merged THEN K_COM ELSE K_NONE]
-           nd == [c \in Cmds |->
-                    IF kind[b][c] \in {K_ACC, K_COM} THEN edeps[b][c]
-                    ELSE IF c \in merged
-                         THEN IF c \in pending[v] /\ copyKind[v][c] = K_COM
-                              THEN copyDeps[v][c] ELSE rec[v][c].deps
-                    ELSE {}]
-           named == {c \in Cmds : nk[c] # K_NONE \/ kind[b][c] # K_NONE}
-                    \cup UNION {nd[c] : c \in Cmds}
-           \* task-d24: only what this voter's report for b named, in the
-           \* campaign's majority or not.
-           released == {c \in cut[v][b] : IsUndecided(rec[v][c].ph) /\ c \notin named}
-           \* task-d11: an acceptance the copy does not carry as it stands.
-           demoted == {c \in Cmds : /\ ~OwnLabel
-                                    /\ c \notin released
-                                    /\ rec[v][c].ph = ACC
-                                    /\ (nk[c] = K_NONE \/ nd[c] # rec[v][c].deps)}
+    \* What the marker's batch wrote, as it was when it was written; a
+    \* command decided since stays decided (`install::take_back`).
+    /\ LET nk == IF Marker THEN mark[v].kd ELSE CopyKind(v, b)
+           nd == IF Marker THEN mark[v].dp ELSE CopyDepsOf(v, b)
+           rel == IF Marker THEN mark[v].rel ELSE ReleasedBy(v, b)
+           dem == IF Marker THEN mark[v].dem ELSE DemotedBy(v, b)
+           \* Before task-d178, a row a batch behind the marker carried
+           \* outlived the release and the demotion: what the next report
+           \* and a restart read.
+           kept == IF Fix("d178") THEN {} ELSE mark[v].late
+           released == {c \in rel \ kept : IsUndecided(rec[v][c].ph)}
+           demoted == {c \in dem \ kept : rec[v][c].ph = ACC}
            r2 == [c \in Cmds |->
                     IF c \in released THEN NoRec
                     ELSE IF c \in demoted THEN [rec[v][c] EXCEPT !.ph = PRE]
                     ELSE rec[v][c]]
+           \* Decided since: the row is still what the marker left.
+           since == IF RowsMatter THEN {c \in (rel \cup dem) \ kept : rec[v][c].ph = COM} ELSE {}
+           written == RowsWritten(v, (demoted \cup released \cup mark[v].late) \ since)
        IN /\ rec' = [rec EXCEPT ![v] = r2]
+          \* The marker's batch writes the rows of what it demotes and
+          \* deletes those of what it releases; an entry it carries as it
+          \* stands has none until a batch writes one (Astra on #485).
+          /\ mark' = [mark EXCEPT ![v] =
+                        [NoMark EXCEPT
+                            !.lost = written.lost \cup since,
+                            !.back = [c \in Cmds |->
+                                        IF c \notin since THEN written.back[c]
+                                        ELSE IF c \in rel THEN NoRec
+                                        ELSE [rec[v][c] EXCEPT !.ph = PRE]],
+                            !.backp = [c \in Cmds |->
+                                         IF c \notin since THEN written.backp[c]
+                                         ELSE IF c \in rel THEN <<>> ELSE DEMOTED]]]
+          \* A row carried behind the marker for a command decided by then
+          \* went down with the payload that named it (Astra on #485, round
+          \* 4); one carried before the decision is of the acceptance.
+          /\ comRow' = IF RowGhosts THEN [comRow EXCEPT ![v] = @ \cup mark[v].com] ELSE comRow
           /\ rowDue' = IF ~RowGhosts THEN rowDue ELSE [rowDue EXCEPT ![v] =
                           @ \cup {c \in Cmds : /\ nk[c] \in {K_ACC, K_COM} /\ r2[c].ph = COM
-                                             /\ c \notin ExecSet(v) /\ c \notin comRow[v]}]
+                                             /\ c \notin ExecSet(v) /\ c \notin comRow[v] \cup mark[v].com}]
           /\ copyKind' = [copyKind EXCEPT ![v] = nk]
           /\ copyDeps' = [copyDeps EXCEPT ![v] = nd]
           /\ pending' = [pending EXCEPT ![v] =
@@ -2082,23 +2270,40 @@ Install(v, b) ==
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone, due, gen, counted, comRow, rd>>
+                   ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone, due, gen, counted, rd>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this
 \* voter's acceptance at its synchronized ballot.
-InstallEntry(v, c) ==
+InstallEntryAs(v, c, refused) ==
+    /\ MarkerDone(v)
+    \* A promise v makes refuses the batches v queued before it, under the
+    \* ballot it leaves: the entry is then installed in memory, with no row
+    \* and never acknowledged. The model takes the installation and its
+    \* refusal in one step, after the promise. What v submits after the
+    \* promise is kept, a payload's batch or another entry's among it. The
+    \* report still has the entry, from the Sync's row (`follower_report`).
+    /\ refused => Marker /\ prom[v] > sync[v] /\ copyKind[v][c] = K_ACC
+    /\ mark' = [mark EXCEPT ![v] =
+                  IF ~refused THEN RowsWritten(v, {c} \cup Carried(v, copyDeps[v][c]))
+                  ELSE IF ~RowsMatter \/ c \in @.lost THEN @
+                  ELSE [@ EXCEPT !.lost = @ \cup {c},
+                                 !.back[c] = rec[v][c], !.backp[c] = rpath[v][c]]]
     /\ c \in pending[v]
     /\ \A d \in copyDeps[v][c] : rec[v][d].ph >= ACC \/ d \in ExecSet(v)
     /\ rec' = [rec EXCEPT ![v][c] =
                  [ph |-> IF copyKind[v][c] = K_COM THEN COM ELSE ACC,
                   deps |-> copyDeps[v][c], bal |-> sync[v]]]
-    /\ accepted' = IF copyKind[v][c] = K_ACC
+    /\ accepted' = IF copyKind[v][c] = K_ACC /\ ~refused
                    THEN [accepted EXCEPT ![sync[v]][c] = @ \cup {v}]
                    ELSE accepted
-    /\ pending' = [pending EXCEPT ![v] = @ \ {c}]
+    \* A refused entry waits again, and is installed again
+    \* (`sync_reinstall`) unless a Sync's marker comes first.
+    /\ pending' = IF refused THEN pending ELSE [pending EXCEPT ![v] = @ \ {c}]
     /\ comRow' = IF RowGhosts /\ copyKind[v][c] = K_COM
-                THEN [comRow EXCEPT ![v] = @ \cup {c}] ELSE comRow
+                THEN [comRow EXCEPT ![v] = ComWritten(v, copyDeps[v][c]) \cup {c}]
+                ELSE IF refused THEN comRow
+                ELSE [comRow EXCEPT ![v] = ComWritten(v, copyDeps[v][c])]
     \* With "fast" the record takes the entry's path, and the key log the
     \* entry, at no proposal position (`PathLog::sync`); a command new
     \* here is initialized as the key's latest.
@@ -2113,6 +2318,9 @@ InstallEntry(v, c) ==
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
                    ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone, due, gen, peerRow, counted,
                    rowDue, rd, rprop>>
+
+InstallEntry(v, c) == InstallEntryAs(v, c, FALSE)
+InstallEntryRefused(v, c) == InstallEntryAs(v, c, TRUE)
 
 \* Env's "wipe": v's storage is lost and v starts again empty under its
 \* own identity, from a new store, which Section 5.4 rules out. Its
@@ -2142,7 +2350,7 @@ WipeVoter(v) ==
     /\ UNCHANGED <<propd, pdeps, pnothing, accepted, bound, kind, edeps, reporters,
                    submitted, restarts, commitLinkRefusals, incompatible,
                    seen, deposed, sentEarly, ready, caught, prior, rep,
-                   fastVars, counted, rd, rprop>>
+                   fastVars, counted, mark, rd, rprop>>
 
 (***************************************************************************)
 (* Env's "reads" (part 7): the leader read barrier (task-d50, design      *)
@@ -2227,6 +2435,8 @@ Next ==
     \/ \E Q \in SUBSET Voters : ReadConfirm(Q)
     \/ ReadAnswer
     \/ \E v \in Voters, c \in Cmds : InstallEntry(v, c)
+    \/ \E v \in Voters, c \in Cmds : InstallEntryRefused(v, c)
+    \/ \E v \in Voters, b \in Ballots : MarkerWrite(v, b)
 
 Spec == Init /\ [][Next]_vars
 

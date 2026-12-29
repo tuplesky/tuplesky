@@ -54,6 +54,10 @@ module = "Fast"
 script = "D34On"
 off_script = "D34Off"
 
+[variants.d178]
+module = "Fast"
+script = "D178"
+
 # Seeds 19/3/507 and 19/3/2564's shapes (task-d125), replayed by TLC.
 [[check]]
 name = "seed507-off"
@@ -1214,6 +1218,17 @@ parallel = true
 minutes = 90
 expect = "holds"
 
+# task-d178: with a Sync's marker written and durable in two steps.
+[[check]]
+name = "fast-marker"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-marker.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
+
 [[check]]
 name = "fast-storage"
 set = "weekly"
@@ -1653,6 +1668,151 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/d34-on.cfg"
+expect = "violates:NotDone"
+
+# task-d178: a row written behind a Sync marker in flight.
+[[check]]
+name = "d178-off"
+case = "d178"
+role = "off"
+variant = "d178"
+seeds = ["10/5/949"]
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d178-off.cfg"
+expect = "violates:NoIncompatible"
+
+[[check]]
+name = "d178-on"
+case = "d178"
+role = "on"
+variant = "d178"
+seeds = ["10/5/949"]
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d178-on.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-lost"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-lost.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-unwritten"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-unwritten.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-entry"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-entry.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-carried"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-carried.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-released-off"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-released-off.cfg"
+expect = "violates:D178Released"
+
+[[check]]
+name = "marker-released"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-released.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-settled"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-settled.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-commit"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-commit.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-again"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-again.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-waiting"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-waiting.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-flushed"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-flushed.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-rebuilt"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-rebuilt.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-decided"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-decided.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-together"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-together.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-before"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-before.cfg"
 expect = "violates:NotDone"
 
 [[check]]

@@ -21,6 +21,8 @@ FastNext ==
          [] s.a = "Select" -> Select(s.v, s.b, s.q)
          [] s.a = "Window" -> WindowDurable(s.v)
          [] s.a = "Acked" -> AcceptDurable(s.v, s.b, s.c)
+         [] s.a = "Marker" -> MarkerWrite(s.v, s.b)
+         [] s.a = "Refused" -> InstallEntryRefused(s.v, s.c)
          [] OTHER -> Do(s)
     /\ step' = step + 1
 
@@ -1040,5 +1042,187 @@ D150 ==
        St("PreAccept", 2, 1, 2) >>
 D150Vote == Done => 2 \notin facks[1][2]
 D150Path == Done => /\ 1 \in pending[2] /\ 2 \notin propd[1] /\ rpath[2][2] = DEMOTED
+
+(***************************************************************************)
+(* task-d178 (seed 10/5/949): a row written behind a Sync marker in       *)
+(* flight. Node 0 accepts 2 at b0 under {}. b1's selection (nodes 0, 1    *)
+(* and 3) has it at ACCEPT; b2's (nodes 1, 2 and 4) meets 1 and 2 only as *)
+(* node 4's pre-acceptances, and proposes both again, 2 after 1. Node 3   *)
+(* installs b1's Sync, promises b2, and installs 2 in memory: the promise *)
+(* fences that batch. It writes b2's marker, which demotes 2, and before  *)
+(* the marker is durable 1's payload arrives: its record names 2, so its  *)
+(* batch carries 2's rows. Written as the table has them ("d178" in       *)
+(* FixesOff, `d178-off`), they are b1's acceptance after the marker, and  *)
+(* node 3 reports it as b2's. Node 2 accepts 2 at b2 under {1}, and b4's  *)
+(* campaign from nodes 2, 3 and 4 meets one command accepted at one       *)
+(* ballot under two sets of dependencies (NoIncompatible). Written as the *)
+(* marker leaves them (`d178-on`), node 3 reports a pre-acceptance, and   *)
+(* b4 carries 2 as b2 accepted it.                                        *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178 ==
+    << St("Propose", 0, 0, 2),
+       St("Accept", 0, 0, 2),
+       St("PreAccept", 4, 0, 1),
+       St("PreAccept", 4, 0, 2),
+       Camp(1, 1, {0, 1, 3}),
+       Camp(2, 2, {1, 2, 4}),
+       St("Marker", 3, 1, 0),
+       St("Install", 3, 1, 0),
+       St("Report", 3, 2, 0),
+       St("Refused", 3, 0, 2),
+       St("Marker", 3, 2, 0),
+       St("PreAccept", 3, 1, 1),
+       St("Install", 3, 2, 0),
+       St("Marker", 2, 2, 0),
+       St("Install", 2, 2, 0),
+       St("Accept", 2, 2, 1),
+       St("Accept", 2, 2, 2),
+       Camp(4, 4, {2, 3, 4}) >>
+\* b4 carries 2 as b2's leader accepted it.
+D178Kept == Done => 4 \in bound /\ kind[4][2] = K_ACC /\ edeps[4][2] = {1}
+\* Node 3's record of 2 once b2's marker is durable.
+D178Demoted == step = 14 => rec[3][2].ph = PRE /\ sync[3] = 2
+
+\* The same up to 1's payload, and node 3 crashes before the marker is
+\* durable: the journal keeps no batch behind one it lost, so 1's record
+\* goes with the marker and leaves the key's tail, 2 waits to be installed
+\* again, and node 3 is still at b1. It installs b2's Sync after (Astra on
+\* #485).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Lost == SubSeq(D178, 1, 12) \o
+    << St("Restart", 3, 0, 0),
+       St("Marker", 3, 2, 0),
+       St("Install", 3, 2, 0) >>
+D178Behind == step = 13 => rec[3][1].ph = PRE /\ rec[3][2].ph = ACC /\ mark[3].mark = 2
+D178GoneToo == step = 14 => /\ rec[3][1] = NoRec /\ rpath[3][1] = <<>>
+                            /\ rec[3][2].ph = NONE /\ 2 \in pending[3]
+                            /\ ktail[3] = {} /\ sync[3] = 1 /\ prom[3] = 2
+
+\* b2's selection from nodes 0, 1 and 2 carries 2 as b1's did, so its
+\* marker writes no row of it: node 3 holds 2 at ACCEPT in memory, from an
+\* entry whose batch was refused, and has no row until a batch writes one
+\* (Astra on #485, round 2).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Alike ==
+    SubSeq(D178, 1, 5) \o << Camp(2, 2, {0, 1, 2}) >> \o SubSeq(D178, 7, 11)
+        \o << St("Install", 3, 2, 0) >>
+\* A crash then: 2 is only an entry to install.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Unwritten == D178Alike \o << St("Restart", 3, 0, 0) >>
+D178NoRow == Done => /\ sync[3] = 2 /\ 2 \in pending[3] /\ rec[3][2] = NoRec
+                     /\ rpath[3][2] = <<>> /\ ktail[3] = {}
+\* b2's entry installed first, its batch has the row.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Entry == D178Alike \o << St("InstallEntry", 3, 0, 2), St("Restart", 3, 0, 0) >>
+D178Row == Done => rec[3][2].ph = ACC /\ ktail[3] = {2}
+\* A payload that names 2 carries its row, though 2's entry still waits.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Carried == D178Alike \o << St("PreAccept", 3, 2, 1), St("Restart", 3, 0, 0) >>
+D178Both == Done => rec[3][2].ph = ACC /\ rec[3][1].ph = PRE /\ rec[3][1].deps = {2}
+
+\* b2's selection from nodes 1, 2 and 4 meets no record of 2, which node 3's
+\* report names, so its marker releases it. 1's payload names 2 while the
+\* marker is in flight. Before task-d178 ("d178" in FixesOff) its batch
+\* carried 2's row, which outlived the release: node 3 then reports b1's
+\* acceptance as b2's.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Release ==
+    SubSeq(D178, 1, 3) \o SubSeq(D178, 5, 13)
+D178Released == Done => /\ sync[3] = 2 /\ rec[3][2] = NoRec /\ rpath[3][2] = <<>>
+                        /\ rec[3][1].ph = PRE /\ 2 \notin pending[3]
+
+\* The same with 2 still waiting for its payload at node 3: the marker
+\* releases the entry, and 2's payload is not taken while it is in flight.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Waiting == SubSeq(D178Release, 1, 8) \o << St("Marker", 3, 2, 0) >>
+D178NotTaken == Done => mark[3].rel = {2} /\ ~ENABLED PreAccept(3, 1, 2)
+
+\* Node 3 pre-accepted 2 at b0 under b1's dependencies: that row stands for
+\* the entry whose batch was refused (`row_current` leaves the phase out),
+\* so 1's payload doesn't write 2 again, and a crash gives the
+\* pre-acceptance back.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Current ==
+    << St("Propose", 0, 0, 2),
+       St("Accept", 0, 0, 2),
+       St("PreAccept", 3, 0, 2),
+       Camp(1, 1, {0, 1, 3}),
+       St("Marker", 3, 1, 0),
+       St("Install", 3, 1, 0),
+       Camp(2, 2, {0, 1, 2}),
+       St("Report", 3, 2, 0),
+       St("Refused", 3, 0, 2),
+       St("PreAccept", 3, 1, 1),
+       St("Restart", 3, 0, 0) >>
+D178Stands == Done => /\ rec[3][2].ph = PRE /\ 2 \in pending[3]
+                      /\ rec[3][1].ph = PRE /\ rec[3][1].deps = {2}
+
+\* The entry is installed again before the payload comes
+\* (`sync_reinstall`): its batch follows the promise, so it is kept, and a
+\* crash gives b1's acceptance back.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Again ==
+    SubSeq(D178Current, 1, 9)
+        \o << St("InstallEntry", 3, 0, 2), St("PreAccept", 3, 1, 1), St("Restart", 3, 0, 0) >>
+D178Accepted == Done => /\ rec[3][2] = [ph |-> ACC, deps |-> {}, bal |-> 1] /\ 2 \notin pending[3]
+                        /\ rec[3][1].ph = PRE /\ rec[3][1].deps = {2}
+
+\* b1 decides 2 at nodes 0, 1 and 2, and node 3 learns it over an entry
+\* whose batch was refused. A commit writes no row, so a crash before 2
+\* executes leaves only the entry.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Commit ==
+    << St("Propose", 0, 0, 2),
+       St("Accept", 0, 0, 2),
+       Camp(1, 1, {0, 1, 3}),
+       St("Report", 2, 1, 0),
+       St("Marker", 1, 1, 0), St("Install", 1, 1, 0), St("InstallEntry", 1, 0, 2),
+       St("Marker", 0, 1, 0), St("Install", 0, 1, 0), St("InstallEntry", 0, 0, 2),
+       St("Marker", 2, 1, 0), St("Install", 2, 1, 0), St("InstallEntry", 2, 0, 2),
+       St("Marker", 3, 1, 0), St("Install", 3, 1, 0),
+       Camp(2, 2, {0, 1, 2}),
+       St("Report", 3, 2, 0),
+       St("Refused", 3, 0, 2),
+       St("Marker", 3, 2, 0),
+       St("Commit", 3, 1, 2),
+       St("Restart", 3, 0, 0) >>
+D178Uncommitted == Done => rec[3][2] = NoRec /\ 2 \in pending[3]
+D178Learned == step = 21 => rec[3][2].ph = COM /\ mark[3].mark = 2
+
+\* The same installed at b2, and a report for b4 after it: the report waits
+\* for the rows queued before it, 2's COMMIT row among them, so a crash
+\* keeps the decision (Astra on #485, round 3).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Flushed == SubSeq(D178Commit, 1, Len(D178Commit) - 1) \o
+    << St("Install", 3, 2, 0), Camp(4, 4, {2, 3, 4}), St("Restart", 3, 0, 0) >>
+D178KeptCommit == Done => rec[3][2].ph = COM /\ 2 \notin pending[3]
+
+\* Node 3 restarts between its report and the marker, with 2 only an entry:
+\* the cut it rebuilds from its rows doesn't have 2, so b2's marker doesn't
+\* release it and 2's payload is taken (Astra on #485, round 3).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Rebuilt == SubSeq(D178Waiting, 1, 8) \o << St("Restart", 3, 0, 0), St("Marker", 3, 2, 0) >>
+D178Taken == Done => mark[3].rel = {} /\ ENABLED PreAccept(3, 1, 2)
+
+\* Node 3 learns the decision before b2's marker, and 1's payload carries
+\* 2's row as decided, so a crash keeps the decision.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Decided == SubSeq(D178Commit, 1, 18) \o
+    << St("Commit", 3, 1, 2), St("PreAccept", 3, 1, 1), St("Restart", 3, 0, 0) >>
+
+\* The decision and then the payload both come while b2's marker is in
+\* flight: 1's record and 2's COMMIT row are one batch, so a crash after the
+\* marker keeps both (Astra on #485, round 4).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Together == SubSeq(D178Commit, 1, 20) \o
+    << St("PreAccept", 3, 1, 1), St("Install", 3, 2, 0), St("Restart", 3, 0, 0) >>
+D178Written == step = 23 => 2 \in comRow[3]
+\* The payload first: its batch carried the acceptance, and no COMMIT row is
+\* written with it.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Before == SubSeq(D178Commit, 1, 19) \o
+    << St("PreAccept", 3, 1, 1), St("Commit", 3, 1, 2), St("Install", 3, 2, 0) >>
+D178NotWritten == step = 23 => 2 \notin comRow[3] /\ rec[3][2].ph = COM
 
 ================================================================================
