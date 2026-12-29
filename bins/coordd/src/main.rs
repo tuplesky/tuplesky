@@ -1481,9 +1481,12 @@ fn main() -> ExitCode {
     // Under the replay-backed profile, the time bound on a working
     // projection commit (task-j06); the store keeps the other two.
     let mut domain = if config.journal.replays_projection() {
-        domain.with_durable_projection_every(std::time::Duration::from_millis(
-            config.journal.projection_durable_ms,
-        ))
+        let voters = || placed.membership.voters().map(|v| v.node);
+        let turn = voters().position(|v| v == placed.replica).unwrap_or(0);
+        domain.with_durable_projection_every(
+            std::time::Duration::from_millis(config.journal.projection_durable_ms),
+            (turn as u32, voters().count() as u32),
+        )
     } else {
         domain
     };
