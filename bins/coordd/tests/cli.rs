@@ -9341,6 +9341,40 @@ async fn the_runtime_runs_the_configured_number_of_workers() {
     assert_eq!(workers(&running[2]), default);
 }
 
+/// Voters configured to run on one thread have no tokio worker, whatever
+/// `TOKIO_WORKER_THREADS` says, and reach each other as any voters do
+/// (task-d175).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn voters_on_a_single_thread_run_no_worker_and_reach_each_other() {
+    let dir = workspace("single-thread");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        let mut text = std::fs::read_to_string(config).expect("read config");
+        text.push_str("\n[runtime]\nsingle_thread = true\n");
+        std::fs::write(config, text).expect("write config");
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let running: Vec<Running> = cluster
+        .configs
+        .iter()
+        .map(|c| start_with(c, &[("TOKIO_WORKER_THREADS", "2")]))
+        .collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+        let workers = std::fs::read_dir(format!("/proc/{}/task", node.child.id()))
+            .expect("the daemon's threads")
+            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+            .filter(|name| name.trim() == "tokio-rt-worker")
+            .count();
+        assert_eq!(workers, 0, "a worker beside the single thread");
+    }
+}
+
 // ---------------------------------------------------------------------
 // Subprocess death under the oracles (task-j05 step 6).
 // ---------------------------------------------------------------------

@@ -218,6 +218,10 @@ pub struct Provisioned {
     /// set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_admitted_per_second: Option<u32>,
+    /// Whether every voter runs its network and its domain loop on one
+    /// thread (task-d175). Written only when they do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_thread: bool,
     /// Whether the genesis names no feature ([`Plan::featureless_genesis`]),
     /// so a features-off run is labelled as one. Every description
     /// written since task-d121's C5c carries it, `true` or `false`. One
@@ -293,6 +297,9 @@ pub struct Plan {
     /// daemon's default of 1,000 (task-d26): new requests each frontend
     /// admits a second, the rest refused `BACKPRESSURE`.
     pub max_admitted_per_second: Option<u32>,
+    /// `[runtime] single_thread` for every voter (task-d175): one thread
+    /// for the network and the domain loop, for voters that share cores.
+    pub single_thread: bool,
     /// `[state] cache_bytes` for every voter, where not the daemon's
     /// default (task-d127): the projection engine's page cache.
     pub state_cache_bytes: Option<u64>,
@@ -438,6 +445,7 @@ impl Plan {
             journal: JournalPlan::default(),
             checkpoint_after_records: None,
             max_admitted_per_second: None,
+            single_thread: false,
             state_cache_bytes: None,
             featureless_genesis: false,
         }
@@ -975,6 +983,7 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
         checkpoint_after_records: plan.checkpoint_after_records,
         state_cache_bytes: plan.state_cache_bytes,
         max_admitted_per_second: plan.max_admitted_per_second,
+        single_thread: plan.single_thread,
         featureless_genesis: Some(plan.featureless_genesis),
     };
     std::fs::write(
@@ -1152,7 +1161,7 @@ trust_rule = "{trust_rule}"
 [[grant]]
 principal = "{principal}"
 namespace = "{namespace}"
-{limits}"#,
+{limits}{runtime}"#,
         preamble = layout.preamble(),
         journal = plan.journal.lines(),
         state_cache = plan
@@ -1160,6 +1169,11 @@ namespace = "{namespace}"
             .map(|n| format!("cache_bytes = {n}\n"))
             .unwrap_or_default(),
         limits = limits_section(plan.checkpoint_after_records, plan.max_admitted_per_second),
+        runtime = if plan.single_thread {
+            "\n[runtime]\nsingle_thread = true\n"
+        } else {
+            ""
+        },
         manifest = layout.shared("genesis.json"),
         admin_key = layout.shared(ADMIN_KEY),
         endpoints = layout.shared("endpoints.bin"),

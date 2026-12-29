@@ -1482,3 +1482,45 @@ fn the_projection_cache_is_written_into_every_voter_and_recorded() {
     assert!(!ok, "a cache of zero was accepted");
     assert!(config.is_none());
 }
+
+/// task-d175: one thread for a voter's network and its domain loop is
+/// written into every voter's configuration when asked for, by the flag or
+/// by `COORD_HARNESS_SINGLE_THREAD`, and is in the description. Otherwise
+/// nothing is written, and the daemon's own default stands.
+#[test]
+fn a_single_thread_is_written_into_every_voter_and_recorded() {
+    let binary = env!("CARGO_BIN_EXE_coord-harness");
+    let run = |args: &[&str], value: Option<&str>| {
+        let dir = tempfile::tempdir().expect("a run directory");
+        let mut command = std::process::Command::new(binary);
+        command
+            .arg("provision")
+            .arg("--dir")
+            .arg(dir.path())
+            .args(["--voters", "3"])
+            .args(args)
+            .env_remove("COORD_HARNESS_SINGLE_THREAD");
+        if let Some(value) = value {
+            command.env("COORD_HARNESS_SINGLE_THREAD", value);
+        }
+        if !command.output().expect("runs").status.success() {
+            return None;
+        }
+        let out = Provisioned::read(dir.path()).expect("the description");
+        let written = out.voters.iter().all(|node| {
+            std::fs::read_to_string(&node.config)
+                .expect("config")
+                .contains("\n[runtime]\nsingle_thread = true\n")
+        });
+        assert_eq!(written, out.single_thread, "the description is the setting");
+        Some(written)
+    };
+    assert_eq!(run(&[], None), Some(false));
+    assert_eq!(run(&["--single-thread"], None), Some(true));
+    assert_eq!(
+        run(&["--max-admitted-per-second", "9"], Some("true")),
+        Some(true)
+    );
+    assert_eq!(run(&[], Some("false")), Some(false));
+    assert_eq!(run(&[], Some("yes")), None, "a value that is neither");
+}

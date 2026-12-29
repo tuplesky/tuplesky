@@ -237,22 +237,33 @@ pub struct MetricsConfig {
 
 /// The process's async runtime (task-d91).
 ///
-/// With one requested worker, the calling thread polls the domain,
-/// network and timers together. Otherwise the domain and Tokio workers
-/// run on separate threads. Store workers are independent in either case.
-/// An explicit count overrides `TOKIO_WORKER_THREADS`. Unset, Tokio uses that
+/// coordd's network, timers and serve loop run on tokio's multi-thread
+/// runtime; the domain loop and the store workers are threads of their
+/// own and are not counted here. Set, it is the count, whatever
+/// `TOKIO_WORKER_THREADS` says. Unset, tokio chooses: that variable's
 /// count where it is set, as the Jepsen job sets it, and otherwise a
 /// worker a core. On one host with every voter sharing its cores that runs
 /// several workers a core: in task-d91's local pair one worker a voter
 /// cut the voters' CPU a command by 12 to 27%, with latency lower too,
 /// almost all of it the workers' parking, wake-ups and stealing. The
 /// default stays tokio's until a node with cores of its own is read.
+///
+/// `single_thread` goes further (task-d175): the thread that runs the
+/// domain loop also polls the network and the timers, so an event reaches
+/// the loop, and a message the network, with no other thread to wake. The
+/// store workers keep their threads. It suits voters that share cores. The
+/// loop then pays for the network too, so a voter with cores to spare
+/// reaches its most commands a second without it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     /// Worker threads of the runtime. Zero is refused.
     #[serde(default)]
     pub worker_threads: Option<std::num::NonZeroUsize>,
+    /// Runs the network, the timers and the domain loop on one thread, with
+    /// no worker beside it. Refused with a worker count.
+    #[serde(default)]
+    pub single_thread: bool,
 }
 
 /// How this node's frontend serves a current read (task-d50; design
@@ -959,6 +970,13 @@ pub enum ConfigError {
         /// The other.
         second: &'static str,
     },
+    /// Two settings of which one rules the other out.
+    Conflict {
+        /// The one setting.
+        first: &'static str,
+        /// The other.
+        second: &'static str,
+    },
 }
 
 /// Which build is validating: whether test-only switches may be set.
@@ -1077,6 +1095,12 @@ impl Config {
         }
         if self.allow_test_bypasses {
             return Err(ConfigError::TestBypassEnabled);
+        }
+        if self.runtime.single_thread && self.runtime.worker_threads.is_some() {
+            return Err(ConfigError::Conflict {
+                first: "runtime.single_thread",
+                second: "runtime.worker_threads",
+            });
         }
         if let Some(sts) = &self.sts
             && identity_bytes(&sts.trust_rule).is_none()
@@ -1417,6 +1441,28 @@ allow_insecure_loopback = {allow}
         assert_eq!(one.worker_threads.map(|n| n.get()), Some(1));
         assert!(toml::from_str::<RuntimeConfig>("worker_threads = 0").is_err());
         assert!(toml::from_str::<RuntimeConfig>("workers = 1").is_err());
+    }
+
+    /// One thread for the network and the loop is a setting, off unless it
+    /// is named, and it leaves no worker to count (task-d175).
+    #[test]
+    fn a_single_thread_is_configured_and_takes_no_worker_count() {
+        use super::RuntimeConfig;
+        assert!(!RuntimeConfig::default().single_thread);
+        let with = |text: &str| {
+            let mut config = with_renewal(true);
+            config.runtime = toml::from_str(text).expect("parses");
+            config.validate_as(Build::Test)
+        };
+        assert_eq!(with("single_thread = true"), Ok(()));
+        assert_eq!(with("single_thread = false\nworker_threads = 1"), Ok(()));
+        assert_eq!(
+            with("single_thread = true\nworker_threads = 1"),
+            Err(ConfigError::Conflict {
+                first: "runtime.single_thread",
+                second: "runtime.worker_threads",
+            })
+        );
     }
 
     /// Turned on, the floor refuses a directory the local checkpoints
