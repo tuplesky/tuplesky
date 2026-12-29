@@ -1099,4 +1099,26 @@ D178GoneToo == step = 14 => /\ rec[3][1] = NoRec /\ rpath[3][1] = <<>>
                             /\ rec[3][2].ph = NONE /\ 2 \in pending[3]
                             /\ ktail[3] = {} /\ sync[3] = 1 /\ prom[3] = 2
 
+\* b2's selection from nodes 0, 1 and 2 carries 2 as b1's did, so its
+\* marker writes no row of it: node 3 holds 2 at ACCEPT in memory, from an
+\* entry whose batch was refused, and has no row until a batch writes one
+\* (Astra on #485, round 2).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Alike ==
+    SubSeq(D178, 1, 5) \o << Camp(2, 2, {0, 1, 2}) >> \o SubSeq(D178, 7, 11)
+        \o << St("Install", 3, 2, 0) >>
+\* A crash then: 2 is only an entry to install.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Unwritten == D178Alike \o << St("Restart", 3, 0, 0) >>
+D178NoRow == Done => /\ sync[3] = 2 /\ 2 \in pending[3] /\ rec[3][2] = NoRec
+                     /\ rpath[3][2] = <<>> /\ ktail[3] = {}
+\* b2's entry installed first, its batch has the row.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Entry == D178Alike \o << St("InstallEntry", 3, 0, 2), St("Restart", 3, 0, 0) >>
+D178Row == Done => rec[3][2].ph = ACC /\ ktail[3] = {2}
+\* A payload that names 2 carries its row, though 2's entry still waits.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Carried == D178Alike \o << St("PreAccept", 3, 2, 1), St("Restart", 3, 0, 0) >>
+D178Both == Done => rec[3][2].ph = ACC /\ rec[3][1].ph = PRE /\ rec[3][1].deps = {2}
+
 ================================================================================
