@@ -16,10 +16,12 @@ to a file that never changes, in `history-*` under the checkpoints directory.
   the format changes before this one: a domain starts fresh, or is restored
   from a backup.
 - **What to expect.** Fewer bytes to the disk, the more so the longer a load
-  runs, since each checkpoint copied the whole history. More throughput and a
-  lower p99 where the disk is what limits them.
-- **What it costs.** About 10 to 15 MiB of memory a voter, and more files:
-  about one for each 4,096 commands, which stay as long as the history does.
+  runs, since each checkpoint copied the whole history. On nine CI runners
+  with five voters each on one disk, 30 writers got 2 to 10% more done with a
+  p99 of 15 ms against 25 (medians), and 120 writers up to 7% more with 42
+  against 56.
+- **What it costs.** About 20 MiB of memory a voter, and more files: about
+  one for each 4,096 commands, which stay as long as the history does.
 - **The files belong to the checkpoint.** A voter whose latest checkpoint
   names a file that is missing or damaged refuses to start and says which.
   Copy the checkpoints directory whole or not at all.

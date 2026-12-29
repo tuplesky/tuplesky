@@ -39,6 +39,7 @@
 //! length when the segment is opened.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use coord_core::effect::CollectionId;
 use coord_store_api::engine::EngineError;
@@ -196,13 +197,21 @@ pub struct HistoryJob {
 }
 
 impl HistoryJob {
-    /// Write them, each durably.
+    /// Write them, each durably, as fast as the disk takes them.
     pub fn run(self) -> Result<HistoryWritten, EngineError> {
+        self.run_over(Duration::ZERO)
+    }
+
+    /// Write them, each durably, in up to `over` all told: a segment is
+    /// megabytes, and at the disk's speed the journal's syncs wait behind it.
+    pub fn run_over(self, over: Duration) -> Result<HistoryWritten, EngineError> {
         let mut runs = self.again;
         runs.push((
             self.first,
             self.from.cut(self.first, self.store.positions()),
         ));
+        let segments = u32::try_from(runs.len()).unwrap_or(u32::MAX);
+        self.store.spread(over / segments);
         layer::write(&self.store, self.from, &runs)
     }
 }
@@ -573,7 +582,7 @@ mod tests {
         );
         imaged.published(at(5));
         assert_eq!(files.list().unwrap(), [segments.names()[0].file()]);
-        files.store("something else", b"").unwrap();
+        files.store("something else", b"", Duration::ZERO).unwrap();
         assert_eq!(store.remove_others(&segments.names()).unwrap(), 1);
         assert_eq!(files.list().unwrap().len(), 1);
 

@@ -11579,6 +11579,26 @@ with random values, so segments are not compressed.
 (1.01 to 1.11), 809 → 758 µs of server CPU an operation, and the resident
 set 126 → 136 MiB, since the map holds up to two segments' rows.
 
+On CI the first build of it (run 52479702274) was no better than the one
+before it on the runners with a slower disk. All five voters cut their
+segments at the same positions and wrote them at once, some 20 MB every
+second or two, and the journals' syncs waited behind them: the p99 of 30
+writers on Neoverse-N2 went from 17 to 24 ms. So a segment's file is now
+written over most of the time until the next is due. Run 52491825709, nine
+runners (6973P-C, two 6975P-C, 8573C, three EPYC 9V45, two Neoverse-V3),
+three rounds, medians over the runners of the ratio to etcd and of the
+p99 of puts:
+
+| load | before step 4 | segments at once | segments spread out | etcd's p99 |
+|---|---|---|---|---|
+| 30 writers | 0.70x, 25 ms | 0.74x, 20 ms | 0.77x, 15 ms | 11 ms |
+| 30, mixed | 0.93x, 14 ms | 0.95x, 15 ms | 0.99x, 12 ms | 10 ms |
+| 120 writers | 0.58x, 56 ms | 0.59x, 47 ms | 0.60x, 42 ms | 30 ms |
+| 120, mixed | 0.76x, 41 ms | 0.76x, 35 ms | 0.77x, 32 ms | 26 ms |
+
+The resident set is about 20 MiB more in each (147 → 170 MiB for 30
+writers; etcd 110).
+
 What grows with a run now is `events_v1`: about 590 B a write (the value
 before and after, and their metadata), kept until compaction and copied
 into every image. It was 97% of an image after two minutes of writes, 158
