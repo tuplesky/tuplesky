@@ -596,7 +596,10 @@ pub fn open_storage_with(
     arm_projection_kill_point();
     let journal_root = root_path(&config.state_directory, &config.journal.root);
     let identity = JournalIdentity { cluster, replica };
-    let options = JournalOptions::default();
+    let options = JournalOptions {
+        zero_ahead_bytes: config.journal.zero_ahead_bytes as usize,
+        ..JournalOptions::default()
+    };
 
     let journal_error = |e: JournalOpenError| match e {
         JournalOpenError::AlreadyInitialized => StoreError::AlreadyInitialized {

@@ -2172,6 +2172,16 @@ sequenceDiagram
     Note over A,T: Results also require establishment and authorization
 ```
 
+*Amended: zeroes written ahead of the data.* raft-engine preallocates an append file 2 MiB at a time, and a file system such as ext4 or XFS records those blocks as allocated and never written. The first write to a block changes that record, and the sync over it waits for the file system to commit the change to its own journal. So a sync that needs one device write and a flush took two or three writes, one after another, and waited for any commit the projection's sync had under way. Now the group that uses up the zeroes ahead of it is followed, before its sync, by the next step of them (`[journal] zero_ahead_bytes`), and the groups after it overwrite blocks that are already written. It changes what a sync costs, and nothing else:
+- **What a sync covers is the same.** A group is durable once the engine's `fdatasync` of its file returns, as before. Nothing is written with other flags, and no sync is left out.
+- **What a file can hold after a crash is the same.** The zeroes go only past the end of the group just written, inside what the engine preallocated, where a read finds zeroes already. So a crash that keeps some of them, all of them or none leaves the same bytes: after the last synced group, zeroes or the remains of the one write in flight, which is what the tail guard's rules rest on (task-j05). Files are still never recycled, so no file carries an earlier file's records.
+- **Writing them fails no append.** They are part of no group. A write of them that fails is dropped, and the appends after it find those blocks as the engine left them.
+- **The rewrite queue has none.** A purge syncs each of its writes (task-d141), and nobody waits on it.
+- **The cost** is the zeroes themselves: one step in the sync of the group that wrote it, 128 KiB. Groups of 30 KB sent the device 1.6 times the bytes in under half the writes, and groups of 2 KB no more bytes than before. A file system that never overwrites in place gains nothing: set `zero_ahead_bytes = 0` there.
+- **Why 128 KiB.** Over 24 rounds on eight CI machines, against none: 30 mixed callers on a disk whose sync takes 5 ms completed 11% more with their p99 a sixth lower, one caller's put p99 there was 23% lower, and on the machines' own disks one caller completed 9% more and 30 callers 7% more. 512 KiB and 2 MiB gained the same, but on those disks they raised the p99 of 120 writers by 2% and 7%, where 128 KiB left it level.
+
+The fault kit crashes the journal at every operation with the zeroes among them, and fails each write of them (`crash.rs`).
+
 JournalDurable is not Established; Materialized is not quorum learning. Release only effects whose exact durable prerequisites and current authorization context hold. A result's prerequisites are its learning and its group's JournalDurable (Section 4.5, task-d63); events and credentials also need Materialized. Section 4.8's recovery cut and logical outbox govern old-ballot work even in the same boot. Observer export can follow established fast results later.
 
 <a id="s17-3-4"></a>

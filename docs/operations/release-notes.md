@@ -21,6 +21,30 @@ for it.
   is the longest a record waits when no write comes and nothing asks for
   it.
 
+## After alpha.2: a journal sync that costs one device write
+
+A journal file's blocks were allocated and never written until an append
+reached them, and the first write to a block makes ext4 or XFS commit a
+change of its own before the sync returns. The journal now writes 128 KiB of
+zeroes ahead of its data, so an append overwrites blocks that are already
+written.
+
+- **What to expect.** On ext4, a small append's sync took about one device
+  write, from 1.5, and a 30 KB append's one, from 2.4. With a disk whose sync
+  takes 5 ms, 30 mixed callers completed 9 to 14% more, with p99 at about 15
+  ms from 18. On fast disks, one caller completed about 9% more.
+- **What it costs.** Up to about 1.6 times the bytes written to the journal's
+  device. `write_bytes` in `/proc/<pid>/io` can grow by much more than that:
+  the kernel counts a whole large page each time an append touches one. The
+  device's own counters show what is written.
+- **Turning it off.** `zero_ahead_bytes = 0` in `[journal]`, for a file
+  system that never overwrites in place, such as btrfs or ZFS.
+- **Where syncs are slow and the load is mostly writes,**
+  `projection_durable_ms = 500` in `[journal]` gave 120 writers about 6%
+  more on top. The default stays 100: on faster disks 500 raised p99 by 4 to
+  13%. After a crash the voter then replays up to 500 ms of its journal, and
+  still at most 4,096 records.
+
 ## After alpha.2: more writes share a journal sync under load
 
 One journal sync carries up to 256 records or 1 MiB, from 64 and 256 KiB.

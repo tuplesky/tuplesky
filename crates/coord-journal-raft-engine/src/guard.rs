@@ -29,8 +29,8 @@
 //!   refusing it loses nothing.
 //! * **Only one batch, the last.** Recycling is off and the adapter writes
 //!   every group with `sync`, so after the last synced batch there are only
-//!   the engine's preallocated zeros, or the remains of the one batch in
-//!   flight. Refused: a non-zero byte past the end the broken batch's
+//!   the engine's preallocated zeros and those [`GuardedWriter`] writes over
+//!   them, or the remains of the one batch in flight. Refused: a non-zero byte past the end the broken batch's
 //!   header claims. Inside that end nothing is searched: those are the
 //!   batch's own bytes, a tenant's payload among them, which can hold
 //!   anything a batch looks like. Where the broken batch's header doesn't
@@ -129,7 +129,7 @@
 //! engine sees.
 
 use std::fmt;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -212,6 +212,9 @@ pub struct TailGuard<F: FileSystem> {
     /// keeps, and only those: the files before a gap in a queue's sequence
     /// it skips unread (`pipe_builder.rs`).
     first_read: std::sync::Mutex<[Option<u64>; 2]>,
+    /// How far past its data an append file is kept written with zeroes
+    /// ([`GuardedWriter`]). Zero writes none.
+    zero_ahead: usize,
 }
 
 impl<F: FileSystem> TailGuard<F> {
@@ -221,6 +224,17 @@ impl<F: FileSystem> TailGuard<F> {
             inner,
             purging: Arc::default(),
             first_read: std::sync::Mutex::default(),
+            zero_ahead: 0,
+        }
+    }
+
+    /// This guard, writing `bytes` of zeroes ahead of an append file's
+    /// data ([`GuardedWriter`]).
+    #[must_use]
+    pub fn zeroing_ahead(self, bytes: usize) -> Self {
+        TailGuard {
+            zero_ahead: bytes,
+            ..self
         }
     }
 
@@ -323,6 +337,10 @@ impl<F: FileSystem> FileSystem for TailGuard<F> {
         Ok(GuardedWriter {
             inner: self.inner.new_writer(handle.inner.clone())?,
             sync_each_write: rewrite.then(|| (handle.inner.clone(), self.purging.clone())),
+            ahead: Ahead {
+                step: if rewrite { 0 } else { self.zero_ahead },
+                ..Ahead::default()
+            },
         })
     }
 }
@@ -345,9 +363,83 @@ const REWRITE_SUFFIX: &str = ".rewrite";
 /// batch (at most 128 KiB), during a purge only. Outside one the engine
 /// writes a rewrite file only to give it its header, which it syncs
 /// itself.
+///
+/// # Zeroes ahead of an append file's data
+///
+/// The engine preallocates an append file two megabytes at a time, and a
+/// file system records those blocks as allocated and never written. The
+/// first write to each makes it written, and the sync that covers the write
+/// waits for the file system to commit that change to its own journal: two
+/// or three device writes in a row where the bytes need one, and one behind
+/// another when the projection's sync needs a commit too. So once an
+/// append has used up the zeroes ahead of it, this writer writes the next
+/// step of them after its data, and the appends that land on them change
+/// no block's state: their syncs wait for their bytes and the device's
+/// flush alone.
+///
+/// What a file can hold does not change. The zeroes go only past the end
+/// of the append just written, inside what the engine preallocated, where
+/// nothing was ever written and a read finds zeroes already. A crash that
+/// keeps any part of them leaves what one that keeps none does, so the tail
+/// after the last synced group is still zeroes or the one write in flight,
+/// as the module's rules have it. They are part of no group: writing them
+/// can fail no append ([`GuardedWriter::write_ahead`]).
 pub struct GuardedWriter<F: FileSystem> {
     inner: F::Writer,
     sync_each_write: Option<(Arc<F::Handle>, Arc<AtomicBool>)>,
+    ahead: Ahead,
+}
+
+/// Where a [`GuardedWriter`]'s zeroes stand, as offsets in its file.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ahead {
+    /// Zeroes to write at once. Zero writes none.
+    step: usize,
+    /// Where the next write goes.
+    at: usize,
+    /// The end of what the engine preallocated.
+    allocated: usize,
+    /// The end of the zeroes written.
+    zeroed: usize,
+}
+
+impl Ahead {
+    /// Where the next step of zeroes ends, starting at the next write, if
+    /// one is due: the data has passed the last step's end and the
+    /// preallocated bytes go on.
+    fn due(&self) -> Option<usize> {
+        (self.step > 0 && self.at > self.zeroed && self.at < self.allocated)
+            .then(|| self.at.saturating_add(self.step).min(self.allocated))
+    }
+}
+
+/// Zeroes to write ahead from.
+static ZEROES: [u8; 64 * 1024] = [0; 64 * 1024];
+
+impl<F: FileSystem> GuardedWriter<F> {
+    /// Write the next step of zeroes, if one is due, and come back to where
+    /// the next append goes. A write that fails leaves the rest of what is
+    /// preallocated as it is and is not reported: the append before it is
+    /// whole, and the ones after it write the same bytes to the same places.
+    /// Only not coming back is an error.
+    fn write_ahead(&mut self) -> io::Result<()> {
+        let Some(end) = self.ahead.due() else {
+            return Ok(());
+        };
+        let mut from = self.ahead.at;
+        while from < end {
+            match self.inner.write(&ZEROES[..(end - from).min(ZEROES.len())]) {
+                Ok(n) if n > 0 => from += n,
+                _ => break,
+            }
+        }
+        // Past a failure too: trying it again at every append would cost
+        // each of them a write.
+        self.ahead.zeroed = end;
+        self.inner
+            .seek(SeekFrom::Start(self.ahead.at as u64))
+            .map(drop)
+    }
 }
 
 impl<F: FileSystem> io::Write for GuardedWriter<F> {
@@ -357,6 +449,10 @@ impl<F: FileSystem> io::Write for GuardedWriter<F> {
             && purging.load(Ordering::SeqCst)
         {
             handle.sync()?;
+        }
+        self.ahead.at += n;
+        if n == buf.len() {
+            self.write_ahead()?;
         }
         Ok(n)
     }
@@ -368,17 +464,25 @@ impl<F: FileSystem> io::Write for GuardedWriter<F> {
 
 impl<F: FileSystem> Seek for GuardedWriter<F> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.inner.seek(pos)
+        let at = self.inner.seek(pos)?;
+        self.ahead.at = usize::try_from(at).map_err(io::Error::other)?;
+        Ok(at)
     }
 }
 
 impl<F: FileSystem> WriteExt for GuardedWriter<F> {
     fn truncate(&mut self, offset: usize) -> io::Result<()> {
-        self.inner.truncate(offset)
+        self.inner.truncate(offset)?;
+        self.ahead.at = offset;
+        self.ahead.allocated = self.ahead.allocated.min(offset);
+        self.ahead.zeroed = self.ahead.zeroed.min(offset);
+        Ok(())
     }
 
     fn allocate(&mut self, offset: usize, size: usize) -> io::Result<()> {
-        self.inner.allocate(offset, size)
+        self.inner.allocate(offset, size)?;
+        self.ahead.allocated = offset.saturating_add(size);
+        Ok(())
     }
 }
 
