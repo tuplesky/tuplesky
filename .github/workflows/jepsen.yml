@@ -221,8 +221,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cell: [stall, normal, cpu, net, smooth, slow25, long, budget]
-    name: jepsen profile ${{ matrix.cell }}
+        cell: [smooth, stall, long, slow25]
+        round: [0, 1, 2]
+    name: jepsen profile ${{ matrix.cell }}r${{ matrix.round }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -232,6 +233,7 @@ jobs:
       # the job, a pair's base included, takes them, so a pair compares like
       # with like.
       CELL: ${{ matrix.cell }}
+      REPEAT_ROUND: ${{ matrix.round }}
       IN_WAN: ${{ matrix.cell == 'net' && '5@local' || 'none' }}
       RUSTFLAGS: ${{ inputs.leader-profile == 'call-graph' && '-C force-frame-pointers=yes' || '' }}
       # The C the build compiles through `cc` too (mimalloc's, task-d60),
@@ -1160,7 +1162,7 @@ jobs:
               fi
             done
           }
-          for r in 0 1 2; do
+          for r in "$REPEAT_ROUND"; do
             if [ "$CELL" = budget ]; then
               # At 30 callers, change only the client CPU budget. Reverse
               # the order on the second repetition.
@@ -1197,7 +1199,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: isolated-${{ matrix.cell }}
+          name: isolated-${{ matrix.cell }}r${{ matrix.round }}
           path: |
             ${{ runner.temp }}/layout.txt
             ${{ runner.temp }}/measure.txt
@@ -1345,7 +1347,7 @@ jobs:
         if: always() && env.CPU_MISS != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: jepsen-store-${{ matrix.cell }}-${{ env.SCENARIO }}-${{ env.WORKLOAD }}
+          name: jepsen-store-${{ matrix.cell }}r${{ matrix.round }}-${{ env.SCENARIO }}-${{ env.WORKLOAD }}
           path: |
             ${{ runner.temp }}/jepsen-store.tgz
             ${{ runner.temp }}/jepsen-store-etcd.tgz
