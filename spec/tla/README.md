@@ -332,7 +332,7 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `fast-restarts`: as `fast`, with a restart | weekly | holds | 2.76M (2.67M before task-d148) | 2,185 s on CI (full run, Dec 26) |
 | `fast-storage`: `Env` {fast, storage}, with catch-up and a crash | weekly | holds | 0.47M (0.43M before task-d148; 2.04M before #456: a held proposal batch takes a step of the depth to be durable) | 165 s on CI (full run, Dec 26) |
 | `fast-payload`: `Env` {fast, payload} | weekly | holds | 6.58M (7.00M before task-d148 and the re-proposal's wait) | 3,098 s on CI (full run, Dec 26) |
-| `fast-marker`: as `fast-payload`, with `Env`'s `"marker"` | weekly | holds | being measured (task-d178) | being measured |
+| `fast-marker`: as `fast-payload`, with `Env`'s `"marker"` | weekly | holds | 3.65M | 1,068 s |
 | `reads-deep`: as `reads`, 13 steps | weekly | holds | 6.72M | 789 s |
 
 The runs with task-d121's rule on reach exactly the states the runs with it

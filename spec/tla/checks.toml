@@ -1226,7 +1226,7 @@ tool = "tlc"
 module = "MC"
 config = "bounds/fast-marker.cfg"
 parallel = true
-minutes = 180
+minutes = 60
 expect = "holds"
 
 [[check]]
