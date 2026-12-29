@@ -675,6 +675,12 @@ WriteQueued(S) ==
                  THEN [w \in Voters |-> IF w \in S THEN rowDue[w] \ RowReady(w) ELSE rowDue[w]]
                  ELSE rowDue
 
+\* v's COMMIT rows once a batch has written those of what D leads to
+\* (`Carried`): a command decided is written as decided.
+\* @type: (Int, Set(Int)) => Set(Int);
+ComWritten(v, D) ==
+    IF RowGhosts THEN comRow[v] \cup {c \in Carried(v, D) : rec[v][c].ph = COM} ELSE comRow[v]
+
 \* The leader of a bound ballot it is synchronized at proposes a new
 \* command after the last one it ordered (one conflict key: a chain).
 Propose(c) ==
@@ -811,7 +817,11 @@ Accept(v, b, c) ==
     \* The acceptance's row is durable at once here, and the journal is
     \* FIFO: every Sync row v had queued before it is written too (Astra on
     \* #445, round 8). With its own batch, once that is (`AcceptDurable`).
-    /\ IF OwnBatch(v, b, c) THEN UNCHANGED <<comRow, rowDue>> ELSE WriteQueued({v})
+    /\ IF OwnBatch(v, b, c) THEN UNCHANGED <<comRow, rowDue>>
+       ELSE /\ comRow' = IF RowGhosts
+                         THEN [comRow EXCEPT ![v] = ComWritten(v, pdeps[b][c]) \cup RowReady(v)]
+                         ELSE comRow
+            /\ rowDue' = IF RowGhosts THEN [rowDue EXCEPT ![v] = @ \ RowReady(v)] ELSE rowDue
 
 \* A voter that accepted b's proposal learns that it was decided. (One
 \* that holds it below ACCEPT learns the decision through catch-up here:
@@ -892,11 +902,12 @@ PreAccept(v, b, c) ==
                                  ![v].rel = @ \ {d \in D : rec[v][d].ph = COM},
                                  ![v].dem = @ \ {d \in D : rec[v][d].ph = COM},
                                  ![v].behind = IF RowGhosts THEN @ \cup {c} ELSE @]
+    /\ comRow' = IF MarkerDone(v) THEN [comRow EXCEPT ![v] = ComWritten(v, ktail[v] \ {c})] ELSE comRow
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
                    pnothing, accepted, bound, kind, edeps, reporters, cut, tail, submitted,
                    restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, ready, caught, prior, rep,
-                   ppath, pseq, fastd, epath, priorPath, cwin, unack, pdone, due, gen, peerRow, counted, comRow, rowDue, rd, rprop>>
+                   ppath, pseq, fastd, epath, priorPath, cwin, unack, pdone, due, gen, peerRow, counted, rowDue, rd, rprop>>
 
 \* b's leader, still leading b, learns c decided fast: the fast set's
 \* acknowledgements alike with its proposal, its own counted, make the
@@ -2191,7 +2202,11 @@ Install(v, b) ==
                                          IF c \notin since THEN written.backp[c]
                                          ELSE IF c \in rel THEN <<>> ELSE DEMOTED]]]
           /\ rowDue' = IF ~RowGhosts THEN rowDue ELSE [rowDue EXCEPT ![v] =
-                          @ \cup {c \in Cmds : /\ nk[c] \in {K_ACC, K_COM} /\ r2[c].ph = COM
+                          \* A row carried behind the marker may be of the
+                          \* decision, or of the acceptance before it.
+                          @ \cup {c \in Cmds : /\ \/ nk[c] \in {K_ACC, K_COM}
+                                                \/ c \in mark[v].late \ since
+                                             /\ r2[c].ph = COM
                                              /\ c \notin ExecSet(v) /\ c \notin comRow[v]}]
           /\ copyKind' = [copyKind EXCEPT ![v] = nk]
           /\ copyDeps' = [copyDeps EXCEPT ![v] = nd]
@@ -2280,7 +2295,9 @@ InstallEntryAs(v, c, refused) ==
     \* (`sync_reinstall`) unless a Sync's marker comes first.
     /\ pending' = IF refused THEN pending ELSE [pending EXCEPT ![v] = @ \ {c}]
     /\ comRow' = IF RowGhosts /\ copyKind[v][c] = K_COM
-                THEN [comRow EXCEPT ![v] = @ \cup {c}] ELSE comRow
+                THEN [comRow EXCEPT ![v] = ComWritten(v, copyDeps[v][c]) \cup {c}]
+                ELSE IF refused THEN comRow
+                ELSE [comRow EXCEPT ![v] = ComWritten(v, copyDeps[v][c])]
     \* With "fast" the record takes the entry's path, and the key log the
     \* entry, at no proposal position (`PathLog::sync`); a command new
     \* here is initialized as the key's latest.

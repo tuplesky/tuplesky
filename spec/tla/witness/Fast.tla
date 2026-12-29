@@ -1205,4 +1205,10 @@ D178KeptCommit == Done => rec[3][2].ph = COM /\ 2 \notin pending[3]
 D178Rebuilt == SubSeq(D178Waiting, 1, 8) \o << St("Restart", 3, 0, 0), St("Marker", 3, 2, 0) >>
 D178Taken == Done => mark[3].rel = {} /\ ENABLED PreAccept(3, 1, 2)
 
+\* Node 3 learns the decision before b2's marker, and 1's payload carries
+\* 2's row as decided, so a crash keeps the decision.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Decided == SubSeq(D178Commit, 1, 18) \o
+    << St("Commit", 3, 1, 2), St("PreAccept", 3, 1, 1), St("Restart", 3, 0, 0) >>
+
 ================================================================================
