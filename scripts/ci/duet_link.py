@@ -56,7 +56,7 @@ import statistics
 
 def collect(kind):
     dest=work/kind
-    for _ in range(60):
+    for _ in range(140):
         try:
             rows=json.loads(out('gh','api',f"/repos/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}/artifacts?per_page=100"))['artifacts']
             if all(any(a['name']==f'{kind}-{i}' for a in rows) for i in slots):
