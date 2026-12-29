@@ -5809,6 +5809,15 @@ new = ""
 fails = ["follower::durability::stage"]
 
 [[mutant]]
+name = "written-over-a-demotion"
+what = "a carried row is written as the table has it, not as the Sync marker in flight leaves it"
+crate = "coord-consensus"
+file = "follower/durability.rs"
+old = "        row.demote();\n    }\n    Some(row)\n"
+new = "    }\n    Some(row)\n"
+fails = ["follower::durability::as_written"]
+
+[[mutant]]
 name = "stages-no-carried-payload"
 what = "the payload rows a vote's batch carries aren't noted as in flight"
 crate = "coord-consensus"

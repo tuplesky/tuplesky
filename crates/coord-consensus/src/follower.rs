@@ -731,8 +731,10 @@ pub struct Follower {
     sync_barrier: Option<(BarrierId, SyncDecision)>,
     /// The acceptances of earlier ballots the in-flight Sync demotes, in
     /// the batch of its synchronized-ballot row (task-d11), and the
-    /// pre-acceptances it does not release (task-d74).
-    sync_demoted: Vec<CommandId>,
+    /// pre-acceptances it does not release (task-d74). The table holds them
+    /// as they were until that batch is durable, so a row of one written
+    /// meanwhile is written demoted too ([`Follower::as_written`]).
+    sync_demoted: alloc::collections::BTreeSet<CommandId>,
     /// The undecided records the marker in flight releases (task-d24):
     /// released from the table once that batch is durable.
     sync_released: Vec<CommandId>,
@@ -1098,7 +1100,7 @@ impl Follower {
             diverged: None,
             config,
             sync_barrier: None,
-            sync_demoted: Vec::new(),
+            sync_demoted: alloc::collections::BTreeSet::new(),
             sync_released: Vec::new(),
             sync_unwritten: None,
             synced_before: None,
@@ -1380,7 +1382,7 @@ impl Follower {
             halted: None,
             recovery_cycle: None,
             sync_barrier: None,
-            sync_demoted: Vec::new(),
+            sync_demoted: alloc::collections::BTreeSet::new(),
             sync_released: Vec::new(),
             sync_unwritten: None,
             synced_before: None,
@@ -3311,7 +3313,7 @@ impl Follower {
         for c in pending_payloads {
             if self.payload_row(&c).is_some() || !self.history.payloads.contains_key(&c) {
                 self.payload_unwritten.remove(&c);
-            } else if self.history.ledger.written(&c) && !due.contains(&c) {
+            } else if self.history.ledger.written(&c) && !due.contains(&c) && !self.leaves(&c) {
                 payloads_due.push(c);
             }
         }
@@ -6497,17 +6499,39 @@ impl Follower {
         deps: &[CommandId],
         updates: &mut Vec<StoreUpdate>,
     ) -> Option<Vec<CommandId>> {
-        let carried = self.rows().unwritten(command, deps);
+        // Not one the marker in flight releases: its rows would land after
+        // the marker's batch and outlive the record.
+        let carried: Vec<CommandId> = self
+            .rows()
+            .unwritten(command, deps)
+            .into_iter()
+            .filter(|d| !self.leaves(d))
+            .collect();
         for d in &carried {
-            let record = self.table.record(d)?;
+            let record = self.as_written(d)?;
             // The row before the payload (task-d121).
-            updates.push(self.dependency_row(d, record));
-            updates.extend(nothing_purge(d, record));
+            updates.push(self.dependency_row(d, &record));
+            updates.extend(nothing_purge(d, &record));
             if let Some(payload) = self.history.payloads.get(d) {
                 updates.push(payload_write(&self.table, d, payload));
             }
         }
         Some(carried)
+    }
+
+    /// Whether the table drops `command` once the Sync marker in flight is
+    /// durable: the marker releases it, and it is still undecided, as
+    /// [`install::take_back`] requires. No batch submitted meanwhile writes
+    /// a row of it (task-d178).
+    fn leaves(&self, command: &CommandId) -> bool {
+        self.sync_released.contains(command) && self.table.phase_of(command) < Some(Phase::Commit)
+    }
+
+    /// The record of `command` that a batch submitted now writes
+    /// ([`durability::as_written`]): never an acceptance that the marker in
+    /// flight takes back.
+    fn as_written(&self, command: &CommandId) -> Option<CommandRecord> {
+        durability::as_written(&self.table, &self.sync_demoted, command)
     }
 
     /// Stage under `barrier` the rows of a vote's batch
@@ -6520,6 +6544,7 @@ impl Follower {
     ) {
         durability::stage(
             &self.table,
+            &self.sync_demoted,
             &mut self.history.ledger,
             &mut self.durable_payloads,
             barrier,
@@ -6551,7 +6576,7 @@ impl Follower {
         if !over {
             return None;
         }
-        let record = self.table.record(command)?.clone();
+        let record = self.as_written(command)?;
         if record.is_nothing() {
             return None;
         }
@@ -6714,7 +6739,7 @@ impl Follower {
                 // early): it is not the earlier ballot's acceptance the
                 // marker's batch demotes, and its own row follows that
                 // batch, so the table must not be demoted under it.
-                self.sync_demoted.retain(|c| *c != command);
+                self.sync_demoted.remove(&command);
                 let Some(record) = self.table.record(&command).cloned() else {
                     continue;
                 };
@@ -6973,7 +6998,9 @@ impl Follower {
                     if self.sync_unwritten == Some(decision.ballot) {
                         self.sync_unwritten = None;
                     }
-                    let demoted = core::mem::take(&mut self.sync_demoted);
+                    let demoted: Vec<CommandId> = core::mem::take(&mut self.sync_demoted)
+                        .into_iter()
+                        .collect();
                     let released = core::mem::take(&mut self.sync_released);
                     for command in
                         install::take_back(&mut self.table, &mut self.history, &demoted, &released)
@@ -7690,7 +7717,7 @@ impl Follower {
             let _ = set.add(Vote::Fast(held.proposal.clone()));
             self.history.votes.insert(command, set);
         }
-        let Some(record) = self.table.record(&command).cloned() else {
+        let Some(record) = self.as_written(&command) else {
             return Vec::new();
         };
         let row = self.dependency_row(&command, &record);

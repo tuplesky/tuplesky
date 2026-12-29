@@ -732,21 +732,59 @@ fn row_current(table: &CommandTable, ledger: &DurableLedger, command: &CommandId
 }
 
 // ---- What a vote's batch writes ----
+/// The record that a batch submitted now writes of `command`: the table's,
+/// demoted if it is one of `demoting`, what the Sync marker in flight takes
+/// back.
+///
+/// The marker's batch wrote it demoted, and the table follows once that batch
+/// is durable. Written from the table meanwhile, the earlier ballot's
+/// acceptance landed after the marker and undid the demotion: the next report
+/// named it at the new ballot, beside a voter that had accepted the command
+/// there with other dependencies, and every selection that read both stopped
+/// as `IncompatibleAccepted` (protocol_sim row 10 with answers on release,
+/// five voters, seed 949). A command decided since stays as it is, as
+/// [`super::install::take_back`] leaves it.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        table.inv(),
+        btree_set_inv(demoting),
+    ensures
+        r is Some <==> table@.records.contains_key(*command),
+        r matches Some(row) ==> written_as(table@, demoting@, *command, row),
+))]
+pub(super) fn as_written(
+    table: &CommandTable,
+    demoting: &BTreeSet<CommandId>,
+    command: &CommandId,
+) -> Option<CommandRecord> {
+    let held = table.record(command)?;
+    let mut row = copied_record(held);
+    if demoting.contains(command)
+        && row.payload.is_some()
+        && (row.phase == Phase::PreAccept || row.phase == Phase::Accept)
+    {
+        row.demote();
+    }
+    Some(row)
+}
+
 /// The batch `barrier` writes the dependency row of `command` as `record`,
 /// its payload row if `with_payload`, and both rows of each command it
-/// carries.
+/// carries, each as [`as_written`] has it.
 #[cfg_attr(verus_keep_ghost, verus_spec(
     requires
         table.inv(),
         old(ledger).inv(),
         old(in_flight).inv(),
+        btree_set_inv(demoting),
         forall|i: int| 0 <= i < carried@.len()
             ==> table@.records.contains_key(#[trigger] carried@[i]),
     ensures
         final(ledger).inv(),
         final(in_flight).inv(),
         stages(
-            old(ledger)@, barrier, table@, carried@, (command, record), final(ledger)@,
+            old(ledger)@, barrier, table@, demoting@, carried@, (command, record),
+            final(ledger)@,
         ),
         final(in_flight)@ == queued_all(
             old(in_flight)@,
@@ -756,6 +794,7 @@ fn row_current(table: &CommandTable, ledger: &DurableLedger, command: &CommandId
 ))]
 pub(super) fn stage(
     table: &CommandTable,
+    demoting: &BTreeSet<CommandId>,
     ledger: &mut DurableLedger,
     in_flight: &mut PayloadsInFlight,
     barrier: BarrierId,
@@ -777,9 +816,10 @@ pub(super) fn stage(
             table.inv(),
             ledger.inv(),
             in_flight.inv(),
+            btree_set_inv(demoting),
             forall|i: int| 0 <= i < carried@.len()
                 ==> table@.records.contains_key(#[trigger] carried@[i]),
-            copies(table@, carried@.take(iter.index()), rows),
+            copies(table@, demoting@, carried@.take(iter.index()), rows),
             ledger@ == staged_all(old(ledger)@, barrier, rows),
             in_flight@ == queued_all(old(in_flight)@, barrier, carried@.take(iter.index())),
     ))]
@@ -790,8 +830,7 @@ pub(super) fn stage(
             assert(carried@.take(iter.index() + 1) =~= carried@.take(iter.index()).push(*named));
             assert(carried@.take(iter.index() + 1).drop_last() =~= carried@.take(iter.index()));
         }
-        if let Some(held) = table.record(named) {
-            let copy = copied_record(held);
+        if let Some(copy) = as_written(table, demoting, named) {
             #[cfg(verus_keep_ghost)]
             proof! {
                 lemma_staged_one_more(old(ledger)@, barrier, rows, (*named, copy));
