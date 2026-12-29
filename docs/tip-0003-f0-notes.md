@@ -1,0 +1,52 @@
+# TIP-0003 notes: phase F0
+
+What modelling and proving [TIP-0003](tip-0003-perf2.md)'s rules found, before
+any code. Rule numbers are the TIP's.
+
+## What the model and the proof changed in the design
+
+- **A decided log's start is not itself recorded as decided.** Votes name
+  whole logs, so a voter that learns a prefix of what was decided (a cut of a
+  frame, a page of catch-up) finds no votes for exactly that prefix. Rule 6
+  therefore defines what a voter may execute as any start of a decided log
+  (`known` in the proof).
+- **Any reporter's tail will do** (rule 8, third clause). There is no need for
+  the longest part that all of the fast set's reporters agree on: a fast
+  decision needs every member of the fixed fast set, so each reporter from it
+  has the decision, and whatever else one of them has was not decided and can
+  go anywhere. With C1's any-three-quarters quorums this fails,
+  and a count of agreeing reporters is needed.
+- **The candidate's own report is not special.** The proof takes any
+  majority's reports, with the candidate's among them or not (the model, only
+  majorities with it). What it needs is every byte, before it binds.
+- **A candidate may be late.** Once a majority has gone on to a higher ballot, a
+  voter behind may learn what that ballot decided and report it under its own
+  older label, so a label no longer says whose log it is. The proof's invariant
+  lets go of such ballots: a Sync has all that may be decided below it, or a
+  majority will never install it. The model checks the first half alone
+  (`SyncComplete`), and it holds in every bound, so the second half may be more
+  than is needed.
+- **How a follower learns decides how low a read may wait** (rule 12). If only
+  the leader tells followers what is decided, a read can wait for the leader's
+  committed position and its Sync's end. If a follower can count votes itself,
+  it may execute and answer before the leader knows, and a read has to wait for
+  the leader's whole log. `frame-read-peer-learned` shows the stale read.
+
+## What to watch when it is coded
+
+- **A vote before the journal is caught only if the model lets the vote
+  out.** The first version of that variant held, because a crash took the vote
+  back along with the row. The simulator's version has to deliver the message
+  and lose the row.
+- **A restart can lose any part of the leader's undurable log,** not all or
+  nothing, since a journal group can cut between frames.
+
+## Sizes
+
+- **The model:** `spec/tla/FrameLog.tla`. Its bounds, states and times are in
+  [the model's README](../spec/tla/README.md).
+- **The proof:** `crates/coord-consensus/src/frame_log`, 47 functions, proved in
+  about two seconds on their own. The whole-system proof of today's protocol
+  (`system`) is five times as long. Not all of that is the design: `system` also
+  covers memory ahead of the journal and clients' histories, and `link.rs` ties
+  it to the code's reports. None of that has a counterpart here yet.
