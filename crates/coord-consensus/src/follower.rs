@@ -706,6 +706,9 @@ pub struct Follower {
     /// time linear in its entries and edges rather than rescanning every
     /// pending entry each round.
     sync_waiters: Waiters,
+    /// The ballot of this replica's own selection that some of them wait on
+    /// instead (`selected_otherwise`).
+    sync_held_back: Option<Ballot>,
     /// How many times a pending Sync entry was examined for
     /// installation, ever: what installing a Sync cost (task-d26).
     sync_examined: u64,
@@ -1156,6 +1159,7 @@ impl Follower {
             report_cut,
             sync_pending: BTreeMap::new(),
             sync_waiters: Waiters::none(),
+            sync_held_back: None,
             sync_examined: 0,
             sync_carried: 0,
             named_facts: BTreeMap::new(),
@@ -1376,6 +1380,7 @@ impl Follower {
             report_cut: state.report_cut,
             sync_pending: BTreeMap::new(),
             sync_waiters: Waiters::none(),
+            sync_held_back: None,
             sync_examined: 0,
             sync_carried: 0,
             named_facts: BTreeMap::new(),
@@ -3013,6 +3018,26 @@ impl Follower {
         self.table.watch_raises(!self.sync_pending.is_empty());
     }
 
+    /// Whether this replica's own standing selection carries `command` as
+    /// other than `entry`, which an older Sync left to be installed below
+    /// COMMIT, says.
+    ///
+    /// Such an entry isn't installed: the selection's Sync replaces it. A
+    /// nothing took the payload that the selection had been checked against,
+    /// so the leader proposed the command as nothing, or found no value to
+    /// propose. Other facts read as a second decision, and stopped the voter
+    /// (review of #487).
+    fn selected_otherwise(&self, command: &CommandId, entry: &SyncEntry) -> bool {
+        entry.phase < Phase::Commit
+            && entry.admission.is_some()
+            && self
+                .standing_selection()
+                .is_some_and(|d| match d.entries.get(command) {
+                    Some(selected) => selected.admission != entry.admission,
+                    None => d.reproposed.contains(command),
+                })
+    }
+
     /// What a pending Sync entry waits on before it can be installed, or
     /// `None` if it can be installed now ([`install::blocker`]).
     fn sync_blocker(&self, command: &CommandId, entry: &SyncEntry) -> Option<CommandId> {
@@ -3046,6 +3071,12 @@ impl Follower {
                 self.learn();
                 return effects;
             }
+            // What a selection held back is examined again without it.
+            let standing = self.standing_selection().map(|d| d.ballot);
+            if self.sync_held_back.is_some() && self.sync_held_back != standing {
+                self.sync_held_back = None;
+                self.sync_waiters.examine_all();
+            }
             let mut ready = Vec::new();
             let raised = self.table.take_raised();
             for command in self
@@ -3057,6 +3088,10 @@ impl Follower {
                 };
                 self.sync_examined += 1;
                 match self.sync_blocker(&command, entry) {
+                    None if self.selected_otherwise(&command, entry) => {
+                        self.sync_held_back = standing;
+                        self.sync_waiters.wait(command, command);
+                    }
                     None => ready.push(command),
                     Some(blocker) => {
                         if blocker == command && self.retired_unread(&command) {
@@ -3550,18 +3585,21 @@ impl Follower {
             self.missing_payloads_walked(),
             "the missing payloads read from the indexes"
         );
-        // No payload is asked for under a nothing (task-d121): one held as
-        // nothing is asked for only as facts a selection or a held
-        // proposal names over it. This replica's own unbound selection
-        // comes before any nothing of an earlier ballot (`sought`).
+        // No payload is asked for under a nothing (task-d121), but as facts
+        // named over it: by this replica's own selection, which
+        // comes before any nothing of an earlier ballot (`sought`), by a
+        // held proposal, which an older Sync's marker can outlive, or by
+        // the last Sync.
         debug_assert!(
             out.iter().all(|c| {
-                self.selection_lacks(c)
-                    || !proposes_nothing(&self.held, c)
-                        && !carries_nothing(&self.sync_pending, c)
-                        && (!holds_nothing(&self.table, c)
-                            || self.awaits_selected_facts(c)
-                            || self.awaits_rebind(c))
+                self.selection_lacking(c).is_some()
+                    || match self.held.get(c) {
+                        Some(held) => !is_nothing(&held.proposal.admission),
+                        None => {
+                            !carries_nothing(&self.sync_pending, c)
+                                && (!holds_nothing(&self.table, c) || self.awaits_selected_facts(c))
+                        }
+                    }
             }),
             "a payload asked for under a nothing"
         );
@@ -4825,13 +4863,10 @@ impl Follower {
                 .all(|c| self.history.sync_refacts.contains(c)),
             "a command pending installation under other facts than the Sync named was not noted"
         );
-        // A selection the campaign has not bound names facts of its own,
+        // The campaign's standing selection names facts of its own,
         // which come before the Sync's (`selected_admission`).
         let selected = self
-            .campaign
-            .as_ref()
-            .filter(|c| c.binding().is_none() && !c.is_durable())
-            .and_then(Campaign::decision)
+            .standing_selection()
             .into_iter()
             .flat_map(|d| d.entries.iter())
             .filter(|(c, e)| e.admission.is_some() && self.sync_pending.contains_key(c))
@@ -5107,12 +5142,10 @@ impl Follower {
     }
 
     /// The admission digest a selection names for `command` (task-d14):
-    /// this replica's own before it binds it, or the synchronized one.
+    /// this replica's own until its ballot is active, or the synchronized
+    /// one.
     fn selected_admission(&self, command: &CommandId) -> Option<Digest32> {
-        self.campaign
-            .as_ref()
-            .filter(|c| c.binding().is_none() && !c.is_durable())
-            .and_then(Campaign::decision)
+        self.standing_selection()
             .and_then(|d| d.entries.get(command))
             .and_then(|e| e.admission)
             .or_else(|| self.named_facts.get(command).copied())
@@ -5136,8 +5169,8 @@ impl Follower {
 
     /// Whether this replica holds `command` below COMMIT under other facts
     /// than the last Sync it installed named (task-d14, task-d109): the
-    /// part of [`Follower::awaits_selected_facts`] a selection the
-    /// campaign has not bound does not override.
+    /// part of [`Follower::awaits_selected_facts`] a selection of the
+    /// campaign's does not override.
     fn awaits_named_facts(&self, command: &CommandId) -> bool {
         awaits_named_facts(&self.table, &self.named_facts, command)
     }
@@ -7553,37 +7586,42 @@ impl Follower {
         self.release()
     }
 
-    /// Whether this replica's own campaign cannot bind its selection before
-    /// it has the payload of `command` ([`binding::is_lacking`]).
-    fn selection_lacks(&self, command: &CommandId) -> bool {
+    /// The selection that this replica's own campaign made, until its ballot
+    /// is active here. It is of a later ballot than any Sync installed here,
+    /// and comes before what one says of a command.
+    fn standing_selection(&self) -> Option<&SyncDecision> {
         self.campaign
             .as_ref()
-            .filter(|c| c.binding().is_none() && !c.is_durable())
+            .filter(|c| c.ballot() != self.config.quorum.ballot())
             .and_then(Campaign::decision)
-            .is_some_and(|d| {
-                (d.entries.contains_key(command) || d.reproposed.contains(command))
-                    && binding::is_lacking(&self.table, &self.history.payloads, d, command)
-            })
+    }
+
+    /// The standing selection, where it carries `command` and waits for its
+    /// payload ([`binding::is_lacking`]).
+    fn selection_lacking(&self, command: &CommandId) -> Option<&SyncDecision> {
+        self.standing_selection().filter(|d| {
+            (d.entries.contains_key(command) || d.reproposed.contains(command))
+                && binding::is_lacking(&self.table, &self.history.payloads, d, command)
+        })
     }
 
     /// What a payload of `command` is waited for here for.
     ///
-    /// The last Sync, or a proposal held in its ballot, can carry as nothing
-    /// a command whose payload this replica's own selection needs. The
-    /// selection is of a later ballot, and comes first: dropped as a
-    /// nothing's, the payload was asked for again at every answer, and the
-    /// campaign never bound (Gemini on #487).
+    /// The last Sync, or a proposal held in its ballot, can carry as nothing,
+    /// or under other facts, a command whose payload this replica's own
+    /// selection waits for. The selection is of a later ballot, and comes
+    /// first: dropped for the older one's sake, the payload was asked for
+    /// again at every answer, and the campaign never bound (Gemini on #487).
     fn sought(&self, command: &CommandId) -> Sought {
         let held = self.held.get(command);
-        let selected = self.selection_lacks(command);
+        let selection = self.selection_lacking(command);
         Sought {
-            // Without facts in the selection, what the last Sync names is
-            // read, and that can be the nothing.
-            named: self
-                .selected_admission(command)
-                .filter(|d| !(selected && is_nothing(d))),
+            named: match selection {
+                Some(d) => d.entries.get(command).and_then(|e| e.admission),
+                None => self.selected_admission(command),
+            },
             proposed: held.map(|h| h.proposal.admission),
-            as_nothing: !selected
+            as_nothing: selection.is_none()
                 && (proposes_nothing(&self.held, command)
                     || carries_nothing(&self.sync_pending, command)),
             releasing: self.sync_barrier.is_some() && self.sync_released.contains(command),
