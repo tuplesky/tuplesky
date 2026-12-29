@@ -54,6 +54,10 @@ module = "Fast"
 script = "D34On"
 off_script = "D34Off"
 
+[variants.d178]
+module = "Fast"
+script = "D178"
+
 # Seeds 19/3/507 and 19/3/2564's shapes (task-d125), replayed by TLC.
 [[check]]
 name = "seed507-off"
@@ -1214,6 +1218,17 @@ parallel = true
 minutes = 90
 expect = "holds"
 
+# task-d178: with a Sync's marker written and durable in two steps.
+[[check]]
+name = "fast-marker"
+set = "weekly"
+tool = "tlc"
+module = "MC"
+config = "bounds/fast-marker.cfg"
+parallel = true
+minutes = 180
+expect = "holds"
+
 [[check]]
 name = "fast-storage"
 set = "weekly"
@@ -1653,6 +1668,31 @@ set = "pr"
 tool = "tlc"
 module = "Fast"
 config = "witness/d34-on.cfg"
+expect = "violates:NotDone"
+
+# task-d178: a row written behind a Sync marker in flight.
+[[check]]
+name = "d178-off"
+case = "d178"
+role = "off"
+variant = "d178"
+seeds = ["10/5/949"]
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d178-off.cfg"
+expect = "violates:NoIncompatible"
+
+[[check]]
+name = "d178-on"
+case = "d178"
+role = "on"
+variant = "d178"
+seeds = ["10/5/949"]
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/d178-on.cfg"
 expect = "violates:NotDone"
 
 [[check]]

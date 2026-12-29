@@ -21,6 +21,8 @@ FastNext ==
          [] s.a = "Select" -> Select(s.v, s.b, s.q)
          [] s.a = "Window" -> WindowDurable(s.v)
          [] s.a = "Acked" -> AcceptDurable(s.v, s.b, s.c)
+         [] s.a = "Marker" -> MarkerWrite(s.v, s.b)
+         [] s.a = "Refused" -> InstallEntryRefused(s.v, s.c)
          [] OTHER -> Do(s)
     /\ step' = step + 1
 
@@ -1040,5 +1042,46 @@ D150 ==
        St("PreAccept", 2, 1, 2) >>
 D150Vote == Done => 2 \notin facks[1][2]
 D150Path == Done => /\ 1 \in pending[2] /\ 2 \notin propd[1] /\ rpath[2][2] = DEMOTED
+
+(***************************************************************************)
+(* task-d178 (seed 10/5/949): a row written behind a Sync marker in       *)
+(* flight. Node 0 accepts 2 at b0 under {}. b1's selection (nodes 0, 1    *)
+(* and 3) has it at ACCEPT; b2's (nodes 1, 2 and 4) meets 1 and 2 only as *)
+(* node 4's pre-acceptances, and proposes both again, 2 after 1. Node 3   *)
+(* installs b1's Sync, promises b2, and installs 2 in memory: the promise *)
+(* fences that batch. It writes b2's marker, which demotes 2, and before  *)
+(* the marker is durable 1's payload arrives: its record names 2, so its  *)
+(* batch carries 2's rows. Written as the table has them ("d178" in       *)
+(* FixesOff, `d178-off`), they are b1's acceptance after the marker, and  *)
+(* node 3 reports it as b2's. Node 2 accepts 2 at b2 under {1}, and b4's  *)
+(* campaign from nodes 2, 3 and 4 meets one command accepted at one       *)
+(* ballot under two sets of dependencies (NoIncompatible). Written as the *)
+(* marker leaves them (`d178-on`), node 3 reports a pre-acceptance, and   *)
+(* b4 carries 2 as b2 accepted it.                                        *)
+(***************************************************************************)
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178 ==
+    << St("Propose", 0, 0, 2),
+       St("Accept", 0, 0, 2),
+       St("PreAccept", 4, 0, 1),
+       St("PreAccept", 4, 0, 2),
+       Camp(1, 1, {0, 1, 3}),
+       Camp(2, 2, {1, 2, 4}),
+       St("Marker", 3, 1, 0),
+       St("Install", 3, 1, 0),
+       St("Report", 3, 2, 0),
+       St("Refused", 3, 0, 2),
+       St("Marker", 3, 2, 0),
+       St("PreAccept", 3, 1, 1),
+       St("Install", 3, 2, 0),
+       St("Marker", 2, 2, 0),
+       St("Install", 2, 2, 0),
+       St("Accept", 2, 2, 1),
+       St("Accept", 2, 2, 2),
+       Camp(4, 4, {2, 3, 4}) >>
+\* b4 carries 2 as b2's leader accepted it.
+D178Kept == Done => 4 \in bound /\ kind[4][2] = K_ACC /\ edeps[4][2] = {1}
+\* Node 3's record of 2 once b2's marker is durable.
+D178Demoted == step = 14 => rec[3][2].ph = PRE /\ sync[3] = 2
 
 ================================================================================
