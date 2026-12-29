@@ -73,6 +73,10 @@ pub struct Frontier {
     /// The map's versions before the current one, newest first, at most
     /// [`RECOVERY_VERSIONS`].
     versions: std::sync::Mutex<std::collections::VecDeque<RecoveryMap>>,
+    /// Held by whoever is changing the map. A commit makes the map's next
+    /// version beside the current one, which readers go on taking, and
+    /// `recovery` is locked only to put it in place.
+    changing: std::sync::Mutex<()>,
 }
 
 impl Frontier {
@@ -109,6 +113,7 @@ impl Frontier {
         self.quarantined.store(true, Ordering::Release);
         self.index_mut().clear();
         self.kv_mut().clear();
+        let _changing = self.changing();
         self.recovery_mut().clear();
         self.versions().clear();
     }
@@ -127,19 +132,28 @@ impl Frontier {
         // to the map, which stays empty and only follows the stamp.
         let recovery = std::mem::take(&mut delta.recovery);
         {
-            let mut map = self.recovery_mut();
-            if self.diverting() {
+            let _changing = self.changing();
+            let current = self.recovery().clone();
+            let mut next = current.clone();
+            next.publish(recovery, stamp.journal_seq().get());
+            // The version a snapshot pinned before this commit asks for is
+            // among the earlier ones before it stops being the current one.
+            // Those let go of are dropped below, under no lock a reader
+            // takes.
+            let _old = self.diverting().then(|| {
                 let mut versions = self.versions();
-                versions.push_front(map.clone());
-                versions.truncate(RECOVERY_VERSIONS);
-            }
-            map.publish(recovery, stamp.journal_seq().get());
+                versions.push_front(current);
+                let kept = versions.len().min(RECOVERY_VERSIONS);
+                versions.split_off(kept)
+            });
+            let _replaced = std::mem::replace(&mut *self.recovery_mut(), next);
         }
         self.index_mut().publish(delta, stamp.journal_seq().get());
     }
 
     /// Install the recovery map an attach rebuilt (task-d117, step 2).
     pub(crate) fn install_recovery(&self, map: RecoveryMap) {
+        let _changing = self.changing();
         self.versions().clear();
         *self.recovery_mut() = map;
         self.diverting.store(true, Ordering::Release);
@@ -149,6 +163,7 @@ impl Frontier {
     /// rebuild of each key's tails (task-d116), before the domain serves
     /// anything, so no view has pinned the map it changes.
     pub(crate) fn amend_recovery(&self, delta: crate::recovery_map::RecoveryDelta) {
+        let _changing = self.changing();
         self.versions().clear();
         let mut map = self.recovery_mut();
         let stamp = map.stamp();
@@ -162,23 +177,32 @@ impl Frontier {
         &self,
         written: crate::history::HistoryWritten,
     ) -> Result<(), EngineError> {
+        let _changing = self.changing();
         self.recovery_mut().history_mut().install(written)
     }
 
     /// Segments of the executed history that are due to be written, if any
-    /// are and none is being.
+    /// are and none is being. While a commit is being published none are:
+    /// the caller asks at every turn, and does not wait for one.
     pub(crate) fn due_history(&self) -> Option<crate::history::HistoryJob> {
+        let _changing = match self.changing.try_lock() {
+            Ok(changing) => changing,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
         self.recovery_mut().history_mut().due()
     }
 
     /// The write of the last [`Self::due_history`] failed.
     pub(crate) fn give_up_history(&self) {
+        let _changing = self.changing();
         self.recovery_mut().history_mut().give_up();
     }
 
     /// Write, here, the segments that are due: an attach's replay, before
     /// the domain serves anything.
     pub(crate) fn write_history(&self) -> Result<usize, EngineError> {
+        let _changing = self.changing();
         self.recovery_mut().history_mut().write_due()
     }
 
@@ -197,6 +221,12 @@ impl Frontier {
 
     fn versions(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<RecoveryMap>> {
         self.versions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn changing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.changing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -595,5 +625,96 @@ mod committing {
             reader.snapshot(),
             Err(ViewError::AheadOfCompletion { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod publishing {
+    //! The recovery map's next version is made beside the current one
+    //! (task-d117, step 4).
+
+    use std::sync::Arc;
+
+    use coord_types::ids::LocalJournalSeq;
+
+    use super::*;
+
+    fn stamp(n: u64) -> StoreSeq {
+        StoreSeq::from_journal(LocalJournalSeq::new(n).expect("bounded"))
+    }
+
+    /// Publish commit `at`, of executed history's rows at `positions`.
+    fn commit(frontier: &Frontier, at: u64, positions: std::ops::Range<u64>) {
+        let mut recovery = crate::recovery_map::RecoveryDelta::over(at - 1);
+        for position in positions {
+            recovery.keep(coord_core::StoreUpdate {
+                collection: crate::history::HISTORY[1].id(),
+                key: position.to_be_bytes().to_vec(),
+                value: Some(vec![7; 9]),
+            });
+        }
+        let mut delta = crate::intake::Assigner::new(&frontier.index()).into_delta();
+        delta.recovery = recovery;
+        frontier.publish_index(delta, stamp(at));
+    }
+
+    /// While a commit is being published, the loop's question whether
+    /// history is due comes back at once with nothing, and what readers
+    /// take is still the version before it.
+    #[test]
+    fn a_commit_being_published_holds_up_neither_the_loop_nor_a_reader() {
+        let frontier = Frontier::default();
+        let store = crate::history::SegmentStore::cut_at(
+            Arc::new(crate::history::MemorySegments::default()),
+            coord_types::identity::Digest32([3; 32]),
+            4,
+        );
+        frontier.install_recovery(
+            RecoveryMap::at(0)
+                .over_history(crate::history::Segments::in_store(store), &[])
+                .unwrap(),
+        );
+        commit(&frontier, 1, 1..6);
+        let publishing = frontier.changing();
+        assert!(frontier.due_history().is_none(), "asked again next turn");
+        assert_eq!(frontier.recovery().stamp(), 1);
+        assert!(frontier.recovery_at(1).is_some());
+        drop(publishing);
+        let job = frontier.due_history().expect("five rows, four a segment");
+        assert!(frontier.due_history().is_none(), "one at a time");
+        commit(&frontier, 2, 6..7);
+        frontier.install_history(job.run().unwrap()).unwrap();
+        assert_eq!(frontier.recovery().stamp(), 2);
+        assert_eq!(frontier.recovery().history().segments().names().len(), 1);
+    }
+
+    /// A reader finds the version it pinned however commits fall between:
+    /// it is always the current one or among those kept, unless more
+    /// commits than are kept have come since.
+    #[test]
+    fn a_version_is_never_missed_while_the_next_one_is_put_in_place() {
+        let frontier = Arc::new(Frontier::default());
+        frontier.install_recovery(RecoveryMap::at(0));
+        let publisher = std::thread::spawn({
+            let frontier = frontier.clone();
+            move || {
+                for n in 1..=20_000 {
+                    commit(&frontier, n, n..n + 1);
+                }
+            }
+        });
+        let mut found = 0;
+        while !publisher.is_finished() {
+            let pinned = frontier.recovery().stamp();
+            match frontier.recovery_at(pinned) {
+                Some(map) => {
+                    assert_eq!(map.stamp(), pinned);
+                    found += 1;
+                }
+                None => assert!(frontier.recovery().stamp() >= pinned + RECOVERY_VERSIONS as u64),
+            }
+        }
+        publisher.join().unwrap();
+        assert!(found > 0);
     }
 }
