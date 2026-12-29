@@ -355,11 +355,12 @@ VARIABLES
     \* `backp`); a later Sync that carries one alike writes no row of it
     \* (Astra on #485). `mark`: the ballot whose Sync marker v has
     \* written and not yet durable, or -1. `late`: the lost entries a batch
-    \* behind that marker carried. `behind`: the records new behind it,
-    \* which a crash that loses the marker loses too. `kd`, `dp`, `rel` and
+    \* behind that marker carried, `com` those decided by then. `behind`:
+    \* the records new behind it, which a crash that loses the marker loses
+    \* too. `kd`, `dp`, `rel` and
     \* `dem`: the copy the marker's batch writes, and what it releases and
     \* demotes, as they were when it was written.
-    \* @type: Int -> {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), behind: Set(Int), kd: Int -> Int, dp: Int -> Set(Int), rel: Set(Int), dem: Set(Int)};
+    \* @type: Int -> {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), com: Set(Int), behind: Set(Int), kd: Int -> Int, dp: Int -> Set(Int), rel: Set(Int), dem: Set(Int)};
     mark,
     \* Env's "reads" (part 7): one current read at the leader read barrier
     \* (`reads.rs`, task-d50): its stage, ballot and leader, its index (the
@@ -440,9 +441,9 @@ WindowSealed(v) ==
     \/ \E d \in Cmds : Unacked(v, d) /\ unack[v][d].aw
     \/ Len(exec[v]) > cwin[v].xpos
 
-\* @type: {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), behind: Set(Int), kd: Int -> Int, dp: Int -> Set(Int), rel: Set(Int), dem: Set(Int)};
+\* @type: {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), com: Set(Int), behind: Set(Int), kd: Int -> Int, dp: Int -> Set(Int), rel: Set(Int), dem: Set(Int)};
 NoMark == [lost |-> {}, back |-> [c \in Cmds |-> NoRec], backp |-> [c \in Cmds |-> <<>>],
-           mark |-> -1, late |-> {}, behind |-> {},
+           mark |-> -1, late |-> {}, com |-> {}, behind |-> {},
            kd |-> [c \in Cmds |-> K_NONE], dp |-> [c \in Cmds |-> {}],
            rel |-> {}, dem |-> {}]
 \* While its marker is in flight a voter installs and activates nothing
@@ -455,7 +456,7 @@ MarkerDone(v) == mark[v].mark = -1
 \* Only a restart, or "d178" off, reads which entries have no row.
 RowsMatter == restarts < MaxRestarts \/ ~Fix("d178")
 \* v's `mark` with the rows of S written.
-\* @type: (Int, Set(Int)) => {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), behind: Set(Int), kd: Int -> Int, dp: Int -> Set(Int), rel: Set(Int), dem: Set(Int)};
+\* @type: (Int, Set(Int)) => {lost: Set(Int), back: Int -> {ph: Int, deps: Set(Int), bal: Int}, backp: Int -> Seq(Int), mark: Int, late: Set(Int), com: Set(Int), behind: Set(Int), kd: Int -> Int, dp: Int -> Set(Int), rel: Set(Int), dem: Set(Int)};
 RowsWritten(v, S) ==
     [mark[v] EXCEPT !.lost = @ \ S,
                     !.back = [c \in Cmds |-> IF c \in S THEN NoRec ELSE mark[v].back[c]],
@@ -895,12 +896,17 @@ PreAccept(v, b, c) ==
     \* leaves it (`durability::as_written`, task-d178), and one it releases
     \* not at all (`Follower::leaves`); before ("d178" in FixesOff), as the
     \* table had it (`Install`).
-    /\ LET D == Carried(v, ktail[v] \ {c}) IN
+    \* A command decided since is written as decided, after the marker.
+    /\ LET D == Carried(v, ktail[v] \ {c})
+           \* Those a batch behind the marker has not written yet.
+           W == {d \in D \ mark[v].late : ~Fix("d178") \/ d \notin mark[v].rel \/ rec[v][d].ph = COM}
+           decided == {d \in W : rec[v][d].ph = COM}
+       IN
        mark' = IF MarkerDone(v) THEN [mark EXCEPT ![v] = RowsWritten(v, D)]
-               \* One decided since is written as decided, after the marker.
-               ELSE [mark EXCEPT ![v].late = @ \cup D,
-                                 ![v].rel = @ \ {d \in D : rec[v][d].ph = COM},
-                                 ![v].dem = @ \ {d \in D : rec[v][d].ph = COM},
+               ELSE [mark EXCEPT ![v].late = @ \cup W,
+                                 ![v].com = @ \cup decided,
+                                 ![v].rel = @ \ decided,
+                                 ![v].dem = @ \ decided,
                                  ![v].behind = IF RowGhosts THEN @ \cup {c} ELSE @]
     /\ comRow' = IF MarkerDone(v) THEN [comRow EXCEPT ![v] = ComWritten(v, ktail[v] \ {c})] ELSE comRow
     /\ UNCHANGED <<exec, row, prom, sync, copyKind, copyDeps, pending, propd, pdeps,
@@ -2201,13 +2207,13 @@ Install(v, b) ==
                             !.backp = [c \in Cmds |->
                                          IF c \notin since THEN written.backp[c]
                                          ELSE IF c \in rel THEN <<>> ELSE DEMOTED]]]
+          \* A row carried behind the marker for a command decided by then
+          \* went down with the payload that named it (Astra on #485, round
+          \* 4); one carried before the decision is of the acceptance.
+          /\ comRow' = IF RowGhosts THEN [comRow EXCEPT ![v] = @ \cup mark[v].com] ELSE comRow
           /\ rowDue' = IF ~RowGhosts THEN rowDue ELSE [rowDue EXCEPT ![v] =
-                          \* A row carried behind the marker may be of the
-                          \* decision, or of the acceptance before it.
-                          @ \cup {c \in Cmds : /\ \/ nk[c] \in {K_ACC, K_COM}
-                                                \/ c \in mark[v].late \ since
-                                             /\ r2[c].ph = COM
-                                             /\ c \notin ExecSet(v) /\ c \notin comRow[v]}]
+                          @ \cup {c \in Cmds : /\ nk[c] \in {K_ACC, K_COM} /\ r2[c].ph = COM
+                                             /\ c \notin ExecSet(v) /\ c \notin comRow[v] \cup mark[v].com}]
           /\ copyKind' = [copyKind EXCEPT ![v] = nk]
           /\ copyDeps' = [copyDeps EXCEPT ![v] = nd]
           /\ pending' = [pending EXCEPT ![v] =
@@ -2264,7 +2270,7 @@ Install(v, b) ==
     /\ UNCHANGED <<exec, row, pnothing, accepted, bound, edeps,
                    reporters, cut, submitted, restarts, commitLinkRefusals, incompatible,
                    dur, seen, deposed, sentEarly, caught, prior, rep,
-                   ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone, due, gen, counted, comRow, rd>>
+                   ppath, pseq, facks, fastd, epath, priorPath, cwin, unack, pdone, due, gen, counted, rd>>
 
 \* A pending entry installs once its dependencies are at ACCEPT or
 \* executed here (task-d26). An ACCEPT entry's installation is this

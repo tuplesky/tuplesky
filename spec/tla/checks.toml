@@ -1800,6 +1800,22 @@ config = "witness/marker-decided.cfg"
 expect = "violates:NotDone"
 
 [[check]]
+name = "marker-together"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-together.cfg"
+expect = "violates:NotDone"
+
+[[check]]
+name = "marker-before"
+set = "pr"
+tool = "tlc"
+module = "Fast"
+config = "witness/marker-before.cfg"
+expect = "violates:NotDone"
+
+[[check]]
 name = "mexp-d78-on"
 set = "pr"
 tool = "tlc"

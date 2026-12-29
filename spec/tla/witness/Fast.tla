@@ -1211,4 +1211,18 @@ D178Taken == Done => mark[3].rel = {} /\ ENABLED PreAccept(3, 1, 2)
 D178Decided == SubSeq(D178Commit, 1, 18) \o
     << St("Commit", 3, 1, 2), St("PreAccept", 3, 1, 1), St("Restart", 3, 0, 0) >>
 
+\* The decision and then the payload both come while b2's marker is in
+\* flight: 1's record and 2's COMMIT row are one batch, so a crash after the
+\* marker keeps both (Astra on #485, round 4).
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Together == SubSeq(D178Commit, 1, 20) \o
+    << St("PreAccept", 3, 1, 1), St("Install", 3, 2, 0), St("Restart", 3, 0, 0) >>
+D178Written == step = 23 => 2 \in comRow[3]
+\* The payload first: its batch carried the acceptance, and no COMMIT row is
+\* written with it.
+\* @type: Seq({a: Str, v: Int, w: Int, b: Int, c: Int, q: Set(Int)});
+D178Before == SubSeq(D178Commit, 1, 19) \o
+    << St("PreAccept", 3, 1, 1), St("Commit", 3, 1, 2), St("Install", 3, 2, 0) >>
+D178NotWritten == step = 23 => 2 \notin comRow[3] /\ rec[3][2].ph = COM
+
 ================================================================================
