@@ -3552,14 +3552,17 @@ impl Follower {
         );
         // No payload is asked for under a nothing (task-d121): one held as
         // nothing is asked for only as facts a selection or a held
-        // proposal names over it.
+        // proposal names over it. A pending Sync entry may still carry that
+        // nothing: this replica's own unbound selection comes before it, and
+        // `submission::transfer` takes the payload over the record.
         debug_assert!(
             out.iter().all(|c| {
                 !proposes_nothing(&self.held, c)
-                    && !carries_nothing(&self.sync_pending, c)
-                    && (!holds_nothing(&self.table, c)
-                        || self.awaits_selected_facts(c)
-                        || self.awaits_rebind(c))
+                    && if holds_nothing(&self.table, c) {
+                        self.awaits_selected_facts(c) || self.awaits_rebind(c)
+                    } else {
+                        !carries_nothing(&self.sync_pending, c)
+                    }
             }),
             "a payload asked for under a nothing"
         );

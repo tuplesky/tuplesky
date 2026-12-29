@@ -1644,3 +1644,15 @@ fix_exception = "seeds.json names no task: found in sweep run 52589961723, and f
 model = "not represented"
 why = "the fix is to the simulator's oracle (its count of a candidate's selection made again from more reports), which the model has no counterpart of; and the table's capacity"
 checker = "replay"
+
+[[seed]]
+fixture = "dfaee324cf9bc625"
+row = 9
+voters = 3
+seed = 189
+decide_nothing = true
+observable = "a debug check: a payload asked for under a nothing"
+fix_exception = "seeds.json names no task: found in sweep run 52589961723, and fixed in the check (#487)"
+model = "not represented"
+why = "payloads, and a debug check of the code's that the model has no counterpart of"
+checker = "replay"
