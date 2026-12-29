@@ -37,6 +37,9 @@ if [ -z "$profile" ]; then
   # The counters are written at a normal exit, and coordd's end is SIGTERM's
   # default: the training runs exit on it instead.
   "${CC:-cc}" -shared -fPIC -O2 -pthread -o "$work/exit.so" scripts/build/pgo_exit.c
+  # A file for each process. In one that all merge into, a voter stopped while
+  # it writes loses what the others counted.
+  export LLVM_PROFILE_FILE="$work/raw/%p-%m.profraw"
   train() {
     python3 scripts/bench/lab.py --out "$work/run" --state "$work/state" --rounds 1 \
       --side "coordd@LD_PRELOAD=$work/exit.so=$work/bin" \
@@ -45,7 +48,9 @@ if [ -z "$profile" ]; then
   train --callers 60 --ops 8000 --mix put=100
   train --callers 30 --ops 10000
   train --callers 1 --ops 500
-  "$profdata" merge -o "$out/coordd.profdata" "$work"/raw/*.profraw
+  unset LLVM_PROFILE_FILE
+  # Fails only where no file is whole; it names the others.
+  "$profdata" merge --failure-mode=all -o "$out/coordd.profdata" "$work"/raw/*.profraw
   profile=$out/coordd.profdata
 fi
 
