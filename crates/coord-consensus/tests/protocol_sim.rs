@@ -1359,8 +1359,9 @@ struct Sim {
     /// Report pages lost while healing: (from, to, ballot number, page).
     pages_lost: BTreeSet<(u8, u8, u64, u32)>,
     /// The ballot of each node's campaign selection last counted as Sync
-    /// work: a candidate installs its own selection as a Sync.
-    selection_counted: Vec<Option<Ballot>>,
+    /// work, and the size counted: a candidate installs its own selection
+    /// as a Sync.
+    selection_counted: Vec<Option<(Ballot, u64)>>,
     /// Each node's catch-up pacer, as `coordd` keeps one (task-d08):
     /// whether the probe it makes after it starts is done, and the frontier at its last
     /// ask with the asks gone unanswered since.
@@ -5054,15 +5055,19 @@ impl Sim {
                 // (task-d26). A candidate's own selection is installed as
                 // one. What a replica carries into a Sync it was given,
                 // the commits it holds that the Sync leaves out (task-d80),
-                // is installed with it.
-                if let Some(d) = f.campaign_state().and_then(|c| c.decision())
-                    && self.selection_counted[usize::from(i)] != Some(d.ballot)
-                {
-                    self.selection_counted[usize::from(i)] = Some(d.ballot);
-                    self.sync_work[usize::from(i)] += sync_size(d);
-                    let entries = sync_entries(d);
+                // is installed with it. A selection waiting for a payload is
+                // made again when more reports come (`Campaign::made`), and
+                // what the new one adds counts too (row 19's seed 491).
+                if let Some(d) = f.campaign_state().and_then(|c| c.decision()) {
+                    let size = sync_size(d);
+                    let last = &mut self.selection_counted[usize::from(i)];
+                    let counted = last.filter(|(b, _)| *b == d.ballot).map_or(0, |(_, s)| s);
+                    if size > counted {
+                        *last = Some((d.ballot, size));
+                        self.sync_work[usize::from(i)] += size - counted;
+                    }
                     let most = &mut self.sync_entries[usize::from(i)];
-                    *most = (*most).max(entries);
+                    *most = (*most).max(sync_entries(d));
                 }
                 let work = self.sync_work[usize::from(i)] + f.sync_carried();
                 let examinations = f.sync_examinations();

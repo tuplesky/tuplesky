@@ -1632,3 +1632,15 @@ witnesses = ["d178-off", "d178-on"]
 checker = "model and replay"
 result = "fix off: `d178-off` violates NoIncompatible (one command reported accepted at b2 under two sets of dependencies); fix on: `d178-on` runs to its end, and the campaign carries what b2 accepted"
 case = "d178"
+
+[[seed]]
+fixture = "f08e10d7b9487cad"
+row = 19
+voters = 5
+seed = 491
+decide_nothing = true
+observable = "budget oracle: 23 table records after a Sync of 13 entries"
+fix_exception = "seeds.json names no task: found in sweep run 52589961723, and fixed in the simulator's oracle (#487)"
+model = "not represented"
+why = "the fix is to the simulator's oracle (its count of a candidate's selection made again from more reports), which the model has no counterpart of; and the table's capacity"
+checker = "replay"
