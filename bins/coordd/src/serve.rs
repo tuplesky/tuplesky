@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 
 use coord_authn::ClockHealth;
 use coord_checkpoint::local::LocalLimits;
-use coord_checkpoint::{BaselineError, LocalBaseline, LocalCheckpointStore, Publication, Written};
+use coord_checkpoint::{
+    BaselineError, ImagePace, LocalBaseline, LocalCheckpointStore, Publication, Written,
+};
 use coord_collector::ingress::is_collector;
 use coord_collector::wire::{
     KIND_EVIDENCE, KIND_FRESHNESS, KIND_FRESHNESS_ANSWER, KIND_READ, KIND_READ_ANSWER,
@@ -2052,10 +2054,38 @@ struct Housekeeping {
     /// When the last publication completed, or this domain was composed.
     last: std::time::Instant,
     limits: LocalLimits,
+    /// How fast the images are written, under a cadence by time. Gone once
+    /// one was abandoned: the next may need all the disk gives.
+    pace: Option<ImagePace>,
     /// The image being produced off the domain thread, at most one.
     export: Option<Export>,
     /// Publications and failures so far (diagnostic).
     done: (u64, u64),
+}
+
+impl Housekeeping {
+    fn new(images: LocalCheckpointStore, after: u64, every: Option<std::time::Duration>) -> Self {
+        Housekeeping {
+            images,
+            after,
+            floor: after,
+            every,
+            last: std::time::Instant::now(),
+            limits: LocalLimits::default(),
+            pace: every.map(|_| IMAGE_PACE),
+            export: None,
+            done: (0, 0),
+        }
+    }
+
+    /// Account a publication that failed with `gap` records unrepresented.
+    fn failed(&mut self, gap: u64, e: &BaselineError) {
+        self.done.1 += 1;
+        self.floor = gap.saturating_add(self.after);
+        if matches!(e, BaselineError::Abandoned) {
+            self.pace = None;
+        }
+    }
 }
 
 /// A publication in progress off the domain thread (task-d51).
@@ -2118,6 +2148,15 @@ fn spawn_reclaim(
 /// finished in this long is given up rather than left to grow it. The
 /// longest seen on the Jepsen runner was 2.5 s, at 365,000 records.
 const EXPORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How fast an image is written where the cadence is by time, so that the
+/// next is not due while this one is out. At the disk's own speed, the
+/// images of five voters on one of the CI runners' disks took it for 3 to 6 s
+/// in every 30, and the journals got a tenth of their writes meanwhile.
+const IMAGE_PACE: ImagePace = ImagePace {
+    bytes_a_second: std::num::NonZeroU64::new(16 << 20).unwrap(),
+    doubles_every: std::time::Duration::from_secs(5),
+};
 
 /// How long a state digest may hold its snapshot (task-d152), for the
 /// reason [`EXPORT_DEADLINE`] bounds an image's.
@@ -2730,16 +2769,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         after: u64,
         every: Option<std::time::Duration>,
     ) -> Self {
-        self.housekeeping = Some(Housekeeping {
-            images,
-            after,
-            floor: after,
-            every,
-            last: std::time::Instant::now(),
-            limits: LocalLimits::default(),
-            export: None,
-            done: (0, 0),
-        });
+        self.housekeeping = Some(Housekeeping::new(images, after, every));
         self
     }
 
@@ -4880,6 +4910,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let pinned = self.backing.applier_mut().store_mut().pin_local();
         match pinned {
             Ok(Some(pinned)) => {
+                let pinned = pinned.paced(housekeeping.pace);
                 self.recorder.entered(Stage::Checkpoint);
                 let pin = started.elapsed();
                 let (images, limits) = (housekeeping.images.clone(), housekeeping.limits);
@@ -4964,9 +4995,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     ) {
         use coord_daemon::metrics::Stage;
         self.recorder.refused(Stage::Checkpoint);
-        housekeeping.done.1 += 1;
-        let gap = self.backing.applier().store().unreclaimed();
-        housekeeping.floor = gap.saturating_add(housekeeping.after);
+        housekeeping.failed(self.backing.applier().store().unreclaimed(), e);
         eprintln!(
             "this node could not publish a recovery checkpoint after {} ms: {e}",
             started.elapsed().as_millis()
@@ -8654,6 +8683,26 @@ fn linked_voter(identity: &coord_transport::BoundIdentity) -> Option<ReplicaId> 
 
 #[cfg(test)]
 mod tests {
+    /// Images are paced where the cadence is by time, until one runs out of
+    /// it: a pace may not be why a large projection has no baseline.
+    #[test]
+    fn an_abandoned_image_ends_the_pacing() {
+        use super::{BaselineError, Housekeeping, IMAGE_PACE, LocalCheckpointStore};
+        let dir = std::env::temp_dir().join(format!("coordd-images-{}", std::process::id()));
+        let images = LocalCheckpointStore::open(&dir).unwrap();
+        let minute = std::time::Duration::from_secs(60);
+        assert_eq!(Housekeeping::new(images.clone(), 10, None).pace, None);
+        let mut housekeeping = Housekeeping::new(images, 10, Some(minute));
+        assert_eq!(housekeeping.pace, Some(IMAGE_PACE));
+        housekeeping.failed(25, &BaselineError::Superseded);
+        assert_eq!((housekeeping.floor, housekeeping.done), (35, (0, 1)));
+        assert_eq!(housekeeping.pace, Some(IMAGE_PACE));
+        housekeeping.failed(50, &BaselineError::Abandoned);
+        assert_eq!((housekeeping.floor, housekeeping.done), (60, (0, 2)));
+        assert_eq!(housekeeping.pace, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Five voters that start within a moment of each other take turns a
     /// fifth of the half interval apart, whatever the wall clock says, and
     /// each keeps its own through a turn it was late for (task-j06).
