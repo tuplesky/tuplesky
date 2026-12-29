@@ -5034,9 +5034,11 @@ fn project<E: LocalEngine>(
     let index = gate.index();
     let mut assigner = Assigner::new(&index);
     // The protocol rows and pending payloads go to the recovery map, read
-    // and staged under the gate's lock as the index is (task-d117, step 2):
-    // only this thread publishes either, after the commit.
-    let recovery = gate.recovery();
+    // and staged as the index is (task-d117, step 2): only this thread
+    // publishes either, after the commit. The version read is a copy, since
+    // the domain's thread writes the map too, to have history's segments
+    // written, and would wait out this lowering for the gate's lock.
+    let recovery = gate.recovery().clone();
     let mut lowered = Lowered::diverting(recovery.stamp());
     // Guards read the durable accepted state inside this very
     // transaction, never a cached copy.
@@ -5073,7 +5075,7 @@ fn project<E: LocalEngine>(
             // Intake order is the record's journal sequence, the one the
             // stamp takes below.
             lowered.lower_record(
-                &WithRecovery::new(&tx, &*recovery),
+                &WithRecovery::new(&tx, &recovery),
                 &mut assigner,
                 record.seq().get(),
                 record.body().updates(),

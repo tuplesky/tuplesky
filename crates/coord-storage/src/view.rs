@@ -73,9 +73,9 @@ pub struct Frontier {
     /// The map's versions before the current one, newest first, at most
     /// [`RECOVERY_VERSIONS`].
     versions: std::sync::Mutex<std::collections::VecDeque<RecoveryMap>>,
-    /// Held by whoever is changing the map. A commit makes the map's next
-    /// version beside the current one, which readers go on taking, and
-    /// `recovery` is locked only to put it in place.
+    /// Held by whoever is changing the map. A commit lowers over a copy of
+    /// the map and makes its next version beside the current one, which
+    /// readers go on taking: `recovery` is locked only to put it in place.
     changing: std::sync::Mutex<()>,
 }
 
@@ -182,15 +182,21 @@ impl Frontier {
     }
 
     /// Segments of the executed history that are due to be written, if any
-    /// are and none is being. While a commit is being published none are:
-    /// the caller asks at every turn, and does not wait for one.
+    /// are and none is being. While another thread has the map none are:
+    /// the caller asks at every turn, and waits for nobody.
     pub(crate) fn due_history(&self) -> Option<crate::history::HistoryJob> {
+        use std::sync::TryLockError;
         let _changing = match self.changing.try_lock() {
             Ok(changing) => changing,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
         };
-        self.recovery_mut().history_mut().due()
+        let mut map = match self.recovery.try_write() {
+            Ok(map) => map,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        map.history_mut().due()
     }
 
     /// The write of the last [`Self::due_history`] failed.
@@ -658,9 +664,9 @@ mod publishing {
         frontier.publish_index(delta, stamp(at));
     }
 
-    /// While a commit is being published, the loop's question whether
-    /// history is due comes back at once with nothing, and what readers
-    /// take is still the version before it.
+    /// While a commit is being published, or another thread reads the map,
+    /// the loop's question whether history is due comes back at once with
+    /// nothing, and what readers take is still the version before it.
     #[test]
     fn a_commit_being_published_holds_up_neither_the_loop_nor_a_reader() {
         let frontier = Frontier::default();
@@ -680,6 +686,9 @@ mod publishing {
         assert_eq!(frontier.recovery().stamp(), 1);
         assert!(frontier.recovery_at(1).is_some());
         drop(publishing);
+        let reading = frontier.recovery();
+        assert!(frontier.due_history().is_none(), "asked again next turn");
+        drop(reading);
         let job = frontier.due_history().expect("five rows, four a segment");
         assert!(frontier.due_history().is_none(), "one at a time");
         commit(&frontier, 2, 6..7);
