@@ -1,12 +1,12 @@
 # A behind follower's climb
 
-**Status:** design step only, no code (the lead's order on #185, 2026-11-14, revised to the lead's design review that evening, and again to review's second design review and the lead's decisions of 2026-11-15), under [task-d25](tuplesky-prs-plan.md#task-d25) (catch-up outpaces the domain) and [task-d56](tuplesky-prs-plan.md#task-d56) (a voter far behind is left to catch-up). It covers:
+**Status:** design step only, no code (the lead's order on #185, 2026-11-14, revised to the lead's design review that evening, again to review's second design review and the lead's decisions of 2026-11-15, and on 2026-12-29 to the third design review and the two reviews of `2155fe9e`), under [task-d25](tuplesky-prs-plan.md#task-d25) (catch-up outpaces the domain) and [task-d56](tuplesky-prs-plan.md#task-d56) (a voter far behind is left to catch-up). It covers:
 - what held testing's n5 back, from its table and the code (Section 2);
 - whether the live stream can reach a follower at all on a lossy path (Section 3);
 - two ways for a follower to climb, compared, and the one proposed (Sections 4 and 5);
 - the invariant, the memory bound, and the worst case for a 100k lag at 140 ms (Sections 6 and 9).
 
-Code facts are read at the carry `f612ca20`, except those this revision added in Sections 4.4 and 8, which are read at `5fa2d0a1`. Every figure says whether it was measured, read from code, or estimated.
+Code facts are read at the carry `f612ca20`, except those this revision added in Sections 4.4 and 8, which are read at `5fa2d0a1`, and those of Sections 2.5, 4.5 and 8.3, which are read on `main` at `41cb1329`. Every figure says whether it was measured, read from code, or estimated.
 
 ## 1. The case
 
@@ -164,6 +164,24 @@ The keep's 2 s limit is no longer than the leader's hand-off, so a frame kept to
 - n5's hole was 4k at 50 s, but its pages came at about 950 a second. Filling the hole took about 4 s, during which about 11k proposals arrived, more than the 8,000 cap.
 - Past the cap, n5 dropped proposals, and every dropped one is a new hole in its kept run. From then on, whatever it kept sat behind a hole that only pages could fill. The kept set became a scatter of commands one gap ahead, which Section 2.1 shows in the table.
 
+### 2.5 What has changed on `main` since
+
+Sections 2.1 to 2.4 describe the run of 2026-11-14. On `main` at `41cb1329`:
+
+**The same:**
+- one page in hand and one asked ahead (`CatchUp::next_ask`);
+- 4 MiB of kept payloads (`MAX_KEPT_RELAYED_BYTES`) and eight tables of held proposals (`HELD_PROPOSAL_SLACK`);
+- `activate` clears what is held and kept, and the commit frontier.
+
+**Different, and used below:**
+- **A donor with nothing past an ask says so** (task-d146): an empty page with its frontier, where it was silent before (Section 7).
+- **A donor serves at any ballot of its epoch** (task-d81).
+- **A voter holds a Sync that leaves out a command it hasn't executed** (task-d147, task-d149). It installs nothing of the new ballot until it has executed that command, and its catch-up goes on at the ballot it is active at. Section 8.3 rests on this.
+- **The leader relays in frames** (task-d102), and the adoptions of one frame share batches. So E_k (Section 4) was read on an older path, and step 1 reads it again.
+- **The leader slows the domain for a voter that is behind** (task-d172): after 30 s more than a table behind, it admits at 80% of that voter's catch-up rate, for at most 10 minutes. That closes a gap at the domain's cost. Deep keep closes n5's before the 30 s are up (Section 4.1).
+
+**Open:** TIP-0003 ([#490](https://github.com/tuplesky/tuplesky/pull/490)) proposes ballots decided by frame over one log. This design is for ballots decided by command. If the TIP is accepted before step 1 is built, Sections 4.5 and 8.3 are to be written again for it.
+
 ## 3. The entry: can the live stream reach a follower?
 
 A follower stays level only if the leader's stream to it fits the path. If it doesn't, no climb holds it level.
@@ -216,7 +234,8 @@ Notation:
   - today it sends a `SlowAck` to the leader and to the frontend (Section 4.4);
   - it is committed by the frontier, and then executes (`advance_pending`).
 - **E_d:** the drain's rate. It is E_p for the run's decided part, which this design installs a window at a time (Section 4.1), and E_k for what is still adopted.
-- **c:** the memory charge for a kept command.
+- **c:** the memory charge for a kept command. It sizes the run, and nothing on the network.
+- **w:** the bytes the leader sends one follower for a command, framing included, about 380 (Section 3). It sizes the path, and nothing in memory.
 
 **E_k is measured as a range** (testing, from n3's 10 s metrics lines in the +loss0.1 run, #98).
 - In the 10 s in which n3 drained its kept payloads, it executed 2,778 a second while the leader ran at 2,320. It took 26,496 kept payloads and 4,320 commands from 102 pages.
@@ -232,10 +251,10 @@ The figures use R = 2,600 (the 480 step's leader) and c = 500 B. The figure c is
 **The mechanism.**
 1. A behind follower keeps every relayed proposal and payload from the first one it can't take, as one run in the leader's sequence order, outside the table.
    - The bound is in bytes, set by configuration (64 MiB here), and it charges the held proposal too.
-   - It starts a run only when its gap fits one (Section 8).
+   - It keeps from the start, and ends the run when the gap turns out not to fit one (Section 8.1).
 2. Catch-up fills only the hole: from the follower's executed position up to the run's first command. The hole doesn't move, so page intake needs to be above zero, not above R.
 3. Once the hole is filled, the run drains in sequence order, with no network:
-   - **Its decided part, nearly all of it, as windows.** A kept proposal of the current ballot at or below the highest commit frontier F has received in that ballot is decided, with the dependencies it carries (the argument of Section 8). F installs those as committed records a window at a time, as a page's decided entries are (`install_pulled`): one batch a window, no adoption and no `SlowAck`. They execute at E_p.
+   - **Its decided part, nearly all of it, as windows.** A kept proposal of the current ballot at or below the highest commit frontier F has received in that ballot is decided, with the dependencies it carries (Section 4.5). F installs those as committed records a window at a time, as a page's decided entries are (`install_pulled`): one batch a window, no adoption and no `SlowAck`. They execute at E_p.
    - **The part above the frontier** is adopted one at a time, as a live relay is: its predecessor is at ACCEPT, and the next frontier commits it. That is about R times a round trip and the frontier's interval, a few hundred commands.
    - **Why windows:** adopted one at a time, the run would drain at the measured E_k = 2,800, below (1 + m)·R = 3,900 and only 200 a second over R. The windows make the drain cost what a page costs.
    - the table's 1,000 bound holds: a window takes the catch-up reserve, as a page does, an adopted command enters the table only in its turn, and execution frees the room.
@@ -243,7 +262,7 @@ The figures use R = 2,600 (the 480 step's leader) and c = 500 B. The figure c is
 
 **What breaks the run, and what then.**
 - **A command missing from the run** stops adoption at it, under the conservative key, as at n5. Pages then go on past that point, because the follower has nothing executable, as today's pacer rule says (task-d25). A gap costs pages, not correctness.
-- **The kept bound reached,** because intake fell after the run started: later relays are not kept, because each would sit behind a new hole. The run's end is fixed, and F asks for the exemption (Section 8), as it would have at the start.
+- **The kept bound reached,** because intake fell after the run started: later relays are not kept, because each would sit behind a new hole. The run has *ended*: it keeps what it has and takes nothing more, and F asks for the exemption (Section 8.1).
 
 **Its numbers** (a stop of t seconds, so H = R·t), with E_d the drain's rate:
 - Filling the hole takes H/I. Meanwhile the run grows at R, to R·H/I, which is c·R²·t/I of memory.
@@ -262,8 +281,8 @@ E_p = 3,500 is task-d25's local cost, and E_k's 4,200 a bound read on the runner
 **n5's prediction** (review's second design review), from its own figures:
 - At 50 s n5 was 4,117 behind, its pages came at about 950 a second, and the leader ran at 2,570.
 - So the hole fills in 4.3 s, and the run peaks near 11k, about 5.6 MB.
-- Drained as windows, n5 is level after 10 s at E_p = 4,500, or 17 s at 3,500. That is the rerun's prediction (Section 10).
-- Adopted one at a time, it would take 61 s at the measured E_k = 2,800, and 11 s at its bound of 4,200.
+- Drained as windows, n5 is level after 10 s at E_p = 4,500, or 16 s at 3,500. That is the rerun's prediction (Section 10).
+- Adopted one at a time, it would take 53 s at the measured E_k = 2,800, and 11 s at its bound of 4,200.
 
 Pages only never closes n5's gap, since 950 is below R.
 
@@ -285,7 +304,7 @@ The relays are dropped, and pages must outrun the domain: intake I > R, with I =
 | 100k at 140 ms, loss-bound, CUBIC | never, if Section 3's estimate holds | never |
 | 100k without loss, E_p = 4,500 | 61 s (359 s adopted one at a time, at E_k = 2,800) | 77 s |
 | 100k without loss, E_p = 3,500 | 111 s (400 s at E_k = 2,800) | 111 s |
-| n5 (4,117 behind, pages at 950 a second) | 10 to 17 s (61 s at E_k = 2,800) | never |
+| n5 (4,117 behind, pages at 950 a second) | 10 to 16 s (53 s at E_k = 2,800) | never |
 | Memory | the kept bound, and a run only when the gap fits it | 9 pages: about 1 MiB typically, 27 MiB at worst |
 | Network | the live stream it must carry anyway, plus the hole's pages | every command twice: the relay it drops, and the page |
 | Where it fails | the run's bound, E_p ≤ R, or the stream not fitting the path (Section 3) | any path or pipeline below (1 + m)·R |
@@ -320,22 +339,39 @@ So deep keep's case rests on the stream reaching the follower (Section 3) and on
 - **A forgotten command.** An acknowledgement for a command the leader's table has forgotten is held in `early_votes`, and evicts that map's oldest entry (`hold_vote`, `leader.rs:4097`). The rule removes that churn.
 
 **The frontend.** F's acknowledgement also goes to its frontend (`FollowerConfig::frontend`), which counts it toward a pending entry or settles it (`collector.rs:1462-1481`).
-- This step leaves that copy as it is.
-- Whether a frontend can wait on a behind voter's acknowledgement for a committed command is the code step's to check. If none can, that copy goes too.
+- This step leaves that copy as it is where F adopts.
+- The run's decided part isn't adopted, so its windows send no copy to the frontend either. A page sends none today for each command it brings, so no frontend can rely on one from a voter that is behind.
+
+### 4.5 Why the decided part needs no adoption
+
+**The claim.** A kept proposal of ballot b, at a sequence number at or below the highest `Committed { through }` that F received from b's leader, is decided, with the dependencies it carries. F's own adoption isn't needed for that.
+
+**It rests on three premises.** `commit_through_leader` leans on all three today, for a proposal F adopted. The third design review found them by reading, and tried to break the claim:
+1. **A sequence number of a ballot goes to one proposal, once.** The counter only goes up, and a proposal sent again keeps its number. A restarted leader would count from zero again, so it must never lead the ballot it led before. `coordd` sees to that: only the genesis leader on a store that has never taken part starts as a leader. Any other voter starts as a follower, and campaigns for a new ballot (`bins/coordd/src/main.rs:1913-1935`, and `:2040-2051` for a selection it had bound).
+2. **The frontier passes a number only for a commit.** It stops at the first proposal that isn't durable and committed (`Proposals::frontier`), and a proposal is forgotten only after its command has executed.
+3. **A command is committed under its proposal's dependencies.** That includes a command the leader proposes again after a ballot change: it carries the selection's dependencies, and a selection keeps a decided command under the dependencies it was decided with.
+
+**What a window from the run lacks, beside a page's:**
+- **A donor's execution to compare with.** A page's commands carry their position, revision and result digest at the donor. The run's don't, and neither does an adopted command today. Their positions are F's own count.
+- **A promise that each command names the one before it.** `install_pulled` asks for that within a window. Consecutive proposals do so under the conservative key. Where one doesn't, the window is cut there, and the command starts the next window.
+
+**A nothing** (task-d121) can be a proposal too. It is kept with no payload, and installed as a page's nothing is.
+
+**If the argument fails in the code PR,** the drain falls back to adoption one at a time, at E_k, and a ballot change to clearing the run.
 
 ## 5. The proposal
 
 Deep keep first, K pages in flight for the hole, no acknowledgement the leader doesn't need, and the exemption only for a gap no run fits:
 1. **Deep keep** (Section 4.1).
    - Its decided part drains as windows, at E_p, not by adoption at E_k.
-   - A run starts only when the gap fits it (Section 8).
+   - F keeps from the start, and ends the run when the gap doesn't fit one (Section 8.1).
    - The kept bound is in bytes, set by configuration, 64 MiB by default, per behind follower per domain (Section 9).
    - The held-proposal bound follows it, rather than being a multiple of the table.
    - Relays don't enter the table before their turn (Section 2.1).
 2. **K pages in flight** (Section 7) fill the hole sooner. That shortens the time the run grows, and so the memory deep keep needs: the run's peak is R·H/I.
 3. **No acknowledgement for a proposal the leader has committed** (Section 4.4).
-4. **The exemption** (Section 8), while F's gap doesn't fit a run: a long stop. F rejoins by keeping a run once its gap fits. There is no handoff.
-5. **A ballot change keeps the run's decided part** (Section 8).
+4. **The exemption** (Section 8), while F's gap doesn't fit a run: a long stop. F rejoins by keeping a run again once its gap fits. There is no handoff.
+5. **A ballot change keeps the run's decided part.** It drains before F installs the new ballot's Sync, and the new ballot's proposals are kept behind it under the same bound (Section 8.3).
 6. **A keep for refused control frames** on the peer plane, and refusals counted by lane (Section 2.2).
 7. **Asks from the frontier,** bounded above, and stopping at the run's first command (Section 7). That removes the stale pages of Section 2.3, which the run's own executions would otherwise make on purpose.
 
@@ -344,17 +380,24 @@ One versioned extension of `CatchUpRequest` carries the exemption flag, the uppe
 ## 6. The invariant
 
 While a follower F is behind:
-1. **What it keeps is one run** in the leader's sequence order, of at most `KEPT_BOUND` bytes, proposal and payload charged.
-   - It starts only when the gap fits it.
-   - Nothing in the run enters the table before its turn.
+1. **What it keeps is one run,** in the leader's sequence order, of at most `KEPT_BOUND` bytes, proposal and payload charged.
+   - Between a promise of a new ballot and its activation the run has two parts, the old ballot's and the new one's. The bound covers both together, and there are never more than two (Section 8.3).
+   - A run that has ended takes nothing more (Section 8.1).
+   - Nothing in the run enters the table before its turn, and nothing that is committed or executed here is installed from it.
 2. **It holds at most `K_MAX` pages** asked for or outside the table, beside the one window the reserve holds. A retry takes the slot of the ask it retires, and an answer no live ask covers is dropped (Section 7).
-3. **Pages fill only the hole,** from its executed position to the run's first command. They don't ask below the frontier, or past an ask's bound.
-4. **It is level within (H/I)·E_p/(E_p − R),** draining its decided part as windows, under the conditions below.
+3. **Pages fill only holes:** the one below the run, and between a ballot change and its activation also the one between the run's two parts. Each ask stops at the first command of the part ahead of it. None asks below the frontier, or past its own bound.
+4. **It is level within (M/I)·E_p/(E_p − R) + K₀/(E_p − R),** draining the decided part as windows, under the conditions below.
+   - M is what only pages can bring: the holes F has now.
+   - K₀ is what F has kept by now.
+   - At the start of a climb M = H and K₀ = 0, which is Section 4.1's (H/I)·E_p/(E_p − R).
+   - After a ballot change both are read again, and the election is added.
 
 **Conditions**, each with the margin m = 1/2:
 - **Execution:** E_p ≥ (1 + m)·R. Section 13.1's admission rule states it for the execution rate. Adopted one at a time, the measured E_k = 2,800 would fail it, which is why the decided part drains as windows. The admission ceiling stays the owner's (task-d26).
-- **The entry:** the live stream fits the path, so bytes a command × R × (1 + m) ≤ the path's rate (Section 3).
-- **The run:** R·G/I ≤ `KEPT_BOUND` / (c·(1 + m)) when F starts keeping, for its gap G (Section 8).
+- **The entry:** the live stream fits the path, so w·R·(1 + m) ≤ the path's rate (Section 3).
+  - Between w·R and w·R·(1 + m) the stream fits without the margin. F may well level there, but this design doesn't promise it.
+  - Below w·R the stream doesn't fit, and F can't level.
+- **The run:** its projected peak fits the bound, by the rule and the margins of Section 8.1.
 - **While exempt,** where pages alone carry it:
   - K_avail·P/C ≥ (1 + m)·R, with K_avail = min(`K_MAX`, 5·D) for the D donors able to serve the range (Section 7), as well as E_p and the path.
   - A follower that is pipeline-limited (Codex's 40-command pages, or one donor) still gains where K_avail·P/C > R, at that rate less R.
@@ -381,12 +424,12 @@ The inputs:
 - The upper bound and the stop (below) ride the versioned extension (Section 5). Until it is active, a hole's ask brings a page from its start, as today, and the overlap is dropped and counted.
 - **`K_MAX` counts live asks and pages held.** Each range has at most one live ask, and a retry replaces the ask it retires rather than adding one (below), so at most 9 pages are held, under jitter too.
 - No ask starts below the executed frontier.
-- **No ask starts past the newest `through` F has seen.** A donor answers nothing for an `after` at or past its executed position (`serve_catch_up`, counted as `nothing_after`), and each such ask would be asked again after 2C + 100 ms (review's first item 4).
+- **No ask starts past the newest `through` F has seen.** A donor has no command to give for an `after` at or past its executed position. It answers with an empty page and its frontier (task-d146), so each such ask would spend a slot and a round trip on nothing (review's first item 4).
 - Pages are taken into a queue by position, outside the table. The window installs one page at a time, in order, and the reserve and the report bound are unchanged.
 
 **The hole's end** (review's second item 6).
 - F knows the run's first command, not its position, and asks are by position.
-- So each ask names that command, and a donor stops its page before it.
+- So each ask names that command, and a donor stops its page before it. Where the run has two parts, the ask names the first command of the part next ahead of its range (Section 8.3).
 - An ask already out for a range wholly past it is answered with commands F holds in the run. That is at most K − 1 pages, dropped and counted as `overlap`.
 - The page that reaches the command closes the hole.
 
@@ -394,16 +437,16 @@ The inputs:
 - Asks go round the executors at the leader's frontier, so pages come over up to (voters − 1) bulk connections, each with its own window.
 - The leader takes one ask in K, and while F wants the exemption, at least one every half second (Section 8).
 - At most 5 asks are outstanding to any one donor (Section 9), so with one donor K is at most 5, and with two or more `K_MAX` binds. Section 6's condition and Section 4.2's intake use K_avail, not `K_MAX`, for that reason (Codex on #301).
-- A donor behind the range answers less or nothing, and the range is asked again of the leader.
+- A donor behind the range answers with less, or with an empty page. That closes the ask, and the range is asked again of the leader.
 
 **A lost ask or page** (Codex on #301). A range asked more than 2C + 100 ms ago and not answered is retired and asked again, of another donor where there is one.
 - **The retry takes the retired ask's slot.** It never needs a free one, so a lost ask at the head is asked again even with every other slot holding a later page. Without this, the pipeline could stay full with nothing installable.
 - **An answer is taken only while a live ask from that donor covers its range,** and taking it closes the ask. A late answer to a retired ask, or a second answer for a range already taken, is dropped and counted as `late`. With one donor, the retry goes to the same donor, and whichever answer comes first is taken.
 - **The pacer can't recover a lost ask:** `request_catch_up` declines while catch-up is busy (`declined_busy`, `follower.rs:4125`). This rule does. The pacer stays for a chain that has stopped with nothing outstanding.
 
-**A ballot change** (review's first item 7). A queued page carries its ballot, and one of a ballot F has left stops the install and clears the queue (`Pulled::Stopped`).
-- The design keeps that. Up to `K_MAX` pages, about 1,000 commands, are asked again at the new ballot: a fraction of a second at the intakes above.
-- They're counted as `stopped_ballot`, as today.
+**A ballot change** (review's first item 7, and the third review's item 1). A page carries the ballot it was asked at, and `install_pulled` refuses one of any ballot but the one F is active at. The design keeps that rule, for pages and for the run alike.
+- F stays active at the old ballot until it activates the new one, and its catch-up goes on at the old ballot meanwhile (task-d147). So neither the promise nor a held Sync costs a page.
+- At the activation, queued pages stop the install and are cleared (`Pulled::Stopped`), and up to `K_MAX` of them, about 1,000 commands, are asked again at the new ballot: a fraction of a second at the intakes above. They're counted as `stopped_ballot`, as today.
 
 **Campaigns.** A voter with a window in hand refuses to campaign (`CatchingUp`). A climbing voter has one nearly all the time, so in effect it doesn't campaign for the climb's length. That is intended for a voter that far behind: its report would be a table behind the domain.
 
@@ -412,13 +455,44 @@ The code PR argues #223's and task-d25's invariants again, with K in flight:
 - stale, out-of-order and passed pages handled;
 - the reserve holds.
 
-## 8. The exemption, and rejoining
+## 8. Keeping, the exemption, and a ballot change
 
-**F's rule.** F keeps a run only while its gap fits one: R·G/I ≤ `KEPT_BOUND` / (c·(1 + m)).
-- G is its gap, I its page intake over the last second, and R the domain's rate (Section 7).
-- The rule applies from the start. A voter back after a long stop whose gap doesn't fit keeps nothing, rather than filling 64 MiB it can't use and holding it for the whole climb. It asks for the exemption in its first ask.
+### 8.1 Keeping, or exempt
 
-**What the exemption is for** (review's second item 4).
+F is in one of two states, and only F decides which. Behind, it starts by **keeping**: relays go into the run, and its asks don't carry the exemption's field. **Exempt,** its asks carry the field, and relays that still arrive are dropped.
+
+**What F reads,** at the end of each second in which a page arrived:
+- **M,** the commands only pages can bring: F's gap G (below), less what the run holds.
+- **I,** the commands pages brought since the last reading, over the time since then.
+- **R,** the domain's rate (Section 7).
+- **The projected peak:** the run's bytes now, plus c·R·M/I. At the start of a climb that is c·R·G/I.
+
+**Before the first readings, F keeps.** G isn't known until the first page brings a `through`, and I and R not until a second after that. So F's first asks never carry the field.
+- Keeping is the safe default: the run is bounded, and what it holds never has to be fetched. An exemption asked for by mistake makes a hole.
+- A follower whose gap turns out not to fit has then kept for about 4 s: about 10,000 commands and 5 MB at R = 2,600, which pages don't have to bring.
+
+**A second in which no page arrived is no reading.** It is not a reading of I = 0. M, I and R keep their last values, so R·M/I is always defined, and a stalled donor doesn't change F's state by itself. The first reading after a stall is low, and it is one reading.
+- The exemption doesn't help there. It makes room on the path, and what is missing is a donor.
+- The run goes on growing meanwhile, and its bound is the backstop: a stall that lasts long enough ends the run.
+
+**From keeping to exempt,** when either holds:
+- the run has reached `KEPT_BOUND`;
+- the projected peak was above `KEPT_BOUND` in three readings in a row.
+
+The run then *ends*. It isn't dropped: it keeps what it has, pages fill the hole below it, and it drains as any run does. So the switch costs one new hole, from the run's end on, and none of what was kept.
+
+**From exempt to keeping,** when both hold:
+- the ended run has drained, so F never has two runs of one ballot;
+- the projected peak, now c·R·G/I, was at or below `KEPT_BOUND` / (1 + m) in three readings in a row.
+
+**Why this doesn't oscillate:**
+- A stall adds no reading, and a slow spell shorter than three readings changes nothing.
+- To go there and back, the projected peak has to move by the factor 1 + m = 1.5 and stay for three readings each way, and the ended run has to drain in between.
+- Each switch is counted on the metrics line. The counts are how a path that does swing that far shows itself.
+
+### 8.2 The exemption
+
+**What it is for** (review's second item 4).
 - A run overflows only when I < R·H·c/`KEPT_BOUND`.
 - For a gap up to `KEPT_BOUND`/c, about 134k at 64 MiB and 500 B, that means I < R, where pages alone don't close either.
 - So the exemption closes a gap only when the gap is over about 134k, on a path that carries more than R: a long stop. It's sized for that case.
@@ -434,7 +508,7 @@ The code PR argues #223's and task-d25's invariants again, with K in flight:
 The leader still sends F the commit frontier, Syncs, read confirmations and feature messages.
 
 **Rejoining** (review's second item 4).
-- F stops sending the field once its gap fits a run, by the same rule.
+- F stops sending the field when it goes back to keeping (Section 8.1).
 - The leader relays to F again from its next proposal. F keeps the stream as a run, and pages fill the hole below it. That is the state a restarted voter is in, which deep keep already handles.
 - Proposals made while F was exempt are in the hole, and pages bring them.
 - There is no handoff: no send of the in-flight set, no fit in the table's admission room, no threshold on an ask's `after` at the leader, and no gap estimate at the leader. That closes review's first items 1 and 2.
@@ -442,26 +516,78 @@ The leader still sends F the commit frontier, Syncs, read confirmations and feat
 **F's gap estimate.**
 - G is the newest page's `through`, plus R times that page's age, less F's executed position.
 - During an election the domain commits nothing, so the age term is capped at 2C, and while no page has come in 2C, G is held rather than extrapolated.
-- The error is then at most R·2C, about 830 commands at R = 2,600 and C = 160 ms, against the rule's 134k / (1 + m), about 89k.
+- The error is then at most R·2C, about 830 commands at R = 2,600 and C = 160 ms, against the 89k (134k / (1 + m)) of Section 8.1's rule.
 - Only F uses it.
 
-**A change of leader.** The exemption is the old leader's state and goes with it. The new leader relays to F until F's ask says otherwise.
+**A change of leader.** The leader's side of the exemption goes with the old leader. F's state stays: while exempt, it drops what the new leader relays until its next ask, within half a second, carries the field there too.
 
-**A ballot change and the run** (review's second item 5). `activate` clears `held` and `kept` today (`follower.rs:2474-2475`). So with a 64 MiB run, a leader change during a climb drops up to 134k kept commands, and the hole becomes the old hole and the old run. The design keeps the run's decided part:
-- **What is decided.** A kept proposal of the old ballot whose sequence number is at or below the highest commit frontier F received from that ballot's leader is decided, with the dependencies it carries. That is how `commit_through_leader` reads the frontier for a proposal F adopted (`follower.rs:5053`). A ballot change takes away F's right to adopt it (task-d12), not the fact.
-- **That part stays.** At the change it goes into the table in turn as a committed record, as a page's decided entry does (`install_pulled`), not by adoption. It is the drain's own path (Section 4.1), so the change only stops the adoption of what is above the frontier.
-  - Its payload is checked against the proposal's admission digest, as a kept payload is today.
-  - A Sync of the new ballot can't demote a commit (task-d80).
-  - A selection naming one of these commands under other facts halts F, as it does for any commit (task-d14).
-- **The part above the frontier is dropped.** Undecided, it is the new leader's to decide. It is at most what the old leader proposed after the last frontier F received: about R times a round trip and the frontier's interval, a few hundred commands at 70 to 140 ms, which pages bring.
-- **So a climb through one leader change costs the election,** plus the dropped part's pages.
-- **The code PR argues this** against task-d12, task-d14 and task-d80, once for both uses: the drain by windows and the change. If the argument fails, the drain falls back to adoption one at a time, at E_k, and a ballot change to clearing the run, with the loss bounded by the run: the run's size over I, in seconds of pages.
-- **Test:** a leader change during the drain (Section 10).
+### 8.3 A ballot change
+
+`activate` clears the held proposals, the kept payloads and the commit frontier today. So with a 64 MiB run, a leader change during a climb would drop up to 134k kept commands (review's second item 5). The design keeps the decided part, and it needs no exception to `activate` or to task-d08's ballot check for that.
+
+**The order: the old ballot's decided part, then the new ballot's Sync, then the new ballot's proposals.** Rules on `main` already give it. Say F is active at ballot b, and b′ is the new one:
+1. **F promises b′.** It adopts nothing of b any more (`may_vote`). It stays active at b until it activates b′, and installing what is decided is not a vote. So pages and the run's windows go on at b.
+2. **The Sync of b′ arrives, and F holds it** while an entry of it depends on a command that the Sync leaves out and F hasn't executed (task-d147, task-d149). The chain is total. So that is the case whenever the Sync names a command but not the one before it, and F hasn't executed that one. For a follower with a hole, under load, it is. A Sync that names everything from F's position on isn't held, and brings all of it.
+3. **While the Sync is held,** F fills the hole and drains the decided part at b. `install_pulled`'s ballot check passes as it stands, because those commands are of the ballot F is active at. b's frontier is still there, because `activate` hasn't run. A window whose batch the store's fence refuses at the promise is written again, as a page's is (`rewrite_window`).
+4. **Once F has executed all that the Sync leaves out,** it installs the Sync and activates b′. `activate` clears what is left of b, as today. Nothing has to be saved from it first.
+
+**What step 4 can still clear** loses no vote, since F never adopted it and never reported it:
+- the part above b's frontier, which is the new leader's to decide: about R times a round trip and the frontier's interval, a few hundred commands;
+- decided commands that the Sync names, which the Sync then brings;
+- decided commands that nothing in the Sync depends on. That is a Sync made while the domain was quiet, or one that names nothing. Pages bring them, and with little or no load no run is needed.
+
+**The run's two parts, between the promise and the activation:**
+- **The old part** is b's. It takes no proposal after the promise. Its decided end still moves, because F takes b's `Committed` for as long as it is active at b.
+- **The new part** is what b′'s leader sends before F activates b′.
+  - Today such proposals wait in `awaiting_sync`, up to one table's capacity of messages with no bound in bytes, and those past it are dropped. They go into the run's new part instead. Votes stay in `awaiting_sync`.
+  - F also notes the highest `Committed` of b′, which is dropped today before the activation.
+  - At the activation the new part becomes the run, and what of it is at or below that frontier drains as windows at b′.
+  - An exempt F keeps no new part.
+- **One bound.** Both parts count toward `KEPT_BOUND`. The old part is never dropped to make room for the new one, because it is the nearer to F. If the new part runs out of room, the run ends (Section 8.1).
+
+**Another ballot change before the activation.** F promises b″ while it is still active at b.
+- The old part stays, since it belongs to the ballot F is active at.
+- The new part is dropped whole, with the frontier noted for b′. The Sync held for b′ is dropped too, as today (`SyncSuperseded`). A new part starts for b″.
+- So there are never more than two parts or two holes, however many ballots pass. The cost is b′'s part, which pages bring.
+
+**The two holes:**
+
+| | First hole | Second hole |
+|---|---|---|
+| From | F's executed position | the old part's decided end |
+| To | the old part's first command | the new part's first command |
+| What is in it | what F missed before it kept | what b decided after the last frontier F received, and what the new leader executed before its first proposal |
+| The stop an ask names | the old part's first command | the new part's first command, or none until one has come |
+| Asked for | from the start | from the moment the first hole closes |
+
+- **The second hole needn't wait for the drain.** When the first hole closes, the old part's first command has a position. The part is consecutive, so the position of its decided end follows by counting, and F asks from there while the part drains. The count only chooses where to ask: a page is still placed at F's own position and checked there, so a wrong count costs a page and nothing else.
+- **Where the old part has nothing decided,** there is one hole, up to the new part.
+- **Where the new leader is behind the old part's end,** there is no second hole. Its first proposals name commands that F already holds, which is the next point.
+
+**One command in two places.** The new leader proposes again what its selection names, and F may hold the same command in the old part, in the Sync, in a page and in the new part. The table has one record a command, and the first copy installed is the one that runs:
+- **Installing a command drops its other copies:** its held proposal, its kept payload and its pending Sync entry, as `install_pulled` does today, and its place in either part of the run.
+- **F looks a command up before it takes it from the run.** One already committed or executed here under the same admission digest is dropped, and counted as `run_known`. This has to come before the window's own check, which reads an executed command at a later position as a divergence and stops F (`Unfit::AlreadyExecuted`).
+- **One committed here under another admission digest halts F,** as any second decision does (task-d14).
+- **The dependencies are the same in every copy,** by Section 4.5's third premise. Debug builds and the simulator compare them.
+- **The new leader still gets the votes it needs.** It sends a proposal it still lacks F's vote for again, and F answers for a decided command as today (`acknowledge_decided`), but for the ones Section 4.4 leaves out.
+
+**What it costs.**
+- F votes at b′ only once it has executed what the Sync leaves out. Task-d147 costs that already, with or without a run. A run shortens it, because the old part needs no network.
+- A climb through a leader change is level within Section 6's bound, plus the election. Two cases, each with the change just as the first hole closes, at E_p = 4,500:
+
+| | Kept by then | Level after, old part kept | Level after, run cleared as today |
+|---|---|---|---|
+| The 100k gap, pages at 3,900 a second | 67k | 35 s | 40 s |
+| n5, pages at 950 a second | 11k | 6 s | 27 s |
+
+  Both leave out the second hole, a few hundred commands. So keeping the old part matters most where pages are slow, which is where deep keep is needed at all. Where pages are fast, clearing the run is a fallback that costs little.
+
+**The code PR argues it** against task-d12, task-d14, task-d80 and task-d147, together with Section 4.5.
 
 ## 9. Bounds
 
 **Memory per behind follower, per domain:**
-- **The kept run:** at most `KEPT_BOUND`, 64 MiB by default, charging the proposal and the payload. Today it is 4 MiB of payloads, plus up to 8,000 held proposals that aren't charged.
+- **The kept run:** at most `KEPT_BOUND`, 64 MiB by default, charging the proposal and the payload, and covering both parts of the run around a ballot change (Section 8.3). Today it is 4 MiB of payloads, plus up to 8,000 held proposals that aren't charged.
   - The bound is per behind follower per domain (review's second item 7). A node that hosts several domains and comes back behind in all of them holds a run in each.
   - A node-wide budget, shared across its domains, comes with multi-domain hosting.
 - **Pages:** at most `K_MAX` = 8 asked for or outside the table, and one window in it: 9 pages and 1,125 commands. Today it is 2 pages.
@@ -489,15 +615,18 @@ The leader still sends F the commit frontier, Syncs, read confirmations and feat
 ## 10. Steps, tests and what's left out
 
 **Step 1, the follower** (no wire change):
-- the kept run, sized by bytes from configuration, charging the proposal, and started only when the gap fits it;
+- the kept run, sized by bytes from configuration, charging the proposal, and ended when the gap doesn't fit it (Section 8.1; until step 2 there is no exemption to ask for, so an ended run is followed by pages alone);
 - relays into the table only in turn;
 - no `SlowAck` to the leader at or below the commit frontier (Section 4.4);
-- the run's decided part installed as committed records a window at a time, in the drain and across a ballot change (Sections 4.1 and 8);
+- the run's decided part installed as committed records a window at a time (Sections 4.1 and 4.5);
+- the run's two parts between a promise and its activation, and the look-up before a command leaves the run (Section 8.3);
 - K pages in flight for the hole, from the frontier, and not past the newest `through` seen (the upper bound and the stop come with step 2);
 - refused control frames kept and offered again, as on the api plane.
 
 New counts on the metrics line:
-- the run's commands and bytes, and whether it is at its bound;
+- the run's commands and bytes, by part, and whether it has ended;
+- the projected peak, and the switches between keeping and exempt, each way;
+- `run_known`, the commands dropped because they were committed or executed here already;
 - held proposals now;
 - the hole's size, K, C and R;
 - E_p and E_k, each over the last 10 s;
@@ -512,18 +641,37 @@ New counts on the metrics line:
 **Tests and acceptance:**
 - **In-process: a voter stopped under load and returned 100k behind, on a link of 140 ms round trip.**
   - Without loss, under `bbr` and `cubic`: it levels within Section 9's time for its measured E_p.
-  - **With the link's rate set below the live stream's** (a bandwidth limit on the link, not loss), the bottleneck is there by construction. The test asserts three things: the voter doesn't level; the metrics name the path as the bound (the leader's queue toward it, and `paths[]`); and at a domain rate below the link's rate over the bytes a command, with the margin, it does hold level.
-  - **With 0.1% loss under `cubic` and no rate limit,** the test doesn't assume the path is the bound, since Section 3's estimate is unsettled (Codex on #301). It first reads the leader's rate toward the voter from `paths[]` while the voter is level, then asserts against that reading:
-    - where the reading carries R·c·(1 + m), the voter levels within Section 9's time, as without loss;
-    - where it doesn't, the three assertions of the rate-limited case hold, with the reading as the path's rate.
+  - **What the live stream needs** is w·R, in bytes on the wire: about 0.99 MB/s at 2,600 commands a second and 380 B each. The test measures w in the same run, from what the leader sent the voter over the commands it relayed. The memory charge c has no part in it.
+  - **With the link's rate set below w·R** (a bandwidth limit on the link, not loss), the bottleneck is there by construction. The test asserts three things: the voter doesn't level; the metrics name the path as the bound (the leader's queue toward it, and `paths[]`); and at a domain rate R′ with w·R′·(1 + m) at or below the link's rate, it does hold level.
+  - **With 0.1% loss under `cubic` and no rate limit,** the test first measures what the path can carry, since Section 3's estimate is unsettled (Codex on #301).
+    - What a level voter receives doesn't say: it shows only what was sent. So before the load, the leader's node sends to the voter on the same kind of connection for 30 s with its queue never empty, three times, and each reading is the rate acknowledged.
+    - The readings then pick one of three cases:
+
+| The three readings | What the test asserts about levelling |
+|---|---|
+| All at or above w·R·(1 + m), 1.48 MB/s here | The voter levels within Section 9's time, as without loss |
+| All below w·R, 0.99 MB/s here | The three assertions of the rate-limited case, with the lowest reading as the link's rate |
+| Anything else, such as a path that carries 1.2 MB/s | Nothing. The stream may fit without the margin. The run records whether the voter levelled and how long it took, beside the readings |
+
   - In every case it never holds more than its kept bound or 9 pages, and never more than 5 asks outstanding to one donor.
 - **A lost head ask with the pipeline full:** with the first range's answer dropped and the other 8 slots holding later pages, the retry takes the head's slot, the hole fills, and held pages never exceed 9. The head's late answer, delivered after the retry's, is dropped and counted as `late`.
-- **A voter returned past the run's bound,** 200k behind on a path that carries more than R:
-  - it is exempted from its first ask, and keeps nothing until its gap fits a run;
-  - then it keeps one and levels;
+- **A voter returned past the run's bound,** 400k behind on a path without loss, so that its run would peak above 230k commands against the bound's 134k:
+  - it keeps from the start, and is exempt within 6 s of its first page, with its run ended and not dropped;
+  - the ended run drains, and once the gap fits a run, F keeps one again and levels;
+  - it switches once each way;
   - while it is exempt, the leader sends it frontiers and control frames only.
 - **n5's shape:** a follower whose hole takes longer to fill than the old held cap allowed. With deep keep, nothing past its kept run is dropped, and it drains its run once the hole is filled.
-- **A leader change during the drain:** F keeps the run's decided part, executes it in order without divergence, and levels within Section 4.1's time plus the election.
+- **The start and a stall** (Section 8.1), on the machine alone with a set clock:
+  - before the first page, and in the first second after it, F keeps and its asks carry no field;
+  - with every donor silent for 2 s, and then for 20 s with room left in the run, F's state doesn't change, nor when the pages resume;
+  - with the donors silent until the run reaches its bound, F becomes exempt once, and its run stays;
+  - with the ask-to-page time tripled for 2 s in every 10, F never switches.
+- **A leader change during the drain** (Section 8.3). F drains the old part before it installs the new Sync, executes in order without divergence, and levels within Section 6's bound plus the election. In both orders:
+  - **the new leader is behind the old part's end,** so its first proposals name commands F holds as decided. Each runs once, `run_known` counts the other copies, and F doesn't stop as diverged;
+  - **the new leader has executed past the old part's end,** so there is a second hole. F asks for it before the old part has drained, with the new part's first command as the stop.
+- **Two leader changes before F activates either:** the old part survives both, F holds one new part at a time, and both parts together never pass `KEPT_BOUND`.
+- **A Sync entry that names a kept decided command.** Where they agree, the command runs once, whichever of the two is installed first. Where their admission digests differ, F halts.
+- **A simulator row:** a follower with a deep run, the leader crashed during the drain, and the old leader's last proposals lost. The seed sweep then runs it under the debug checks.
 - **The drain's acknowledgements:** during a drain, F sends the leader no `SlowAck` at or below the frontier it holds, and the leader's counted adoptions from F don't grow.
 - **Negative controls:**
   - with the held cap of today (8,000), n5's shape drops relays and doesn't level;
@@ -531,9 +679,13 @@ New counts on the metrics line:
   - with the run adopted one at a time, as today's path would, the drain runs at E_k, and the 100k case takes several times as long;
   - with the exemption off, the leader's bytes to the follower run at its whole rate;
   - with the acknowledgement rule off, the leader's counted adoptions from F grow by the run;
-  - with the run cleared at a ballot change, as today, the hole grows by the run.
+  - with the run cleared at the promise, the hole grows by the run;
+  - with a kept proposal above the frontier installed as a window, the leader-change test fails: the case is an undecided tail that the new selection drops;
+  - with another ballot's frontier counted for the old part, it fails too;
+  - without the look-up before a command leaves the run, the first of the two orders stops F as diverged;
+  - with a second without pages read as I = 0, the stall test switches F's state.
 - **Testing:** the +loss0.1 cell at 480 again.
-  - **The prediction for n5** (Section 4.1): level within 10 to 17 s of its first page, by E_p from 4,500 down to 3,500, with a run near 11k commands, about 6 MB.
+  - **The prediction for n5** (Section 4.1): level within 10 to 16 s of its first page, by E_p from 4,500 down to 3,500, with a run near 11k commands, about 6 MB.
   - Read:
     - n5's executed rate beside the leader's;
     - the run's size;
