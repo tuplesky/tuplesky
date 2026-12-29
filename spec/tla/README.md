@@ -1067,13 +1067,16 @@ it into frames; frames that leave before the leader's journal has them; tails
 and fast votes; promises and their reports as they stood, read at any time
 later; selection from any majority with the candidate in it; a candidate that
 binds late; Syncs installed whole; restarts that lose any part of what was not
-durable; learning from the leader or by one's own count; and one read.
+durable, with executions kept ahead of the journal or lost behind it; learning
+from the leader or by one's own count; a collector that counts the votes and
+answers; and one read.
 
 **What it leaves out:** a voter's memory ahead of its journal, other than the
 leader's log (a follower's step here is its durable step, before which it says
 nothing); messages as such (a step reads what was said, at any time later, any
 number of times); trimming the log; the first frame ballot after per-command
-ones; a change of voters; and results.
+ones; a change of voters; and results. A command here is one admission of it:
+that one command id cannot stand in a log under two admissions is the proof's.
 
 **What it checks:** `Safety` (decided logs are starts of one log, and each
 Sync starts with all that was decided below it; voters execute one order, all of
@@ -1100,8 +1103,8 @@ the pull-request set, which was run on two cores.
 | `frame-reads` | weekly | 3, 1, 0-2, 1 | a read at the leader's commit, learning from the leader | 1.40M | 3 min |
 | `frame-reads-end` | weekly | 3, 1, 0-2, 1 | a read at the log's end, learning by one's own count | 3.11M | 6 min |
 
-These must violate `Safety`, each within seconds. All but the last leave out or
-replace one rule (`Broken`):
+These must violate `Safety`, each within seconds. All but the last two leave out
+or replace one rule (`Broken`):
 
 | Run | What is broken |
 | --- | --- |
@@ -1117,3 +1120,4 @@ replace one rule (`Broken`):
 | `frame-read-unconfirmed` | A read is answered with no majority behind the leader. |
 | `frame-read-below-sync` | A read at the leader's commit does not wait for its Sync's end. |
 | `frame-read-peer-learned` | Nothing in the rules, but a read waits for the leader's commit alone while voters learn by their own count. |
+| `frame-read-collector-answers` | As above, with voters that learn from the leader and a collector that answers on its own count. |

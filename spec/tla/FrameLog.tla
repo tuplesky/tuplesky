@@ -28,9 +28,10 @@ CONSTANTS
     \* Whether fast-set followers vote before the leader's frame comes.
     \* @type: Bool;
     FastPath,
-    \* Who learns a decision: "leader" (followers from its frontier) or
-    \* "any" (every voter that could count the votes). "none" leaves learning
-    \* out, for the bounds on decisions alone.
+    \* Who learns a decision: "leader" (followers from its frontier), "any"
+    \* (every voter that could count the votes) or "collector" (as "leader",
+    \* and a collector that counts the votes and answers its client). "none"
+    \* leaves learning out, for the bounds on decisions alone.
     \* @type: Str;
     Learning,
     \* The position a read waits for: "none" (no reads), "end" (the leader's
@@ -260,9 +261,15 @@ LearnVotes(v, b) ==
        /\ told' = IF v = LeaderOf(b) /\ live[b] /\ lab[v] = b THEN [told EXCEPT ![b] = Len(g)] ELSE told
     /\ UNCHANGED <<prom, lab, syn, plog, camp, rep, aack, fack, read, restarts>>
 
+\* A collector counts the ballot's votes and answers. No voter knows of it.
+CollectorAnswers(b) ==
+    /\ Learning = "collector" /\ syn[b].on
+    /\ LET g == Longest(DecidedAt(b)) IN Len(g) > Len(seen) /\ seen' = g
+    /\ UNCHANGED <<prom, lab, acc, dlen, tail, com, syn, plog, live, camp, rep, aack, fack, told, read, restarts>>
+
 \* A follower learns from the leader's frontier, a position and its digest.
 LearnFrontier(v, b) ==
-    /\ Learning = "leader" /\ v # LeaderOf(b)
+    /\ Learning \in {"leader", "collector"} /\ v # LeaderOf(b)
     /\ LET g == Upto(plog[b], told[b]) IN IsPrefix(g, Full(v)) /\ Learn(v, g)
     /\ UNCHANGED <<prom, lab, syn, plog, camp, rep, aack, fack, told, read, restarts>>
 
@@ -371,21 +378,24 @@ Install(v, b) ==
 ----------------------------------------------------------------------------
 (* Crashes *)
 
-\* v loses what its journal had not taken: a leader's last proposals, and
-\* any executions (it learns them again). It leads and campaigns no more
-\* (rule 11).
+\* v loses what its journal had not taken, a leader's last proposals, and any
+\* of its executions (it learns them again). The executions it keeps may be
+\* ahead of its journal, and its log then goes as far as they do. It leads
+\* and campaigns no more (rule 11).
 Restart(v) ==
     /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1
-    /\ acc' = [acc EXCEPT ![v] = Upto(@, dlen[v])]
-    /\ \E n \in 0..com[v] : n <= dlen[v] /\ com' = [com EXCEPT ![v] = n]
+    /\ \E n \in 0..com[v] :
+        /\ com' = [com EXCEPT ![v] = n]
+        /\ acc' = [acc EXCEPT ![v] = Upto(@, Max({n, dlen[v]}))]
+        /\ dlen' = [dlen EXCEPT ![v] = Max({n, @})]
     /\ live' = [b \in Ballots |-> live[b] /\ (LeaderOf(b) # v \/ "resume" \in Broken)]
     /\ camp' = [b \in Ballots |-> camp[b] /\ LeaderOf(b) # v]
     /\ plog' = IF "resume" \in Broken /\ live[lab[v]] /\ LeaderOf(lab[v]) = v
                THEN [plog EXCEPT ![lab[v]] = acc'[v]] ELSE plog
     /\ read' = IF read.st = 1 /\ LeaderOf(read.b) = v THEN NoRead ELSE read
     /\ fack' = Counting(fack, plog', aack, live')
-    /\ UNCHANGED <<prom, lab, dlen, tail, syn, rep, aack, told, seen>>
+    /\ UNCHANGED <<prom, lab, tail, syn, rep, aack, told, seen>>
 
 ----------------------------------------------------------------------------
 (* Reads (rule 12) *)
@@ -425,7 +435,7 @@ Next ==
             \/ LearnVotes(v, b) \/ LearnFrontier(v, b)
             \/ Promise(v, b) \/ Install(v, b)
         \/ Select(b)
-        \/ ReadArrive(b)
+        \/ ReadArrive(b) \/ CollectorAnswers(b)
     \/ \E v, w \in Voters : CatchUp(v, w)
     \/ \E v \in Voters : Restart(v) \/ ReadConfirm(v)
     \/ ReadAnswer

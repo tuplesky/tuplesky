@@ -4,6 +4,11 @@
 //! voters, the ballots, the commands or the crashes. A log stands for its
 //! chain digest: two logs are equal exactly if their digests at that position
 //! are.
+//!
+//! What a log holds, an `int` here, is a command as it was admitted: its id with
+//! its admission digest. The same command under other admission facts (task-d14)
+//! is another entry with the same [`Config::id`], so votes for the two never
+//! count together.
 use vstd::prelude::*;
 
 verus! {
@@ -92,14 +97,22 @@ pub ghost struct World {
     pub b: spec_fn(Ballot) -> BallotState,
 }
 
-/// The voters, who leads each ballot, and its fixed fast set.
+/// The voters, who leads each ballot, its fixed fast set, and which command each
+/// entry of a log admits.
 pub ghost struct Config {
     pub voters: Set<Voter>,
     pub leader: spec_fn(Ballot) -> Voter,
     pub fast: spec_fn(Ballot) -> Set<Voter>,
+    pub id: spec_fn(int) -> int,
 }
 
 impl Config {
+    /// The log has the command of entry `c`, under these admission facts or
+    /// others.
+    pub open spec fn has(self, log: Log, c: int) -> bool {
+        exists|i: int| 0 <= i < log.len() && (self.id)(#[trigger] log[i]) == (self.id)(c)
+    }
+
     pub open spec fn majority(self, q: Set<Voter>) -> bool {
         &&& q.subset_of(self.voters)
         &&& 2 * q.len() > self.voters.len()
@@ -175,11 +188,11 @@ pub open spec fn follows(w: World, v: Voter, b: Ballot) -> bool {
     (w.v)(v).label == b && (w.v)(v).prom == b
 }
 
-/// Rules 1 and 2. The leader puts a command at the end of its log. Its frame may
-/// leave at once.
+/// Rules 1 and 2. The leader puts a command at the end of its log, unless it is
+/// there, under any admission facts. Its frame may leave at once.
 pub open spec fn propose(cfg: Config, w: World, b: Ballot, c: int, w2: World) -> bool {
     &&& (w.b)(b).live
-    &&& !(w.b)(b).prop.contains(c)
+    &&& !cfg.has((w.b)(b).prop, c)
     &&& w2 == proposed(cfg, w, b, c)
 }
 
@@ -264,7 +277,7 @@ pub open spec fn pre_accept(cfg: Config, w: World, v: Voter, b: Ballot, c: int, 
     &&& (cfg.fast)(b).contains(v)
     &&& (w.b)(b).sync is Some
     &&& follows(w, v, b)
-    &&& !(w.v)(v).full().contains(c)
+    &&& !cfg.has((w.v)(v).full(), c)
     &&& w2 == pre_accepted(w, v, b, c)
 }
 
@@ -462,16 +475,19 @@ pub open spec fn installed(w: World, v: Voter, b: Ballot) -> World {
 }
 
 /// Rule 11. A voter restarts: it loses what was not durable, and leads nothing.
-/// What it knows decided it may have to learn again.
+/// It still knows decided the first `n` commands of what it did, since it has
+/// their executions. Those may be ahead of its journal: a leader learns of a
+/// majority without its own disk (rule 6). Its log then goes as far as they do.
 pub open spec fn restart(cfg: Config, w: World, v: Voter, n: nat, w2: World) -> bool {
     &&& n <= (w.v)(v).com.len()
-    &&& n <= (w.v)(v).durable
     &&& w2 == restarted(cfg, w, v, n)
 }
 
 pub open spec fn restarted(cfg: Config, w: World, v: Voter, n: nat) -> World {
     let s = (w.v)(v);
-    let back = VoterState { acc: s.acc.take(s.durable as int), com: s.com.take(n as int), ..s };
+    let com = s.com.take(n as int);
+    let acc = longer(s.acc.take(s.durable as int), com);
+    let back = VoterState { acc, durable: acc.len(), com, ..s };
     stops_leading(cfg, with_voter(w, v, back), v)
 }
 

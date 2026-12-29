@@ -604,7 +604,9 @@ pub proof fn lemma_restart(cfg: Config, w: World, v: Voter, n: nat, w2: World)
     }
     lemma_stays(cfg, w, w2, b);
     lemma_take(s.acc, s.durable as int);
+    lemma_take(s.com, n as int);
     assert(starts(t.com, t.acc));
+    assert(starts(t.acc, s.acc));
     if s.durable == s.acc.len() {
         assert(t.acc =~= s.acc);
     }

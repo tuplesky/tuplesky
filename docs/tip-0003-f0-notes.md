@@ -30,7 +30,17 @@ any code. Rule numbers are the TIP's.
   the leader tells followers what is decided, a read can wait for the leader's
   committed position and its Sync's end. If a follower can count votes itself,
   it may execute and answer before the leader knows, and a read has to wait for
-  the leader's whole log. `frame-read-peer-learned` shows the stale read.
+  the leader's whole log. `frame-read-peer-learned` shows the stale read. A
+  collector that answers on its own count does the same
+  (`frame-read-collector-answers`), though no voter has learned anything.
+- **A log holds admissions, not commands.** One command id can be submitted
+  under two admissions (task-d14). A digest over ids alone would count votes for
+  the two together. Each entry is an id with its admission digest, and the proof
+  keeps an id from standing in a log twice under either.
+- **A restart need not hold executions back.** The first rule kept a voter's
+  executions no further than its journal. That is not needed: what it executed
+  is decided, so its log may take it from there. The rule only has to say so, or
+  a restarted voter would report less than it executed.
 
 ## What to watch when it is coded
 
@@ -61,7 +71,7 @@ at three voters, and three bounds at five voters.
 
 - **The model:** `spec/tla/FrameLog.tla`. Its bounds, states and times are in
   [the model's README](../spec/tla/README.md).
-- **The proof:** `crates/coord-consensus/src/frame_log`, 47 functions, proved in
+- **The proof:** `crates/coord-consensus/src/frame_log`, 48 functions, proved in
   about two seconds on their own. The whole-system proof of today's protocol
   (`system`) is five times as long. Not all of that is the design: `system` also
   covers memory ahead of the journal and clients' histories, and `link.rs` ties

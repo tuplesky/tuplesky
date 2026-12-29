@@ -8901,10 +8901,30 @@ crate = "coord-consensus"
 alone = "frame_log"
 file = "frame_log/model.rs"
 old = '''
-    &&& !(w.b)(b).prop.contains(c)
+    &&& !cfg.has((w.b)(b).prop, c)
 '''
 new = ""
 fails = ["frame_log::once::lemma_full_once"]
+
+[[mutant]]
+name = "frame-log-propose-other-facts"
+what = "a leader proposes a command that its log has under other admission facts"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = "    &&& !cfg.has((w.b)(b).prop, c)"
+new = "    &&& !(w.b)(b).prop.contains(c)"
+fails = ["frame_log::once::lemma_full_once"]
+
+[[mutant]]
+name = "frame-log-restart-short"
+what = "a restarted voter's log stops short of what it executed"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = "    let acc = longer(s.acc.take(s.durable as int), com);"
+new = "    let acc = s.acc.take(s.durable as int);"
+fails = ["frame_log::keeps::lemma_restart"]
 
 [[mutant]]
 name = "frame-log-read-without-majority"
