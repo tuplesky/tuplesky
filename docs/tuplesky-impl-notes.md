@@ -11767,11 +11767,34 @@ The median runner's throughput against etcd's and the range, then the p99:
 | the runner's disk | writes, 120 | 4 | 0.79x (0.68 to 0.92) | 1.18x (1.02 to 1.37) | 1.38x (1.21 to 1.55) | 35, 27, 25, 35 |
 | a flush of 5 ms | writes, 120 | 4 | 1.09x (0.95 to 1.16) | 1.43x (1.29 to 1.47) | 1.51x (1.43 to 1.63) | 34, 24, 22, 43 |
 
-- **B2 alone is at or over etcd at every load on every runner,** and its p99
-  is under etcd's in each. A voter's resident memory at 120 callers is 48 to
+- **In these short runs B2 alone is at or over etcd at every load on every
+  runner,** and its p99 is under etcd's in each. A voter's resident memory at 120 callers is 48 to
   59 MiB under B2 and B3, against 61 to 73 for this branch and 56 to 62 for
   etcd.
 - **B3 with two of the five voters lazy** (they journal and acknowledge a
   frame, and don't execute it) is 1.60x etcd (1.50 to 1.67) for 120 writers.
   Only writes were read: the build has no way to forward a lazy voter's
   reads.
+
+**On milestone 2's own runs it is closer** (`etcd-parity`, runs 52590413645
+to 52590431330 on the fork): three pairs of 60 s each, on the runner's
+disk, puts and contended transactions together as the writes, one runner a
+row. One caller was not run. Throughput against etcd's, and the p99 of
+every operation with etcd's in brackets:
+
+| build | runner | mixed, 30 | writes, 30 | mixed, 120 | writes, 120 |
+|---|---|---|---|---|---|
+| B2 | Xeon 6975P-C | 1.30x, 8 ms (12) | 1.17x, 9 (11) | 1.06x, 22 (30) | **0.89x**, 28 (31) |
+| B2 | Xeon 6973P-C | 1.31x, 11 (13) | 1.15x, 12 (12) | 1.11x, 25 (33) | **0.95x**, 31 (34) |
+| B2 | EPYC 9V45 | 1.21x, 12 (13) | 1.01x, 14 (12) | 1.00x, 28 (30) | **0.87x**, 34 (34) |
+| B3 | EPYC 9V45 | 1.28x, 11 (12) | 1.12x, 12 (12) | 1.17x, 26 (33) | 1.00x, 32 (34) |
+| B3 | EPYC 9V45 | 1.29x, 12 (13) | 1.17x, 12 (12) | 1.13x, 28 (32) | **0.97x**, 31 (32) |
+| B3 | Xeon 8573C | 1.41x, 14 (19) | 1.26x, 17 (17) | 1.22x, 32 (45) | 1.06x, 39 (47) |
+
+- **Mixed and 30 writers pass with either build.** This branch without them
+  is at 0.61x for 120 writers on the 9V45 and at 0.64 to 0.68x on the
+  6975P-C (above).
+- **120 writers need B3, and it leaves no margin there:** 0.97 to 1.06x,
+  as an upper bound. What recovery, catch-up and re-sends by frame add has
+  to come from somewhere else, so the frame alone is not shown to meet the
+  milestone in that one cell on the newest CPUs.
