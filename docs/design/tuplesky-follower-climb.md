@@ -461,7 +461,7 @@ The code PR argues #223's and task-d25's invariants again, with K in flight:
 
 F is in one of two states, and only F decides which. Behind, it starts by **keeping**: relays go into the run, and its asks don't carry the exemption's field. **Exempt,** its asks carry the field, and relays that still arrive are dropped.
 
-**What F reads,** at the end of each second in which a page arrived:
+**What F reads,** at the end of each second in which a page with a command in it arrived:
 - **M,** the commands only pages can bring: F's gap G (below), less what the run holds.
 - **I,** the commands pages brought since the last reading, over the time since then.
 - **R,** the domain's rate (Section 7).
@@ -471,7 +471,7 @@ F is in one of two states, and only F decides which. Behind, it starts by **keep
 - Keeping is the safe default: the run is bounded, and what it holds never has to be fetched. An exemption asked for by mistake makes a hole.
 - A follower whose gap turns out not to fit has then kept for about 4 s: about 10,000 commands and 5 MB at R = 2,600, which pages don't have to bring.
 
-**A second in which no page arrived is no reading.** It is not a reading of I = 0. M, I and R keep their last values, so R·M/I is always defined, and a stalled donor doesn't change F's state by itself. The first reading after a stall is low, and it is one reading.
+**A second in which no such page arrived is no reading.** An empty page (task-d146) says only that its donor has nothing past the ask. It is not a reading of I = 0. M, I and R keep their last values, so R·M/I is always defined, and a stalled donor doesn't change F's state by itself. The first reading after a stall is low, and it is one reading.
 - The exemption doesn't help there. It makes room on the path, and what is missing is a donor.
 - The run goes on growing meanwhile, and its bound is the backstop: a stall that lasts long enough ends the run.
 
@@ -486,7 +486,7 @@ The run then *ends*. It isn't dropped: it keeps what it has, pages fill the hole
 - the projected peak, now c·R·G/I, was at or below `KEPT_BOUND` / (1 + m) in three readings in a row.
 
 **Why this doesn't oscillate:**
-- A stall adds no reading, and a slow spell shorter than three readings changes nothing.
+- A stall adds no reading, nor do empty pages, and a slow spell shorter than three readings changes nothing.
 - To go there and back, the projected peak has to move by the factor 1 + m = 1.5 and stay for three readings each way, and the ended run has to drain in between.
 - Each switch is counted on the metrics line. The counts are how a path that does swing that far shows itself.
 
@@ -523,18 +523,27 @@ The leader still sends F the commit frontier, Syncs, read confirmations and feat
 
 ### 8.3 A ballot change
 
-`activate` clears the held proposals, the kept payloads and the commit frontier today. So with a 64 MiB run, a leader change during a climb would drop up to 134k kept commands (review's second item 5). The design keeps the decided part, and it needs no exception to `activate` or to task-d08's ballot check for that.
+`activate` clears the held proposals, the kept payloads and the commit frontier today. So with a 64 MiB run, a leader change during a climb would drop up to 134k kept commands (review's second item 5). The design drains the decided part first. That needs no exception to task-d08's ballot check, and `activate` still clears the run.
 
 **The order: the old ballot's decided part, then the new ballot's Sync, then the new ballot's proposals.** Rules on `main` already give it. Say F is active at ballot b, and b′ is the new one:
 1. **F promises b′.** It adopts nothing of b any more (`may_vote`). It stays active at b until it activates b′, and installing what is decided is not a vote. So pages and the run's windows go on at b.
 2. **The Sync of b′ arrives, and F holds it** while an entry of it depends on a command that the Sync leaves out and F hasn't executed (task-d147, task-d149). The chain is total. So that is the case whenever the Sync names a command but not the one before it, and F hasn't executed that one. For a follower with a hole, under load, it is. A Sync that names everything from F's position on isn't held, and brings all of it.
 3. **While the Sync is held,** F fills the hole and drains the decided part at b. `install_pulled`'s ballot check passes as it stands, because those commands are of the ballot F is active at. b's frontier is still there, because `activate` hasn't run. A window whose batch the store's fence refuses at the promise is written again, as a page's is (`rewrite_window`).
-4. **Once F has executed all that the Sync leaves out,** it installs the Sync and activates b′. `activate` clears what is left of b, as today. Nothing has to be saved from it first.
+4. **Once F has executed all that the Sync leaves out,** it takes the Sync. First it compares the Sync with what is left of the old part, and sets aside the payloads that the Sync's entries need (below). Then it writes the Sync's marker, and activates b′ once that is durable. `activate` clears what is left of b, as today.
 
 **What step 4 can still clear** loses no vote, since F never adopted it and never reported it:
 - the part above b's frontier, which is the new leader's to decide: about R times a round trip and the frontier's interval, a few hundred commands;
-- decided commands that the Sync names, which the Sync then brings;
+- decided commands that the Sync names. The Sync brings them, and their payloads are set aside first;
 - decided commands that nothing in the Sync depends on. That is a Sync made while the domain was quiet, or one that names nothing. Pages bring them, and with little or no load no run is needed.
+
+**What the Sync names and the old part still holds** (Astra on #301). The hold waits only for what the Sync *leaves out*. Say F keeps a decided command X behind a missing A, and the Sync names X but not A. When A executes, the Sync can be taken before X has drained. X is then in no table, only in the run that `activate` clears, and a Sync entry carries an admission digest but no payload. So F does this in the step that takes the Sync, before it writes the marker:
+- **It fixes the old part's decided end.** A `Committed` of b that comes later no longer moves it.
+- **It compares every decided command left in the old part with the Sync's entry for it,** where there is one. If the entry names another admission digest, a nothing among them, F halts as for any second decision (task-d14, task-d121). It has then written no marker, so its rows still say what it held before.
+- **It sets aside the payload of every command in the old part that the Sync names under the same admission digest,** decided or not. The rest of the old part is left to `activate`.
+- **After the activation the installer gets each payload set aside,** as the answer to its own ask for it (`on_payload`), with the checks a fetched one gets. F asks no peer for a payload it has set aside.
+  - One that the table has no room for yet stays aside, and is offered again as entries execute.
+  - Each counts toward `KEPT_BOUND` until it is taken, or until its entry is installed or replaced by another Sync's. So this adds nothing to the bound.
+- **The order is the Sync's from there.** X runs as the Sync's entry: committed at once if the entry is at COMMIT, and by b′'s frontier or votes if it is at ACCEPT. That X was decided at b is not carried over. F never reported it, and the new leader decides X again as the same command.
 
 **The run's two parts, between the promise and the activation:**
 - **The old part** is b's. It takes no proposal after the promise. Its decided end still moves, because F takes b's `Committed` for as long as it is active at b.
@@ -567,7 +576,7 @@ The leader still sends F the commit frontier, Syncs, read confirmations and feat
 **One command in two places.** The new leader proposes again what its selection names, and F may hold the same command in the old part, in the Sync, in a page and in the new part. The table has one record a command, and the first copy installed is the one that runs:
 - **Installing a command drops its other copies:** its held proposal, its kept payload and its pending Sync entry, as `install_pulled` does today, and its place in either part of the run.
 - **F looks a command up before it takes it from the run.** One already committed or executed here under the same admission digest is dropped, and counted as `run_known`. This has to come before the window's own check, which reads an executed command at a later position as a divergence and stops F (`Unfit::AlreadyExecuted`).
-- **One committed here under another admission digest halts F,** as any second decision does (task-d14).
+- **One committed here under another admission digest halts F,** as any second decision does (task-d14). For what the Sync names, F compares before it clears its own copy (above).
 - **The dependencies are the same in every copy,** by Section 4.5's third premise. Debug builds and the simulator compare them.
 - **The new leader still gets the votes it needs.** It sends a proposal it still lacks F's vote for again, and F answers for a decided command as today (`acknowledge_decided`), but for the ones Section 4.4 leaves out.
 
@@ -619,7 +628,7 @@ The leader still sends F the commit frontier, Syncs, read confirmations and feat
 - relays into the table only in turn;
 - no `SlowAck` to the leader at or below the commit frontier (Section 4.4);
 - the run's decided part installed as committed records a window at a time (Sections 4.1 and 4.5);
-- the run's two parts between a promise and its activation, and the look-up before a command leaves the run (Section 8.3);
+- the run's two parts between a promise and its activation, the look-up before a command leaves the run, and the comparison and the payloads set aside before a Sync is taken (Section 8.3);
 - K pages in flight for the hole, from the frontier, and not past the newest `through` seen (the upper bound and the stop come with step 2);
 - refused control frames kept and offered again, as on the api plane.
 
@@ -670,7 +679,10 @@ New counts on the metrics line:
   - **the new leader is behind the old part's end,** so its first proposals name commands F holds as decided. Each runs once, `run_known` counts the other copies, and F doesn't stop as diverged;
   - **the new leader has executed past the old part's end,** so there is a second hole. F asks for it before the old part has drained, with the new part's first command as the stop.
 - **Two leader changes before F activates either:** the old part survives both, F holds one new part at a time, and both parts together never pass `KEPT_BOUND`.
-- **A Sync entry that names a kept decided command.** Where they agree, the command runs once, whichever of the two is installed first. Where their admission digests differ, F halts.
+- **A Sync entry that names a kept decided command X,** behind a missing A that the Sync leaves out:
+  - **X drains first:** X runs once, from the run, and the Sync's entry installs nothing over it.
+  - **The Sync comes first:** the drain is paused just after A executes, so F takes the Sync with X still in the old part. No donor or peer answers for X. X runs once, from the payload set aside, and F sends no ask for it. The payloads set aside and the run together never pass `KEPT_BOUND`.
+  - **The two disagree:** the entry names X under another admission digest, or as a nothing. F halts in both orders. Where the Sync comes first, it halts with no marker written.
 - **A simulator row:** a follower with a deep run, the leader crashed during the drain, and the old leader's last proposals lost. The seed sweep then runs it under the debug checks.
 - **The drain's acknowledgements:** during a drain, F sends the leader no `SlowAck` at or below the frontier it holds, and the leader's counted adoptions from F don't grow.
 - **Negative controls:**
@@ -683,6 +695,7 @@ New counts on the metrics line:
   - with a kept proposal above the frontier installed as a window, the leader-change test fails: the case is an undecided tail that the new selection drops;
   - with another ballot's frontier counted for the old part, it fails too;
   - without the look-up before a command leaves the run, the first of the two orders stops F as diverged;
+  - with the old part cleared before the comparison, as a plain `activate` would, the Sync-first case asks a peer for X and doesn't level, and the one where they disagree doesn't halt;
   - with a second without pages read as I = 0, the stall test switches F's state.
 - **Testing:** the +loss0.1 cell at 480 again.
   - **The prediction for n5** (Section 4.1): level within 10 to 16 s of its first page, by E_p from 4,500 down to 3,500, with a run near 11k commands, about 6 MB.
