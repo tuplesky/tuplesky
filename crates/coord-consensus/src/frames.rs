@@ -14,6 +14,7 @@ use coord_types::identity::{Digest32, HashDomain};
 use vstd::prelude::*;
 
 pub mod count;
+pub mod machine;
 pub mod rows;
 pub mod select;
 pub mod voter;

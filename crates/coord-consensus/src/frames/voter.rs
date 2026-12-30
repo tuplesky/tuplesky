@@ -155,6 +155,63 @@ impl VoterLog {
         r
     }
 
+    /// Rule 11: a voter from what its journal has: the ballots, the log with its
+    /// tail, how much of it was accepted, and how far it had executed. It leads
+    /// nothing. Nothing if those cannot be one voter's.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            log.inv(),
+        ensures
+            r is Some == (executed <= accepted <= log@.len() && (promised == label || above(promised, label))),
+            r is Some ==> r->0.inv() && r->0.root() == log.root() && r->0@ == (Held {
+                promised, label, leads: false, acc: log@.take(accepted as int),
+                durable: accepted as nat, tail: log@.skip(accepted as int),
+                com: log@.take(executed as int),
+            }),
+    ))]
+    pub fn resume(
+        promised: Ballot,
+        label: Ballot,
+        log: FrameLog,
+        accepted: usize,
+        executed: usize,
+    ) -> Option<Self> {
+        if executed > accepted || accepted > log.len() {
+            return None;
+        }
+        if promised != label && !is_above(&promised, &label) {
+            return None;
+        }
+        Some(VoterLog {
+            promised,
+            label,
+            leads: false,
+            log,
+            accepted,
+            durable: accepted,
+            decided: executed,
+        })
+    }
+
+    /// The ballot it promised last.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.promised))]
+    pub const fn promised(&self) -> Ballot {
+        self.promised
+    }
+
+    /// The ballot whose Sync it installed last.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.label))]
+    pub const fn label(&self) -> Ballot {
+        self.label
+    }
+
+    /// How much of its accepted log is durable, as far as this knows: all of it
+    /// but for a leader's.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.durable))]
+    pub const fn durable(&self) -> usize {
+        self.durable
+    }
+
     /// Whether it follows the ballot: it installed it and promised no other.
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.follows(*ballot)))]
     pub fn follows(&self, ballot: &Ballot) -> bool {

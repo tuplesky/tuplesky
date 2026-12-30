@@ -1,7 +1,7 @@
 # TIP-0003 notes: phase F3
 
-The machine of [TIP-0003](tip-0003-perf2.md)'s frame ballots. **Being built.** This
-is the plan and what F1 and F2 left for it. Findings replace it as they come.
+The machine of [TIP-0003](tip-0003-perf2.md)'s frame ballots. **Being built.** The
+core is there with its simulator; the node and `protocol_sim` are next.
 
 ## The parts
 
@@ -37,3 +37,33 @@ From F1's `requires` and F2's notes:
 - In-memory executions ahead of the leader's own journal have a bound.
 - At three voters the fast-set follower does not decide by its own count if
   reads are to wait for the leader's commit alone.
+
+## What building the core showed
+
+- **A turn is one write.** All that a voter does in a turn is one batch of rows,
+  and what claims that something is durable waits for it. A batch takes effect
+  whole, so this is the model's steps taken one after another with no crash
+  between them.
+- **A voter can execute more than its rows say it accepted.** It takes a command
+  ahead, learns that it is decided, and executes it, since its journal has the
+  bytes. A crash can then come before the row that calls it accepted. The first
+  version refused to start from such a store. What was executed now counts as
+  accepted, as in the model's restart.
+- **A Sync sent before its ballot is bound durably** broke nothing in the
+  simulator. A ballot is bound once, whatever happens to its candidate, so the
+  wait in rule 9 may not be needed for safety. It stays: the proof has it.
+
+## What the simulator covers
+
+`tests/frame_machine.rs` runs domains of three and five voters. Links lose and
+repeat messages, some journals are slow, voters crash with any part of their
+batches durable and start again from their rows, and candidates compete. All
+decide one log, what may be materialized is on the disk, and once nothing is
+lost every voter gets it all and the domain goes on. 20,000 domains passed, with
+80,321 crashes and 50,063 ballots led. CI runs 1,000 (`FRAME_RUNS`).
+
+Ten faults were put into the machine one at a time. The tests catch nine: an
+acknowledgement, a vote ahead, a report or the leader's own vote before it is
+durable; a first leader that does not wait; rows left past a cut, or not
+shortened; a projection past a cut; and reports without tails. The tenth is the
+Sync above.
