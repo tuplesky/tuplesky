@@ -142,7 +142,7 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 | What a candidate executed is carried, never proposed again (task-d77, d151) | Its position says it is decided |
 | The check on links to commands a selection lacks (task-d33, d125) | A log has no gaps |
 | Holding a Sync that leaves out something unexecuted (task-d147, d149) | A Sync starts at a position. A voter behind it catches up first |
-| Commits merged into a voter's copy of a Sync (task-d80) | Rule 10's last sentence |
+| Commits merged into a voter's copy of a Sync (task-d80) | Rule 10: what a voter knows to be decided stays |
 | Demoting and releasing records at a marker (task-d11, d24, d178) | The log is replaced whole |
 | Deciding a command as nothing when its payload is lost (task-d121) | Only what has its bytes is acknowledged, so nothing decided lacks them at a majority |
 | Path logs: setting aside, early synchronizations (task-d34, d67, d68) | Rule 4 |
@@ -189,7 +189,7 @@ So a per-command ballot can only follow a frame ballot that no majority installe
 
 **The start's digest** is a hash of the domain and the start's position, and of nothing else. Two candidates that start at one position so give it the same digest, and equal digests after it mean equal logs from there. If they start at different positions, nothing compares the two: digests are compared only within one ballot or one label, and both name one Sync. A Sync names its start, a voter that installs it takes that start with it, and every later frame ballot keeps it.
 
-**A command decided as nothing** (task-d121) takes an execution position today, so it takes a position in the log. It is an entry like another, whose admission is the nothing marker, and voters execute it as a refusal, as now. So positions do not shift. A frame ballot decides no new ones (Section 6).
+**A command decided as nothing** (task-d121) takes an execution position today, so it takes a position in the log. It is an entry like another, whose admission is the nothing marker, and voters execute it as a refusal, as now. So positions do not shift. The first frame ballot may still decide one, since it selects by today's rules. Later ones decide no new ones (Section 6).
 
 **A voter that installs it** drops its undecided per-command records in the same durable step. If it is behind the start, it catches up first, as now. If it executed past the start, it keeps what it executed and compares it with the Sync, position by position, admission digests included. If one differs, it refuses the Sync (rule 10).
 - **It stops only if what differs is known to be decided,** by the leader's frontier or a peer's executions. Then two decisions differ, and the store is damaged or there is a bug.

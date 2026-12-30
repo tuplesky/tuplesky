@@ -2040,6 +2040,16 @@ minutes = 5
 expect = "holds"
 
 [[check]]
+name = "frame-genesis-vote"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-genesis-vote.cfg"
+parallel = true
+minutes = 5
+expect = "violates:NoVoteCountsAfterReboot"
+
+[[check]]
 name = "frame-genesis-early"
 set = "pr"
 tool = "tlc"

@@ -1094,7 +1094,7 @@ the pull-request set, which was run on two cores.
 | `frame-fast` | pr | 3, 2, 0-2, 0 | the fast path | 0.05M | 16 s |
 | `frame-learn` | pr | 3, 2, 0-1, 1 | learning by one's own count | 0.11M | 40 s |
 | `frame-learn-fast` | pr | 3, 2, 0-1, 1 | the fast path, learning from the leader | 0.13M | 33 s |
-| `frame-genesis` | pr | 3, 2, 0-1, 1 | the fast path, learning from the leader, and a first leader that leads again when it finds its store unused | 0.12M | 14 s |
+| `frame-genesis` | pr | 3, 2, 0-1, 1 | the fast path, learning from the leader, and a first leader that leads again when it finds its store unused | 0.13M | 17 s |
 | `frame-fast-crash` | weekly | 3, 2, 0-2, 1 | the fast path | 0.30M | 1 min |
 | `frame-crashes` | weekly | 3, 2, 0-2, 2 | the fast path | 0.81M | 1 min |
 | `frame-fast-ballots` | weekly | 3, 2, 0-3, 1 | the fast path | 5.91M | 11 min |
@@ -1104,6 +1104,10 @@ the pull-request set, which was run on two cores.
 | `frame-reads` | weekly | 3, 1, 0-2, 1 | a read at the leader's commit, learning from the leader | 1.40M | 2 min |
 | `frame-reads-end` | weekly | 3, 1, 0-2, 1 | a read at the log's end, learning by one's own count | 3.12M | 9 min |
 | `frame-reads-collector` | weekly | 3, 1, 0-2, 0 | a read at the log's end, a collector that answers on its own count | 0.42M | 1 min |
+
+`frame-genesis-vote` is a witness, and must violate `NoVoteCountsAfterReboot`: a
+fast vote for a command that a first leader's lost proposal disagreed with
+counts once the leader boots again and proposes that command.
 
 These must violate `Safety`, each within seconds (`frame-slot-rule` the part of
 it named `SyncComplete`: a Sync lacks what a lower ballot decided). All but the

@@ -155,14 +155,21 @@ Longest(S) == CHOOSE x \in S : \A y \in S : Len(y) <= Len(x)
 \* @type: Set(Int) => Int;
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 
+\* Whether ballot 0's leader, whose ballot nobody bound, leads it again when it
+\* finds its store unused, as `coordd` boots it (`fresh`). A bound of its own
+\* turns this on. In the others ballot 0 is a ballot like any other.
+GenesisReboots == FALSE
+
 \* Fast votes that can still count: not one off the leader's log, which
-\* only grows, not one the voter's acceptance says already, and once the
-\* leader stopped, none past what it held durably. Dropping the others
-\* changes no decision, and leaves fewer states.
+\* only grows but where ballot 0's leader boots again and may propose another,
+\* not one the voter's acceptance says already, and once the leader stopped,
+\* none past what it held durably. Dropping the others changes no decision, and
+\* leaves fewer states.
 \* @type: (Int -> (Int -> Set(Seq(Int))), Int -> Seq(Int), Int -> (Int -> Seq(Int)), Int -> Bool) => (Int -> (Int -> Set(Seq(Int))));
 Counting(f, p, a, on) ==
     [b \in Ballots |-> [v \in Voters |-> {x \in f[b][v] :
-        /\ Comparable(x, p[b]) /\ ~IsPrefix(x, a[b][v])
+        /\ (GenesisReboots /\ b = 0) \/ Comparable(x, p[b])
+        /\ ~IsPrefix(x, a[b][v])
         /\ on[b] \/ IsPrefix(x, a[b][LeaderOf(b)]) \/ ~syn[b].on}]]
 
 Init ==
@@ -213,12 +220,9 @@ LeaderDurable(b) ==
     /\ aack' = [aack EXCEPT ![b][l] = acc[l]]
     /\ UNCHANGED <<prom, lab, acc, tail, com, syn, plog, live, camp, rep, fack, told, seen, read, restarts>>
 
-\* Whether ballot 0's leader, whose ballot nobody bound, leads it again when it
-\* finds its store unused, as `coordd` boots it (`fresh`). A bound of its own
-\* turns this on. In the others ballot 0 is a ballot like any other.
-GenesisReboots == FALSE
-\* Such a boot cannot tell that it sent frames before, so none may leave until
-\* a row of that leadership is durable (rule 2).
+\* Ballot 0's leader, booted on an unused store (`GenesisReboots`), cannot tell that
+\* it sent frames before, so none may leave until a row of that leadership is
+\* durable (rule 2).
 MaySend(b) ==
     \/ ~GenesisReboots \/ b # 0 \/ "genesis-early" \in Broken
     \/ aack[b][LeaderOf(b)] # Empty
@@ -278,9 +282,11 @@ CollectorAnswers(b) ==
     /\ LET g == Longest(DecidedAt(b)) IN Len(g) > Len(seen) /\ seen' = g
     /\ UNCHANGED <<prom, lab, acc, dlen, tail, com, syn, plog, live, camp, rep, aack, fack, told, read, restarts>>
 
-\* A follower learns from the leader's frontier, a position and its digest.
+\* A follower learns from the leader's frontier, a position and its digest. Only
+\* with "genesis-early" can a leader that booted again hold less than it told.
 LearnFrontier(v, b) ==
     /\ Learning \in {"leader", "collector"} /\ v # LeaderOf(b)
+    /\ told[b] <= Len(plog[b])
     /\ LET g == Upto(plog[b], told[b]) IN IsPrefix(g, Full(v)) /\ Learn(v, g)
     /\ UNCHANGED <<prom, lab, syn, plog, camp, rep, aack, fack, told, read, restarts>>
 
@@ -400,7 +406,8 @@ Restart(v) ==
         /\ com' = [com EXCEPT ![v] = n]
         /\ acc' = [acc EXCEPT ![v] = Upto(@, Max({n, dlen[v]}))]
         /\ dlen' = [dlen EXCEPT ![v] = Max({n, @})]
-    /\ LET fresh == GenesisReboots /\ live[0] /\ LeaderOf(0) = v /\ dlen[v] = 0 /\ com[v] = 0
+    \* `fresh`: what the restart finds, an execution kept included, is nothing.
+    /\ LET fresh == GenesisReboots /\ live[0] /\ LeaderOf(0) = v /\ dlen'[v] = 0
            again == fresh \/ ("resume" \in Broken /\ live[lab[v]] /\ LeaderOf(lab[v]) = v) IN
        /\ live' = [b \in Ballots |-> live[b] /\ (LeaderOf(b) # v \/ again)]
        /\ plog' = IF again THEN [plog EXCEPT ![lab[v]] = acc'[v]] ELSE plog
