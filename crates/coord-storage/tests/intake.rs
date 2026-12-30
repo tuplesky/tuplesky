@@ -1722,3 +1722,30 @@ fn a_commit_lowered_as_one_batch_leaves_the_key_index_as_a_row_at_a_time_does() 
     );
     assert_eq!(batched, one_at_a_time);
 }
+
+/// The executions of a frame log leave their payloads in it (TIP-0003). An index
+/// built again from the rows knows where the log starts, so it takes the next.
+#[test]
+fn a_store_opened_again_knows_its_frame_log() {
+    use coord_consensus::frames::rows::{LogRowV1, log_update};
+    use coord_consensus::frames::wire::Place;
+    let start = Place {
+        position: ExecutionPosition::ZERO,
+        digest: Digest32([1; 32]),
+    };
+    let row = LogRowV1 {
+        label: ballot(1),
+        start,
+        accepted: start,
+    };
+    for mut store in [Store::journaled(), Store::worker()] {
+        store.protocol(vec![log_update(epoch(), &row).unwrap()]);
+        for position in 1..=3 {
+            store.application(position, vec![executed(&command_of(position), position)]);
+            store.materialize();
+            store.assert_index_is_the_rows("before");
+            store.restart();
+            store.assert_index_is_the_rows("after");
+        }
+    }
+}

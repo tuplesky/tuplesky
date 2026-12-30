@@ -1691,6 +1691,46 @@ mod tests {
         assert_eq!(rows.of(Collection::ExecutionV1), 1);
     }
 
+    /// Rule (b) past the start of a frame log (TIP-0003): the entries row has
+    /// the payload, so none is moved. Up to the start one still has to be.
+    #[test]
+    fn a_frame_logs_executions_leave_their_payloads_in_it() {
+        use coord_consensus::frames::rows::{LogRowV1, log_update};
+        use coord_consensus::frames::wire::Place;
+        let epoch = coord_types::ids::ConfigurationEpoch::new(1).unwrap();
+        let start = Place {
+            position: ExecutionPosition::new(10).unwrap(),
+            digest: Digest32([1; 32]),
+        };
+        let row = LogRowV1 {
+            label: coord_types::ids::Ballot {
+                epoch,
+                number: 1,
+                leader: coord_types::ids::ReplicaId([0; 16]),
+            },
+            start,
+            accepted: start,
+        };
+        let mut base = IntakeIndex::default();
+        let mut rows = Rows::default();
+        let mut assigner = Assigner::new(&base);
+        rows.assign(&mut assigner, 1, 0, log_update(epoch, &row).unwrap())
+            .unwrap();
+        for next in [11, 12] {
+            let err = rows
+                .assign(&mut assigner, next, 0, executed(&cmd(1), 10))
+                .unwrap_err();
+            assert!(err.diagnostic.contains("rule (b)"), "{}", err.diagnostic);
+            rows.assign(&mut assigner, next, 0, executed(&cmd(next as u8), next))
+                .unwrap();
+            let delta = assigner.into_delta();
+            base.publish(delta, next);
+            assigner = Assigner::new(&base);
+        }
+        assert_eq!(rows.of(Collection::ExecutionV1), 2);
+        assert_eq!(rows.of(Collection::PayloadV1), 0);
+    }
+
     /// A dependency row of `command` in `epoch` holding `admission`, as the
     /// machine writes it.
     fn record_row(epoch: u64, command: &CommandId, admission: Digest32) -> StoreUpdate {

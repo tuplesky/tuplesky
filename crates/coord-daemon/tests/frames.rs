@@ -27,7 +27,6 @@ use coord_storage::policy::{bootstrap_session, rule_update};
 use coord_storage::protocol::{executed_between, read_frame_log, read_promise};
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, JournaledDomain, Persistence};
-use coord_store_api::engine::OrderedRead;
 use coord_store_testkit::journal::ModelJournal;
 use coord_store_testkit::model::ModelEngine;
 use coord_types::identity::Digest32;
@@ -478,6 +477,19 @@ impl Cluster {
         rows.map(|(_, row)| row.command).collect()
     }
 
+    /// A client's read comes to voter 0.
+    fn read_at_leader(&mut self, sequence: u64) {
+        let read = read(sequence, ballot());
+        let out = self.voters[0].on_read(&read, Origin::Connection(9), MonotonicMillis::ZERO);
+        self.carry(0, out);
+    }
+
+    /// Voter 0 answers the reads whose wait is over.
+    fn pump(&mut self) {
+        let out = self.voters[0].pump_reads(MonotonicMillis::ZERO.plus(ROUND_SPACING_MILLIS));
+        self.carry(0, out);
+    }
+
     fn leader(&self) -> Option<usize> {
         self.voters.iter().position(Voter::leads)
     }
@@ -550,15 +562,87 @@ fn a_read_waits_for_the_log_and_a_majority() {
         panic!("{response:?}");
     };
     assert_eq!(items[0].entry.value, b"v1");
+}
 
-    // Without a majority that still follows the ballot, no read is answered.
-    w.campaign(1);
+/// A read's round can come back before what the log had is decided. It still
+/// waits for that.
+#[test]
+fn a_confirmed_read_waits_for_what_the_log_had() {
+    let mut w = Cluster::new();
+    w.submit(1, &[0], false);
+    w.flush(0);
+    w.peers.clear();
+    w.read_at_leader(2);
     w.settle();
-    assert_eq!(w.leader(), Some(1));
-    let out = w.voters[0].on_read(&read(3, ballot()), Origin::Connection(9), later);
-    w.carry(0, out);
-    assert_eq!(w.reads.len(), 2);
-    assert!(!matches!(w.reads[1], ReadOutcomeV1::Served { .. }));
+    w.pump();
+    assert!(w.reads.is_empty(), "{:?}", w.reads);
+    w.repair();
+    w.pump();
+    assert!(matches!(w.reads[..], [ReadOutcomeV1::Served { .. }]));
+}
+
+/// A leader that others left, and that does not know it yet, answers no read:
+/// who promised another ballot does not confirm its own.
+#[test]
+fn a_leader_that_was_left_answers_no_read() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.down = Some(0);
+    w.campaign(1);
+    w.repair();
+    assert!(w.voters[1].leads());
+    w.down = None;
+    assert!(w.voters[0].leads(), "it heard of nothing");
+    w.read_at_leader(2);
+    while w.deliver() {}
+    w.pump();
+    assert!(w.reads.is_empty(), "{:?}", w.reads);
+}
+
+/// Rule 11: a follower that hears a frame and its decision in one turn executes
+/// nothing before it gives out the frame's row.
+#[test]
+fn a_command_executes_after_its_row_is_given_out() {
+    let mut w = Cluster::new();
+    w.submit(1, &[0], false);
+    let mut held = VecDeque::new();
+    loop {
+        w.flush(0);
+        w.flush(2);
+        let (mine, others) = w.peers.drain(..).partition(|m| m.0 == 1);
+        w.peers = others;
+        held.extend::<VecDeque<_>>(mine);
+        if !w.deliver() {
+            break;
+        }
+    }
+    assert_eq!(w.executed(0), [command(1)]);
+    w.peers = held;
+    while w.deliver() {}
+    assert!(w.voters[1].owes_flush());
+    let voter = &mut w.voters[1];
+    let Machine::Frame(replica) = voter.node().machine() else {
+        unreachable!()
+    };
+    assert_eq!(replica.machine().decided(), 1, "it knows the decision");
+    assert_eq!(voter.node().machine().next_executable(), None);
+    w.settle();
+    assert_eq!(w.executed(1), [command(1)]);
+}
+
+/// A follower that restarts goes on in the ballot it was in. Its store knows from
+/// the rows alone that the payloads are in a frame log.
+#[test]
+fn a_follower_restarts_within_its_ballot() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.restart(1);
+    w.submit(2, &ALL, false);
+    w.repair();
+    assert_eq!(w.voters[1].node().machine().promised().number, 0);
+    assert_eq!(w.executed(1), [command(1), command(2)]);
 }
 
 /// The leader is lost. Another voter goes on with its log, and answers what the
@@ -610,27 +694,15 @@ fn a_sync_teaches_the_stores_it_counted() {
     w.down = None;
     let stored = |w: &Cluster| {
         let gated = w.voters[0].node().applier().read_view().unwrap();
-        let rows = gated.view().scan_page(
-            coord_store_api::registry::Collection::ProtocolV1.id(),
-            &coord_store_api::engine::ScanRequest {
-                lower: std::ops::Bound::Unbounded,
-                upper: std::ops::Bound::Unbounded,
-                direction: coord_store_api::engine::Direction::Forward,
-                resume_after: None,
-                max_rows: 1000.try_into().unwrap(),
-                max_bytes: (1 << 20).try_into().unwrap(),
-            },
-        );
-        let rows = rows.unwrap().rows.into_iter();
-        rows.filter(|row| row.key.windows(16).any(|w| w == r(2).0))
-            .count()
+        coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(2), inc()).unwrap()
     };
-    assert_eq!(stored(&w), 0);
+    assert_eq!(stored(&w), None);
     // Voter 2 says nothing, so only the Sync can tell of its store.
     w.down = Some(2);
     w.repair();
     assert_eq!(w.voters[0].node().machine().promised().number, 1);
-    assert_eq!(stored(&w), 1);
+    let store = w.voters[2].node().machine().identity().store;
+    assert_eq!(stored(&w).map(|row| row.store), Some(store));
 }
 
 /// Two decisions differ. The voter goes no further, and its runtime hears why.
