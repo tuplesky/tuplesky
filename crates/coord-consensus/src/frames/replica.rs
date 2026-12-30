@@ -26,6 +26,7 @@ use coord_types::ids::{
 use coord_types::wire_v1::{MessageV1, RequestV1, decode_stream};
 use coord_types::{CommandId, RetryKey};
 
+use super::Entry;
 use super::machine::{Domain, Fault, Limits, Machine, NotAVoter, Say, Send};
 use super::rows::{EntriesRowV1, LogRowV1, NotALog, restore};
 use super::wire::{LogEntry, Place};
@@ -437,12 +438,12 @@ impl Replica {
         }
         if !leads {
             // Rule 5. It votes only from the fast set, and only below a bound.
-            let _ = self.machine.take_ahead(entry);
+            let _ = self.machine.take_ahead_named(name, entry);
             return Vec::new();
         }
         if self.unexecuted() >= self.config.capacity || !self.machine.has_room() {
             self.rejections.push(FrameRejection::Backpressure);
-        } else if self.machine.propose(entry).is_ok() && client {
+        } else if self.machine.propose_named(name, entry).is_ok() && client {
             self.entered += 1;
         }
         Vec::new()
@@ -451,10 +452,10 @@ impl Replica {
     /// The log has the command. A client that asks again may have missed its
     /// answer.
     fn present_again(&mut self, at: usize, key: RetryKey, admission: Digest32) -> Vec<Effect> {
-        let Some(held) = self.machine.entries().get(at) else {
+        let held = self.machine.entries().get(at);
+        let Some((held, name)) = held.zip(self.machine.names().get(at).copied()) else {
             return Vec::new();
         };
-        let name = held.entry();
         if matches!(held, LogEntry::Nothing(_)) {
             if at < self.machine.decided() {
                 return self.refuse(name.command, SubmissionRefusal::DecidedNothing);
@@ -493,16 +494,20 @@ impl Replica {
 
     /// The next command to execute.
     pub fn next_executable(&self) -> Option<CommandId> {
-        self.next().map(|entry| entry.entry().command)
+        self.next().map(|name| name.command)
     }
 
     /// Nothing, once the voter has to stop.
-    fn next(&self) -> Option<&LogEntry> {
+    fn next(&self) -> Option<Entry> {
         if self.stopped().is_some() {
             return None;
         }
         let ready = self.machine.decided().min(self.machine.given());
-        self.machine.entries().get(..ready)?.get(self.executed)
+        self.machine
+            .names()
+            .get(..ready)?
+            .get(self.executed)
+            .copied()
     }
 
     /// The payload of a command of the log.
@@ -530,7 +535,7 @@ impl Replica {
         command: CommandId,
         outcome: &AppliedOutcome,
     ) -> Result<Vec<Effect>, NotNext> {
-        let next = self.next().map(LogEntry::entry);
+        let next = self.next();
         let entry = next
             .filter(|e| e.command == command)
             .ok_or(NotNext::Command(command))?;
@@ -539,13 +544,13 @@ impl Replica {
             .filter(|p| *p == outcome.position)
             .ok_or(NotNext::Position(outcome.position))?;
         let before = self.executed.checked_sub(1);
-        let before = before.and_then(|n| self.machine.entries().get(n));
+        let before = before.and_then(|n| self.machine.names().get(n));
         let result = EstablishedResult::establish(EstablishmentEvidence {
             command,
             epoch: self.quorum.epoch(),
             ballot: self.quorum.ballot(),
             position,
-            closed_predecessors: before.map(|e| e.entry().command).into_iter().collect(),
+            closed_predecessors: before.map(|e| e.command).into_iter().collect(),
             result_digest: outcome.result_digest,
             revision: outcome.revision,
             fast_path: false,
