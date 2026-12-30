@@ -1,7 +1,7 @@
 # TIP-0003 notes: phase F3
 
 The machine of [TIP-0003](tip-0003-perf2.md)'s frame ballots. **Being built.** The
-core is there with its simulator; the node and `protocol_sim` are next.
+core is there with its simulator ([task-d182](archive/tuplesky-alpha-prs-plan.md#task-d182)); the node and `protocol_sim` are next.
 
 ## The parts
 

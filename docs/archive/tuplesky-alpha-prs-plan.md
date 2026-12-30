@@ -2912,6 +2912,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** Nothing sends or writes a new kind. No older encoding changes.
 
+<a id="task-d182"></a>
+### task-d182: TIP-0003 F3: the frame ballots' machine and its simulator
+
+**Prerequisites:** task-d181.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Sections 3 and 8. The plan of the whole phase, and what building it showed, are in [its notes](../tip-0003-f3-notes.md).
+
+**Why.** F1 has the rules and F2 what is said and written. Phase F3 needs one machine that puts them together. It can be run and broken on its own before the daemon has to host it.
+
+**Implement.** `coord-consensus`'s `frames::machine`: a voter that leads, follows, takes over and catches up. A turn gives one batch of rows, and what may be sent only once a batch is durable waits for it. `VoterLog::resume` starts a voter from its rows.
+
+**Acceptance:** Random domains of three and five voters, with lost and repeated messages, slow journals, crashes at any batch and competing candidates, decide one log and go on once nothing is lost. The faults that the notes list are caught.
+
+**Review boundary:** Nothing calls the machine. The daemon, reads and `protocol_sim` are the phase's next parts.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

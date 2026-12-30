@@ -264,6 +264,7 @@ kind = "precondition"
 why = "each asks for the voter's own invariant, that no position it keeps is past the one it should be within, which `new` and every step ensure"
 
 [trust.requires]
+"VoterLog::resume" = "log.inv()"
 "VoterLog::accepted" = "self.inv()"
 "VoterLog::decided" = "self.inv()"
 "VoterLog::log" = "self.inv()"

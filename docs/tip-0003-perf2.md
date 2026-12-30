@@ -1,6 +1,6 @@
 # TIP-0003: One Log per Domain, Decided by Frame
 
-**Status:** Accepted by the owner on 2026-12-30, as [Section 9](#9-decisions-for-the-owner) recommends. The numbers of [the F3 gate](#the-f3-gate) are still open. Phase F1 is built: the rules as pure code with no caller, proved to take the steps below ([notes](tip-0003-f1-notes.md)). Phase F2 is built too: the messages and rows, which a build reads and nothing sends or writes ([notes](tip-0003-f2-notes.md)). F3 is next.  
+**Status:** Accepted by the owner on 2026-12-30, as [Section 9](#9-decisions-for-the-owner) recommends. The numbers of [the F3 gate](#the-f3-gate) are still open. Phase F1 is built: the rules as pure code with no caller, proved to take the steps below ([notes](tip-0003-f1-notes.md)). Phase F2 is built too: the messages and rows, which a build reads and nothing sends or writes ([notes](tip-0003-f2-notes.md)). F3 is being built: its machine runs in a simulator of its own, and nothing calls it ([notes](tip-0003-f3-notes.md)).  
 **Tracking issue:** [tuplesky/tuplesky#481](https://github.com/tuplesky/tuplesky/issues/481) (milestone 2)  
 **Builds on:** [the batching rule](design/tuplesky-batching-rule.md), Section 10 (the frame as the unit of decision, agreed 2026-11-13), and [TIP-0001](tip-0001-perf.md)  
 **Notes:** what the work finds goes in `docs/tip-0003-<phase>-notes.md`, one file a phase: [milestone 2](tip-0003-m2-notes.md), [phase F0](tip-0003-f0-notes.md)
@@ -131,7 +131,7 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 | 12 | A confirmation from before the read | yes | |
 | 12 | A read waits for the leader's commit alone, while followers count votes themselves; or a collector does and answers ([Section 8](#8-phases)) | | yes |
 
-**The code** of F1 (`crates/coord-consensus/src/frames`) is proved to take the model's steps, or a digest collided. 20 mutants of it must fail in CI too, among them ones for rules 5 and 9 ([notes](tip-0003-f1-notes.md)).
+**The code** of F1 (`crates/coord-consensus/src/frames`) is proved to take the model's steps, or a digest collided. 21 mutants of it must fail in CI too, among them ones for rules 5 and 9 ([notes](tip-0003-f1-notes.md)).
 
 **What neither covers yet:** the first frame ballot ([Section 7](#7-starting-it-in-a-running-domain)), dropping the log's old part, a change of voters, results and retries (so the retry window in rule 5), and a machine that calls the code. The proof takes ballot 0 as a bound one, so rule 2's wait is checked by the model alone. The simulator, the crash matrix and Jepsen cover code once there is some.
 
