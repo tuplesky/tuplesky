@@ -1,6 +1,7 @@
 """Tests for check_model.py: python3 -m unittest test_check_model (from scripts/ci)."""
 
 import json
+import re
 import tomllib
 import unittest
 
@@ -343,6 +344,33 @@ class ShardTests(unittest.TestCase):
         checks = [{"name": n, "tool": "tlc", "parallel": True, "minutes": 90} for n in ("x", "y")]
         checks.append({"name": "s", "tool": "tlc"})
         self.assertEqual(cm.shards(checks, 2), [["x", "s"], ["y"]])
+
+    def test_a_measured_time_counts_and_not_the_limit(self):
+        # By their limits a and b would share the load; b takes seconds.
+        checks = [{"name": n, "tool": "tlc", "parallel": True, "minutes": 30, "seconds": s}
+                  for n, s in (("a", 1200), ("b", 6), ("c", 1100), ("d", 200))]
+        self.assertEqual(cm.shards(checks, 2), [["a", "b"], ["c", "d"]])
+
+    def test_an_unmeasured_run_counts_a_third_of_its_limit(self):
+        self.assertEqual(cm.weight({"name": "a", "tool": "tlc", "parallel": True, "minutes": 30}), 600)
+        self.assertEqual(cm.weight({"name": "a", "tool": "apalache"}), 200)
+        self.assertEqual(cm.weight({"name": "a", "tool": "tlc"}), 2)
+
+    def test_every_job_has_room_for_a_slow_runner(self):
+        """The jobs build-test.yml splits the runs over: none is expected to
+        take over two thirds of its limit."""
+        checks = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]
+        workflow = (cm.ROOT / ".github" / "workflows" / "build-test.yml").read_text(encoding="utf-8")
+        job = workflow[workflow.index("name: model (TLA+)"):workflow.index("scripts/ci/check_model.py --set")]
+        minutes = re.search(r"timeout-minutes: \$\{\{ inputs\.full && (\d+) \|\| (\d+) \}\}", job)
+        split = re.search(r"shard: \$\{\{ fromJSON\(inputs\.full && '(\[.*?\])' \|\| '(\[.*?\])'\) \}\}", job)
+        for selected, limit, jobs in ((checks, minutes[1], split[1]),
+                                      ([c for c in checks if c["set"] == "pr"], minutes[2], split[2])):
+            jobs = json.loads(jobs)
+            self.assertEqual(jobs, list(range(1, len(jobs) + 1)))
+            seconds = {c["name"]: cm.weight(c) for c in selected}
+            for names in cm.shards(selected, len(jobs)):
+                self.assertLessEqual(sum(seconds[n] for n in names), int(limit) * 60 * 2 // 3)
 
 
 if __name__ == "__main__":
