@@ -17,6 +17,8 @@ pub ghost struct Votes {
     pub accepted: Seq<nat>,
     /// The first position, and the digests from there on.
     pub votes: Seq<(nat, Seq<Digest32>)>,
+    /// How much is decided.
+    pub settled: nat,
 }
 
 pub open spec fn no_votes(leader: nat, fast: Seq<bool>) -> Votes {
@@ -25,7 +27,17 @@ pub open spec fn no_votes(leader: nat, fast: Seq<bool>) -> Votes {
         fast,
         accepted: Seq::new(fast.len(), |m: int| 0nat),
         votes: Seq::new(fast.len(), |m: int| (1nat, Seq::<Digest32>::empty())),
+        settled: 0,
     }
+}
+
+/// One for each member.
+pub open spec fn ones(members: Seq<bool>) -> Seq<nat> {
+    members.map_values(|member: bool| if member { 1nat } else { 0 })
+}
+
+pub open spec fn is_majority(members: Seq<bool>) -> bool {
+    2 * at_least(ones(members), 1, members.len()).len() > members.len()
 }
 
 /// Those of the first `m` voters that acknowledged the first `n`.
@@ -84,6 +96,7 @@ impl View for VoteCount {
             fast: self.fast@,
             accepted: self.accepted@.map_values(|n: usize| n as nat),
             votes: self.votes@.map_values(|run: Run| (run.first as nat, run.digests@)),
+            settled: self.settled as nat,
         }
     }
 }

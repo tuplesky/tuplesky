@@ -2894,7 +2894,7 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Implement.** `coord-consensus`'s `frames`: the log with its digest at every position (`FrameLog`); a voter's steps for rules 1 to 7 and 9 to 11 (`VoterLog`); the vote count, slow and fast (`VoteCount`); and rule 8's selection (`top`, `select`). `frames/refine.rs` proves that each takes a step of `frame_log::model` or none, unless a digest collided. The model's leader may vote for any durable start of its log, as a journal that flushes behind it does.
 
-**Acceptance:** Verus proves it with no new assumption, each of the 18 mutants of the code and the new one of the model is rejected, and `tests/frames.rs` runs whole domains with lost messages, restarts and takeovers that decide one log.
+**Acceptance:** Verus proves it with no new assumption, each of the 20 mutants of the code and the new one of the model is rejected, and `tests/frames.rs` runs whole domains with lost messages, restarts and takeovers that decide one log.
 
 **Review boundary:** New code that nothing calls. No change to what runs, to anything durable or to the wire. `HashDomain::FrameLog` is new and unused.
 

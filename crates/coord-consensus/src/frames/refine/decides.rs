@@ -104,8 +104,28 @@ pub proof fn lemma_heard_accept(
     }
 }
 
-/// `VoteCount::vote`, of a vote for `x` that the voter made. `VoteCount::settle`
-/// adds none.
+/// `VoteCount::settle`, which only forgets votes.
+pub proof fn lemma_heard_settle(
+    names: Names,
+    cfg: m::Config,
+    w: m::World,
+    b: m::Ballot,
+    root: Digest32,
+    votes: Votes,
+    after: Votes,
+)
+    requires
+        heard(names, cfg, w, b, root, votes),
+        after.same_but_votes(votes),
+        after.votes.len() == votes.votes.len(),
+        forall|u: nat, n: nat|
+            (#[trigger] after.vote(u, n)) is Some ==> after.vote(u, n) == votes.vote(u, n),
+    ensures
+        heard(names, cfg, w, b, root, after),
+{
+}
+
+/// `VoteCount::vote`, of a vote for `x` that the voter made.
 pub proof fn lemma_heard_vote(
     names: Names,
     cfg: m::Config,
