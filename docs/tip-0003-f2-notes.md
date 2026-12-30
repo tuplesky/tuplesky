@@ -63,8 +63,9 @@ So **activation waits for the configured voters alone,** which task-d99 counts.
   not, Syncs that cut its log. Each step is written by the rules in
   `frames/rows.rs`, and after each the rows alone give back the log, its
   accepted part and its bytes, as `VoterLog` has them.
-- Rows with a gap, an overlap, a wrong digest, no command, or a ballot above the
-  label are refused.
+- Rows are refused that have a gap, an overlap, a wrong digest, no command, one
+  command twice, a ballot above the label, a tail too long for a report, or
+  commands past the last position.
 - Today's leader and follower do nothing on any of the messages, and today's
   recovery reads a store with these rows as it reads one without.
 - The largest request there is fits a row alone.

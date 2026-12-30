@@ -211,18 +211,20 @@ pub(crate) fn is_part(index: Option<&u8>) -> bool {
     matches!(index, Some(&PART_REQUEST_INDEX | &PART_INDEX))
 }
 
+/// Whether there are positions for `count` commands after this one.
+pub(super) fn ends(after: &ExecutionPosition, count: usize) -> bool {
+    u64::try_from(count)
+        .ok()
+        .and_then(|n| after.get().checked_add(n))
+        .is_some_and(|end| end <= ExecutionPosition::MAX.get())
+}
+
 impl FrameMessage {
     /// Whether what it says can be so at all, whatever the reader holds. A
     /// message that isn't is dropped.
     ///
     /// It doesn't check who sent it, or any digest.
     pub fn is_well_formed(&self) -> bool {
-        let ends = |after: &ExecutionPosition, count: usize| {
-            u64::try_from(count)
-                .ok()
-                .and_then(|n| after.get().checked_add(n))
-                .is_some_and(|end| end <= ExecutionPosition::MAX.get())
-        };
         match self {
             FrameMessage::Frame { after, entries, .. } => {
                 !entries.is_empty() && ends(&after.position, entries.len())
