@@ -408,9 +408,9 @@ pub proof fn lemma_step(cfg: Config, w: World, w2: World)
     if exists|b: Ballot, c: int| #[trigger] propose(cfg, w, b, c, w2) {
         let (b, c) = choose|b: Ballot, c: int| #[trigger] propose(cfg, w, b, c, w2);
         lemma_propose(cfg, w, b, c, w2);
-    } else if exists|b: Ballot| #[trigger] leader_durable(cfg, w, b, w2) {
-        let b = choose|b: Ballot| #[trigger] leader_durable(cfg, w, b, w2);
-        lemma_leader_durable(cfg, w, b, w2);
+    } else if exists|b: Ballot, n: nat| #[trigger] leader_durable(cfg, w, b, n, w2) {
+        let (b, n) = choose|b: Ballot, n: nat| #[trigger] leader_durable(cfg, w, b, n, w2);
+        lemma_leader_durable(cfg, w, b, n, w2);
     } else if exists|v: Voter, b: Ballot, j: nat| #[trigger] accept(cfg, w, v, b, j, w2) {
         let (v, b, j) = choose|v: Voter, b: Ballot, j: nat| #[trigger] accept(cfg, w, v, b, j, w2);
         lemma_accept(cfg, w, v, b, j, w2);

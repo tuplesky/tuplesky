@@ -8688,6 +8688,16 @@ new = '''
 fails = ["frame_log::keeps::lemma_propose"]
 
 [[mutant]]
+name = "frame-log-vote-past-durable"
+what = "a leader votes for all of its log when its journal has only a start of it"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = "                    s.acc.take(n as int)\n"
+new = "                    s.acc\n"
+fails = ["frame_log::keeps::lemma_leader_durable"]
+
+[[mutant]]
 name = "frame-log-restarted-leader"
 what = "a leader that restarted goes on with its ballot from what its journal kept"
 crate = "coord-consensus"

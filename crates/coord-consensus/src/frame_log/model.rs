@@ -206,21 +206,24 @@ pub open spec fn proposed(cfg: Config, w: World, b: Ballot, c: int) -> World {
     )
 }
 
-/// Rule 2. The leader's own vote, once its log is durable.
-pub open spec fn leader_durable(cfg: Config, w: World, b: Ballot, w2: World) -> bool {
-    (w.b)(b).live && w2 == led(cfg, w, b)
+/// Rule 2. The leader's own vote, for as much of its log as is durable: the
+/// log goes on growing while its journal flushes.
+pub open spec fn leader_durable(cfg: Config, w: World, b: Ballot, n: nat, w2: World) -> bool {
+    &&& (w.b)(b).live
+    &&& (w.v)((cfg.leader)(b)).durable <= n <= (w.v)((cfg.leader)(b)).acc.len()
+    &&& w2 == led(cfg, w, b, n)
 }
 
-pub open spec fn led(cfg: Config, w: World, b: Ballot) -> World {
+pub open spec fn led(cfg: Config, w: World, b: Ballot, n: nat) -> World {
     let l = (cfg.leader)(b);
     let s = (w.v)(l);
     with_ballot(
-        with_voter(w, l, VoterState { durable: s.acc.len(), ..s }),
+        with_voter(w, l, VoterState { durable: n, ..s }),
         b,
         BallotState {
             ack: |u: Voter|
                 if u == l {
-                    s.acc
+                    s.acc.take(n as int)
                 } else {
                     ((w.b)(b).ack)(u)
                 },
@@ -493,7 +496,7 @@ pub open spec fn restarted(cfg: Config, w: World, v: Voter, n: nat) -> World {
 
 pub open spec fn step(cfg: Config, w: World, w2: World) -> bool {
     ||| exists|b: Ballot, c: int| #[trigger] propose(cfg, w, b, c, w2)
-    ||| exists|b: Ballot| #[trigger] leader_durable(cfg, w, b, w2)
+    ||| exists|b: Ballot, n: nat| #[trigger] leader_durable(cfg, w, b, n, w2)
     ||| exists|v: Voter, b: Ballot, j: nat| #[trigger] accept(cfg, w, v, b, j, w2)
     ||| exists|v: Voter, b: Ballot, c: int| #[trigger] pre_accept(cfg, w, v, b, c, w2)
     ||| exists|v: Voter, g: Log| #[trigger] learn(cfg, w, v, g, w2)
