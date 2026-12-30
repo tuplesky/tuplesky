@@ -32,7 +32,13 @@ From F1's `requires` and F2's notes:
   restart it leads nothing but still follows that ballot.
 - The peer store rows that a frame Sync teaches are in the journal before its
   log row, or with it.
-- A Sync that does not fit one batch goes through staged rows.
+- A Sync that does not fit one batch goes through staged rows. While they are being
+  moved, a row for a later command, another Sync's rows and a second attempt at the
+  same ballot would each spoil the log ([review of
+  #494](https://github.com/tuplesky/tuplesky/pull/494#discussion_r5096453515)). So
+  an install gives out all its batches in one turn, the move among them, and a voter
+  that restarts within one first deletes what was never switched in and finishes the
+  move. Nothing it does later can be in the journal before that.
 - A tail has at most `MAX_TAIL` commands.
 - In-memory executions ahead of the leader's own journal have a bound: the
   machine proposes at most `MAX_OPEN` commands past its journal, and past what is
