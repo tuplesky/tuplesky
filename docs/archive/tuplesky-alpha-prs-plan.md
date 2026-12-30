@@ -2870,6 +2870,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** What a follower's batch writes of a record that a Sync marker in flight demotes or releases. No change to what is demoted or released, to selection or to the wire.
 
+<a id="task-d179"></a>
+### task-d179: End a voter's wait for one ahead that is lost
+
+**Prerequisites:** task-d10, task-d33, task-d81.  
+**Design:** Section 4.9 ("A wait for a voter ahead ends when it brings nothing"), added by this task.
+
+**Why.** A voter refused as behind, or one that promised a candidate ahead of it, doesn't campaign until it has executed as far as that voter (task-d10, task-d33). Nothing else ended the wait but a restart. When the voter ahead campaigned, was promised and was lost, every voter left waited for positions that only it had, and a healthy majority never elected a leader. It takes two lost voters of five, or one of three where a leader restarts, campaigns and is lost again. Found by reading the code beside TIP-0003's design (#490), then reproduced. The simulator didn't find it, because its heal restarts every voter, which clears the wait.
+
+**Implement.** `Follower::campaign` holds a campaign back while this voter is behind the position, as before, but one held back a second time with nothing executed since goes ahead. A refusal starts the wait again, and so do a promise to a candidate ahead and anything executed. The position itself stays, since it is still history to fetch.
+
+**Acceptance:** `voters_behind_a_lost_candidate_elect_a_leader` (five voters) and `the_followers_of_a_leader_lost_twice_elect_a_leader` (three) lead, execute what the lost voter had in its order, and commit new work. `a_refusal_or_progress_starts_the_wait_on_a_voter_ahead_again` holds the bound on elections. The simulator's heal can lose the voter furthest ahead for good right after the others promised it, with a minority, and restart nobody (`Knobs::lose_ahead`), at three and at five voters. Each of them fails without the change.
+
+**Review boundary:** When a follower's campaign is held back. No change to what a voter promises, refuses or selects, to anything durable or to the wire.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 
