@@ -32,7 +32,7 @@ enum Cmd {
     /// Clippy with warnings denied, plus `go vet`.
     Lint,
     /// Run the Rust test suites (nextest when installed) and Go tests; the
-    /// protocol simulator and the capped-`Sync` progress test in the `checked` profile.
+    /// two simulators and the capped-`Sync` progress test in the `checked` profile.
     Test {
         /// Also build release artifacts; used by scheduled/manual full runs.
         #[arg(long)]
@@ -290,29 +290,35 @@ fn lint(root: &Path) -> Result<()> {
     run(&go_dir(root), "go", &["vet", "./..."])
 }
 
-/// The package whose two suites run in the checked profile (task-d132).
+/// The package whose slow suites run in the checked profile (task-d132).
 const CHECKED_PACKAGE: &str = "coord-consensus";
-/// task-d30's protocol simulator: every test in the binary.
-const CHECKED_SIMULATOR: &str = "protocol_sim";
+/// task-d30's protocol simulator and task-d184's frame simulator: every test
+/// in each binary.
+const CHECKED_SIMULATORS: [&str; 2] = ["protocol_sim", "frame_sim"];
 /// The capped-`Sync` progress test: one test of `activation`.
 const CHECKED_PROGRESS_BINARY: &str = "activation";
 const CHECKED_PROGRESS_TEST: &str =
     "a_leader_crash_right_after_a_capped_sync_is_followed_by_a_campaign_that_completes";
 
-/// `cargo xtask test`. Two suites, task-d30's protocol simulator and the
-/// capped-`Sync` progress test, run in the `checked` profile (task-d132):
-/// optimized, with `coord-core`'s and `coord-consensus`'s debug assertions
-/// on. In the test profile they were nearly all of a pull request's test
-/// time. Every other test runs in the test profile, as before. The first
-/// pass leaves out exactly what the second runs (one filterset, negated),
-/// so each test runs once. A suite renamed out of the filter still runs,
-/// in the first pass, and the second pass then fails for want of it. Every
-/// pass runs even if an earlier one fails.
+/// `cargo xtask test`. Three suites, task-d30's protocol simulator,
+/// task-d184's frame simulator and the capped-`Sync` progress test, run in
+/// the `checked` profile (task-d132): optimized, with `coord-core`'s and
+/// `coord-consensus`'s debug assertions on. In the test profile they were
+/// nearly all of a pull request's test time, and the frame simulator alone
+/// was too slow for the arm64 job's 90 minutes. Every other test runs in
+/// the test profile, as before. The first pass leaves out exactly what the
+/// second runs (one filterset, negated), so each test runs once. A suite
+/// renamed out of the filter still runs, in the first pass, and the second
+/// pass then fails for want of it. Every pass runs even if an earlier one
+/// fails.
 fn test(root: &Path, extended: bool) -> Result<()> {
     let mut failed = Vec::new();
     if has_program("cargo", &["nextest", "--version"]) {
+        let simulators = CHECKED_SIMULATORS
+            .map(|simulator| format!("binary_id({CHECKED_PACKAGE}::{simulator})"))
+            .join(" or ");
         let checked = format!(
-            "binary_id({CHECKED_PACKAGE}::{CHECKED_SIMULATOR}) or \
+            "{simulators} or \
              (binary_id({CHECKED_PACKAGE}::{CHECKED_PROGRESS_BINARY}) and test(={CHECKED_PROGRESS_TEST}))"
         );
         let unchecked = format!("not ({checked})");
@@ -324,18 +330,20 @@ fn test(root: &Path, extended: bool) -> Result<()> {
         note(&mut failed, nextest(&["--workspace", "-E", &unchecked]));
         // One invocation per suite, so each fails on its own if it matches
         // nothing.
-        note(
-            &mut failed,
-            nextest(&[
-                "--cargo-profile",
-                "checked",
-                "--no-tests=fail",
-                "-p",
-                CHECKED_PACKAGE,
-                "--test",
-                CHECKED_SIMULATOR,
-            ]),
-        );
+        for simulator in CHECKED_SIMULATORS {
+            note(
+                &mut failed,
+                nextest(&[
+                    "--cargo-profile",
+                    "checked",
+                    "--no-tests=fail",
+                    "-p",
+                    CHECKED_PACKAGE,
+                    "--test",
+                    simulator,
+                ]),
+            );
+        }
         let progress = format!("test(={CHECKED_PROGRESS_TEST})");
         note(
             &mut failed,
@@ -395,7 +403,7 @@ fn note(failed: &mut Vec<String>, result: Result<()>) {
 
 /// The `cargo test` fallback of `test`'s two passes. libtest can't leave
 /// out a binary, so the first pass names `coord-consensus`'s test targets
-/// one by one, from `cargo metadata`, all but the simulator.
+/// one by one, from `cargo metadata`, all but the simulators.
 fn cargo_test_split(root: &Path, failed: &mut Vec<String>) -> Result<()> {
     let base = ["test", "--locked", "--no-fail-fast"];
     let cargo = |args: &[&str]| -> Result<()> {
@@ -423,7 +431,7 @@ fn cargo_test_split(root: &Path, failed: &mut Vec<String>) -> Result<()> {
             .as_array()
             .is_some_and(|ks| ks.iter().any(|k| k == "test"));
         let name = target["name"].as_str().unwrap_or_default();
-        if is_test && name != CHECKED_SIMULATOR {
+        if is_test && !CHECKED_SIMULATORS.contains(&name) {
             targets.push(name.to_owned());
         }
     }
@@ -437,17 +445,19 @@ fn cargo_test_split(root: &Path, failed: &mut Vec<String>) -> Result<()> {
     first.extend(["--", "--skip", CHECKED_PROGRESS_TEST, "--exact"]);
     note(failed, cargo(&first));
     note(failed, cargo(&["-p", CHECKED_PACKAGE, "--doc"]));
-    note(
-        failed,
-        cargo(&[
-            "--profile",
-            "checked",
-            "-p",
-            CHECKED_PACKAGE,
-            "--test",
-            CHECKED_SIMULATOR,
-        ]),
-    );
+    for simulator in CHECKED_SIMULATORS {
+        note(
+            failed,
+            cargo(&[
+                "--profile",
+                "checked",
+                "-p",
+                CHECKED_PACKAGE,
+                "--test",
+                simulator,
+            ]),
+        );
+    }
     // `--exact` with a name that matches nothing runs no test and passes.
     let listed = output(
         root,
