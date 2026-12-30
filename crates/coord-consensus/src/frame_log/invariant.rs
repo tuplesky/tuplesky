@@ -67,6 +67,7 @@ pub open spec fn ballot_ok(cfg: Config, w: World, b: Ballot) -> bool {
         &&& follows(w, l, b)
         &&& (w.v)(l).acc == s.prop
         &&& (w.v)(l).tail.len() == 0
+        &&& (s.ack)(l).len() <= (w.v)(l).durable
         &&& (s.inst)(l)
     }
 }

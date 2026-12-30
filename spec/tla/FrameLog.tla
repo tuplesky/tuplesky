@@ -215,9 +215,10 @@ Propose(b, c) ==
 LeaderDurable(b) ==
     LET l == LeaderOf(b) IN
     /\ live[b] /\ lab[l] = b
-    /\ dlen[l] < Len(acc[l])
-    /\ dlen' = [dlen EXCEPT ![l] = Len(acc[l])]
-    /\ aack' = [aack EXCEPT ![b][l] = acc[l]]
+    \* Its log goes on growing while its journal flushes: any more of it.
+    /\ \E n \in (dlen[l] + 1)..Len(acc[l]) :
+        /\ dlen' = [dlen EXCEPT ![l] = n]
+        /\ aack' = [aack EXCEPT ![b][l] = Upto(acc[l], n)]
     /\ UNCHANGED <<prom, lab, acc, tail, com, syn, plog, live, camp, rep, fack, told, seen, read, restarts>>
 
 \* Ballot 0's leader, booted on an unused store (`GenesisReboots`), cannot tell that

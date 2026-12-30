@@ -113,6 +113,8 @@ pub enum HashDomain {
     /// attested facts (task-d121). No admission receipt is under this
     /// domain, so no presentation can equal it.
     DecidedNothing,
+    /// Chain digest of a domain's frame log at a position (TIP-0003, rule 1).
+    FrameLog,
 }
 
 impl HashDomain {
@@ -147,6 +149,7 @@ impl HashDomain {
             HashDomain::ConfigurationBallot => "tuplesky coord.v1 2026-09 configuration-ballot",
             HashDomain::ConfigurationCatalog => "tuplesky coord.v1 2026-09 configuration-catalog",
             HashDomain::DecidedNothing => "tuplesky coord.v1 2026-11 decided-nothing",
+            HashDomain::FrameLog => "tuplesky coord.v1 2026-12 frame-log",
         }
     }
 

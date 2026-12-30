@@ -2,13 +2,13 @@
 //! that it decides one log (TIP-0003, `docs/tip-0003-perf2.md`, whose rules the
 //! steps are named after).
 //!
-//! Only Verus reads this. No code implements these steps yet: the proof comes
-//! first, so that the code has something to be a refinement of. [`model`] says
-//! what the steps are, [`invariant`] what holds after each, [`keeps`] and
-//! [`takeover`] that every step keeps it, and [`reads`] and [`once`] what
-//! follows for clients. [`witness`] is a run, so that the steps are known to be
-//! possible. `spec/tla/FrameLog.tla` has the same steps, searched to the end
-//! within bounds.
+//! Only Verus reads this. The code is [`frames`](super::frames), which is proved
+//! to take these steps. [`model`] says what the steps are, [`invariant`] what
+//! holds after each, [`keeps`] and [`takeover`] that every step keeps it,
+//! [`votes`] that a voter's log still has what it voted for, and [`reads`] and
+//! [`once`] what follows for clients. [`witness`] is a run, so that the steps
+//! are known to be possible. `spec/tla/FrameLog.tla` has the same steps,
+//! searched to the end within bounds.
 //!
 //! # Why it holds
 //!
@@ -36,4 +36,5 @@ pub(crate) mod model;
 pub(crate) mod once;
 pub(crate) mod reads;
 pub(crate) mod takeover;
+pub(crate) mod votes;
 pub(crate) mod witness;

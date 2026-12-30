@@ -107,9 +107,11 @@ the whole state graph.
 | 5, 2, 0-2, 0 | no learning | 72.97M | 171 min |
 
 They checked `AnyMajorityLeads` as it was first written, which says nothing in
-the four without learning. They are being run again as it is now (run
-52641391809). The first four hold it too, with as many states. The two at five
-voters, and a third there that learns, had no outcome yet when this was written.
+the four without learning. They were run again as it is now (run 52641391809).
+The first five hold it too, with as many states. Two did not finish in the
+330 minutes they had, so they prove nothing, though neither had found a
+violation: the last one, 51.3M states in with 5.8M waiting, and a third at five
+voters that learns, 56.4M in with 5.4M waiting.
 
 ## Sizes
 

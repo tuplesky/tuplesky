@@ -102,8 +102,8 @@ pub proof fn witness_steps()
     assert(accept(cfg, w1, 2, 0, 1, w2));
     lemma_push(cfg, h1, w2);
     let h2 = h1.push(w2);
-    let w3 = led(cfg, w2, 0);
-    assert(leader_durable(cfg, w2, 0, w3));
+    let w3 = led(cfg, w2, 0, (w2.v)((cfg.leader)(0)).acc.len());
+    assert(leader_durable(cfg, w2, 0, (w2.v)((cfg.leader)(0)).acc.len(), w3));
     lemma_push(cfg, h2, w3);
     let h3 = h2.push(w3);
     let q = set![0nat, 2nat];
@@ -164,8 +164,8 @@ pub proof fn witness_takeover()
     assert(pre_accept(cfg, w1, 1, 0, 7, w2));
     lemma_push(cfg, h1, w2);
     let h2 = h1.push(w2);
-    let w3 = led(cfg, w2, 0);
-    assert(leader_durable(cfg, w2, 0, w3));
+    let w3 = led(cfg, w2, 0, (w2.v)((cfg.leader)(0)).acc.len());
+    assert(leader_durable(cfg, w2, 0, (w2.v)((cfg.leader)(0)).acc.len(), w3));
     lemma_push(cfg, h2, w3);
     let h3 = h2.push(w3);
     assert(decided_fast(cfg, w3, 0, x));
@@ -258,8 +258,8 @@ pub proof fn witness_two_admissions()
     assert(pre_accept(cfg, w1, 1, 0, 72, w2));
     lemma_push(cfg, h1, w2);
     let h2 = h1.push(w2);
-    let w3 = led(cfg, w2, 0);
-    assert(leader_durable(cfg, w2, 0, w3));
+    let w3 = led(cfg, w2, 0, (w2.v)((cfg.leader)(0)).acc.len());
+    assert(leader_durable(cfg, w2, 0, (w2.v)((cfg.leader)(0)).acc.len(), w3));
     lemma_push(cfg, h2, w3);
     let h3 = h2.push(w3);
     // Voter 1's one vote is for `y`, and the leader's for `x`.

@@ -252,6 +252,7 @@ pub proof fn lemma_ballot(cfg: Config, w: World, w2: World, b: Ballot)
             &&& (w2.v)((cfg.leader)(b)).tail == (w.v)((cfg.leader)(b)).tail
             &&& (w2.v)((cfg.leader)(b)).prom == (w.v)((cfg.leader)(b)).prom
             &&& (w2.v)((cfg.leader)(b)).label == (w.v)((cfg.leader)(b)).label
+            &&& ((w2.b)(b).ack)((cfg.leader)(b)).len() <= (w2.v)((cfg.leader)(b)).durable
         },
     ensures
         ballot_ok(cfg, w2, b),
@@ -400,11 +401,11 @@ pub proof fn lemma_one(cfg: Config, w: World, w2: World, b: Ballot, v: Voter)
     }
 }
 
-pub proof fn lemma_leader_durable(cfg: Config, w: World, b: Ballot, w2: World)
+pub proof fn lemma_leader_durable(cfg: Config, w: World, b: Ballot, n: nat, w2: World)
     requires
         cfg.ok(),
         inv(cfg, w),
-        leader_durable(cfg, w, b, w2),
+        leader_durable(cfg, w, b, n, w2),
     ensures
         inv(cfg, w2),
         grows(w, w2),
@@ -414,6 +415,7 @@ pub proof fn lemma_leader_durable(cfg: Config, w: World, b: Ballot, w2: World)
     assert(voter_ok(cfg, w, l));
     assert(votes_ok(cfg, w, b, l));
     assert(said_ok(cfg, w, b, l));
+    lemma_take((w.v)(l).acc, n as int);
     assert(grows(w, w2)) by {
         assert forall|x: Ballot, v: Voter| #[trigger] added(w, w2, x, v) by {}
     }
@@ -422,6 +424,7 @@ pub proof fn lemma_leader_durable(cfg: Config, w: World, b: Ballot, w2: World)
         w2,
         x,
     ) by {
+        assert(ballot_ok(cfg, w, x));
         lemma_ballot(cfg, w, w2, x);
     }
     if (w.v)(l).com.len() > 0 {
