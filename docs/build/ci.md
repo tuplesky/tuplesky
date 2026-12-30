@@ -152,7 +152,7 @@ witnesses (TLC replays each script; Apalache checks seeds 19/3/507 and
 19/3/2564's shapes symbolically) and the short bounds, split over four
 jobs (`model (TLA+) K/4`, `check_model.py --shard K/4`), each with 75 minutes.
 The weekly full run (`full: true`) runs every set, the deeper bounds included,
-split over six the same way. Each job takes the runs `shards()` gives it,
+split over seven the same way. Each job takes the runs `shards()` gives it,
 balanced by `seconds` in `checks.toml`, and the type check runs in the first.
 `seconds` is a run's median time on CI's runners. Give it to a new bound or
 Apalache run once CI has timed it; until then the split counts a third of the

@@ -149,19 +149,21 @@ jobs:
     # candidates) and runs the short bounds, split over four jobs (one ran
     # out of its 75 minutes once the fast path's bound joined the set, and
     # one of three did on a slow runner); the
-    # weekly full run adds the deeper bounds, split over six jobs
+    # weekly full run adds the deeper bounds, split over seven jobs
     # (`--shard`, balanced by each run's measured time): one job ran out of its 300
     # minutes once task-d134's storage bounds joined the set, and again
     # once task-d135's restarts took more histories (the three-voter
-    # bounds now run two to three and a half hours each, one to a job). spec/tla/checks.toml lists every run with the
-    # outcome it must have and its time.
+    # bounds now run two to three and a half hours each, one to a job).
+    # The seventh job makes room for TIP-0003's frame log: one of the six
+    # took 343 of its 360 minutes before. spec/tla/checks.toml lists every
+    # run with the outcome it must have and its time.
     name: model (TLA+) ${{ matrix.shard }}/${{ strategy.job-total }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.full && 360 || 75 }}
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(inputs.full && '[1, 2, 3, 4, 5, 6]' || '[1, 2, 3, 4]') }}
+        shard: ${{ fromJSON(inputs.full && '[1, 2, 3, 4, 5, 6, 7]' || '[1, 2, 3, 4]') }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:

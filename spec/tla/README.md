@@ -10,6 +10,7 @@ to screen #312's beta candidates. The plan entry is
 | --- | --- |
 | [`Recovery.tla`](Recovery.tla) | The model: state, actions, invariants. |
 | [`MC.tla`](MC.tla) | TLC's depth bound over `Recovery`. |
+| [`FrameLog.tla`](FrameLog.tla), [`FrameLogMC.tla`](FrameLogMC.tla) | Another model: the frame log of [TIP-0003](../../docs/tip-0003-perf2.md), a design without code yet (see [The frame log](#the-frame-log-tip-0003)). |
 | [`Scripted.tla`](Scripted.tla) | A history given as a script of `Recovery`'s actions, each of which must be enabled where the script takes it. |
 | [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors), calibration's (`Calibration.tla`: task-d77's shape, seed 9/3/296's pending and held cases, seed 5/3/39's shape), and the environment's (`Storage.tla`: the early send at three and five voters, the leader's crash after the third follower's adoption, task-d98's commit hold, an execution lost ahead of its durability). |
 | [`bounds/`](bounds) | TLC configurations of the bound runs. |
@@ -27,7 +28,7 @@ python3 scripts/ci/install_tools.py --models   # apalache-mc and tlc into ~/.car
 cargo xtask check-tools --models
 python3 scripts/ci/check_model.py               # the PR set: typecheck, witnesses, short bound
 python3 scripts/ci/check_model.py --set weekly  # the deeper bounds
-python3 scripts/ci/check_model.py --set all --shard 2/6  # one of the weekly run's six jobs
+python3 scripts/ci/check_model.py --set all --shard 2/7  # one of the weekly run's seven jobs
 ```
 
 `check_model.py` first checks `calibration.toml` against the kept seeds,
@@ -1051,3 +1052,81 @@ the read's ballot, so b1's read waits for node 2's install
 leads the ballot: a confirmed read at b0 whose leader promises b1 while
 it waits for its index is not answered (`answer-deposed`).
 
+## The frame log (TIP-0003)
+
+[`FrameLog.tla`](FrameLog.tla) is the protocol that
+[TIP-0003](../../docs/tip-0003-perf2.md) proposes. It shares nothing with
+`Recovery.tla`, and no code implements it yet. The same steps are proved for any
+number of voters, ballots and commands in
+[`frame_log`](../../crates/coord-consensus/src/frame_log.rs). The model is here
+for what a proof does not give: a history when a rule is wrong, and that a
+domain can always go on.
+
+**What it keeps:** votes at any prefix of the leader's log, so every way to cut
+it into frames; frames that leave before the leader's journal has them; tails
+and fast votes; promises and their reports as they stood, read at any time
+later; selection from any majority with the candidate in it; a candidate that
+binds late; Syncs installed whole; restarts that lose any part of what was not
+durable, with executions kept ahead of the journal or lost behind it; learning
+from the leader or by one's own count; a collector that counts the votes and
+answers; and one read.
+
+**What it leaves out:** a voter's memory ahead of its journal, other than the
+leader's log (a follower's step here is its durable step, before which it says
+nothing); messages as such (a step reads what was said, at any time later, any
+number of times); trimming the log; the first frame ballot after per-command
+ones; a change of voters; and results. A command here is one admission of it:
+that one command id cannot stand in a log under two admissions is the proof's.
+
+**What it checks:** `Safety` (decided logs are starts of one log, and each
+Sync starts with all that was decided below it; voters execute one order, all of
+it decided, no command twice; a read returns what was answered before it came),
+`LabelTrue` (a voter's log is what its label says, or decided) and `AnyMajorityLeads` (any majority's reports, as they stand,
+give a selection with all that was decided, whoever knows of it).
+
+A run that holds has searched its whole state graph: the constants bound it,
+and there is no bound on depth. Times are on GitHub's four-core runners, but for
+the pull-request set, which was run on two cores.
+
+| Run | Set | Voters, commands, ballots, restarts | With | States | Time |
+| --- | --- | --- | --- | --- | --- |
+| `frame-slow` | pr | 3, 2, 0-2, 1 | the slow path | 0.11M | 21 s |
+| `frame-fast` | pr | 3, 2, 0-2, 0 | the fast path | 0.05M | 16 s |
+| `frame-learn` | pr | 3, 2, 0-1, 1 | learning by one's own count | 0.11M | 40 s |
+| `frame-learn-fast` | pr | 3, 2, 0-1, 1 | the fast path, learning from the leader | 0.13M | 33 s |
+| `frame-genesis` | pr | 3, 2, 0-1, 1 | the fast path, learning from the leader, and a first leader that leads again when it finds its store unused | 0.13M | 17 s |
+| `frame-fast-crash` | weekly | 3, 2, 0-2, 1 | the fast path | 0.30M | 1 min |
+| `frame-crashes` | weekly | 3, 2, 0-2, 2 | the fast path | 0.81M | 1 min |
+| `frame-fast-ballots` | weekly | 3, 2, 0-3, 1 | the fast path | 5.91M | 11 min |
+| `frame-frontier` | weekly | 3, 2, 0-2, 1 | the fast path, learning from the leader | 4.20M | 9 min |
+| `frame-five-one` | weekly | 5, 1, 0-2, 1 | the fast path | 2.00M | 7 min |
+| `frame-five-fast` | weekly | 5, 2, 0-1, 1 | the fast path | 3.13M | 7 min |
+| `frame-reads` | weekly | 3, 1, 0-2, 1 | a read at the leader's commit, learning from the leader | 1.40M | 2 min |
+| `frame-reads-end` | weekly | 3, 1, 0-2, 1 | a read at the log's end, learning by one's own count | 3.12M | 9 min |
+| `frame-reads-collector` | weekly | 3, 1, 0-2, 0 | a read at the log's end, a collector that answers on its own count | 0.42M | 1 min |
+
+`frame-genesis-vote` is a witness, and must violate `NoVoteCountsAfterReboot`: a
+fast vote for a command that a first leader's lost proposal disagreed with
+counts once the leader boots again and proposes that command.
+
+These must violate `Safety`, each within seconds (`frame-slot-rule` the part of
+it named `SyncComplete`: a Sync lacks what a lower ballot decided). All but the
+last two leave out or replace one rule (`Broken`), and hold with the rule back:
+
+| Run | What is broken |
+| --- | --- |
+| `frame-no-label-order` | A candidate takes the longest log, whatever its label. |
+| `frame-slot-rule` | A candidate takes the newest entry at each position (review's case on [#276](https://github.com/tuplesky/tuplesky/pull/276#issuecomment-6858204830)). |
+| `frame-old-label` | A log is labelled with the ballot that first proposed it. |
+| `frame-kept-past-sync` | A voter keeps its frames past the end of a Sync. |
+| `frame-label-before-bytes` | A voter takes a Sync's label before it has the log. |
+| `frame-tail-dropped` | A selection leaves the tails out. |
+| `frame-vote-before-durable` | The leader's vote leaves before its journal has the frame. |
+| `frame-genesis-early` | A domain's first leader sends frames before a row of its own is durable, crashes, finds its store unused and leads again. |
+| `frame-start-digest` | A follower takes a frame that agrees with its log where the frame starts, and compares no further. |
+| `frame-leader-resumes` | A leader goes on with its ballot after a restart. |
+| `frame-vote-after-promise` | A voter votes after it promised a higher ballot. |
+| `frame-read-unconfirmed` | A read is answered with no majority behind the leader. |
+| `frame-read-below-sync` | A read at the leader's commit does not wait for its Sync's end. |
+| `frame-read-peer-learned` | Nothing in the rules, but a read waits for the leader's commit alone while voters learn by their own count. |
+| `frame-read-collector-answers` | As above, with voters that learn from the leader and a collector that answers on its own count. |
