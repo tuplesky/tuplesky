@@ -3624,6 +3624,67 @@ mod tests {
         );
     }
 
+    /// What a member's record of a command follows is read through its path:
+    /// a record that a voter rebound to other facts keeps it
+    /// (`Follower::rebind`, review of #487). The member voted for C after its
+    /// record of R, which follows D, and D is held by no report. C is dropped
+    /// for Y, behind D, so condition 5 keeps the rule off. With R demoted, C
+    /// waits on nothing unheld, and D is decided as nothing, where a fast
+    /// quorum may have decided C behind it.
+    #[test]
+    fn a_demoted_record_hides_what_a_fast_vote_waits_on() {
+        let epoch = ConfigurationEpoch::new(1).unwrap();
+        let voters = || (0..3).map(r).collect();
+        let source = BallotConfiguration::c2_default(epoch, ballot(0, 0), voters()).unwrap();
+        let member = (1u8..3)
+            .find(|v| source.fast_set().contains(&r(*v)))
+            .unwrap();
+        let other = 3 - member;
+        let to = ballot(1, other);
+        let config = BallotConfiguration::c2_default(epoch, to, voters()).unwrap();
+        let rules = SelectionRules {
+            leave_out_unheld: true,
+            decide_nothing: true,
+        };
+        // All on one key.
+        let (d, x, c, again, y) = (id(5), id(10), id(15), id(20), id(25));
+        for demoted in [false, true] {
+            let held = alloc::vec![
+                entry(10, Phase::Accept, alloc::vec![d], 1),
+                entry(25, Phase::Accept, alloc::vec![again], 1),
+            ];
+            let mut record = entry(20, Phase::PreAccept, alloc::vec![d], 1);
+            if demoted {
+                record.path = crate::graph::demoted_path();
+            }
+            let mut of_member = held.clone();
+            of_member.push(record);
+            of_member.push(entry(15, Phase::PreAccept, alloc::vec![again], 1));
+            let report = |replica: u8, entries: Vec<ReportEntry>| RecoveryReport {
+                replica: r(replica),
+                ballot: to,
+                committed_ballot: ballot(0, 0),
+                entries,
+            };
+            let counts = SelectionCounts::default();
+            let selected = select_counted(
+                &config,
+                &[report(member, of_member), report(other, held)],
+                &|command: &CommandId, _| *command != d,
+                &|_| None,
+                &|_: &CommandId| false,
+                rules,
+                rules.decide_nothing,
+                &counts,
+            )
+            .unwrap();
+            assert!(selected.entries.contains_key(&x) && selected.entries.contains_key(&y));
+            assert!(!selected.entries.contains_key(&c), "{selected:?}");
+            assert_eq!(selected.nothing.contains(&d), demoted, "{selected:?}");
+            assert_eq!(counts.kept_by_drop.get(), u64::from(!demoted));
+        }
+    }
+
     /// Conflicting entries `Leader::from_recovered` proposes beside each
     /// other, right after the same re-proposal, with their own
     /// dependencies and no path between them (#335 review, A2): it
