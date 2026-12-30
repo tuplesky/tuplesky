@@ -2887,7 +2887,7 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 <a id="task-d180"></a>
 ### task-d180: TIP-0003 F1: the frame log's rules as proved code, without a caller
 
-**Prerequisites:** None. TIP-0003 is accepted (#490).  
+**Prerequisites:** None.  
 **Design:** [TIP-0003](../tip-0003-perf2.md), Sections 3 and 8. What it found is in [its notes](../tip-0003-f1-notes.md).
 
 **Why.** Frames that decide need the leader's log, its votes and a takeover to follow the rules that `frame_log` proves. The TIP asks for them as pure code first, tied to that proof, so that phase F3 builds a machine on functions that are known to be right.
