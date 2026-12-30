@@ -1,7 +1,8 @@
 # TIP-0003 notes: phase F3
 
 The machine of [TIP-0003](tip-0003-perf2.md)'s frame ballots. **Being built.** The
-core is there with its simulator ([task-d182](archive/tuplesky-alpha-prs-plan.md#task-d182)); the node and `protocol_sim` are next.
+core is there with its simulator ([task-d182](archive/tuplesky-alpha-prs-plan.md#task-d182)), and the daemon runs it
+([task-d183](archive/tuplesky-alpha-prs-plan.md#task-d183)); `protocol_sim` is next.
 
 ## The parts
 
@@ -14,8 +15,9 @@ them. Those two are mostly bookkeeping for each command, which one log replaces.
    out is a row to write, a message with the row it waits for, and the decided
    log to execute. It has a simulator of its own, at three and five voters.
 2. **The node:** the core as a third `Machine` in `coord-daemon`, with
-   admission, execution, releases and reads. Nothing turns it on but a test's
-   setting, since no build knows the feature before F5.
+   admission, execution, releases and reads (`frames/replica.rs`). Nothing turns
+   it on but the tests and one cargo feature, since no released build may know
+   it before F5.
 3. **The whole system's simulator:** `protocol_sim` starts domains in a frame
    ballot, and its traces are checked against `FrameLog.tla`.
 
@@ -132,3 +134,71 @@ setting, nor those that only make repair slow, so a test of its own pins each. T
 three that pass change nothing that can be seen: a restarted voter that takes staged
 commands for journaled (they are), what would wait for a batch that is always there,
 and one of two ends that are equal after an install.
+
+## The node
+
+**What it takes from today's:** admission, execution, the applier, the releases,
+the read rounds, the peer stores' check and the flush. The machine's turn is the
+runtime's flush, so what a voter does between two flushes is one batch, or as few
+as a journal record's size allows.
+
+- **A command executes only from a batch that was given out.** Decided is not
+  enough: the leader's frames go before its own journal has them, and a follower
+  can learn of a decision in the turn that brings the command. The journal then
+  has the command's row before its execution, as rule 11 asks.
+- **An executed command's payload stays in its entries row.** The store used to
+  refuse an execution without a pending payload to move to `payload_v1` (task-d113,
+  rule (b)). Writing it there would journal each payload twice. Past the start of
+  a frame log it now takes one without, since nothing trims the entries before F5.
+  So until F5 a voter of such a domain serves nobody executed history the old way,
+  and a checkpoint of it has no payloads.
+- **For F4: that rule goes by position alone.** The store keeps the lowest start of
+  a frame log that it ever saw. TIP Section 7 lets a per-command ballot follow a
+  frame ballot that no majority installed. A voter that did install that one would
+  then take any later execution without a payload. F4 has to check that an entries
+  row covers the position, or to clear the start when such a ballot is left.
+- **The peer stores that a Sync teaches are journaled in a batch before the one
+  that installs it.** F2's notes said the same batch. Earlier does as well: a
+  crash between the two leaves a voter that knows more stores than it needs. The
+  voter records them as the Sync is installed and not at the turn's end: a wiped
+  peer that spoke in between was taken for the one that the Sync counted (reviews
+  on [#496](https://github.com/tuplesky/tuplesky/pull/496)).
+- **A promise can come late, and the voter has to follow it then.** A leader
+  promises a higher ballot only once its own log is durable, so the machine can
+  move as a batch completes and not as a message arrives. The voter around it
+  looks after each flush. Reads need the same care: a promise counts for one only
+  once it is durable.
+- **There is no evidence for each command.** Only the leader's release answers a
+  client, so the three ways to answer on it (`answer_on_release`, batched rounds,
+  releases at execution) are always on in a frame ballot.
+- **A retry key used again for another command** is refused at its execution. No
+  table of keys is kept beside the log.
+- **The whole log is in memory until F5 trims it.** The gate's memory figures
+  have to be read with that.
+
+**The measured build.** `coordd` with the cargo feature
+`frame-ballots-without-activation` starts a new domain in frame ballots. It is for
+the gate alone. Every other build refuses to open a store that has a frame log, to
+serve it or to back it up. It looks after the attach, through the read gate: a
+journal-first store has its protocol rows in the recovery map and not in the
+projection, so the rollback guard, which reads the projection, never sees them.
+`--check` opens no store, so it says nothing of it.
+
+`coord-daemon/tests/frames.rs` runs three real nodes over journal-first stores:
+commands, a repeated one, reads, a lost leader and restarts from the store, and
+random schedules of them all (`FRAME_NODE_RUNS`, 60 in CI).
+**A voter in frame ballots stops at the first batch that its journal definitely did
+not take,** whoever's it is. Today's protocol learns a lost row again. Here later
+batches rest on it and none says so: a voter could reach a Sync's label without the
+stores that the Sync counted. A review found this.
+
+Eighteen faults were put into the node, the store and the shell one at a time, and
+the tests catch 17. The other leaves out a look at the machine's ballot that the end
+of the turn repeats. Several got past the first version of the tests, so each has a
+test of its own.
+
+`coordd`'s own tests ran on the measured build too. The multi-host ones pass. Nine
+of the 88 in `tests/cli.rs` do not, and are not meant to: six restore a backup,
+which it refuses until F4, and three look for what only the old protocol writes or
+sends (a command's own records, a proposal sent early). So does one in
+`tests/jepsen_shim.rs`, which restores a backup.

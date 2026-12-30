@@ -1987,7 +1987,7 @@ fn a_marked_submission_refused_before_initialization_leaves_no_mark() {
         let machine = w.voters[1].node().machine();
         let in_table = match machine {
             Machine::Follower(f) => f.table().record(&command).is_some(),
-            Machine::Leader(_) => unreachable!("replica 1 follows"),
+            _ => unreachable!("replica 1 follows"),
         };
         assert_eq!(
             machine.answers_on_release(&command),
@@ -2516,7 +2516,7 @@ fn an_early_solicit_to_a_voter_not_leading_changes_nothing() {
 fn relayed_taken<P: Persistence>(w: &Cluster<P>, i: usize) -> u64 {
     match w.voters[i].node().machine() {
         Machine::Follower(f) => f.relayed_taken(),
-        Machine::Leader(_) => 0,
+        _ => 0,
     }
 }
 

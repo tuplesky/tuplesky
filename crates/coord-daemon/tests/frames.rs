@@ -1,0 +1,1213 @@
+//! A domain in frame ballots (TIP-0003 phase F3), as `coordd` runs its voters:
+//! the real node over journal-first stores, with time and links under the test.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use coord_collector::wire::{
+    ReadV1, SubmitV1, decode_evidence, decode_read_answer, decode_release, read_frame, submit_frame,
+};
+use coord_collector::{KIND_EVIDENCE, KIND_RELEASE, MonotonicMillis, ReadOutcomeV1};
+use coord_consensus::frames::machine::Limits;
+use coord_consensus::frames::replica::{Replica, ReplicaConfig, start_of};
+use coord_consensus::frames::rows::{EntriesRowV1, LogRowV1};
+use coord_consensus::frames::wire::{FrameMessage, LogEntry, Place};
+use coord_consensus::{ConfigurationIdentity, ProtocolMessage, ReplicaRole};
+use coord_core::effect::{BootId, PeerId};
+use coord_core::event::PeerProvenance;
+use coord_core::outbox::BarrierAllocator;
+use coord_daemon::mailbox::{Ingress, IngressBudget};
+use coord_daemon::node::{Machine, Node, Outbound};
+use coord_daemon::peer_store::PeerStores;
+use coord_daemon::reads::ROUND_SPACING_MILLIS;
+use coord_daemon::voter::{Origin, Voter};
+use coord_journal_api::stream::ShardId;
+use coord_membership::genesis::{GenesisManifest, VoterSeed};
+use coord_membership::membership::Membership;
+use coord_state::policy::{Action as PolicyAction, KeyInterval, PolicyRule};
+use coord_storage::journaled::{JournalLimits, JournaledStore, Submission, TransitionKind};
+use coord_storage::policy::{bootstrap_session, rule_update};
+use coord_storage::protocol::{FrameLogRows, executed_between, read_frame_log, read_promise};
+use coord_storage::views::ViewBudget;
+use coord_storage::{Applier, JournaledDomain, Persistence};
+use coord_store_testkit::journal::{AppendScript, ModelJournal};
+use coord_store_testkit::model::ModelEngine;
+use coord_types::identity::Digest32;
+use coord_types::ids::{
+    Ballot, ClientInstanceId, ClusterId, ConfigurationEpoch, DomainId, NamespaceId, PolicyRuleId,
+    PrincipalId, ReplicaId, ReplicaIncarnation, RequestSequence, SessionId, StoreInstanceId,
+};
+use coord_types::logical_v1::{CanonicalOperation, KeyRange, LogicalRequest, PutOp, RangeOp};
+use coord_types::wire_v1::{Frame, FrameReader, PeerRole, RequestV1};
+use coord_types::{CommandId, RetryKey};
+
+const NS: NamespaceId = NamespaceId([5; 16]);
+const SESSION: SessionId = SessionId([3; 16]);
+const ALICE: PrincipalId = PrincipalId([0xa; 16]);
+const CLUSTER: ClusterId = ClusterId([1; 16]);
+const DOMAIN: DomainId = DomainId([2; 16]);
+const FRONTEND: PeerId = PeerId {
+    replica: ReplicaId([0xf0; 16]),
+    incarnation: ReplicaIncarnation::ZERO,
+};
+
+type Journaled = JournaledDomain<ModelJournal, ModelEngine>;
+
+fn r(i: u8) -> ReplicaId {
+    ReplicaId([i; 16])
+}
+
+fn inc() -> ReplicaIncarnation {
+    ReplicaIncarnation::new(1).unwrap()
+}
+
+fn epoch() -> ConfigurationEpoch {
+    ConfigurationEpoch::new(1).unwrap()
+}
+
+fn ballot() -> Ballot {
+    Ballot {
+        epoch: epoch(),
+        number: 0,
+        leader: r(0),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(A[((n >> (18 - 6 * i)) & 0x3f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn membership() -> Membership {
+    let manifest = GenesisManifest {
+        cluster: hex(&CLUSTER.0),
+        domain: hex(&DOMAIN.0),
+        epoch: 1,
+        voters: (0u8..3)
+            .map(|n| VoterSeed {
+                node: hex(&[n; 16]),
+                incarnation: 1,
+                public_key: b64url(&[n + 1; 32]),
+            })
+            .collect(),
+        issuer_roots: vec![b64url(&[0xca; 8])],
+        wif_rules: vec![serde_json::json!({ "issuer": "test" })],
+        admin: hex(&[0xa; 16]),
+        protocol_version: 1,
+        features: Vec::new(),
+        restores: None,
+    };
+    Membership::from_genesis(&manifest).expect("membership")
+}
+
+fn identity(me: u8) -> ConfigurationIdentity {
+    ConfigurationIdentity {
+        cluster: CLUSTER,
+        domain: DOMAIN,
+        epoch: epoch(),
+        voters: (0..3).map(r).collect(),
+        replica: r(me),
+        incarnation: inc(),
+        store: StoreInstanceId(r(me).0),
+        role: ReplicaRole::Voter,
+    }
+}
+
+fn bootstrap_updates() -> Vec<coord_core::effect::StoreUpdate> {
+    let mut updates = bootstrap_session(&SESSION, ALICE, 64, true).unwrap();
+    for (i, action) in PolicyAction::ALL.iter().enumerate() {
+        updates.push(
+            rule_update(
+                &PolicyRuleId([i as u8 + 1; 16]),
+                &PolicyRule {
+                    principal: ALICE,
+                    action: *action,
+                    namespace: NS,
+                    interval: KeyInterval {
+                        lower: vec![],
+                        upper: Some(b"z".to_vec()),
+                    },
+                },
+            )
+            .unwrap(),
+        );
+    }
+    updates
+}
+
+/// A bootstrapped journal-first store, `coordd`'s serving profile.
+fn journaled_applier(boot: BootId, me: ReplicaId) -> Applier<Journaled> {
+    let mut store = JournaledStore::open(
+        ModelJournal::new(),
+        CLUSTER,
+        me,
+        inc(),
+        boot,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    store
+        .attach(DOMAIN, ShardId::new(0).unwrap(), ModelEngine::new())
+        .unwrap();
+    let mut alloc = BarrierAllocator::new(inc(), boot);
+    let base = store.application_base(DOMAIN).unwrap();
+    let stamp = Ballot {
+        epoch: base.configuration,
+        number: 0,
+        leader: r(0),
+    };
+    store
+        .submit(Submission {
+            domain: DOMAIN,
+            ballot: stamp,
+            kind: TransitionKind::Application {
+                position: base.execution_position.checked_next().unwrap(),
+                revision: None,
+                result_digest: Digest32([0; 32]),
+            },
+            batch: coord_core::effect::PersistBatch {
+                barrier: alloc.allocate(),
+                base: Some(base),
+                updates: bootstrap_updates(),
+            },
+        })
+        .unwrap();
+    store.flush().unwrap();
+    let domain = JournaledDomain::new(store, DOMAIN, stamp).expect("attached");
+    Applier::new(domain, alloc).unwrap()
+}
+
+fn retry_key(sequence: u64) -> RetryKey {
+    RetryKey {
+        cluster_id: CLUSTER,
+        domain_id: DOMAIN,
+        session_id: SESSION,
+        client_instance_id: ClientInstanceId([4; 16]),
+        request_sequence: RequestSequence::new(sequence).unwrap(),
+    }
+}
+
+/// Commands from these on are of 64 KiB, and of 1 MiB.
+const LARGE: u64 = 10_000;
+const LARGEST: u64 = 20_000;
+
+fn put(sequence: u64) -> LogicalRequest {
+    let mut value = format!("v{sequence}").into_bytes();
+    value.resize(
+        match sequence {
+            ..LARGE => value.len(),
+            LARGE..LARGEST => 64 * 1024,
+            LARGEST.. => 1024 * 1024 - 1024,
+        },
+        0,
+    );
+    let mut logical = LogicalRequest::new(
+        NS,
+        CanonicalOperation::Put(PutOp {
+            key: b"k".to_vec(),
+            value,
+            lease: None,
+            prev_kv: false,
+        }),
+    );
+    logical.canonicalize();
+    logical
+}
+
+fn command(sequence: u64) -> CommandId {
+    CommandId::derive(&retry_key(sequence), &put(sequence)).unwrap()
+}
+
+fn frame(bytes: &[u8]) -> Frame {
+    let mut reader = FrameReader::new();
+    reader.push(bytes).expect("bounded");
+    reader.next_frame().expect("well formed").expect("complete")
+}
+
+/// One `Submit` frame, as a collector puts it on the wire, for every voter or
+/// for the leader alone.
+fn submission(sequence: u64, relayed: bool) -> Frame {
+    let bytes = submit_frame(&SubmitV1 {
+        receipt: coord_core::AdmissionFacts {
+            attested: coord_core::AttestedAdmission {
+                cluster: CLUSTER,
+                domain: DOMAIN,
+                session: SESSION,
+                rule_generation: 1,
+                scope_ceiling: u32::MAX,
+                receipt_id: Digest32([7; 32]),
+                admitted_at_ticks: 0,
+            },
+            establishing: None,
+        },
+        request: RequestV1::new(retry_key(sequence), &put(sequence), 0, 0).unwrap(),
+    });
+    let mut frame = frame(&bytes.expect("submit frame"));
+    if relayed {
+        frame.version = coord_collector::VERSION_RELAYED;
+    }
+    frame
+}
+
+/// A current read of the one key.
+fn read(sequence: u64, ballot: Ballot) -> Frame {
+    let mut logical = LogicalRequest::new(
+        NS,
+        CanonicalOperation::Range(RangeOp {
+            range: KeyRange {
+                key: b"k".to_vec(),
+                range_end: None,
+            },
+            revision: None,
+            limit: 1,
+            keys_only: false,
+            count_only: false,
+        }),
+    );
+    logical.canonicalize();
+    let request = RequestV1::new(retry_key(sequence), &logical, 0, 0).unwrap();
+    frame(&read_frame(&ReadV1 { ballot, request }).expect("a read frame"))
+}
+
+/// Voter `me` over what its store has: a new one's, or a crashed one's.
+fn voter_over(me: u8, boot: BootId, mut applier: Applier<Journaled>) -> Voter<Journaled> {
+    let executed = applier.store().application_base().execution_position;
+    let gated = applier.store().reader().snapshot().expect("a snapshot");
+    let budget = ViewBudget::default();
+    let rows = read_frame_log(gated.view(), epoch(), budget).expect("the log's rows");
+    let promise = read_promise(gated.view(), epoch()).expect("the promise's row");
+    drop(gated);
+    let config = ReplicaConfig {
+        identity: identity(me),
+        frontend: FRONTEND,
+        capacity: 256,
+        start: executed,
+        limits: Limits::default(),
+    };
+    let replica = match (rows, promise) {
+        (
+            Some(FrameLogRows {
+                log,
+                entries,
+                staged,
+            }),
+            Some(promise),
+        ) => {
+            let at = (promise.promised, executed);
+            Replica::restore(config, at, &log, entries, staged).expect("its own rows")
+        }
+        (None, None) => Replica::new(config, ballot(), true).expect("a voter"),
+        other => panic!("half of a log: {other:?}"),
+    };
+    let promised = replica.promised();
+    let stores = PeerStores::new(inc(), boot);
+    applier.store_mut().follow_ballot(promised);
+    let mut node = Node::new(Machine::Frame(Box::new(replica)), applier, FRONTEND);
+    node.keep_peer_stores(stores);
+    let ingress = Ingress::new(
+        &membership(),
+        r(me),
+        PeerRole::Frontend,
+        IngressBudget::default(),
+    )
+    .expect("a committed voter");
+    let mut voter = Voter::new(node, ingress, (CLUSTER, DOMAIN), promised);
+    voter.boot(boot, inc()).expect("boot");
+    voter
+}
+
+struct Cluster {
+    voters: Vec<Voter<Journaled>>,
+    peers: VecDeque<(usize, PeerProvenance, Vec<u8>)>,
+    boots: u8,
+    /// How often each command was released, and its position.
+    released: BTreeMap<CommandId, (u64, usize)>,
+    refused: Vec<CommandId>,
+    reads: Vec<ReadOutcomeV1>,
+    /// A voter that nothing reaches.
+    down: Option<usize>,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        let voters = (0..3u8).map(|me| {
+            let boot = BootId([me + 1; 16]);
+            voter_over(me, boot, journaled_applier(boot, r(me)))
+        });
+        let mut cluster = Cluster {
+            voters: voters.collect(),
+            peers: VecDeque::new(),
+            boots: 3,
+            released: BTreeMap::new(),
+            refused: Vec::new(),
+            reads: Vec::new(),
+            down: None,
+        };
+        cluster.settle();
+        cluster
+    }
+
+    fn carry(&mut self, from: usize, out: Outbound) {
+        for bytes in &out.frontend {
+            let frame = frame(bytes);
+            match frame.kind {
+                KIND_RELEASE => {
+                    let result = decode_release(&frame).unwrap();
+                    let position = result.established().position().get();
+                    let entry = self
+                        .released
+                        .entry(result.established().command())
+                        .or_insert((position, 0));
+                    assert_eq!(entry.0, position, "one position for a command");
+                    entry.1 += 1;
+                }
+                KIND_EVIDENCE => match decode_evidence(&frame).unwrap() {
+                    ProtocolMessage::Refused { command, .. } => self.refused.push(command),
+                    other => panic!("a vote for the collector: {other:?}"),
+                },
+                other => panic!("{other}"),
+            }
+        }
+        for (_, bytes) in &out.reads {
+            let answer = decode_read_answer(&frame(bytes)).expect("a read answer");
+            self.reads.push(answer.outcome);
+        }
+        if let Machine::Frame(replica) = self.voters[from].node().machine() {
+            assert_eq!(replica.quorum().ballot(), replica.machine().label());
+        }
+        let provenance = self.voters[from].provenance();
+        for (to, frame) in out.peer {
+            let to = usize::from(to.replica.0[0]);
+            self.peers.push_back((to, provenance, frame));
+        }
+    }
+
+    /// The collector sends `sequence` to these voters.
+    fn submit(&mut self, sequence: u64, to: &[usize], relayed: bool) {
+        for &i in to {
+            let frame = submission(sequence, relayed);
+            let out = self.voters[i]
+                .on_submission(PeerRole::Frontend, &frame, Origin::Connection(7))
+                .expect("driven")
+                .expect("admitted");
+            self.carry(i, out);
+        }
+    }
+
+    /// The voter's flush, as `coordd`'s loop does it.
+    fn flush(&mut self, i: usize) {
+        while self.voters[i].owes_flush() {
+            let out = self.voters[i].flush().expect("flushed");
+            self.carry(i, out);
+            let out = self.voters[i].finish().expect("finished");
+            self.carry(i, out);
+            let out = self.voters[i].follow_machine().expect("followed");
+            self.carry(i, out);
+        }
+    }
+
+    fn deliver(&mut self) -> bool {
+        let Some((to, provenance, bytes)) = self.peers.pop_front() else {
+            return false;
+        };
+        if self.down != Some(to) && self.down != Some(usize::from(provenance.from().0[0])) {
+            let out = self.voters[to].on_peer(provenance, bytes).expect("driven");
+            self.carry(to, out);
+        }
+        true
+    }
+
+    fn settle(&mut self) {
+        loop {
+            for i in 0..3 {
+                self.flush(i);
+            }
+            if !self.deliver() {
+                return;
+            }
+        }
+    }
+
+    /// What seems lost is said again, until all is quiet.
+    fn repair(&mut self) {
+        for _ in 0..12 {
+            for i in 0..3 {
+                let out = self.voters[i].resend_proposals().expect("resent");
+                self.carry(i, out);
+            }
+            self.settle();
+        }
+    }
+
+    fn campaign(&mut self, i: usize) {
+        if let Some((_, out)) = self.voters[i].campaign().expect("driven") {
+            self.carry(i, out);
+        }
+    }
+
+    /// The voter stops where it is, and starts from its store.
+    fn restart(&mut self, i: usize) {
+        self.boots += 1;
+        let boot = BootId([self.boots; 16]);
+        let me = i as u8;
+        let next = Cluster::new_voter_after(self.voters.remove(i), me, boot);
+        self.voters.insert(i, next);
+    }
+
+    fn new_voter_after(voter: Voter<Journaled>, me: u8, boot: BootId) -> Voter<Journaled> {
+        let store = voter.into_node().into_applier().into_store().into_store();
+        let (journal, mut engines) = store.into_parts();
+        let (_, engine) = engines.pop().expect("one domain");
+        let limits = JournalLimits::default();
+        let mut store = JournaledStore::open(journal, CLUSTER, r(me), inc(), boot, limits).unwrap();
+        store
+            .attach(DOMAIN, ShardId::new(0).unwrap(), engine)
+            .unwrap();
+        let domain = JournaledDomain::new(store, DOMAIN, ballot()).expect("attached");
+        let applier = Applier::new(domain, BarrierAllocator::new(inc(), boot)).unwrap();
+        voter_over(me, boot, applier)
+    }
+
+    /// The commands that the voter's store has as executed, in order.
+    fn executed(&self, i: usize) -> Vec<CommandId> {
+        let gated = self.voters[i].node().applier().read_view().unwrap();
+        let through = self.voters[i].node().machine().executed_through();
+        let start = coord_types::ids::ExecutionPosition::ZERO;
+        let rows = executed_between(
+            gated.view(),
+            start,
+            through,
+            usize::MAX,
+            ViewBudget::default(),
+        );
+        let rows = rows.expect("executed rows").into_iter();
+        rows.map(|(_, row)| row.command).collect()
+    }
+
+    /// A client's read comes to voter 0.
+    fn read_at_leader(&mut self, sequence: u64) {
+        let read = read(sequence, ballot());
+        let out = self.voters[0].on_read(&read, Origin::Connection(9), MonotonicMillis::ZERO);
+        self.carry(0, out);
+    }
+
+    /// Voter 0 answers the reads whose wait is over.
+    fn pump(&mut self) {
+        let out = self.voters[0].pump_reads(MonotonicMillis::ZERO.plus(ROUND_SPACING_MILLIS));
+        self.carry(0, out);
+    }
+
+    fn leader(&self) -> Option<usize> {
+        self.voters.iter().position(Voter::leads)
+    }
+}
+
+const ALL: [usize; 3] = [0, 1, 2];
+
+/// Commands go through every voter's log and are answered on the leader's
+/// release alone, whether every voter had them or only the leader.
+#[test]
+fn commands_execute_everywhere_and_are_released_once() {
+    let mut w = Cluster::new();
+    assert_eq!(w.leader(), Some(0));
+    for sequence in 1..=20 {
+        w.submit(
+            sequence,
+            if sequence % 2 == 0 { &[0] } else { &ALL },
+            sequence % 2 == 0,
+        );
+        if sequence % 5 == 0 {
+            w.settle();
+        }
+    }
+    w.settle();
+    let commands: Vec<_> = (1..=20).map(command).collect();
+    for i in ALL {
+        assert_eq!(w.executed(i), commands, "voter {i}");
+    }
+    assert_eq!(w.released.len(), 20);
+    assert!(w.released.values().all(|(_, times)| *times == 1));
+    assert!(w.refused.is_empty());
+
+    // Asked again, the leader answers from its record.
+    w.submit(7, &[0], true);
+    w.settle();
+    let out = w.voters[0].pump_reads(MonotonicMillis::ZERO);
+    w.carry(0, out);
+    assert_eq!(w.released[&command(7)].1, 2);
+    // A follower that a submission was relayed to says that it does not lead,
+    // whether its log has the command or not.
+    w.submit(21, &[2], true);
+    w.submit(7, &[2], true);
+    assert_eq!(w.refused, [command(21), command(7)]);
+}
+
+/// Rule 12: a read waits for what the log had when it came, and for a majority
+/// that confirms the ballot after that.
+#[test]
+fn a_read_waits_for_the_log_and_a_majority() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    // Proposed, and not decided.
+    let out = w.voters[0].on_read(
+        &read(2, ballot()),
+        Origin::Connection(9),
+        MonotonicMillis::ZERO,
+    );
+    assert!(out.reads.is_empty() && !out.peer.is_empty());
+    w.carry(0, out);
+    let later = MonotonicMillis::ZERO.plus(ROUND_SPACING_MILLIS);
+    let out = w.voters[0].pump_reads(later);
+    w.carry(0, out);
+    assert!(w.reads.is_empty());
+    w.settle();
+    let out = w.voters[0].pump_reads(later);
+    w.carry(0, out);
+    let [ReadOutcomeV1::Served { response }] = &w.reads[..] else {
+        panic!("{:?}", w.reads);
+    };
+    let response: coord_state::Response = postcard::from_bytes(response).unwrap();
+    let coord_state::Outcome::Range { items, .. } = response.outcome else {
+        panic!("{response:?}");
+    };
+    assert_eq!(items[0].entry.value, b"v1");
+}
+
+/// A read's round can come back before what the log had is decided. It still
+/// waits for that.
+#[test]
+fn a_confirmed_read_waits_for_what_the_log_had() {
+    let mut w = Cluster::new();
+    w.submit(1, &[0], false);
+    w.flush(0);
+    w.peers.clear();
+    w.read_at_leader(2);
+    w.settle();
+    w.pump();
+    assert!(w.reads.is_empty(), "{:?}", w.reads);
+    w.repair();
+    w.pump();
+    assert!(matches!(w.reads[..], [ReadOutcomeV1::Served { .. }]));
+}
+
+/// A leader that others left, and that does not know it yet, answers no read:
+/// who promised another ballot does not confirm its own.
+#[test]
+fn a_leader_that_was_left_answers_no_read() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.down = Some(0);
+    w.campaign(1);
+    w.repair();
+    assert!(w.voters[1].leads());
+    w.down = None;
+    assert!(w.voters[0].leads(), "it heard of nothing");
+    w.read_at_leader(2);
+    while w.deliver() {}
+    w.pump();
+    assert!(w.reads.is_empty(), "{:?}", w.reads);
+}
+
+/// Rule 11: a follower that hears a frame and its decision in one turn executes
+/// nothing before it gives out the frame's row.
+#[test]
+fn a_command_executes_after_its_row_is_given_out() {
+    let mut w = Cluster::new();
+    w.submit(1, &[0], false);
+    let mut held = VecDeque::new();
+    loop {
+        w.flush(0);
+        w.flush(2);
+        let (mine, others) = w.peers.drain(..).partition(|m| m.0 == 1);
+        w.peers = others;
+        held.extend::<VecDeque<_>>(mine);
+        if !w.deliver() {
+            break;
+        }
+    }
+    assert_eq!(w.executed(0), [command(1)]);
+    w.peers = held;
+    while w.deliver() {}
+    assert!(w.voters[1].owes_flush());
+    let voter = &mut w.voters[1];
+    let Machine::Frame(replica) = voter.node().machine() else {
+        unreachable!()
+    };
+    assert_eq!(replica.machine().decided(), 1, "it knows the decision");
+    assert_eq!(voter.node().machine().next_executable(), None);
+    w.settle();
+    assert_eq!(w.executed(1), [command(1)]);
+}
+
+/// A follower that restarts goes on in the ballot it was in. Its store knows from
+/// the rows alone that the payloads are in a frame log.
+#[test]
+fn a_follower_restarts_within_its_ballot() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.restart(1);
+    w.submit(2, &ALL, false);
+    w.repair();
+    assert_eq!(w.voters[1].node().machine().promised().number, 0);
+    assert_eq!(w.executed(1), [command(1), command(2)]);
+}
+
+/// The leader is lost. Another voter goes on with its log, and answers what the
+/// first one left without an answer.
+#[test]
+fn another_voter_goes_on_with_the_log() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.submit(2, &ALL, false);
+    w.flush(0);
+    w.deliver();
+    w.down = Some(0);
+    w.settle();
+    w.campaign(1);
+    w.repair();
+    assert_eq!(
+        w.leader(),
+        Some(0).filter(|_| w.voters[0].leads()).or(Some(1))
+    );
+    assert!(w.voters[1].leads());
+    for sequence in 2..=5 {
+        w.submit(sequence, &[1, 2], false);
+    }
+    w.settle();
+    // The first one comes back, and follows.
+    w.down = None;
+    w.restart(0);
+    w.repair();
+    assert_eq!(w.leader(), Some(1));
+    let commands: Vec<_> = (1..=5).map(command).collect();
+    for i in ALL {
+        assert_eq!(w.executed(i), commands, "voter {i}");
+    }
+    assert!(commands.iter().all(|c| w.released.contains_key(c)));
+}
+
+/// A Sync teaches its followers the stores that its majority reported from
+/// (task-d121, C1). A voter that heard nothing of the campaign knows them once
+/// the Sync is installed, from its rows too.
+#[test]
+fn a_sync_teaches_the_stores_it_counted() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.down = Some(0);
+    w.campaign(1);
+    w.repair();
+    w.down = None;
+    let stored = |w: &Cluster| {
+        let gated = w.voters[0].node().applier().read_view().unwrap();
+        coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(2), inc()).unwrap()
+    };
+    assert_eq!(stored(&w), None);
+    // Voter 2 says nothing, so only the Sync can tell of its store.
+    w.down = Some(2);
+    w.repair();
+    assert_eq!(w.voters[0].node().machine().promised().number, 1);
+    let store = w.voters[2].node().machine().identity().store;
+    assert_eq!(stored(&w).map(|row| row.store), Some(store));
+}
+
+/// Two decisions differ. The voter goes no further, and its runtime hears why.
+#[test]
+fn a_voter_whose_decisions_differ_stops() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    let start = w.voters[1].node().machine().executed_through();
+    let message = ProtocolMessage::FrameLog(FrameMessage::Decided {
+        ballot: ballot(),
+        through: Place {
+            position: start,
+            digest: Digest32([9; 32]),
+        },
+    });
+    let provenance = PeerProvenance::from_local_voter(r(0), inc());
+    let voter = &mut w.voters[1];
+    let stopped = voter
+        .on_peer(provenance, message.encode())
+        .and_then(|_| voter.flush());
+    let error = stopped.expect_err("it stops").to_string();
+    assert!(error.contains("Decided"), "{error}");
+}
+
+/// A voter that has to stop executes nothing more, though its turn had come.
+#[test]
+fn a_voter_that_stops_executes_nothing() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.submit(2, &ALL, false);
+    let start = w.voters[1].node().machine().executed_through();
+    loop {
+        w.flush(0);
+        w.flush(2);
+        while w.deliver() {}
+        if w.executed(0).len() == 2 {
+            break;
+        }
+        // Voter 1 gives out its rows, and does not execute.
+        let out = w.voters[1].flush().expect("flushed");
+        w.carry(1, out);
+    }
+    while w.voters[1].node().machine().next_executable().is_none() {
+        let out = w.voters[1].flush().expect("flushed");
+        w.carry(1, out);
+        while w.deliver() {}
+    }
+    let voter = &mut w.voters[1];
+    let bad = ProtocolMessage::FrameLog(FrameMessage::Decided {
+        ballot: ballot(),
+        through: Place {
+            position: start,
+            digest: Digest32([9; 32]),
+        },
+    });
+    let from = PeerProvenance::from_local_voter(r(0), inc());
+    assert!(voter.on_peer(from, bad.encode()).is_err());
+    assert_eq!(voter.node().machine().next_executable(), None);
+}
+
+fn campaign_of(w: &Cluster, i: usize, number: u64) -> (PeerProvenance, Ballot, Vec<u8>) {
+    let machine = w.voters[i].node().machine();
+    let ballot = Ballot {
+        epoch: epoch(),
+        number,
+        leader: r(i as u8),
+    };
+    let asks = ProtocolMessage::NewLeader {
+        ballot,
+        executed: machine.executed_through(),
+        store: machine.identity().store,
+    };
+    let from = PeerProvenance::from_local_voter(r(i as u8), inc());
+    (from, ballot, asks.encode())
+}
+
+/// What voter 0 knows of the store of voter 2.
+fn known(w: &Cluster) -> Option<StoreInstanceId> {
+    let gated = w.voters[0].node().applier().read_view().unwrap();
+    let row = coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(2), inc());
+    row.unwrap().map(|row| row.store)
+}
+
+fn label_of(w: &Cluster, i: usize) -> Ballot {
+    match w.voters[i].node().machine() {
+        Machine::Frame(replica) => replica.machine().label(),
+        _ => unreachable!(),
+    }
+}
+
+/// Voter 0 has just installed the Sync of voter 1's ballot, in the turn it is in.
+/// The Sync counted voter 2, whose store voter 0 did not know.
+fn sync_that_counts() -> (Cluster, Ballot) {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.down = Some(0);
+    w.campaign(1);
+    w.repair();
+    w.down = Some(2);
+    let next = w.voters[1].ballot();
+    // It promised the ballot before: moving to another one ends a turn.
+    let (from, asked, asks) = campaign_of(&w, 1, next.number);
+    assert_eq!(asked, next);
+    let out = w.voters[0].on_peer(from, asks).expect("driven");
+    w.carry(0, out);
+    w.flush(0);
+    w.peers.clear();
+    assert_eq!(known(&w), None);
+    let out = w.voters[1].resend_proposals().expect("resent");
+    w.carry(1, out);
+    w.flush(1);
+    while label_of(&w, 0) != next {
+        assert!(w.deliver(), "no Sync came");
+    }
+    w.peers.clear();
+    (w, next)
+}
+
+/// The same as soon as the Sync is installed: what its owner says next, before
+/// the turn ends or after, does not put another store in that one's place.
+#[test]
+fn a_counted_store_is_known_before_the_turn_ends() {
+    for flush_between in [false, true] {
+        let (mut w, next) = sync_that_counts();
+        if flush_between {
+            w.flush(0);
+        }
+        let say = |w: &mut Cluster, store: StoreInstanceId| {
+            let machine = w.voters[2].node().machine();
+            let report = ProtocolMessage::FrameLog(FrameMessage::Report {
+                ballot: Ballot {
+                    number: next.number + 1,
+                    leader: r(0),
+                    ..next
+                },
+                replica: r(2),
+                store,
+                label: ballot(),
+                executed: machine.executed_through(),
+                log: None,
+            });
+            let from = PeerProvenance::from_local_voter(r(2), inc());
+            let out = w.voters[0].on_peer(from, report.encode()).expect("driven");
+            w.carry(0, out);
+            w.flush(0);
+        };
+        let counted = w.voters[2].node().machine().identity().store;
+        for _ in 0..2 {
+            say(&mut w, StoreInstanceId([0x77; 16]));
+            assert_eq!(known(&w), Some(counted));
+            w.restart(0);
+        }
+    }
+}
+
+/// Reviewer's case on #496: the row of a store that a Sync counted is lost, by an
+/// append of its own that fails once. The voter does not go on to that Sync's
+/// label: it stops, and is where it was when it comes back.
+#[test]
+fn a_lost_batch_stops_the_voter() {
+    let (mut w, next) = sync_that_counts();
+    let store = w.voters[0].node_mut().applier_mut().store_mut().store_mut();
+    let journal = store.journal_mut().expect("no append out");
+    journal.script_append(AppendScript::DefinitelyNotCommitted);
+    assert!(w.voters[0].flush().is_err());
+    w.restart(0);
+    assert_eq!(label_of(&w, 0), ballot());
+    // The Sync comes again, and teaches the store.
+    while label_of(&w, 0) != next {
+        let out = w.voters[1].resend_proposals().expect("resent");
+        w.carry(1, out);
+        w.flush(1);
+        assert!(w.deliver(), "no Sync came");
+    }
+    w.flush(0);
+    let counted = w.voters[2].node().machine().identity().store;
+    assert_eq!(known(&w), Some(counted));
+}
+
+/// A voter that crashed within a large install starts from the staged rows of its
+/// log row's ballot, whatever others there are, and moves them.
+#[test]
+fn a_voter_starts_from_staged_rows() {
+    let start = coord_types::ids::ExecutionPosition::ZERO;
+    let mut place = start_of(&DOMAIN, start);
+    let (first, mut parts) = (place, Vec::new());
+    for sequence in 1..=3 {
+        let entries = vec![LogEntry::Nothing(command(sequence))];
+        let after = place;
+        place = after.after(&entries).unwrap();
+        let accepted = Some(ballot());
+        let row = EntriesRowV1 {
+            before: after.digest,
+            entries,
+            accepted,
+        };
+        parts.push((after, row));
+    }
+    let log = LogRowV1 {
+        label: ballot(),
+        start: first,
+        accepted: place,
+        staged: Some(parts[1].0),
+    };
+    let other = Ballot {
+        number: 7,
+        ..ballot()
+    };
+    let part = |i: usize| (parts[i].0.position, parts[i].1.clone());
+    let staged = [(ballot(), 1), (ballot(), 2), (other, 0)];
+    let staged = staged.map(|(ballot, i)| (ballot, part(i).0, part(i).1));
+    let config = ReplicaConfig {
+        identity: identity(1),
+        frontend: FRONTEND,
+        capacity: 256,
+        start,
+        limits: Limits::default(),
+    };
+    let rows = vec![part(0)];
+    let replica = Replica::restore(config, (other, start), &log, rows, staged.to_vec());
+    let replica = replica.expect("a log");
+    let log: Vec<_> = replica.machine().entries().iter().collect();
+    assert_eq!(
+        log,
+        parts.iter().flat_map(|p| &p.1.entries).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        replica.machine().journaled(),
+        1,
+        "the others are being moved"
+    );
+}
+
+/// Reviews' case on #496: a turn is larger than a journal record.
+#[test]
+fn large_commands_of_one_turn_take_several_records() {
+    let mut w = Cluster::new();
+    let commands: Vec<u64> = (LARGEST..LARGEST + 10).collect();
+    for sequence in &commands {
+        w.submit(*sequence, &[0], false);
+    }
+    w.repair();
+    let commands: Vec<_> = commands.into_iter().map(command).collect();
+    for i in ALL {
+        assert_eq!(w.executed(i), commands, "voter {i}");
+    }
+}
+
+/// And a voter that was away lacks more than a record takes, in the same ballot
+/// or in another one. It comes back, through restarts too.
+#[test]
+fn a_voter_comes_back_from_a_long_absence() {
+    for another_ballot in [false, true] {
+        let mut w = Cluster::new();
+        w.submit(1, &ALL, false);
+        w.settle();
+        w.down = Some(1);
+        let mut commands = vec![command(1)];
+        for sequence in LARGE..LARGE + 150 {
+            w.submit(sequence, &[0, 2], false);
+            commands.push(command(sequence));
+            if sequence % 50 == 49 {
+                w.settle();
+            }
+        }
+        w.settle();
+        if another_ballot {
+            w.campaign(2);
+            w.settle();
+            assert!(w.voters[2].leads());
+        }
+        w.down = None;
+        for round in 0..40 {
+            if round % 4 == 3 && round < 16 {
+                w.restart(1);
+            }
+            for i in ALL {
+                let out = w.voters[i].resend_proposals().expect("resent");
+                w.carry(i, out);
+                w.flush(i);
+            }
+            // It stops with messages and commands on their way.
+            for _ in 0..if round < 16 { 9 } else { usize::MAX } {
+                if !w.deliver() {
+                    break;
+                }
+                for i in ALL {
+                    w.flush(i);
+                }
+            }
+        }
+        for i in ALL {
+            assert!(w.executed(i) == commands, "voter {i}, {another_ballot}");
+        }
+    }
+}
+
+/// A leader promises a higher ballot once its own log is durable. The voter
+/// follows in that flush, before the promise's row is given out.
+#[test]
+fn a_voter_follows_a_promise_that_waited_for_its_log() {
+    let mut w = Cluster::new();
+    w.submit(1, &[0], false);
+    let (from, asked, asks) = campaign_of(&w, 2, 1);
+    let out = w.voters[0].on_peer(from, asks).expect("driven");
+    w.carry(0, out);
+    assert_eq!(w.voters[0].node().machine().promised(), ballot());
+    assert_eq!(w.voters[0].ballot(), ballot());
+    let out = w.voters[0].flush().expect("flushed");
+    w.carry(0, out);
+    assert_eq!(w.voters[0].node().machine().promised(), asked);
+    assert_eq!(w.voters[0].ballot(), asked);
+}
+
+/// A Sync whose log is still on its way is given up when its leader turns out to
+/// have another store than it counted for itself (task-d121, C4).
+#[test]
+fn a_sync_on_its_way_is_refused_for_another_store() {
+    let mut w = Cluster::new();
+    w.down = Some(0);
+    w.submit(1, &[1, 2], false);
+    w.settle();
+    w.campaign(1);
+    w.settle();
+    w.submit(2, &[1, 2], false);
+    w.settle();
+    w.campaign(2);
+    w.settle();
+    assert!(w.voters[2].leads());
+    w.down = None;
+    // The Sync comes, and what it asks for does not.
+    let held = |w: &Cluster| match w.voters[0].node().machine() {
+        Machine::Frame(replica) => replica.held_sync().map(|(ballot, _)| ballot),
+        _ => unreachable!(),
+    };
+    let out = w.voters[2].resend_proposals().expect("resent");
+    w.carry(2, out);
+    w.flush(2);
+    while held(&w).is_none() {
+        assert!(w.deliver(), "no Sync came");
+    }
+    let ballot = held(&w).unwrap();
+    w.peers.clear();
+    let machine = w.voters[2].node().machine();
+    let report = ProtocolMessage::FrameLog(FrameMessage::Report {
+        ballot: Ballot {
+            number: ballot.number + 1,
+            leader: r(0),
+            ..ballot
+        },
+        replica: r(2),
+        store: StoreInstanceId([0x77; 16]),
+        label: ballot,
+        executed: machine.executed_through(),
+        log: None,
+    });
+    let from = PeerProvenance::from_local_voter(r(2), inc());
+    let out = w.voters[0].on_peer(from, report.encode()).expect("driven");
+    w.carry(0, out);
+    assert_eq!(held(&w), None);
+}
+
+/// Every voter restarts from its store. Nobody leads until one campaigns, and
+/// the log goes on where it was.
+#[test]
+fn a_domain_goes_on_after_every_voter_restarts() {
+    let mut w = Cluster::new();
+    for sequence in 1..=3 {
+        w.submit(sequence, &ALL, false);
+    }
+    w.settle();
+    w.submit(4, &ALL, false);
+    w.flush(0);
+    w.peers.clear();
+    for i in ALL {
+        w.restart(i);
+    }
+    w.repair();
+    assert_eq!(w.leader(), None);
+    w.campaign(2);
+    w.repair();
+    assert_eq!(w.leader(), Some(2));
+    w.submit(4, &ALL, false);
+    w.submit(5, &ALL, false);
+    w.repair();
+    let commands: Vec<_> = (1..=5).map(command).collect();
+    for i in ALL {
+        assert_eq!(w.executed(i), commands, "voter {i}");
+    }
+}
+
+/// Random schedules: links lose and repeat, voters stop and start again from
+/// their stores, candidates compete, and clients ask again. Every voter executes
+/// one order, and every command is answered.
+#[test]
+fn random_schedules_execute_one_order() {
+    let seeds = std::env::var("FRAME_NODE_RUNS").map_or(60, |n| n.parse().expect("a number"));
+    let mut restarts = 0;
+    for seed in 1..=seeds {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed) | 1;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % n
+        };
+        let mut w = Cluster::new();
+        let mut sent = 0;
+        for _ in 0..250 {
+            match below(40) {
+                0..=7 if sent < 40 => {
+                    let again = sent > 0 && below(4) == 0;
+                    sent += u64::from(!again);
+                    let sequence = if again {
+                        below(sent as usize) as u64 + 1
+                    } else {
+                        sent
+                    };
+                    match w.leader().filter(|_| below(2) == 0) {
+                        Some(leader) => w.submit(sequence, &[leader], true),
+                        None => w.submit(sequence, &ALL, false),
+                    }
+                }
+                8..=29 => {
+                    let n = w.peers.len();
+                    if n > 0 {
+                        match below(12) {
+                            0 => drop(w.peers.pop_front()),
+                            1 => {
+                                let again = w.peers[below(n)].clone();
+                                w.peers.push_back(again);
+                            }
+                            _ => drop(w.deliver()),
+                        }
+                    }
+                }
+                30..=37 => w.flush(below(3)),
+                38 if below(3) == 0 => {
+                    restarts += 1;
+                    w.restart(below(3));
+                }
+                39 if below(3) == 0 => w.campaign(below(3)),
+                _ => {
+                    let i = below(3);
+                    let out = w.voters[i].resend_proposals().expect("resent");
+                    w.carry(i, out);
+                }
+            }
+        }
+        // Then links hold, and voters campaign in turn, as their timers have
+        // them do: one that others are past, or that leads a ballot they left,
+        // gets nothing decided.
+        w.repair();
+        let first = below(3);
+        let done = (first..first + 6).any(|i| {
+            w.campaign(i % 3);
+            w.repair();
+            for sequence in 1..=sent {
+                w.submit(sequence, &ALL, false);
+            }
+            w.repair();
+            for i in ALL {
+                let out = w.voters[i].pump_reads(MonotonicMillis::ZERO);
+                w.carry(i, out);
+            }
+            ALL.iter().all(|i| w.executed(*i).len() as u64 == sent)
+        });
+        assert!(done, "seed {seed}");
+        let orders = ALL.map(|i| w.executed(i));
+        assert!(orders.iter().all(|o| *o == orders[0]), "seed {seed}");
+        for sequence in 1..=sent {
+            assert!(
+                w.released.contains_key(&command(sequence)),
+                "seed {seed}, {sequence}"
+            );
+        }
+    }
+    println!("{seeds} schedules, {restarts} restarts");
+}

@@ -24,6 +24,9 @@ skip-read-confirmation = ["coord-daemon/skip-read-confirmation"]
 # built for anything else; the fault runs and the batch use the
 # activation (task-d99).
 early-proposal-without-activation = []
+# TIP-0003's measured build: a new domain starts in frame ballots, with no
+# activation, no trimming and no change of voters. Not for a store that is kept.
+frame-ballots-without-activation = []
 # task-d127's heap profile: jemalloc with its sampling profiler as the
 # allocator in place of mimalloc, so `_RJEM_MALLOC_CONF=prof:true,...`
 # (prefixed; plain `MALLOC_CONF` is ignored) writes heap profiles by

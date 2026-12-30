@@ -997,6 +997,26 @@ fn a_vote_survives_a_cut_before_it() {
     assert_eq!(said.len(), 2);
 }
 
+/// Rule 12: a voter confirms a read at the ballot that it promised last, and says
+/// nothing of a promise that is not durable.
+#[test]
+fn a_read_is_confirmed_once_the_promise_is_durable() {
+    let first = ballot(1, 0);
+    let mut voter = Machine::new(domain(1, 3), first, false).unwrap();
+    let batch = voter.turn().batches[0].id;
+    assert!(!voter.confirms(&first));
+    voter.durable(batch);
+    assert!(voter.confirms(&first));
+
+    let next = ballot(2, 2);
+    voter.receive(replica(2), incarnation(), Say::Campaign(next));
+    assert!(!voter.confirms(&first) && !voter.confirms(&next));
+    let batch = voter.turn().batches[0].id;
+    assert!(!voter.confirms(&next));
+    voter.durable(batch);
+    assert!(voter.confirms(&next) && !voter.confirms(&first));
+}
+
 /// Three voters whose links keep every message for `DELAY` steps, and whose
 /// batches are durable at once. No voter ticks: what is missed shows in what comes.
 struct Pipes {
@@ -1177,7 +1197,8 @@ fn what_is_too_large_for_a_batch_takes_several() {
     }
     let turn = leader.turn();
     assert!(turn.batches.len() > 1 && turn.batches.iter().all(|b| bytes(b) <= most));
-    // What each brings is what it has.
+    // It executes no more than it gave out, and what each brings is what it has.
+    assert_eq!((leader.given(), leader.journaled()), (8, 0));
     let mut had = 0;
     for batch in &turn.batches {
         leader.durable(batch.id);

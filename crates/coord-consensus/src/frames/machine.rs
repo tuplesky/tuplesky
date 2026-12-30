@@ -180,6 +180,8 @@ enum Then {
     Journaled(Ballot, usize),
     /// The ballot is bound, so its Sync can go out and its leader propose.
     Bound(Ballot),
+    /// The promise is durable.
+    Promised(Ballot),
 }
 
 /// A batch on its way.
@@ -293,6 +295,8 @@ pub struct Machine {
     candidacy: Option<Candidacy>,
     /// A ballot to promise once the leader's own log is durable.
     wanted: Option<Ballot>,
+    /// The last ballot whose promise is durable.
+    kept: Option<Ballot>,
     /// The Sync or the selection that is being fetched.
     taking: Option<(Purpose, Fetch)>,
     /// The decided log that is being fetched.
@@ -364,6 +368,7 @@ impl Machine {
         let mut machine = Self::with(domain, log, Vec::new(), BTreeMap::new())?;
         machine.write_promise();
         machine.write_log_row();
+        machine.then.push(Then::Promised(first));
         if leads {
             machine.reign = Some(machine.new_reign(first, None).ok_or(NotAVoter::State)?);
             machine.then.push(Then::Bound(first));
@@ -411,6 +416,7 @@ impl Machine {
             .ok_or(NotAVoter::State)?;
         let (label, moved) = (restored.label, restored.moved);
         let mut machine = Self::with(domain, log, restored.entries, rows)?;
+        machine.kept = Some(promised);
         machine.written = moved.unwrap_or(machine.bytes.len());
         machine.durable_end = machine.written;
         machine.staged = moved;
@@ -464,6 +470,7 @@ impl Machine {
             reign: None,
             candidacy: None,
             wanted: None,
+            kept: None,
             taking: None,
             learning: None,
             further: None,
@@ -495,9 +502,30 @@ impl Machine {
         (reign.bound && self.wanted.is_none()).then_some(reign.ballot)
     }
 
-    /// The ballot it promised last. It confirms a read of that one alone.
+    /// The ballot it promised last.
     pub fn promised(&self) -> Ballot {
         self.log.promised()
+    }
+
+    /// Rule 12: whether it confirms a read at the ballot. It promised that one
+    /// last, and durably, as it says nothing else that is not.
+    pub fn confirms(&self, ballot: &Ballot) -> bool {
+        self.log.promised() == *ballot && self.kept == Some(*ballot)
+    }
+
+    /// The Sync that it is fetching the log of, to install it: its ballot, and
+    /// the stores that it counted.
+    pub fn held_sync(&self) -> Option<(Ballot, &BTreeMap<ReplicaId, CountedStore>)> {
+        match &self.taking {
+            Some((Purpose::Install(sync), _)) => Some((sync.ballot, &sync.counted)),
+            _ => None,
+        }
+    }
+
+    /// Gives up that Sync. One that comes again is looked at anew.
+    pub fn refuse_held_sync(&mut self) {
+        self.taking
+            .take_if(|(p, _)| matches!(p, Purpose::Install(_)));
     }
 
     /// The ballot whose Sync it installed last.
@@ -524,6 +552,40 @@ impl Machine {
     /// Where a command stands in [`Machine::entries`].
     pub fn position_of(&self, command: &CommandId) -> Option<usize> {
         self.log.log().find(command)
+    }
+
+    /// How many of [`Machine::entries`] are in batches given out. The voter
+    /// executes no more: its journal then has the rows before the executions,
+    /// whatever a crash leaves of it (rule 11).
+    pub fn given(&self) -> usize {
+        self.waiting.back().map_or(self.durable_end, |b| b.end)
+    }
+
+    /// Whether [`Machine::turn`] has something to give.
+    pub fn has_turn(&self) -> bool {
+        self.written < self.bytes.len()
+            || !self.sealed.is_empty()
+            || !self.updates.is_empty()
+            || !self.then.is_empty()
+            || self.ack.is_some()
+            || self.ahead.is_some()
+            || self.has_sends()
+    }
+
+    /// Whether [`Machine::take_sends`] has something to give.
+    pub fn has_sends(&self) -> bool {
+        let owed = |r: &Reign| r.bound && r.announced < self.log.decided();
+        self.fault.is_none() && (!self.sends.is_empty() || self.reign.as_ref().is_some_and(owed))
+    }
+
+    /// What may be said now, within a turn: what a batch released, and a
+    /// leader's frontier.
+    pub fn take_sends(&mut self) -> Vec<Send> {
+        self.announce();
+        if self.fault.is_some() {
+            return Vec::new();
+        }
+        core::mem::take(&mut self.sends)
     }
 
     /// The stores that a Sync counted which this voter bound or installed since
@@ -875,6 +937,7 @@ impl Machine {
                 self.taking = None;
                 self.room(ROW, 1);
                 self.write_promise();
+                self.then.push(Then::Promised(ballot));
                 if ballot.leader == self.domain.me {
                     self.candidacy = Some(Candidacy {
                         ballot,
@@ -1350,6 +1413,7 @@ impl Machine {
     fn carry_out(&mut self, then: Then) {
         match then {
             Then::Say(send) => self.sends.push(send),
+            Then::Promised(ballot) => self.kept = Some(ballot),
             Then::Heard(ballot, report) => {
                 let counted = CountedStore {
                     incarnation: self.domain.incarnation,

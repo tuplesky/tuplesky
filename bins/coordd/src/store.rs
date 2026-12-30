@@ -1029,6 +1029,29 @@ impl Opened {
                 root: show(&directory),
                 reason: format!("the activation record could not be read after the replay: {e:?}"),
             })?;
+            // Only the measured build knows what to do with a frame log
+            // (TIP-0003). Read here and not by the guard above: the protocol
+            // rows are in the recovery map, not in the projection.
+            if !cfg!(feature = "frame-ballots-without-activation") {
+                let budget = coord_storage::views::ViewBudget::default();
+                let refused = |reason| StoreError::Refused {
+                    root: show(&directory),
+                    reason,
+                };
+                match coord_storage::protocol::first_frame_log(view.view(), budget) {
+                    Ok(None) => {}
+                    Ok(Some(epoch)) => {
+                        return Err(refused(format!(
+                            "this store has a frame log (TIP-0003) of epoch {}, which this \
+                             build does not open",
+                            epoch.get()
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(refused(format!("the protocol rows could not be read: {e}")));
+                    }
+                }
+            }
             let after =
                 coord_checkpoint::feature::admit(view.view()).map_err(|e| StoreError::Refused {
                     root: show(&directory),
@@ -1714,10 +1737,52 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
         drop(storage);
     }
 
+    /// TIP-0003: only the measured build opens a store that has a frame log,
+    /// whether the projection has it or the journal alone. The log is of an epoch
+    /// that comes after other rows.
+    #[test]
+    #[cfg(not(feature = "frame-ballots-without-activation"))]
+    fn a_store_with_a_frame_log_is_refused() {
+        let dir = workspace("frame-log");
+        let config = config(&dir);
+        let (generation, before) = a_node_and_its_projection(&config, &dir);
+        let mut storage = serve(&config, 1).expect("serve").attach().expect("attach");
+        let epoch = coord_types::ids::ConfigurationEpoch::new(3).expect("epoch");
+        let label = Ballot {
+            epoch,
+            number: 0,
+            leader: REPLICA,
+        };
+        let start = coord_types::ids::ExecutionPosition::ZERO;
+        let start = coord_consensus::frames::replica::start_of(&DOMAIN, start);
+        let log = coord_consensus::frames::rows::LogRowV1 {
+            label,
+            start,
+            accepted: start,
+            staged: None,
+        };
+        let row = coord_consensus::frames::rows::log_update(epoch, &log).expect("a row");
+        submit_rows(&mut storage, 1, vec![row]);
+        drop(storage);
+        for in_projection in [true, false] {
+            if !in_projection {
+                std::fs::remove_dir_all(&generation).expect("remove");
+                copy_tree(&before, &generation);
+            }
+            match serve(&config, 1).and_then(Opened::attach) {
+                Err(StoreError::Refused { reason, .. }) => {
+                    assert!(reason.contains("frame log"), "{reason}");
+                }
+                Err(other) => panic!("refused for another reason: {other}"),
+                Ok(_) => panic!("opened, in_projection={in_projection}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Submit and materialize an activation record of `features` (ids),
     /// and a record after it, on a node attached at `at`.
     fn submit_an_activation(storage: &mut Storage, at: u64, features: Vec<u16>) {
-        use coord_storage::Persistence;
         let record = coord_checkpoint::feature::ActiveFeaturesV1 {
             cluster: CLUSTER,
             domain: DOMAIN,
@@ -1725,13 +1790,19 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
             features,
             reporters: vec![REPLICA],
         };
-        let mut barriers = coord_core::outbox::BarrierAllocator::new(incarnation(at), storage.boot);
         let after = coord_core::effect::StoreUpdate {
             collection: coord_store_api::registry::Collection::ProtocolV1.id(),
             key: b"after-the-activation".to_vec(),
             value: Some(vec![1]),
         };
-        for update in [record.update().expect("update"), after] {
+        submit_rows(storage, at, vec![record.update().expect("update"), after]);
+    }
+
+    /// Submit and materialize these rows, a record each.
+    fn submit_rows(storage: &mut Storage, at: u64, rows: Vec<coord_core::effect::StoreUpdate>) {
+        use coord_storage::Persistence;
+        let mut barriers = coord_core::outbox::BarrierAllocator::new(incarnation(at), storage.boot);
+        for update in rows {
             storage
                 .domain
                 .submit(
