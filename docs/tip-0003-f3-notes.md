@@ -111,12 +111,15 @@ domain has small bounds (`Limits`), so that logs come in many parts and most Syn
 are staged; voters crash with only some of those batches durable. CI runs 1,000
 domains (`FRAME_RUNS`).
 
-Ten faults were put into the machine one at a time, and the tests catch each: an
-acknowledgement, a vote ahead, a report or the leader's own vote before it is
-durable; a first leader that does not wait; a Sync sent before its ballot is
-bound; rows left past a cut, or not shortened; a projection past a cut; and
-reports without tails. The random runs alone do not find those that say something
-too early in every setting, so a test of its own pins each.
+Thirty-six faults were put into the machine one at a time, and the tests catch 33.
+Among them: an acknowledgement, a vote ahead, a report or the leader's own vote
+before it is durable; rows left past a cut, or not shortened; each step of a staged
+install left out; each part of the repair left out; and the counted stores lost.
+The random runs alone do not find those that say something too early in every
+setting, nor those that only make repair slow, so a test of its own pins each. The
+three that pass change nothing that can be seen: a restarted voter that takes staged
+commands for journaled (they are), what would wait for a batch that is always there,
+and one of two ends that are equal after an install.
 
 ## The node
 

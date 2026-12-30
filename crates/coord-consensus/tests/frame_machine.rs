@@ -73,10 +73,10 @@ fn domain(voter: usize, n: usize) -> Domain {
     }
 }
 
-/// One command to a frame, some five to a batch, and few open: what a voter lacks
+/// Two commands to a frame, some five to a batch, and few open: what a voter lacks
 /// comes in many parts, and most Syncs go through staged rows.
 const SMALL: Limits = Limits {
-    frame: 1_500,
+    frame: 3_000,
     batch: 7_500,
     open: 14,
 };
@@ -273,6 +273,16 @@ impl Sim {
         }
         let Some(id) = last else { return };
         voter.machine.durable(id);
+        if self.limits != Limits::default() {
+            // What it says that its journal has, its journal has.
+            let has = voter.machine.journaled();
+            assert_eq!(
+                held(&voter.disk).entries.get(..has),
+                voter.machine.entries().get(..has),
+                "seed {}",
+                self.seed
+            );
+        }
         self.turn(v);
         let voter = &mut self.voters[v];
         // The projection takes what is decided and in the journal.
@@ -1038,13 +1048,13 @@ impl Pipes {
     /// One step under a load of so many commands of `bytes`.
     fn step(&mut self, load: usize, bytes: usize) {
         self.now += 1;
-        if self.voters[0].leads().is_some() {
+        if let Some(leader) = self.voters.iter().rposition(|v| v.leads().is_some()) {
             for _ in 0..load {
                 let mut entry = command(self.next);
                 if let LogEntry::Command(payload) = &mut entry {
                     payload.logical = [self.next.to_be_bytes().to_vec(), vec![0; bytes]].concat();
                 }
-                if self.voters[0].propose(entry).is_ok() {
+                if self.voters[leader].propose(entry).is_ok() {
                     self.next += 1;
                 }
             }
@@ -1461,4 +1471,95 @@ fn a_leader_stays_near_its_journal() {
     assert_eq!((leader.decided(), leader.has_room()), (5, false));
     leader.durable(turn.batches[0].id);
     leader.propose(command(6)).unwrap();
+}
+
+/// The same when the load has stopped: one frame shows what is missing, and the
+/// whole log comes without a timer.
+#[test]
+fn a_voter_catches_up_after_the_load() {
+    let mut domain = Pipes::new();
+    domain.cut = Some(2);
+    for _ in 0..200 {
+        domain.step(120, 0);
+    }
+    domain.cut = None;
+    let missed = domain.behind();
+    assert!(missed > 20_000);
+    domain.step(1, 0);
+    for _ in 0..40 + missed / 100 {
+        domain.step(0, 0);
+    }
+    assert_eq!(domain.voters[2].entries(), domain.voters[0].entries());
+    // That it is decided comes with the leader's next word.
+    domain.voters[0].tick();
+    for _ in 0..2 * DELAY {
+        domain.step(0, 0);
+    }
+    assert_eq!(domain.behind(), 0);
+}
+
+/// A follower says where it is as soon as a frame or a decision shows a gap. With
+/// another voter down nothing is decided without it, so the frame has to do.
+#[test]
+fn a_follower_says_where_it_is_at_a_gap() {
+    let first = ballot(1, 0);
+    let gaps = [
+        FrameMessage::Frame {
+            ballot: first,
+            after: place(&[1, 2]),
+            entries: vec![command(3)],
+        },
+        FrameMessage::Decided {
+            ballot: first,
+            through: place(&[1, 2]),
+        },
+    ];
+    for gap in gaps {
+        let mut voter = started(1);
+        voter.hear(
+            0,
+            FrameMessage::Frame {
+                ballot: first,
+                after: start(),
+                entries: vec![command(1)],
+            },
+        );
+        voter.finish();
+        voter.hear(0, gap);
+        let said = voter.finish();
+        let here = FrameMessage::Accepted {
+            ballot: first,
+            replica: replica(1),
+            through: place(&[1]),
+        };
+        assert!(said.contains(&here), "{said:?}");
+    }
+}
+
+/// What a new leader proposes while its Sync is on its way goes to a voter as soon
+/// as that has the Sync, whenever the load stops.
+#[test]
+fn a_voter_gets_what_came_during_its_sync() {
+    let mut during = 0;
+    for load_for in 0..30 {
+        let mut domain = Pipes::new();
+        for _ in 0..30 {
+            domain.step(20, 0);
+        }
+        domain.voters[1].campaign(ballot(2, 1));
+        for _ in 0..load_for {
+            domain.step(20, 0);
+        }
+        let new = domain.voters[1].entries().len();
+        during += usize::from(new > domain.voters[2].entries().len());
+        for _ in 0..60 {
+            domain.step(0, 0);
+        }
+        assert!(domain.voters[1].leads().is_some());
+        for v in [0, 2] {
+            let (has, leads) = (domain.voters[v].entries(), domain.voters[1].entries());
+            assert!(has == leads, "voter {v}, {load_for}");
+        }
+    }
+    assert!(during > 0);
 }
