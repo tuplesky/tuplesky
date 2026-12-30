@@ -106,6 +106,11 @@ runtime's flush, so what a voter does between two flushes is one batch.
 - **The peer stores that a Sync teaches are journaled in a batch before the one
   that installs it.** F2's notes said the same batch. Earlier does as well: a
   crash between the two leaves a voter that knows more stores than it needs.
+- **A promise can come late, and the voter has to follow it then.** A leader
+  promises a higher ballot only once its own log is durable, so the machine can
+  move as a batch completes and not as a message arrives. The voter around it
+  looks after each flush. Reads need the same care: a promise counts for one only
+  once it is durable.
 - **There is no evidence for each command.** Only the leader's release answers a
   client, so the three ways to answer on it (`answer_on_release`, batched rounds,
   releases at execution) are always on in a frame ballot.

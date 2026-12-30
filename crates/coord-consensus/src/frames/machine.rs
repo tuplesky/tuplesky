@@ -124,6 +124,8 @@ enum Then {
     Journaled(Ballot, usize),
     /// The ballot is bound, so its Sync can go out and its leader propose.
     Bound(Ballot),
+    /// The promise is durable.
+    Promised(Ballot),
 }
 
 /// A batch on its way.
@@ -222,6 +224,8 @@ pub struct Machine {
     candidacy: Option<Candidacy>,
     /// A ballot to promise once the leader's own log is durable.
     wanted: Option<Ballot>,
+    /// The last ballot whose promise is durable.
+    kept: Option<Ballot>,
     /// The Sync or the selection that is being fetched.
     taking: Option<(Purpose, Fetch)>,
     /// The decided log that is being fetched.
@@ -280,6 +284,7 @@ impl Machine {
         let mut machine = Self::with(domain, log, Vec::new(), BTreeMap::new())?;
         machine.write_promise();
         machine.write_log_row();
+        machine.then.push(Then::Promised(first));
         if leads {
             machine.reign = Some(machine.new_reign(first, None).ok_or(NotAVoter::State)?);
             machine.then.push(Then::Bound(first));
@@ -321,6 +326,7 @@ impl Machine {
         let log = VoterLog::resume(promised, restored.label, restored.log, accepted, executed)
             .ok_or(NotAVoter::State)?;
         let mut machine = Self::with(domain, log, restored.entries, rows)?;
+        machine.kept = Some(promised);
         if accepted > restored.accepted {
             // Before any row that counts on it.
             machine.write_log_row();
@@ -355,6 +361,7 @@ impl Machine {
             reign: None,
             candidacy: None,
             wanted: None,
+            kept: None,
             taking: None,
             learning: None,
             updates: BTreeMap::new(),
@@ -382,9 +389,30 @@ impl Machine {
         (reign.bound && self.wanted.is_none()).then_some(reign.ballot)
     }
 
-    /// The ballot it promised last. It confirms a read of that one alone.
+    /// The ballot it promised last.
     pub fn promised(&self) -> Ballot {
         self.log.promised()
+    }
+
+    /// Rule 12: whether it confirms a read at the ballot. It promised that one
+    /// last, and durably, as it says nothing else that is not.
+    pub fn confirms(&self, ballot: &Ballot) -> bool {
+        self.log.promised() == *ballot && self.kept == Some(*ballot)
+    }
+
+    /// The Sync that it is fetching the log of, to install it: its ballot, and
+    /// the stores that it counted.
+    pub fn held_sync(&self) -> Option<(Ballot, &BTreeMap<ReplicaId, CountedStore>)> {
+        match &self.taking {
+            Some((Purpose::Install(sync), _)) => Some((sync.ballot, &sync.counted)),
+            _ => None,
+        }
+    }
+
+    /// Gives up that Sync. One that comes again is looked at anew.
+    pub fn refuse_held_sync(&mut self) {
+        self.taking
+            .take_if(|(p, _)| matches!(p, Purpose::Install(_)));
     }
 
     /// The ballot whose Sync it installed last.
@@ -712,6 +740,7 @@ impl Machine {
                 self.candidacy = None;
                 self.taking = None;
                 self.write_promise();
+                self.then.push(Then::Promised(ballot));
                 if ballot.leader == self.domain.me {
                     self.candidacy = Some(Candidacy {
                         ballot,
@@ -1116,6 +1145,7 @@ impl Machine {
     fn carry_out(&mut self, then: Then) {
         match then {
             Then::Say(send) => self.sends.push(send),
+            Then::Promised(ballot) => self.kept = Some(ballot),
             Then::Heard(ballot, report) => {
                 let counted = CountedStore {
                     incarnation: self.domain.incarnation,

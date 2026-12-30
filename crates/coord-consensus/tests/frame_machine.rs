@@ -876,3 +876,23 @@ fn a_vote_survives_a_cut_before_it() {
     );
     assert_eq!(said.len(), 2);
 }
+
+/// Rule 12: a voter confirms a read at the ballot that it promised last, and says
+/// nothing of a promise that is not durable.
+#[test]
+fn a_read_is_confirmed_once_the_promise_is_durable() {
+    let first = ballot(1, 0);
+    let mut voter = Machine::new(domain(1, 3), first, false).unwrap();
+    let batch = voter.turn().batch.unwrap().id;
+    assert!(!voter.confirms(&first));
+    voter.durable(batch);
+    assert!(voter.confirms(&first));
+
+    let next = ballot(2, 2);
+    voter.receive(replica(2), incarnation(), Say::Campaign(next));
+    assert!(!voter.confirms(&first) && !voter.confirms(&next));
+    let batch = voter.turn().batch.unwrap().id;
+    assert!(!voter.confirms(&next));
+    voter.durable(batch);
+    assert!(voter.confirms(&next) && !voter.confirms(&first));
+}

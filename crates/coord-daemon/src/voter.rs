@@ -518,7 +518,8 @@ impl<P: Persistence> Voter<P> {
         if self.node.machine().promised() != ballot {
             // The machine refused to campaign (it has not booted, or the
             // ballot is not one it can lead): nothing was promised, so
-            // nothing moves.
+            // nothing moves. One in frame ballots may promise it later, once
+            // its log is durable, and `follow_frames` follows it then.
             self.set_ballot(before);
             return Ok(None);
         }
@@ -1025,7 +1026,7 @@ impl<P: Persistence> Voter<P> {
         if self.node.by_frame() {
             if let Some(message) = message {
                 self.node
-                    .hear_frame(provenance.from(), provenance.incarnation(), message);
+                    .hear_frame(provenance.from(), provenance.incarnation(), message)?;
             }
         } else {
             out.absorb(self.node.on_event(
@@ -1691,14 +1692,27 @@ impl<P: Persistence> Voter<P> {
         // group's results by [`Voter::finish`] after it.
         let mut out = self.node.stage(&self.ballot)?;
         out.absorb(self.node.flush(&self.ballot)?);
+        out.absorb(self.follow_frames()?);
         out.absorb(self.release_peers()?);
         Ok(out)
+    }
+
+    /// In a frame ballot, a batch that became durable can move the machine to a
+    /// higher ballot: a leader promises one only once its own log is durable.
+    /// The voter follows at once, so that the promise's row goes to the journal
+    /// under its own ballot.
+    fn follow_frames(&mut self) -> Result<Outbound, DriveError> {
+        if self.node.by_frame() && self.node.machine().promised() != self.ballot {
+            return self.follow_machine();
+        }
+        Ok(Outbound::default())
     }
 
     /// Materialize the execution group a [`Voter::flush`] staged and hand
     /// out its results (task-d47).
     pub fn finish(&mut self) -> Result<Outbound, DriveError> {
         let mut out = self.node.finish(&self.ballot)?;
+        out.absorb(self.follow_frames()?);
         out.absorb(self.release_peers()?);
         Ok(out)
     }
@@ -1708,6 +1722,7 @@ impl<P: Persistence> Voter<P> {
     /// calls this when the materializer's waker fires.
     pub fn settle(&mut self) -> Result<Outbound, DriveError> {
         let mut out = self.node.settle(&self.ballot)?;
+        out.absorb(self.follow_frames()?);
         out.absorb(self.release_peers()?);
         Ok(out)
     }
