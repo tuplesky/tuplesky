@@ -30,10 +30,13 @@ From F1's `requires` and F2's notes:
 - A candidate binds a ballot once.
 - Frames and Syncs of a ballot that the voter itself led are dropped. After a
   restart it leads nothing but still follows that ballot.
-- A frame Sync's install writes, in one batch, its log row and the peer store
-  rows it teaches.
+- The peer store rows that a frame Sync teaches are in the journal before its
+  log row, or with it.
+- A Sync that does not fit one batch goes through staged rows.
 - A tail has at most `MAX_TAIL` commands.
-- In-memory executions ahead of the leader's own journal have a bound.
+- In-memory executions ahead of the leader's own journal have a bound: the
+  machine proposes at most `MAX_OPEN` commands past its journal, and past what is
+  decided.
 - At three voters the fast-set follower does not decide by its own count if
   reads are to wait for the leader's commit alone.
 
@@ -69,6 +72,24 @@ From F1's `requires` and F2's notes:
   simulator. A ballot is bound once, whatever happens to its candidate, so the
   wait in rule 9 may not be needed for safety. It stays: the proof has it.
 
+- **A turn can be larger than a journal record.** The first version gave a turn's
+  rows as one batch, so four 1 MiB puts in one turn stopped a leader, and a voter
+  that lacked 4 MiB died again on each restart (review on
+  [#495](https://github.com/tuplesky/tuplesky/pull/495)). A turn now gives as many
+  batches as it needs, cut between steps. What a voter learns to be decided is
+  learned a row at a time. A Sync's install is one step, so a large one is staged:
+  its rows, then the log row that switches them in, then their move, in the same
+  turn. A crash after any of these batches leaves a voter that finishes the move.
+- **Under load, a fetch must not start again for each decision.** It did, so a
+  voter that was behind threw every part away and asked for the log once more. A
+  fetch now goes on to its end, and the longest decision that came meanwhile is
+  fetched after it.
+- **A voter that follows the leader needs no fetch.** It acknowledges where it is
+  whenever a frame or a decision shows a gap. The leader sends four frames from
+  there, and four more once those are acknowledged, until the voter is on the live
+  frames again. In a test at 120 commands a step it missed 24,000 while 33,600 more
+  came, and was sent 62,640. Before, it was sent 3.75 million and never got there.
+
 ## What the simulator covers
 
 `tests/frame_machine.rs` runs domains of three and five voters. Links lose and
@@ -76,7 +97,11 @@ repeat messages, some journals are slow, voters crash with any part of their
 batches durable and start again from their rows, and candidates compete. A voter's
 turn takes in several events at times. All decide one log, what may be
 materialized is on the disk, and once nothing is lost every voter gets it all
-and the domain goes on. CI runs 1,000 domains (`FRAME_RUNS`).
+and the domain goes on. After that, messages are lost again under the settled
+leader, and what a voter missed has to come without another ballot. Every other
+domain has small bounds (`Limits`), so that logs come in many parts and most Syncs
+are staged; voters crash with only some of those batches durable. CI runs 1,000
+domains (`FRAME_RUNS`).
 
 Ten faults were put into the machine one at a time, and the tests catch each: an
 acknowledgement, a vote ahead, a report or the leader's own vote before it is

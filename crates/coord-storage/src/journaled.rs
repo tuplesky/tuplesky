@@ -5062,6 +5062,15 @@ const _: () = assert!(
         <= MAX_RECORD_BYTES
 );
 
+// A frame machine's batch is one record (TIP-0003). `batch_bytes` takes sixteen
+// bytes more for each update than the machine counts.
+const _: () = assert!(coord_consensus::frames::machine::BATCH_UPDATES <= MAX_RECORD_UPDATES);
+const _: () = assert!(
+    coord_consensus::frames::machine::BATCH_BYTES
+        + 16 * coord_consensus::frames::machine::BATCH_UPDATES
+        <= RECORD_UPDATE_BYTES
+);
+
 // A lease at its quota is revoked, or expires, in one batch, and so in one
 // record: its attachments' worst case (`coord_state::attachment_cost`, the
 // measure `batch_bytes` takes) and 64 KiB for the batch's fixed rows, which
