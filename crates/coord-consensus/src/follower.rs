@@ -318,8 +318,9 @@ pub enum FollowerRejection {
         by: Ballot,
     },
     /// A campaign was requested while this replica is still behind the
-    /// position a voter refused it at: it executed through `executed`,
-    /// and does not campaign again until it reaches `needed` (task-d10).
+    /// position a voter ahead named: it executed through `executed`, and
+    /// is held back until it reaches `needed` (task-d10), or until it is
+    /// held back again with nothing executed since (task-d179).
     BehindVoters {
         /// What this replica executed through.
         executed: ExecutionPosition,
@@ -684,10 +685,16 @@ pub struct Follower {
     /// command with no payload anywhere, every voter answered (task-d79);
     /// cleared when it installs a Sync.
     unbacked: Option<CommandId>,
-    /// The highest position a voter refused this replica's campaign at
-    /// (task-d10): it does not campaign again until it has executed that
-    /// far. Not durable; a restart campaigns and is refused again.
+    /// The highest position a voter ahead has named to this replica: one
+    /// that refused its campaign (task-d10), or a candidate it promised
+    /// (task-d33). It has that much history to fetch, and holds its
+    /// campaigns back while it fetches it ([`Self::held_behind`]). Not
+    /// durable; a restart campaigns and is refused again.
     behind_voters: Option<ExecutionPosition>,
+    /// How far this replica had executed when `behind_voters` last held a
+    /// campaign of it back (task-d179). `None` where it has held none back
+    /// since a voter ahead last refused it or was promised.
+    campaign_held_at: Option<ExecutionPosition>,
     report_due: Option<ReportDue>,
     /// The pages of the last report sent a candidate, which a lost page
     /// is answered from (task-d28).
@@ -1154,6 +1161,7 @@ impl Follower {
             nothing_kept_by_drop: 0,
             unbacked: None,
             behind_voters: None,
+            campaign_held_at: None,
             report_due: None,
             served_report: None,
             served_refusal: None,
@@ -1372,6 +1380,7 @@ impl Follower {
             nothing_kept_by_drop: 0,
             unbacked: None,
             behind_voters: None,
+            campaign_held_at: None,
             // A report owed to a candidate is an obligation of the replica,
             // not of the role it held when the request arrived: dropping it
             // would stall a candidate that needs this replica's majority.
@@ -1559,6 +1568,36 @@ impl Follower {
         effects
     }
 
+    /// Whether a campaign due now is held back while this replica fetches
+    /// what a voter ahead named (task-d10), and if so, what it executed and
+    /// what it needs.
+    ///
+    /// The wait ends once it has executed that far. It also ends when it
+    /// brings nothing (task-d179): a campaign held back twice with nothing
+    /// executed in between goes ahead the second time. The voter ahead may
+    /// be lost, and what it alone executed with it, so without that end the
+    /// voters left behind, a majority, never elected a leader. Ending it is
+    /// safe: nothing durable records the wait, so a restart ends it too. It
+    /// saves the domain campaigns that would be refused, and a refusal, or a
+    /// promise to a candidate ahead, starts it again, so a replica that a voter up still refuses costs at
+    /// most one campaign in two that are due.
+    ///
+    /// The position itself stays, since it is still history to fetch.
+    fn held_behind(&mut self) -> Option<(ExecutionPosition, ExecutionPosition)> {
+        let needed = self.behind_voters?;
+        let executed = self.executed_through();
+        if executed.get() >= needed.get() {
+            self.behind_voters = None;
+            self.campaign_held_at = None;
+            return None;
+        }
+        if self.campaign_held_at == Some(executed) {
+            return None;
+        }
+        self.campaign_held_at = Some(executed);
+        Some((executed, needed))
+    }
+
     /// Start a campaign for `ballot` (this replica must be its leader):
     /// promise to itself durably, then ask every other voter.
     pub fn campaign(&mut self, ballot: Ballot) -> Vec<Effect> {
@@ -1586,14 +1625,10 @@ impl Follower {
             self.rejections.push(FollowerRejection::CatchingUp);
             return Vec::new();
         }
-        if let Some(needed) = self.behind_voters {
-            let executed = self.executed_through();
-            if executed.get() < needed.get() {
-                self.rejections
-                    .push(FollowerRejection::BehindVoters { executed, needed });
-                return Vec::new();
-            }
-            self.behind_voters = None;
+        if let Some((executed, needed)) = self.held_behind() {
+            self.rejections
+                .push(FollowerRejection::BehindVoters { executed, needed });
+            return Vec::new();
         }
         let Ok(config) = BallotConfiguration::c2_default(
             self.config.identity.epoch,
@@ -7340,9 +7375,15 @@ impl Follower {
                         // joins a ballot late holds none of what the
                         // leader executed and retired before it joined
                         // (task-d33).
+                        //
+                        // The candidate was up to ask, so the wait on it
+                        // starts again, whatever position was waited for
+                        // before (task-d179): this can arrive ahead of its
+                        // refusal of this replica's own campaign.
                         if executed > own {
                             self.behind_voters =
                                 Some(self.behind_voters.map_or(executed, |p| p.max(executed)));
+                            self.campaign_held_at = None;
                         }
                         self.report_due = Some(ReportDue {
                             ballot,
@@ -7391,8 +7432,8 @@ impl Follower {
             // campaign (task-d10). Abandoned at once unless the selection
             // is already being bound: a promise refused is a promise the
             // campaign will not get, and a leader that far behind could
-            // not serve. It campaigns again only once it has executed as
-            // far as the refuser.
+            // not serve. It campaigns again once it has executed as far
+            // as the refuser, or gets no further ([`Self::held_behind`]).
             ProtocolMessage::CatchUpPage {
                 ballot,
                 after,
@@ -7426,6 +7467,7 @@ impl Follower {
                         }
                     });
                     self.behind_voters = Some(needed);
+                    self.campaign_held_at = None;
                     self.rejections.push(FollowerRejection::CampaignRefused {
                         by: replica,
                         executed,
