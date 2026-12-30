@@ -3617,7 +3617,9 @@ impl Follower {
             .sync_pending
             .keys()
             .filter(|c| {
-                !self.history.payloads.contains_key(c) && !carries_nothing(&self.sync_pending, c)
+                !self.history.payloads.contains_key(c)
+                    && !carries_nothing(&self.sync_pending, c)
+                    && !self.selection_has(c)
             })
             .chain(self.history.adopted_lacking.iter())
             .chain(self.held_missing())
@@ -4874,11 +4876,15 @@ impl Follower {
             .flat_map(|d| d.entries.iter())
             .filter(|(c, e)| e.admission.is_some() && self.sync_pending.contains_key(c))
             .map(|(c, _)| c);
-        self.history.sync_lacking.iter().chain(
-            selected
-                .chain(self.history.sync_refacts.iter())
-                .filter(|c| self.sync_pending.contains_key(c) && self.awaits_selected_facts(c)),
-        )
+        self.history
+            .sync_lacking
+            .iter()
+            .filter(|c| !self.selection_has(c))
+            .chain(
+                selected
+                    .chain(self.history.sync_refacts.iter())
+                    .filter(|c| self.sync_pending.contains_key(c) && self.awaits_selected_facts(c)),
+            )
     }
 
     /// The held proposals whose payload this replica lacks or must
@@ -7621,6 +7627,12 @@ impl Follower {
     fn selection_lacks(&self, command: &CommandId) -> bool {
         self.selection_of(command)
             .is_some_and(|d| binding::is_lacking(&self.table, &self.history.payloads, d, command))
+    }
+
+    /// Whether the standing selection carries `command` and needs no payload
+    /// of it: none is asked for on the account of an older Sync's entry.
+    fn selection_has(&self, command: &CommandId) -> bool {
+        self.selection_of(command).is_some() && !self.selection_lacks(command)
     }
 
     /// What a payload of `command` under `facts` is waited for here for.

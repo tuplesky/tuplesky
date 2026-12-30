@@ -10915,28 +10915,46 @@ fn a_payload_arrives_for_an_older_nothing(lost: bool) {
 /// The candidate asks for the next batch once each ask is answered: counted as
 /// still wanted under the older facts, the command held that up until the
 /// runtime asked again, and was asked for again itself.
+///
+/// Where the candidate holds the command as nothing from a ballot before that
+/// Sync's, the selection needs no payload of it, and none is asked for.
 #[test]
 fn a_payload_taken_for_a_selection_answers_its_ask_over_an_older_syncs_facts() {
-    let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 1));
+    for held_nothing in [false, true] {
+        a_selection_reproposes_what_an_older_sync_names(held_nothing);
+    }
+}
+
+fn a_selection_reproposes_what_an_older_sync_names(held_nothing: bool) {
+    let (b0, b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 0), ballot(4, 1));
     let mut f = standalone(1, 32);
     let (d, admit_d) = admission(1, 1);
     let (x, admit_x) = admission(2, 2);
     let (payload_d, payload_x) = (payload_record(admit_d), payload_record(admit_x));
-    let promise = ProtocolMessage::NewLeader {
-        ballot: b1,
-        executed: ExecutionPosition::ZERO,
-        store: coord_types::ids::StoreInstanceId([0; 16]),
-    };
-    drive_durable(&mut f, peer_event(r(0), promise));
-    let older = SyncDecision {
-        ballot: b1,
-        source_ballot: ballot(0, 0),
-        entries: BTreeMap::from([(d, sync_entry(d, Phase::Accept, Digest32([7; 32])))]),
-        reproposed: BTreeSet::new(),
-        counted: Default::default(),
-        nothing: Default::default(),
-    };
-    drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(older)));
+    let mut older = vec![(b1, Digest32([7; 32]))];
+    if held_nothing {
+        older.insert(0, (b0, coord_consensus::NOTHING_ADMISSION));
+    }
+    for (ballot, admission) in older {
+        let promise = ProtocolMessage::NewLeader {
+            ballot,
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        };
+        drive_durable(&mut f, peer_event(r(0), promise));
+        let sync = SyncDecision {
+            ballot,
+            source_ballot: self::ballot(0, 0),
+            entries: BTreeMap::from([(d, sync_entry(d, Phase::Accept, admission))]),
+            reproposed: BTreeSet::new(),
+            counted: Default::default(),
+            nothing: Default::default(),
+        };
+        drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(sync)));
+    }
+    let held = f.table().record(&d).is_some_and(|r| r.is_nothing());
+    assert_eq!(held, held_nothing);
+    assert_eq!(f.missing_payloads(), [d]);
 
     // b2's voter accepted X after D, and has D's payload under its own facts.
     f.set_selection_rules(DECIDE_NOTHING);
@@ -10975,9 +10993,14 @@ fn a_payload_taken_for_a_selection_answers_its_ask_over_an_older_syncs_facts() {
     let campaign = f.campaign_state().expect("campaigning");
     let decision = campaign.decision().expect("selected");
     assert!(decision.reproposed.contains(&d), "{decision:?}");
-    assert_eq!(f.missing_payloads().len(), 2);
-
-    for (command, payload, missing) in [(d, payload_d, vec![x]), (x, payload_x, vec![])] {
+    let mut answers = vec![(x, payload_x, vec![])];
+    if held_nothing {
+        assert_eq!(f.missing_payloads(), [x]);
+    } else {
+        assert_eq!(f.missing_payloads().len(), 2);
+        answers.insert(0, (d, payload_d, vec![x]));
+    }
+    for (command, payload, missing) in answers {
         let answered = f.payloads_answered();
         let message = ProtocolMessage::PayloadResponse { command, payload };
         f.step(peer_event(r(2), message));
