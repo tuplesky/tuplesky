@@ -7,7 +7,7 @@ use coord_consensus::frames::machine::{Batch, Domain, Machine, Say, Send};
 use coord_consensus::frames::rows::{
     ENTRIES_TAG, decode_entries, decode_log, entries_position, log_key, restore,
 };
-use coord_consensus::frames::wire::{FrameMessage, LogEntry, Place};
+use coord_consensus::frames::wire::{FrameMessage, LogEntry, MAX_TAIL, Place};
 use coord_consensus::rows::{PayloadRecordV1, decode_promise, promise_key};
 use coord_types::RetryKey;
 use coord_types::identity::Digest32;
@@ -105,6 +105,7 @@ struct Sim {
     next_ballot: u64,
     rng: Rng,
     seed: u64,
+    settling: bool,
     crashes: usize,
     led: BTreeSet<u64>,
     ahead: usize,
@@ -131,6 +132,7 @@ impl Sim {
             next_ballot: 2,
             rng,
             seed,
+            settling: false,
             crashes: 0,
             led: BTreeSet::new(),
             ahead: 0,
@@ -138,8 +140,15 @@ impl Sim {
         }
     }
 
-    /// Ends the voter's turn, and checks what it knows to be decided.
+    /// Ends the voter's turn, unless more is to happen in it.
     fn turn(&mut self, v: usize) {
+        if self.settling || self.rng.below(3) > 0 {
+            self.end_turn(v);
+        }
+    }
+
+    /// Ends the voter's turn, and checks what it knows to be decided.
+    fn end_turn(&mut self, v: usize) {
         let seed = self.seed;
         let voter = &mut self.voters[v];
         let turn = voter.machine.turn();
@@ -233,7 +242,7 @@ impl Sim {
         if self.rng.below(2) == 0 {
             voter.executed = ready;
         }
-        if voter.batches.is_empty() {
+        if voter.batches.is_empty() && self.settling {
             assert_eq!(held, voter.machine.entries(), "seed {}", self.seed);
         }
     }
@@ -315,6 +324,10 @@ impl Sim {
     /// that was decided, and something new.
     fn settle(&mut self) {
         let n = self.voters.len();
+        self.settling = true;
+        for v in 0..n {
+            self.end_turn(v);
+        }
         let leader = self.rng.below(n);
         let machine = &mut self.voters[leader].machine;
         machine.campaign(ballot(self.next_ballot + 1, leader));
@@ -493,4 +506,257 @@ fn nothing_is_said_before_it_is_durable() {
         assert_eq!(sends.len(), 1, "{name}");
         assert!(format!("{:?}", sends[0].say).starts_with(&format!("Frame({name}")));
     }
+}
+
+/// A voter whose first batch is durable.
+fn started(voter: usize) -> Machine {
+    let mut machine = Machine::new(domain(voter, 3), ballot(1, 0), false).unwrap();
+    machine.finish();
+    machine
+}
+
+trait Finish {
+    /// Ends the turn, has its batch made durable, and gives all that is said.
+    fn finish(&mut self) -> Vec<FrameMessage>;
+    fn hear(&mut self, from: usize, message: FrameMessage);
+}
+
+impl Finish for Machine {
+    fn finish(&mut self) -> Vec<FrameMessage> {
+        let mut said = Vec::new();
+        loop {
+            let turn = self.turn();
+            said.extend(turn.sends.into_iter().map(|s| s.say));
+            let Some(batch) = turn.batch else { break };
+            self.durable(batch.id);
+        }
+        let frames = said.into_iter().filter_map(|say| match say {
+            Say::Frame(message) => Some(message),
+            Say::Campaign(_) => None,
+        });
+        frames.collect()
+    }
+
+    fn hear(&mut self, from: usize, message: FrameMessage) {
+        self.receive(replica(from), incarnation(), Say::Frame(message));
+    }
+}
+
+fn place(commands: &[u64]) -> Place {
+    let entries: Vec<LogEntry> = commands.iter().map(|c| command(*c)).collect();
+    start().after(&entries).unwrap()
+}
+
+fn frame(ballot: Ballot, commands: &[u64]) -> FrameMessage {
+    FrameMessage::Frame {
+        ballot,
+        after: start(),
+        entries: commands.iter().map(|c| command(*c)).collect(),
+    }
+}
+
+fn sync(ballot: Ballot, source: Ballot, commands: &[u64]) -> FrameMessage {
+    FrameMessage::Sync {
+        ballot,
+        source,
+        start: start(),
+        through: place(commands),
+        counted: BTreeMap::new(),
+    }
+}
+
+/// Review's cases on #495: what a turn takes and gives up again is not voted for,
+/// nor acknowledged as something else.
+#[test]
+fn a_turn_says_nothing_of_what_it_gave_up() {
+    let first = ballot(1, 0);
+    let mut voter = started(1);
+    voter.take_ahead(command(1)).unwrap();
+    voter.hear(0, frame(first, &[2]));
+    let through = place(&[2]);
+    let accepted = FrameMessage::Accepted {
+        ballot: first,
+        replica: replica(1),
+        through,
+    };
+    assert_eq!(voter.finish(), [accepted]);
+
+    // A frame, and then a decision that denies it.
+    let mut voter = started(1);
+    voter.hear(0, frame(first, &[1, 2]));
+    let next = ballot(2, 2);
+    voter.hear(
+        2,
+        FrameMessage::Decided {
+            ballot: next,
+            through: place(&[8, 9]),
+        },
+    );
+    voter.hear(
+        2,
+        FrameMessage::Part {
+            log: place(&[8, 9]),
+            after: start(),
+            entries: vec![command(8), command(9)],
+        },
+    );
+    assert_eq!(voter.decided(), 2);
+    let said = voter.finish();
+    let accepts = said
+        .iter()
+        .any(|m| matches!(m, FrameMessage::Accepted { .. }));
+    assert!(!accepts, "{said:?}");
+}
+
+/// Rule 10: a Sync that comes again is acknowledged at its own end, though the
+/// voter knows more. And who installs a Sync of a ballot that it had not heard of
+/// sends no report.
+#[test]
+fn a_sync_is_acknowledged_at_its_end() {
+    let (first, next) = (ballot(1, 0), ballot(2, 2));
+    let mut voter = started(1);
+    voter.hear(0, frame(first, &[1, 2]));
+    voter.hear(
+        0,
+        FrameMessage::Decided {
+            ballot: first,
+            through: place(&[1, 2]),
+        },
+    );
+    voter.finish();
+    let accepted = FrameMessage::Accepted {
+        ballot: next,
+        replica: replica(1),
+        through: place(&[1]),
+    };
+    for _ in 0..2 {
+        voter.hear(2, sync(next, first, &[1]));
+        assert_eq!(voter.finish(), std::slice::from_ref(&accepted));
+    }
+    assert_eq!((voter.label(), voter.decided()), (next, 2));
+}
+
+/// Only a ballot's leader says what it decided, and only in this epoch.
+#[test]
+fn a_decision_comes_from_its_leader() {
+    let first = ballot(1, 0);
+    let mut voter = started(1);
+    voter.hear(0, frame(first, &[1]));
+    voter.hear(
+        0,
+        FrameMessage::Decided {
+            ballot: first,
+            through: place(&[1]),
+        },
+    );
+    let through = place(&[5]);
+    voter.hear(
+        2,
+        FrameMessage::Decided {
+            ballot: first,
+            through,
+        },
+    );
+    let mut elsewhere = first;
+    elsewhere.epoch = ConfigurationEpoch::new(2).unwrap();
+    voter.hear(
+        0,
+        FrameMessage::Decided {
+            ballot: elsewhere,
+            through,
+        },
+    );
+    assert_eq!((voter.fault(), voter.decided()), (None, 1));
+}
+
+/// A restarted voter writes that it accepted what it executed, before rows that
+/// count on it: a second restart finds a tail no longer than there may be.
+#[test]
+fn a_restart_writes_what_it_accepted() {
+    let mut voter = Voter {
+        machine: started(1),
+        batches: VecDeque::new(),
+        disk: Rows::new(),
+        executed: 0,
+        slow: 1,
+    };
+    voter.machine = Machine::new(domain(1, 3), ballot(1, 0), false).unwrap();
+    let write = |voter: &mut Voter| {
+        voter.batches.extend(voter.machine.turn().batch);
+        while let Some(id) = Sim::finish_one(voter) {
+            voter.machine.durable(id);
+        }
+    };
+    let most = MAX_TAIL as u64;
+    for c in 1..=most {
+        voter.machine.take_ahead(command(c)).unwrap();
+    }
+    write(&mut voter);
+    // It executed one of them, and crashed before a row said so.
+    voter.machine = boot(domain(1, 3), &voter.disk, 1);
+    voter.machine.take_ahead(command(most + 1)).unwrap();
+    write(&mut voter);
+    let again = boot(domain(1, 3), &voter.disk, 1);
+    assert_eq!(again.entries().len(), MAX_TAIL + 1);
+}
+
+/// Rule 2: a domain's first leader says nothing before a row of its own is
+/// durable, and no leader's own vote counts before its journal has the frame.
+#[test]
+fn a_leader_waits_for_its_journal() {
+    let first = ballot(1, 0);
+    let mut leader = Machine::new(domain(0, 3), first, true).unwrap();
+    assert_eq!(leader.leads(), None);
+    let turn = leader.turn();
+    assert_eq!((turn.sends, leader.leads()), (vec![], None));
+    leader.durable(turn.batch.unwrap().id);
+    leader.finish();
+    assert_eq!(leader.leads(), Some(first));
+
+    leader.propose(command(1)).unwrap();
+    let turn = leader.turn();
+    assert_eq!(turn.sends.len(), 2, "its frames do not wait");
+    let accepted = |voter: usize| FrameMessage::Accepted {
+        ballot: first,
+        replica: replica(voter),
+        through: place(&[1]),
+    };
+    leader.hear(1, accepted(1));
+    leader.turn();
+    assert_eq!(leader.decided(), 0, "one durable copy");
+    // The two others are a majority without it.
+    let mut without = leader.clone();
+    without.hear(2, accepted(2));
+    assert_eq!((without.decided(), without.journaled()), (1, 0));
+    leader.durable(turn.batch.unwrap().id);
+    assert_eq!((leader.decided(), leader.journaled()), (1, 1));
+}
+
+/// Rule 9: a candidate asks once its own promise is durable, and says its Sync
+/// once that is.
+#[test]
+fn a_candidate_binds_before_it_speaks() {
+    let next = ballot(2, 1);
+    let mut candidate = started(1);
+    candidate.campaign(next);
+    let promise = candidate.turn();
+    assert_eq!(promise.sends, []);
+    candidate.durable(promise.batch.unwrap().id);
+    let asks = candidate.turn().sends;
+    assert_eq!(asks.len(), 2);
+    assert!(asks.iter().all(|s| s.say == Say::Campaign(next)));
+
+    let mut other = started(2);
+    other.receive(replica(1), incarnation(), Say::Campaign(next));
+    for report in other.finish() {
+        candidate.hear(2, report);
+    }
+    let bound = candidate.turn();
+    assert_eq!((bound.sends, candidate.leads()), (vec![], None));
+    candidate.durable(bound.batch.unwrap().id);
+    let said = candidate.finish();
+    let syncs = said
+        .iter()
+        .filter(|m| matches!(m, FrameMessage::Sync { .. }));
+    assert_eq!((syncs.count(), candidate.leads()), (2, Some(next)));
 }

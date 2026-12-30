@@ -51,6 +51,16 @@ From F1's `requires` and F2's notes:
 - **The log finds a command by an index of its own.** F1's search read the whole
   log for each command. The index is proved to say what the search said, so rule 1
   still rests on nothing that the machine keeps beside it.
+- **What a turn gives up again is not spoken of.** A voter can take a command
+  ahead, or a frame, and lose it in the same turn to a decision or a Sync. Its
+  vote would break nothing: the whole turn is durable or none of it, as if it had
+  voted first. But nobody has a use for it.
+- **A Sync that comes again is acknowledged at its own end.** The first version
+  acknowledged all that the voter had accepted. That can be more than the leader
+  knows, which then took no notice and sent its Sync for ever.
+- **A restart writes at once that it accepted what it executed.** Else rows
+  written later leave a tail on the disk that is longer than there may be, and
+  the next restart refuses it.
 - **A Sync sent before its ballot is bound durably** broke nothing in the
   simulator. A ballot is bound once, whatever happens to its candidate, so the
   wait in rule 9 may not be needed for safety. It stays: the proof has it.
@@ -59,13 +69,14 @@ From F1's `requires` and F2's notes:
 
 `tests/frame_machine.rs` runs domains of three and five voters. Links lose and
 repeat messages, some journals are slow, voters crash with any part of their
-batches durable and start again from their rows, and candidates compete. All
-decide one log, what may be materialized is on the disk, and once nothing is
-lost every voter gets it all and the domain goes on. 20,000 domains passed, with
-80,321 crashes and 50,063 ballots led. CI runs 1,000 (`FRAME_RUNS`).
+batches durable and start again from their rows, and candidates compete. A voter's
+turn takes in several events at times. All decide one log, what may be
+materialized is on the disk, and once nothing is lost every voter gets it all
+and the domain goes on. CI runs 1,000 domains (`FRAME_RUNS`).
 
-Ten faults were put into the machine one at a time. The tests catch nine: an
+Ten faults were put into the machine one at a time, and the tests catch each: an
 acknowledgement, a vote ahead, a report or the leader's own vote before it is
-durable; a first leader that does not wait; rows left past a cut, or not
-shortened; a projection past a cut; and reports without tails. The tenth is the
-Sync above.
+durable; a first leader that does not wait; a Sync sent before its ballot is
+bound; rows left past a cut, or not shortened; a projection past a cut; and
+reports without tails. The random runs alone do not find those that say something
+too early in every setting, so a test of its own pins each.

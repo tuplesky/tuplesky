@@ -229,8 +229,10 @@ pub struct Machine {
     counted: BTreeMap<ReplicaId, CountedStore>,
     sends: Vec<Send>,
     then: Vec<Then>,
-    /// The end this follower accepted at a ballot.
-    ack: Option<(Ballot, usize)>,
+    /// The end this follower accepted at a ballot, and the place it has there.
+    ack: Option<(Ballot, usize, Place)>,
+    /// From where on the log has commands taken ahead in this turn.
+    ahead: Option<usize>,
 
     /// The last batch given out, and the last one durable.
     last: u64,
@@ -291,7 +293,9 @@ impl Machine {
         restored: Restored,
         rows: impl IntoIterator<Item = (ExecutionPosition, usize, Option<Ballot>)>,
     ) -> Result<Self, NotAVoter> {
-        if restored.start != domain.start.position {
+        if restored.start != domain.start.position
+            || restored.log.digest_at(0) != Some(domain.start.digest)
+        {
             return Err(NotAVoter::State);
         }
         let start = domain.start.position;
@@ -313,7 +317,12 @@ impl Machine {
         let accepted = restored.accepted.max(executed);
         let log = VoterLog::resume(promised, restored.label, restored.log, accepted, executed)
             .ok_or(NotAVoter::State)?;
-        Self::with(domain, log, restored.entries, rows)
+        let mut machine = Self::with(domain, log, restored.entries, rows)?;
+        if accepted > restored.accepted {
+            // Before any row that counts on it.
+            machine.write_log_row();
+        }
+        Ok(machine)
     }
 
     fn with(
@@ -350,6 +359,7 @@ impl Machine {
             sends: Vec::new(),
             then: Vec::new(),
             ack: None,
+            ahead: None,
             last: 0,
             done: 0,
             waiting: VecDeque::new(),
@@ -426,6 +436,7 @@ impl Machine {
             return Err(Refusal::Gap);
         }
         let (end, _) = self.log.pre_accept(&label, entry.entry())?;
+        self.ahead.get_or_insert(self.bytes.len());
         self.bytes.push(entry);
         Ok(end)
     }
@@ -434,7 +445,7 @@ impl Machine {
     /// promised.
     pub fn campaign(&mut self, ballot: Ballot) {
         if ballot.leader == self.domain.me && is_above(&ballot, &self.log.promised()) {
-            self.promise(ballot);
+            self.promise(ballot, true);
         }
     }
 
@@ -473,7 +484,11 @@ impl Machine {
                 first,
                 digests,
             } if replica == from => self.on_ahead(ballot, from, first, &digests),
-            FrameMessage::Decided { through, .. } => self.on_decided(from, through),
+            FrameMessage::Decided { ballot, through }
+                if ballot.leader == from && ballot.epoch == self.log.label().epoch =>
+            {
+                self.on_decided(from, through);
+            }
             FrameMessage::Report {
                 ballot,
                 replica,
@@ -602,8 +617,13 @@ impl Machine {
             self.learn(end, &through.digest, Vec::new());
         } else if end <= self.log.decided() {
             self.stop(Fault::Decided);
-        } else if !matches!(&self.learning, Some(f) if f.end >= end && !f.held.is_empty()) {
-            self.learning = self.fetch(from, end, through.digest);
+        } else {
+            match &mut self.learning {
+                // Whoever says it last is up, and has it too.
+                Some(f) if f.end == end && f.digest == through.digest => f.holder = from,
+                Some(f) if f.end >= end && !f.held.is_empty() => {}
+                _ => self.learning = self.fetch(from, end, through.digest),
+            }
             self.ask();
         }
     }
@@ -634,7 +654,7 @@ impl Machine {
     fn on_campaign(&mut self, ballot: Ballot) {
         let promised = self.log.promised();
         if is_above(&ballot, &promised) {
-            self.promise(ballot);
+            self.promise(ballot, true);
         } else if ballot == promised && self.log.label() != ballot {
             // The report was lost, or the candidate asks again too soon.
             if let Ok(report) = self.log.report() {
@@ -645,7 +665,7 @@ impl Machine {
 
     /// Rule 7. A leader whose log is not durable yet promises once it is, and
     /// proposes nothing until then.
-    fn promise(&mut self, ballot: Ballot) {
+    fn promise(&mut self, ballot: Ballot, tell: bool) {
         self.flush();
         match self.log.promise(&ballot) {
             Ok(report) => {
@@ -666,7 +686,7 @@ impl Machine {
                         let say = Say::Campaign(ballot);
                         self.then.push(Then::Say(Send { to, say }));
                     }
-                } else {
+                } else if tell {
                     self.say_report(ballot, &report);
                 }
             }
@@ -802,21 +822,27 @@ impl Machine {
         if start != self.domain.start || ballot.leader == self.domain.me {
             return;
         }
+        let Some(end) = self.index(through.position) else {
+            return;
+        };
+        let has = self.log.log().digest_at(end) == Some(through.digest);
         if self.log.follows(&ballot) {
-            // It has it: the acknowledgement was lost.
-            return self.acknowledge(ballot, self.log.accepted());
+            // The acknowledgement was lost. It is for the Sync's end, whatever
+            // else this voter knows: the leader may know no more.
+            if has && end <= self.log.accepted() {
+                self.acknowledge(ballot, end);
+            }
+            return;
         }
         if is_above(&ballot, &self.log.promised()) {
-            // It heard nothing of the candidate. A majority promised.
-            self.promise(ballot);
+            // It heard nothing of the candidate. A majority promised, so nobody
+            // needs its report.
+            self.promise(ballot, false);
         }
         if self.log.promised() != ballot {
             return;
         }
-        let Some(end) = self.index(through.position) else {
-            return;
-        };
-        if self.log.log().digest_at(end) == Some(through.digest) {
+        if has {
             self.install(sync, end, &through.digest, Vec::new());
         } else if !matches!(&self.taking, Some((Purpose::Install(s), _)) if s.ballot == ballot)
             && let Some(fetch) = self.fetch(ballot.leader, end, through.digest)
@@ -1010,7 +1036,7 @@ impl Machine {
             }
         }
         if let Some(ballot) = self.wanted.take() {
-            self.promise(ballot);
+            self.promise(ballot, true);
         }
         self.advance();
     }
@@ -1053,9 +1079,8 @@ impl Machine {
         }
         loop {
             self.flush();
-            if let Some((ballot, end)) = self.ack.take()
-                && let Some(through) = self.place(end)
-            {
+            self.vote_ahead();
+            if let Some((ballot, _, through)) = self.ack.take() {
                 let message = FrameMessage::Accepted {
                     ballot,
                     replica: self.domain.me,
@@ -1124,8 +1149,7 @@ impl Machine {
         }
     }
 
-    /// Writes what the turn added to the log, and says it: the leader's frames at
-    /// once, a follower's votes once they are durable.
+    /// Writes what the turn added to the log. A leader's frames leave at once.
     fn flush(&mut self) {
         while self.written < self.bytes.len() {
             let from = self.written;
@@ -1139,21 +1163,35 @@ impl Machine {
                     self.send_frame(to, from, end);
                 }
                 self.then.push(Then::Journaled(label, end));
-            } else {
-                let log = self.log.log();
-                let digests = (from + 1..=end).filter_map(|n| log.digest_at(n)).collect();
-                let Some(first) = self.position(from + 1) else {
-                    return self.stop(Fault::Full);
-                };
-                let message = FrameMessage::Ahead {
-                    ballot: label,
-                    replica: self.domain.me,
-                    first,
-                    digests,
-                };
-                self.after(label.leader, message);
             }
         }
+    }
+
+    /// Rule 5: votes for the commands taken ahead in this turn that are still in
+    /// the tail. One that went, or was accepted, or that a promise followed,
+    /// needs no vote any more.
+    fn vote_ahead(&mut self) {
+        let Some(from) = self.ahead.take() else {
+            return;
+        };
+        let label = self.log.label();
+        let from = from.max(self.log.accepted());
+        if from >= self.bytes.len() || !self.log.follows(&label) {
+            return;
+        }
+        let log = self.log.log();
+        let ends = from + 1..=self.bytes.len();
+        let digests = ends.filter_map(|n| log.digest_at(n)).collect();
+        let Some(first) = self.position(from + 1) else {
+            return self.stop(Fault::Full);
+        };
+        let message = FrameMessage::Ahead {
+            ballot: label,
+            replica: self.domain.me,
+            first,
+            digests,
+        };
+        self.after(label.leader, message);
     }
 
     // The log and its rows.
@@ -1186,6 +1224,10 @@ impl Machine {
         }
         if keep < self.bytes.len() {
             self.bytes.truncate(keep);
+            // It no longer has what this turn would have acknowledged.
+            if self.ack.is_some_and(|(_, end, _)| end > keep) {
+                self.ack = None;
+            }
             self.durable_end = self.durable_end.min(keep);
             for batch in &mut self.waiting {
                 batch.end = batch.end.min(keep);
@@ -1275,9 +1317,12 @@ impl Machine {
 
     /// The end of a frame that this follower accepted at the ballot.
     fn acknowledge(&mut self, ballot: Ballot, end: usize) {
-        match &mut self.ack {
-            Some((of, before)) if *of == ballot => *before = end.max(*before),
-            ack => *ack = Some((ballot, end)),
+        let Some(place) = self.place(end) else {
+            return self.stop(Fault::Full);
+        };
+        match &self.ack {
+            Some((of, before, _)) if *of == ballot && *before >= end => {}
+            _ => self.ack = Some((ballot, end, place)),
         }
     }
 
