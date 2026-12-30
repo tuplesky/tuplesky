@@ -490,6 +490,10 @@ impl Sim {
             let (commands, steps) = scale.split_once(',').expect("COMMANDS,STEPS");
             knobs.commands = commands.parse().unwrap();
             knobs.steps = steps.parse().unwrap();
+            if row == 1 {
+                // Its bursts still go past it.
+                knobs.capacity = knobs.commands as usize / 2;
+            }
         }
         let mixed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (u64::from(row) << 32) ^ n as u64;
         let mut sim = Sim {
@@ -672,6 +676,10 @@ impl Sim {
                     let command = established.command();
                     if self.order.get(at - 1) != Some(&command) {
                         self.fail("a result of another order");
+                    }
+                    let expected = result_of(&command, established.position());
+                    if established.result_digest() != expected || result.response() != expected.0 {
+                        self.fail("another result");
                     }
                     self.release(command);
                     self.out = self.out.max(at);
@@ -1066,9 +1074,15 @@ impl Sim {
                 self.stats.window_crashes += 1;
                 self.crash(leader);
             } else if window && self.rng.chance(knobs.window_depose) {
-                self.stats.window_deposes += 1;
-                self.cut_off = Some((leader, self.step + 200));
-                self.campaign((leader + 1) % self.n);
+                let up = |v: &usize| *v != leader && self.up(*v).is_some();
+                let followers: Vec<_> = (0..self.n).filter(up).collect();
+                if !followers.is_empty() {
+                    self.stats.window_deposes += 1;
+                    self.cut_off = Some((leader, self.step + 200));
+                    self.net.retain(|m| m.from != leader && m.to != leader);
+                    let who = self.rng.below(followers.len());
+                    self.campaign(followers[who]);
+                }
             }
         }
         let kept = self.nodes.iter().filter(|node| node.kept >= self.out);

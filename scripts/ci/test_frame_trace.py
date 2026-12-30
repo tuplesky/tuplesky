@@ -77,6 +77,14 @@ class ModelTests(Checks):
         early = {**TOOK, "o": START}
         self.assertEqual(self.check(HEAD, self.LEADS, early, END), "refused")
 
+    def test_an_empty_log_is_accepted_by_who_installed_it(self):
+        nothing = [{"k": "accepted", "b": 1, "l": []}]
+        installed = {"s": 3, "v": 0, "e": "frame", "o": {**self.PROMISED, "y": 1}, "m": nothing}
+        self.assertEqual(self.check(HEAD, *self.BOUND, installed, END), "behaviour")
+        promised = {**installed, "o": self.PROMISED}
+        self.assertEqual(self.check(HEAD, *self.BOUND, promised, END), "refused")
+        self.assertEqual(self.check(HEAD, {**TOOK, "o": START, "m": [{**nothing[0], "b": 3}]}, END), "refused")
+
     # Voter 1 binds ballot 1 with voter 0's promise.
     PROMISED = {**START, "p": 1}
     REPORT = {"k": "report", "b": 1, "l": [], "y": 0, "m": [[]]}

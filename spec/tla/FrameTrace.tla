@@ -43,7 +43,11 @@ VARIABLES
     \* The report that each promise left, by ballot and voter. `rep` has none once
     \* the ballot is bound, since nothing in `FrameLog` reads it then.
     \* @type: Int -> (Int -> {on: Bool, lab: Int, acc: Seq(Int), tail: Seq(Int)});
-    reps
+    reps,
+    \* The ballots whose log each voter had: that of the first one, and each whose
+    \* Sync it bound or installed. An empty log says nothing of itself.
+    \* @type: Int -> Set(Int);
+    labs
 
 ObsOf(v) == [p |-> prom[v], y |-> lab[v], a |-> acc[v], d |-> dlen[v], t |-> tail[v], c |-> com[v]]
 
@@ -52,7 +56,7 @@ ObsOf(v) == [p |-> prom[v], y |-> lab[v], a |-> acc[v], d |-> dlen[v], t |-> tai
 Holds(v, s) ==
     CASE s.k = "campaign" -> LeaderOf(s.b) = v /\ prom[v] >= s.b
       [] s.k = "frame" -> LeaderOf(s.b) = v /\ syn[s.b].on /\ IsPrefix(s.l, plog[s.b])
-      [] s.k = "accepted" -> IsPrefix(s.l, aack[s.b][v])
+      [] s.k = "accepted" -> s.b \in labs[v] /\ IsPrefix(s.l, aack[s.b][v])
       [] s.k = "ahead" -> /\ v \in FastSet(s.b) \ {LeaderOf(s.b)} /\ s.m # {}
                           /\ \A x \in s.m :
                                 \/ x \in fack[s.b][v] \/ IsPrefix(x, aack[s.b][v])
@@ -111,17 +115,19 @@ Reports(v) ==
                         [on |-> TRUE, lab |-> ReportLabel(v), acc |-> acc[v], tail |-> tail[v]]]
 
 TraceInit == Init /\ ti = 0 /\ hs = 0 /\ rs = FALSE /\ reps = rep
+             /\ labs = [v \in Voters |-> {lab[v]}]
 
 TraceNext ==
     /\ ti < Len(Trace)
     /\ LET l == Trace[ti + 1] IN
-       IF At(l) THEN ti' = ti + 1 /\ hs' = 0 /\ rs' = FALSE /\ UNCHANGED <<vars, reps>>
+       IF At(l) THEN ti' = ti + 1 /\ hs' = 0 /\ rs' = FALSE /\ UNCHANGED <<vars, reps, labs>>
        ELSE hs < l.h /\ hs' = hs + 1 /\ ti' = ti /\ Toward(l) /\ Reports(l.v)
+            /\ labs' = [labs EXCEPT ![l.v] = @ \union {lab'[l.v]}]
 
-TraceSpec == TraceInit /\ [][TraceNext]_<<vars, ti, hs, rs, reps>>
+TraceSpec == TraceInit /\ [][TraceNext]_<<vars, ti, hs, rs, reps, labs>>
 
 \* The steps taken so far tell no two states apart.
-TraceView == <<vars, ti, rs, reps>>
+TraceView == <<vars, ti, rs, reps, labs>>
 
 Unchecked == ti < Len(Trace)
 

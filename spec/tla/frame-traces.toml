@@ -18,9 +18,9 @@
 row = 1
 what = "bursts past the table, the leader crashed"
 steps = 400
-pr = [3]
-weekly = [3, 11, 16]
-fired = ["leader_crashes"]
+pr = [16]
+weekly = [16, 21, 25]
+fired = ["backpressure", "leader_crashes"]
 
 [[row]]
 row = 2
