@@ -1737,6 +1737,7 @@ fn a_store_opened_again_knows_its_frame_log() {
         label: ballot(1),
         start,
         accepted: start,
+        staged: None,
     };
     for mut store in [Store::journaled(), Store::worker()] {
         store.protocol(vec![log_update(epoch(), &row).unwrap()]);

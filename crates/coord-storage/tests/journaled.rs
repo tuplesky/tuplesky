@@ -3046,7 +3046,7 @@ fn each_keys_tails_are_rebuilt_at_attach_only_when_the_image_does_not_keep_them(
 fn a_frame_logs_rows_come_back_and_todays_recovery_passes_them_by() {
     use coord_consensus::frames::rows::{
         EntriesRowV1, LogRowV1, decode_entries, decode_log, entries_key, entries_update, log_key,
-        log_update,
+        log_update, staged_key, staged_update,
     };
     use coord_consensus::frames::wire::{LogEntry, Place};
     use coord_store_api::Collection;
@@ -3060,6 +3060,7 @@ fn a_frame_logs_rows_come_back_and_todays_recovery_passes_them_by() {
         label: ballot(7),
         start,
         accepted: start,
+        staged: Some(start),
     };
     let row = EntriesRowV1 {
         before: start.digest,
@@ -3072,6 +3073,7 @@ fn a_frame_logs_rows_come_back_and_todays_recovery_passes_them_by() {
         vec![
             log_update(epoch(), &log).unwrap(),
             entries_update(epoch(), start.position, &row).unwrap(),
+            staged_update(&ballot(7), start.position, &row).unwrap(),
         ],
     );
     world.store.append_pending().unwrap();
@@ -3081,6 +3083,8 @@ fn a_frame_logs_rows_come_back_and_todays_recovery_passes_them_by() {
         let read = |key: Vec<u8>| view.get(protocol, &key).unwrap().unwrap();
         assert_eq!(decode_log(&read(log_key(epoch()))).as_ref(), Ok(log));
         let key = entries_key(epoch(), log.start.position);
+        assert_eq!(decode_entries(&read(key)).as_ref(), Ok(row));
+        let key = staged_key(&ballot(7), log.start.position);
         assert_eq!(decode_entries(&read(key)).as_ref(), Ok(row));
         let recovered = read_protocol(view, epoch(), ViewBudget::default()).unwrap();
         assert_eq!(recovered.promise.map(|p| p.promised), Some(ballot(7)));

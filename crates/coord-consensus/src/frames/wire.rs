@@ -247,11 +247,19 @@ impl FrameMessage {
                     && ends(first, digests.len() - 1)
             }
             FrameMessage::Report {
-                ballot, label, log, ..
+                ballot,
+                label,
+                executed,
+                log,
+                ..
             } => {
                 super::voter::is_above(ballot, label)
                     && log.as_ref().is_none_or(|log| {
+                        // Whoever has a log has executed all before it, and
+                        // executes no more of it than it accepted.
                         log.start.can_precede(&log.accepted)
+                            && log.start.position <= *executed
+                            && *executed <= log.accepted.position
                             && log.tail.len() <= MAX_TAIL
                             && ends(&log.accepted.position, log.tail.len())
                     })

@@ -1025,8 +1025,9 @@ impl<P: Persistence> Voter<P> {
         }
         if self.node.by_frame() {
             if let Some(message) = message {
-                self.node
-                    .hear_frame(provenance.from(), provenance.incarnation(), message)?;
+                let (from, incarnation) = (provenance.from(), provenance.incarnation());
+                let ballot = self.ballot;
+                out.absorb(self.node.hear_frame(from, incarnation, message, &ballot)?);
             }
         } else {
             out.absorb(self.node.on_event(

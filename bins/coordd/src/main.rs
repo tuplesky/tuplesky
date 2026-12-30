@@ -1807,9 +1807,10 @@ fn frame_replica(
          no activation, no trimming and no change of voters. Never for a store that is kept"
     );
     let replica = match rows {
-        Some((row, rows)) => {
+        Some(rows) => {
             let at = (promised, executed);
-            Replica::restore(identity, frontend, capacity, at, &row, rows)
+            let (entries, staged) = (rows.entries, rows.staged);
+            Replica::restore(identity, frontend, capacity, at, &rows.log, entries, staged)
                 .map_err(|e| format!("the frame log is not this voter's: {e:?}"))?
         }
         None if fresh => {

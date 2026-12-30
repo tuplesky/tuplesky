@@ -719,7 +719,7 @@ impl Machine {
         let selection = match self {
             Machine::Leader(m) => m.selection().filter(|d| d.ballot == m.quorum().ballot()),
             Machine::Follower(m) => m.synced_selection(),
-            // Learned with the turn that installs it (`Node::cut_turn`).
+            // Learned as it is installed (`Node::hear_frame`).
             Machine::Frame(_) => None,
         }?;
         Some((selection.ballot, &selection.counted))
@@ -1324,17 +1324,33 @@ impl<P: Persistence> Node<P> {
     }
 
     /// Hands what a voter said to a machine in frame ballots. What it leads to
-    /// comes with the turn's end.
+    /// comes with the turn's end, but for the stores that a Sync counted: they are
+    /// recorded at once, before the voter hears of another store from their owner.
     pub fn hear_frame(
         &mut self,
         from: coord_types::ids::ReplicaId,
         incarnation: coord_types::ids::ReplicaIncarnation,
         message: coord_consensus::ProtocolMessage,
-    ) -> Result<(), DriveError> {
+        ballot: &Ballot,
+    ) -> Result<Outbound, DriveError> {
         if let Machine::Frame(m) = self.machine_mut() {
             m.hear(from, incarnation, message);
         }
-        self.check_frame()
+        self.check_frame()?;
+        self.learn_counted(ballot)
+    }
+
+    /// Records the stores that a frame Sync counted which this voter installed or
+    /// bound ([`Self::learn_peer_stores`]). Their batches go before the turn's.
+    fn learn_counted(&mut self, ballot: &Ballot) -> Result<Outbound, DriveError> {
+        let counted = match self.machine_mut() {
+            Machine::Frame(m) => m.take_counted(),
+            _ => None,
+        };
+        match counted {
+            Some((leader, counted)) => self.learn_peer_stores(leader, &counted, ballot),
+            None => Ok(Outbound::default()),
+        }
     }
 
     /// A machine in frame ballots that has stopped takes no further step: two
@@ -1357,13 +1373,7 @@ impl<P: Persistence> Node<P> {
     fn cut_turn(&mut self, ballot: &Ballot, out: &mut Outbound) -> Result<Vec<Effect>, DriveError> {
         let effects = self.machine_mut().cut_frames();
         self.check_frame()?;
-        let counted = match self.machine_mut() {
-            Machine::Frame(m) => m.take_counted(),
-            _ => None,
-        };
-        if let Some((leader, counted)) = counted {
-            out.absorb(self.learn_peer_stores(leader, &counted, ballot)?);
-        }
+        out.absorb(self.learn_counted(ballot)?);
         Ok(effects)
     }
 
