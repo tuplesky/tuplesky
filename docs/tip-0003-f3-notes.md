@@ -63,6 +63,10 @@ From F1's `requires` and F2's notes:
 - **A restart writes at once that it accepted what it executed.** Else rows
   written later leave a tail on the disk that is longer than there may be, and
   the next restart refuses it.
+- **A selection can need bytes that only a lost voter had.** The candidate goes on
+  taking reports until it binds. If the holder gives nothing between two ticks,
+  its report is dropped and the selection made again from who is still heard. The
+  Sync counts the stores of the majority that was selected from, and no others.
 - **A Sync sent before its ballot is bound durably** broke nothing in the
   simulator. A ballot is bound once, whatever happens to its candidate, so the
   wait in rule 9 may not be needed for safety. It stays: the proof has it.
