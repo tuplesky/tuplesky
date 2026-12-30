@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::catch_up::{MAX_CATCH_UP_BYTES, MAX_CATCH_UP_COMMANDS};
 use crate::commands::CommandRecord;
+use crate::frames::wire::{FrameMessage, is_part};
 use crate::recovery::SyncDecision;
 use crate::rows::PayloadRecordV1;
 use crate::summary::ReportPage;
@@ -65,7 +66,8 @@ pub const MAX_PROPOSAL_ASK: usize = 16;
 ///
 /// Catch-up is bulk for the same reason (task-d08): a page is up to
 /// [`MAX_CATCH_UP_COMMANDS`] payloads, and a voter far behind asks for
-/// one after another.
+/// one after another. So are the parts of a frame log, and the asks for
+/// them (TIP-0003).
 pub fn is_payload_transfer(frame: &[u8]) -> bool {
     matches!(
         frame.first(),
@@ -75,7 +77,7 @@ pub fn is_payload_transfer(frame: &[u8]) -> bool {
                 | &CATCH_UP_REQUEST_TAG
                 | &CATCH_UP_PAGE_TAG
         )
-    )
+    ) || (frame.first() == Some(&FRAME_LOG_INDEX) && is_part(frame.get(1)))
 }
 
 /// The encoded discriminant of [`ProtocolMessage::PayloadRequest`].
@@ -448,6 +450,10 @@ pub enum ProtocolMessage {
         /// The proposals, in sequence-number order.
         proposals: Vec<FramedProposal>,
     },
+    /// A message of a frame ballot (TIP-0003), from one voter to another.
+    /// A build of phase F2 decodes it and does nothing with it, and nothing
+    /// sends one until a frame ballot is led.
+    FrameLog(FrameMessage),
 }
 
 /// One proposal in a [`ProtocolMessage::ProposalFrame`] (task-d102): a
@@ -595,6 +601,7 @@ impl ProtocolMessage {
             | ProtocolMessage::FeatureActivated { .. }
             | ProtocolMessage::FeatureHeld { .. }
             | ProtocolMessage::ProposalFrame { .. }
+            | ProtocolMessage::FrameLog(_)
             | ProtocolMessage::Sync(_) => None,
         }
     }
@@ -627,6 +634,9 @@ impl ProtocolMessage {
 /// [`ProtocolMessage::ProposalFrame`]'s variant index, which is its
 /// encoding's first byte. The variants are only ever appended, so it stays.
 const PROPOSAL_FRAME_INDEX: u8 = 28;
+
+/// [`ProtocolMessage::FrameLog`]'s variant index.
+const FRAME_LOG_INDEX: u8 = 29;
 
 #[cfg(test)]
 mod tests {
@@ -754,8 +764,8 @@ mod tests {
         let nothing = postcard::to_allocvec(&SubmissionRefusal::DecidedNothing).unwrap();
         assert_eq!(nothing, alloc::vec![not_leading[0] + 1]);
 
-        // task-d102's frame is appended after the relayed proposal, and
-        // nothing is past it.
+        // task-d102's frame is appended after the relayed proposal, then
+        // TIP-0003's messages, and nothing is past them.
         let frame = ProtocolMessage::ProposalFrame {
             replica: vote.replica,
             ballot: vote.ballot,
@@ -779,7 +789,19 @@ mod tests {
         assert_eq!(framed[0], held[0] + 2);
         assert_eq!(ProtocolMessage::decode(&framed).as_ref(), Ok(&frame));
         assert_eq!(frame.command(), None, "a frame is about more than one");
-        assert!(ProtocolMessage::decode(&[held[0] + 3]).is_err());
+        assert_eq!(FRAME_LOG_INDEX, held[0] + 3);
+        let mut past = ProtocolMessage::FrameLog(FrameMessage::Decided {
+            ballot: vote.ballot,
+            through: crate::frames::wire::Place {
+                position: ExecutionPosition::ZERO,
+                digest: Digest32([0; 32]),
+            },
+        })
+        .encode();
+        assert_eq!(past[0], FRAME_LOG_INDEX);
+        assert!(ProtocolMessage::decode(&past).is_ok());
+        past[0] += 1;
+        assert!(ProtocolMessage::decode(&past).is_err());
 
         // A frame is told from its first byte (cost pass row 11), and
         // nothing that starts with another byte is one.

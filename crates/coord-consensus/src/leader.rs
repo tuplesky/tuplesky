@@ -3585,7 +3585,8 @@ impl Leader {
             | ProtocolMessage::PromiseRefused { .. }
             | ProtocolMessage::CatchUpRequest { .. }
             | ProtocolMessage::CatchUpPage { .. }
-            | ProtocolMessage::PayloadResponse { .. } => Vec::new(),
+            | ProtocolMessage::PayloadResponse { .. }
+            | ProtocolMessage::FrameLog(_) => Vec::new(),
         }
     }
 

@@ -3038,3 +3038,57 @@ fn each_keys_tails_are_rebuilt_at_attach_only_when_the_image_does_not_keep_them(
     );
     check(&again, &[1, 4]);
 }
+
+/// The rows of a frame log (TIP-0003 phase F2) go through the journal and the
+/// projection as any row does, and what today's protocol recovers beside them
+/// is what it recovers without them.
+#[test]
+fn a_frame_logs_rows_come_back_and_todays_recovery_passes_them_by() {
+    use coord_consensus::frames::rows::{
+        EntriesRowV1, LogRowV1, decode_entries, decode_log, entries_key, entries_update, log_key,
+        log_update,
+    };
+    use coord_consensus::frames::wire::{LogEntry, Place};
+    use coord_store_api::Collection;
+    let mut world = World::new();
+    world.protocol(A, ballot(7), promise(7));
+    let start = Place {
+        position: ExecutionPosition::ZERO,
+        digest: Digest32([1; 32]),
+    };
+    let log = LogRowV1 {
+        label: ballot(7),
+        start,
+        accepted: start,
+    };
+    let row = EntriesRowV1 {
+        before: start.digest,
+        accepted: Some(ballot(7)),
+        entries: vec![LogEntry::Nothing(CommandId(Digest32([2; 32])))],
+    };
+    world.protocol(
+        A,
+        ballot(7),
+        vec![
+            log_update(epoch(), &log).unwrap(),
+            entries_update(epoch(), start.position, &row).unwrap(),
+        ],
+    );
+    world.store.append_pending().unwrap();
+
+    fn check<V: OrderedRead>(view: &V, log: &LogRowV1, row: &EntriesRowV1) {
+        let protocol = Collection::ProtocolV1.id();
+        let read = |key: Vec<u8>| view.get(protocol, &key).unwrap().unwrap();
+        assert_eq!(decode_log(&read(log_key(epoch()))).as_ref(), Ok(log));
+        let key = entries_key(epoch(), log.start.position);
+        assert_eq!(decode_entries(&read(key)).as_ref(), Ok(row));
+        let recovered = read_protocol(view, epoch(), ViewBudget::default()).unwrap();
+        assert_eq!(recovered.promise.map(|p| p.promised), Some(ballot(7)));
+        assert!(recovered.records.is_empty() && recovered.syncs.is_empty());
+    }
+    // Durable in the journal alone, and then in the projection.
+    check(&world.store.recovery_cut(A).unwrap(), &log, &row);
+    world.store.materialize().unwrap();
+    let gated = world.store.reader(A).unwrap().recovery_snapshot().unwrap();
+    check(gated.view(), &log, &row);
+}

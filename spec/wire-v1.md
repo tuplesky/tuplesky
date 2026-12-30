@@ -244,6 +244,27 @@ refuses leaves the others as they are. Re-sends, re-presentations,
 answers to a follower's ask and the re-proposals after a Sync are never
 framed.
 
+The messages of a frame ballot
+([TIP-0003](../docs/tip-0003-perf2.md)) are one peer message,
+`FrameLog(FrameMessage)`, appended after `ProposalFrame` at index 29. This
+build decodes them and does nothing with them, and nothing sends one. They
+go from one configured voter to another, never to a collector or an
+observer. A `Place` is `{ position, digest }`: the log's digest through that
+position. An entry of a log is a command's payload record, or the identity
+of a command decided as nothing, and the reader derives the command from the
+record.
+
+| Index | Message | Sender | Says |
+|---|---|---|---|
+| 0 | `Frame { ballot, after, entries }` | leader | `entries` come right after the place `after` in the ballot's log |
+| 1 | `Accepted { ballot, replica, through }` | follower | it holds the ballot's log through `through`, durably |
+| 2 | `Ahead { ballot, replica, first, digests }` | fast-set follower | its votes for commands it took ahead of the leader's frame, from position `first` on |
+| 3 | `Decided { ballot, through }` | leader | the log is decided through `through` |
+| 4 | `Report { ballot, replica, store, label, executed, log }` | promising voter | with its `Promise`: the ballot whose Sync it installed last, how far it executed, and its log's start, accepted end and tail digests, if that ballot was one of frames |
+| 5 | `Sync { ballot, source, start, through, counted }` | new leader | the log it bound, by its end |
+| 6 | `PartRequest { after, log }` | voter | asks for the log that ends at the place `log`, from after position `after` |
+| 7 | `Part { log, after, entries }` | voter | part of that log, on the payload lane as its request is |
+
 A read is served only by the leader of the ballot named in it, after a
 confirmation round of that ballot (`ProtocolMessage::ReadConfirm` /
 `ReadConfirmed`, appended at indices 20 and 21) started after the read
