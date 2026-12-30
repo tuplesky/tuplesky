@@ -2836,10 +2836,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         // application's batch is measured first by the applier, at every
         // voter, with the same function, so it reaches here only when it
         // fits.
-        if let Some(refusal) = record_refusal(&submission.batch) {
-            return Err(SubmitRefused::Record(refusal));
-        }
-        let bytes = batch_bytes(&submission.batch);
+        let bytes = record_bytes(&submission.batch).map_err(SubmitRefused::Record)?;
         if state.queue.len() >= limits.max_queued_per_domain
             || state.queued_bytes + bytes > limits.max_queued_bytes_per_domain
         {
@@ -5149,23 +5146,32 @@ fn check_update_bounds(batch: &PersistBatch, kind: &TransitionKind) -> Result<()
 /// Section 4.5, the release rule's third requirement), and
 /// [`JournaledStore::submit`] refuses with it.
 pub fn record_refusal(batch: &PersistBatch) -> Option<RecordError> {
+    record_bytes(batch).err()
+}
+
+/// The batch's bytes as `batch_bytes` counts them, or [`record_refusal`]'s
+/// refusal.
+fn record_bytes(batch: &PersistBatch) -> Result<usize, RecordError> {
     if batch.updates.len() > MAX_RECORD_UPDATES {
-        return Some(RecordError::TooManyUpdates);
+        return Err(RecordError::TooManyUpdates);
     }
     for update in &batch.updates {
         if update.key.len() > MAX_RECORD_KEY_BYTES {
-            return Some(RecordError::KeyTooLong);
+            return Err(RecordError::KeyTooLong);
         }
         if update
             .value
             .as_ref()
             .is_some_and(|v| v.len() > MAX_RECORD_VALUE_BYTES)
         {
-            return Some(RecordError::ValueTooLong);
+            return Err(RecordError::ValueTooLong);
         }
     }
-    (batch_bytes(batch).saturating_add(RECORD_HEADER_ALLOWANCE) > MAX_RECORD_BYTES)
-        .then_some(RecordError::TooLarge)
+    let bytes = batch_bytes(batch);
+    if bytes.saturating_add(RECORD_HEADER_ALLOWANCE) > MAX_RECORD_BYTES {
+        return Err(RecordError::TooLarge);
+    }
+    Ok(bytes)
 }
 
 /// The bytes one journal record holds for its updates, as `batch_bytes`

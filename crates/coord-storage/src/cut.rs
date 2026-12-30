@@ -60,12 +60,12 @@ impl CutOverlay {
     /// (the planning view, task-d47). A journal record's updates go through
     /// [`CutOverlay::extend_assigned`].
     pub fn extend(&mut self, updates: &[StoreUpdate]) {
-        self.extend_owned(updates.to_vec());
+        self.extend_owned(updates.iter().cloned());
     }
 
     /// [`CutOverlay::extend`], of updates the caller is done with, whose
     /// bytes move in rather than being copied.
-    pub fn extend_owned(&mut self, updates: Vec<StoreUpdate>) {
+    pub fn extend_owned(&mut self, updates: impl IntoIterator<Item = StoreUpdate>) {
         for update in updates {
             self.rows
                 .insert((update.collection, update.key), update.value);

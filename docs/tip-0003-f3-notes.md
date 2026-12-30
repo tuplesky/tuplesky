@@ -330,18 +330,25 @@ messages or the durable bytes changed:
 - A row's envelope is read in place, and a journal record is counted once.
 - A queued transition and its record share one body, so its rows are not copied.
 
-The local base is `a71b7706` again. The measured build is that branch with F3 and these
-changes, and milestone 2's runs used `e1384594` in `vicaya/tuplesky-perf`, which has the
-feature on by default.
+- **Base, for the local pair:** `a71b7706` again.
+- **Measured build, for the local pair:** `9a25323d`, a local commit: the first reading's
+  `cb08ed65` with the rest of F3 and these changes.
+- **For milestone 2's runs:** `e1384594` in `vicaya/tuplesky-perf`, which is `9a25323d`
+  with the feature on by default. The changes on `main` are the same but for what `main`
+  lacks of the performance branch.
+
+Most of the changes would help the base as well, which does not have them. So what the
+table shows is not the frames' saving alone. That was read before the changes, and
+condition 1 held then too (529 to 346 µs, and 776 to 389).
 
 **1. The saving is real: yes.** The same pair as before, and the base run twice:
 
 | Load | ops/s, base → frames | Servers' CPU an operation (µs) | p99 (ms) | Memory a voter (MiB) |
 | --- | --- | --- | --- | --- |
 | Mixed, 120 callers | 5,785 → 9,590 (1.66x) | 495 → 291 (104 less was asked for) | 35.6 → 22.3 | 60 → 64 |
-| Puts, 120 callers | 4,360 → 8,587 (1.98x) | 671 → 330 (131 less was asked for) | 47.6 → 25.3 | 71 → 79 |
-| Mixed, 30 callers | 4,015 → 5,881 (1.47x) | 656 → 456 | 13.8 → 9.3 | |
-| Puts, 30 callers | 3,520 → 5,959 (1.70x) | 752 → 449 | 16.3 → 9.5 | |
+| Puts, 120 callers | 4,360 → 8,587 (1.97x) | 671 → 330 (131 less was asked for) | 47.6 → 25.3 | 71 → 79 |
+| Mixed, 30 callers | 4,015 → 5,881 (1.46x) | 656 → 456 | 13.8 → 9.3 | |
+| Puts, 30 callers | 3,520 → 5,959 (1.69x) | 752 → 449 | 16.3 → 9.5 | |
 
 **2. Low load is no worse: yes.** p50 and p99 of puts, in ms:
 

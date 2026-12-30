@@ -1229,6 +1229,7 @@ impl Machine {
         let ballot = self.log.label();
         self.cut(keep);
         self.bytes.extend(more);
+        debug_assert!(self.named(keep));
         let mut staged = Vec::new();
         let mut at = keep;
         while at < self.bytes.len() {
@@ -1709,7 +1710,13 @@ impl Machine {
             self.write_row(self.written, end, by);
             self.written = end;
         }
-        debug_assert_eq!(self.bytes.len(), self.log.log().len());
+        debug_assert!(self.named(keep));
+    }
+
+    /// Whether the log's names are its entries' own, from `from` on.
+    fn named(&self, from: usize) -> bool {
+        let own = self.bytes[from..].iter().map(LogEntry::entry);
+        self.names().len() == self.bytes.len() && own.eq(self.names()[from..].iter().copied())
     }
 
     /// The entries row of what follows the first `from`, through `end`.

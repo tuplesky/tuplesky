@@ -84,14 +84,15 @@ pending.
 
 ### The checked profile (task-d132)
 
-Two suites were nearly all of a pull request's test time in the test
-profile: task-d30's protocol simulator (`coord-consensus`'s
+Three suites run in the workspace's `checked` profile. Two of them were
+nearly all of a pull request's test time in the test profile: task-d30's protocol simulator (`coord-consensus`'s
 `protocol_sim`, 76.7% of the x86_64 Test step's test-seconds on the
 `04260e0` baseline, run 48982826840) and the capped-`Sync` progress test
 (`activation`'s
 `a_leader_crash_right_after_a_capped_sync_is_followed_by_a_campaign_that_completes`,
-9.5%). `cargo xtask test` runs them in the workspace's `checked` profile
-and every other test in the test profile, so each test runs once:
+9.5%). The third is task-d184's frame simulator (`frame_sim`), too slow in
+the test profile for the arm64 job's 90 minutes. `cargo xtask test` runs
+every other test in the test profile, so each test runs once:
 
 * **The profile** (`Cargo.toml`) inherits `release` without its thin LTO
   and single codegen unit, and keeps `debug-assertions` and
@@ -102,14 +103,14 @@ and every other test in the test profile, so each test runs once:
   every other test stays unoptimized and `release` stays the profile a
   release ships.
 * **The passes.** With nextest, the first pass runs the workspace with
-  the two suites filtered out (`not (<filter>)`), and the second runs the
+  the three suites filtered out (`not (<filter>)`), and the second runs the
   same filter with `--cargo-profile checked`, one invocation per suite,
   each with `--no-tests=fail`: a suite renamed out of the filter still
   runs in the first pass, and the second fails for want of it. The
   `cargo test` fallback does the same with target selection: the
   workspace without `coord-consensus`, then `coord-consensus`'s test
-  targets from `cargo metadata` without `protocol_sim` (and `--skip` the
-  progress test), then the two suites under `--profile checked`. Every
+  targets from `cargo metadata` without the two simulators (and `--skip`
+  the progress test), then the three suites under `--profile checked`. Every
   pass runs even if an earlier one fails.
 * **Seeds.** No seed, row or `rule × fence` cell changes: the Test step,
   the `protocol sim (rule on)` job (`--profile checked` too) and the
