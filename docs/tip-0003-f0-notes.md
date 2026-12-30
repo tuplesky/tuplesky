@@ -108,9 +108,8 @@ the whole state graph.
 
 They checked `AnyMajorityLeads` as it was first written, which says nothing in
 the four without learning. They are being run again as it is now (run
-52641391809). The first, third and fourth hold it too, with as many states. The
-other three, and a bound at five voters that learn, had no outcome yet when this
-was written.
+52641391809). The first four hold it too, with as many states. The two at five
+voters, and a third there that learns, had no outcome yet when this was written.
 
 ## Sizes
 
