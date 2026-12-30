@@ -64,6 +64,13 @@ names. Review of the first version found some that did not:
   since followers learned by their own count. `frame-slot-rule` failed on a
   command that stood twice in a log, not on a lost decision. Both now fail for
   their rule, and hold with the rule back.
+- **`frame-genesis` dropped votes that could still count.** To keep states few,
+  the model drops a fast vote that disagrees with its leader's log, since that
+  log only grows. A first leader that boots again on an unused store can propose
+  another log, and the vote then counts. The model now keeps such votes at that
+  ballot, and the run still holds. `frame-genesis-vote` must reach a decision
+  that rests on one. What that restart finds unused is now also read after the
+  crash, not before it.
 - **`AnyMajorityLeads` was empty where nobody learns.** It spoke of what voters
   had executed, and in those bounds none had. It now speaks of what is decided.
 - **Three mutants.** Two guarded states that the model cannot reach, and are
@@ -100,8 +107,10 @@ the whole state graph.
 | 5, 2, 0-2, 0 | no learning | 72.97M | 171 min |
 
 They checked `AnyMajorityLeads` as it was first written, which says nothing in
-the four without learning. They are being run again as it is now, with a bound
-at five voters that learn, which had no outcome yet when this was written.
+the four without learning. They are being run again as it is now (run
+52641391809). The first, third and fourth hold it too, with as many states. The
+other three, and a bound at five voters that learn, had no outcome yet when this
+was written.
 
 ## Sizes
 
