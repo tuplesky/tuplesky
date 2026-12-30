@@ -226,7 +226,10 @@ three and five voters.
   the runs that were tried. The model refuses the trace of each. What such a
   fault breaks needs a crash at the right moment, and the trace shows the missing
   vote without one.
-- **They found no fault in the machine.** All that had to change was in the check:
+- **The traces found no fault in the machine.** All that had to change was in the check:
   the model lets a voter learn only what its leader knows now, and promise only
   while the candidate still campaigns. A late message does neither. The proof has
   both steps wider, so no rule changed.
+- **The simulator found one.** Every other run has small limits, so that batches
+  fill up and Syncs are staged. In row 10 a voter then lost, on a restart, what it
+  had taken after a Sync that only shortened its log.
