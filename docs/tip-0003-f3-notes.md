@@ -48,10 +48,9 @@ From F1's `requires` and F2's notes:
 
 ## What building the core showed
 
-- **A turn is one write.** All that a voter does in a turn is one batch of rows,
-  and what claims that something is durable waits for it. A batch takes effect
-  whole, so this is the model's steps taken one after another with no crash
-  between them.
+- **A turn is one write, in one batch or a few.** What claims that something is
+  durable waits for the batch that has its rows. A batch takes effect whole, and
+  each step of the model is within one, so a crash comes between two steps.
 - **A voter can execute more than its rows say it accepted.** It takes a command
   ahead, learns that it is decided, and executes it, since its journal has the
   bytes. A crash can then come before the row that calls it accepted. The first
@@ -62,8 +61,7 @@ From F1's `requires` and F2's notes:
   still rests on nothing that the machine keeps beside it.
 - **What a turn gives up again is not spoken of.** A voter can take a command
   ahead, or a frame, and lose it in the same turn to a decision or a Sync. Its
-  vote would break nothing: the whole turn is durable or none of it, as if it had
-  voted first. But nobody has a use for it.
+  vote would break nothing, as if it had voted first. But nobody has a use for it.
 - **A Sync that comes again is acknowledged at its own end.** The first version
   acknowledged all that the voter had accepted. That can be more than the leader
   knows, which then took no notice and sent its Sync for ever.
@@ -95,12 +93,22 @@ From F1's `requires` and F2's notes:
   there, and four more once those are acknowledged, until the voter is on the live
   frames again. In a test at 120 commands a step it missed 24,000 while 33,600 more
   came, and was sent 62,640. Before, it was sent 3.75 million and never got there.
-
+  Four frames are at most 4 MiB, once a round trip. That is far above any load on a
+  LAN. A voter behind a long link and a load above that does not catch up.
+- **A frame that comes twice is acknowledged twice, and is no gap.** The leader took
+  it for one and sent the live frames again, which then came twice too, for ever.
+  It now keeps the end of what it sent again, and goes by a repeated acknowledgement
+  only past that.
+- **A voter that is being repaired learns as it goes.** A decision past what it has
+  covers what it has.
 - **A Sync can take the staged way with nothing to stage.** One that only shortens
   the log, by more rows than a batch deletes, left its mark in the log row for
   good. The voter went on, and a restart lost what it had taken since. Part 3's
   simulator found it. The mark now goes with the last deletion, and a voter that
   finds one finishes that first.
+- **Each step has to make room for itself.** The first version of the batches
+  checked that a small Sync fits one, and not that it fits what the turn had
+  already. The tests had one large step in each turn.
 
 ## What the simulator covers
 
@@ -115,7 +123,7 @@ domain has small bounds (`Limits`), so that logs come in many parts and most Syn
 are staged; voters crash with only some of those batches durable. CI runs 1,000
 domains (`FRAME_RUNS`).
 
-Thirty-nine faults were put into the machine one at a time, and the tests catch 36.
+Fifty-one faults were put into the machine one at a time, and the tests catch 48.
 Among them: an acknowledgement, a vote ahead, a report or the leader's own vote
 before it is durable; rows left past a cut, or not shortened; each step of a staged
 install left out; each part of the repair left out; and the counted stores lost.

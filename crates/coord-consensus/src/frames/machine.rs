@@ -253,8 +253,8 @@ struct Peer {
     acked: Option<usize>,
     /// That at the last tick.
     ticked: Option<usize>,
-    /// The end it was at when it was last sent again what follows. Once for each;
-    /// if that is lost, a tick sends it.
+    /// The end of what it was last sent again. Up to there it says that it has
+    /// something twice because that came twice. If it was lost, a tick sends it.
     again: Option<usize>,
     /// How far that went, if there is more to send again.
     repaired: Option<usize>,
@@ -682,6 +682,7 @@ impl Machine {
                 if same < frame.len() {
                     self.keep(from, same, frame, Some(ballot));
                 } else if self.log.accepted() > had {
+                    self.room(ROW, 1);
                     self.write_log_row();
                 }
                 self.acknowledge(ballot, end);
@@ -713,12 +714,12 @@ impl Machine {
         // It has the Sync, and nothing that was proposed since.
         let lacks = before.is_none()
             // It says so twice, as frames came that do not follow what it has.
-            || before == Some(end) && peer.again != Some(end)
+            || before == Some(end) && peer.again.is_none_or(|sent| end > sent)
             // It has what it was sent again, and that was not all.
             || peer.repaired.is_some_and(|sent| sent <= end);
         reign.votes.accept(voter, end);
         if lacks {
-            self.send_again(from, end);
+            self.send_again(from, end, REPAIR_FRAMES);
         }
         self.advance();
     }
@@ -767,8 +768,15 @@ impl Machine {
         } else if end <= self.log.decided() {
             self.stop(Fault::Decided);
         } else if self.log.follows(&ballot) {
-            // Frames are lost. Its leader sends them again from here.
-            self.acknowledge(ballot, self.log.accepted());
+            // Frames are lost. Its leader sends them again from here. What it has
+            // of that leader's log is before the end, so it is decided too.
+            let has = self.log.accepted();
+            if has < end
+                && let Some(digest) = self.log.log().digest_at(has)
+            {
+                self.learn(has, &digest, Vec::new());
+            }
+            self.acknowledge(ballot, has);
         } else {
             let from = ballot.leader;
             // What is being fetched is not given up for a longer log: under load
@@ -865,6 +873,7 @@ impl Machine {
                 self.reign = None;
                 self.candidacy = None;
                 self.taking = None;
+                self.room(ROW, 1);
                 self.write_promise();
                 if ballot.leader == self.domain.me {
                     self.candidacy = Some(Candidacy {
@@ -1103,6 +1112,7 @@ impl Machine {
         let more = entries.split_off(same);
         let (bytes, updates) = self.cost(keep, &more);
         if bytes <= self.domain.limits.batch && updates <= BATCH_UPDATES {
+            self.room(bytes, updates);
             self.replace(keep, more, None);
             self.write_log_row();
             self.write_promise();
@@ -1309,7 +1319,8 @@ impl Machine {
         reign.announced = 0;
         for (to, end) in behind {
             match (end, &sync) {
-                (Some(end), _) => self.send_again(to, end),
+                // One frame is enough to hear whether it is there.
+                (Some(end), _) => self.send_again(to, end, 1),
                 (None, Some(sync)) => self.say(to, sync.clone()),
                 (None, None) => {}
             }
@@ -1709,9 +1720,9 @@ impl Machine {
     /// Sends the voter again what follows the first `from`, some frames of it. If
     /// that is all there is, what is proposed next follows it. If not, the rest
     /// goes once the voter has these.
-    fn send_again(&mut self, to: ReplicaId, from: usize) {
+    fn send_again(&mut self, to: ReplicaId, from: usize, frames: usize) {
         let mut at = from;
-        for _ in 0..REPAIR_FRAMES {
+        for _ in 0..frames {
             if at < self.written {
                 let rest = &self.bytes[at..self.written];
                 let end = at + portion(rest, self.domain.limits.frame);
@@ -1722,7 +1733,9 @@ impl Machine {
         let all = at >= self.written;
         let peer = self.reign.as_mut().and_then(|r| r.peers.get_mut(&to));
         if let Some(peer) = peer {
-            peer.again = Some(from);
+            if at > from {
+                peer.again = Some(at);
+            }
             peer.repaired = (!all).then_some(at);
         }
     }

@@ -1008,6 +1008,10 @@ struct Pipes {
     cut: Option<usize>,
     /// Commands sent to voter 2, in frames and in parts.
     sent: usize,
+    /// Every message is a turn of its own.
+    apart: bool,
+    /// So many frames to voter 2 still come twice, twenty steps apart.
+    twice: usize,
 }
 
 const DELAY: u64 = 5;
@@ -1022,6 +1026,8 @@ impl Pipes {
             next: 1,
             cut: None,
             sent: 0,
+            apart: false,
+            twice: 0,
         }
     }
 
@@ -1040,39 +1046,60 @@ impl Pipes {
             }
         }
         for v in 0..3 {
+            let mut held = Vec::new();
             for w in 0..3 {
                 let link = self.links.entry((w, v)).or_default();
                 while link.front().is_some_and(|(at, _)| *at <= self.now) {
                     let (_, say) = link.pop_front().unwrap();
-                    self.voters[v].receive(replica(w), incarnation(), say);
+                    held.push((w, say));
                 }
             }
-            loop {
-                let turn = self.voters[v].turn();
-                assert_eq!(self.voters[v].fault(), None);
-                for Send { to, say } in turn.sends {
-                    let to = voter_of(to);
-                    if self.cut.is_some_and(|c| c == v || c == to) {
-                        continue;
-                    }
-                    if let (
-                        2,
-                        Say::Frame(
-                            FrameMessage::Frame { entries, .. }
-                            | FrameMessage::Part { entries, .. },
-                        ),
-                    ) = (to, &say)
-                    {
-                        self.sent += entries.len();
-                    }
-                    let link = self.links.entry((v, to)).or_default();
-                    link.push_back((self.now + DELAY, say));
+            for (w, say) in held {
+                self.voters[v].receive(replica(w), incarnation(), say);
+                if self.apart {
+                    self.turns(v);
                 }
-                let Some(last) = turn.batches.last() else {
-                    break;
-                };
-                self.voters[v].durable(last.id);
             }
+            self.turns(v);
+        }
+    }
+
+    fn turns(&mut self, v: usize) {
+        loop {
+            let turn = self.voters[v].turn();
+            assert_eq!(self.voters[v].fault(), None);
+            for Send { to, say } in turn.sends {
+                let to = voter_of(to);
+                if self.cut.is_some_and(|c| c == v || c == to) {
+                    continue;
+                }
+                let mut copies = 1;
+                if to == 2
+                    && self.twice > 0
+                    && self.now.is_multiple_of(20)
+                    && matches!(say, Say::Frame(FrameMessage::Frame { .. }))
+                {
+                    self.twice -= 1;
+                    copies = 2;
+                }
+                if let (
+                    2,
+                    Say::Frame(
+                        FrameMessage::Frame { entries, .. } | FrameMessage::Part { entries, .. },
+                    ),
+                ) = (to, &say)
+                {
+                    self.sent += entries.len();
+                }
+                let link = self.links.entry((v, to)).or_default();
+                for _ in 0..copies {
+                    link.push_back((self.now + DELAY, say.clone()));
+                }
+            }
+            let Some(last) = turn.batches.last() else {
+                break;
+            };
+            self.voters[v].durable(last.id);
         }
     }
 
@@ -1229,6 +1256,8 @@ fn what_is_too_large_for_a_batch_takes_several() {
             let mut seen = BTreeSet::new();
             loop {
                 let again = boot(domain(1, 3), &voter.disk, 0);
+                let promise = decode_promise(&voter.disk[&promise_key(epoch())]).unwrap();
+                assert_eq!(promise.synced, again.label());
                 seen.insert(again.label().number);
                 let mut again = Voter {
                     machine: again,
@@ -1617,4 +1646,303 @@ fn a_shorter_sync_leaves_a_log_that_goes_on() {
     finish(&mut voter);
     let log = [101, 102, 103, 70].map(command);
     assert_eq!(held(&voter.disk).entries, log);
+}
+
+/// Review's case on #495: a frame that comes twice is no gap. The live frames are
+/// not sent again for it, which would come twice too, and so on.
+#[test]
+fn a_frame_that_comes_twice_is_no_gap() {
+    for twice in [1, 3, 9] {
+        let mut domain = Pipes::new();
+        domain.apart = true;
+        for _ in 0..50 {
+            domain.step(20, 0);
+        }
+        domain.sent = 0;
+        domain.twice = twice;
+        let from = domain.voters[0].entries().len();
+        for _ in 0..1_000 {
+            domain.step(20, 0);
+        }
+        assert_eq!(domain.twice, 0);
+        let new = domain.voters[0].entries().len() - from;
+        // Each copy may be sent for once, with what is on its way behind it.
+        let most = new + twice * 20 * (4 * DELAY as usize + 2);
+        assert!(domain.sent <= most, "{} sent for {new}", domain.sent);
+        assert!(domain.behind() <= 20 * 3 * DELAY as usize);
+    }
+}
+
+/// A voter that is being repaired goes on learning what is decided.
+#[test]
+fn a_voter_learns_while_it_is_repaired() {
+    let first = ballot(1, 0);
+    let mut voter = started(1);
+    voter.hear(0, frame(first, &[1, 2]));
+    voter.finish();
+    voter.hear(
+        0,
+        FrameMessage::Decided {
+            ballot: first,
+            through: place(&[1, 2, 3, 4]),
+        },
+    );
+    assert_eq!(voter.decided(), 2);
+}
+
+fn mib(c: u64) -> LogEntry {
+    let mut entry = command(c);
+    if let LogEntry::Command(payload) = &mut entry {
+        payload.logical = [c.to_be_bytes().to_vec(), vec![1; 1024 * 1024]].concat();
+    }
+    entry
+}
+
+/// Reviews' cases on #495: what a turn has already counts against the batch. A
+/// decision brings three large commands, and a Sync two more, in one turn. And
+/// the rows of a promise and of a frame come after a batch that is nearly full.
+#[test]
+fn a_step_makes_room_after_what_the_turn_has() {
+    let bytes = |batch: &Batch| -> usize {
+        let takes = |u: &StoreUpdate| 16 + u.key.len() + u.value.as_ref().map_or(0, Vec::len);
+        batch.updates.iter().map(takes).sum()
+    };
+    let (first, next) = (ballot(1, 0), ballot(2, 2));
+    let log: Vec<LogEntry> = (1..=5).map(mib).collect();
+    let end = |n: usize| start().after(&log[..n]).unwrap();
+    let mut voter = Voter {
+        machine: started(1),
+        batches: VecDeque::new(),
+        disk: Rows::new(),
+        executed: 0,
+        slow: 1,
+    };
+    // Its store so far.
+    let mut new = Machine::new(domain(1, 3), first, false).unwrap();
+    voter.batches.extend(new.turn().batches);
+    Sim::finish_one(&mut voter);
+    let part = |n: usize, i: usize| FrameMessage::Part {
+        log: end(n),
+        after: end(i),
+        entries: vec![log[i].clone()],
+    };
+    voter.machine.hear(
+        2,
+        FrameMessage::Sync {
+            ballot: next,
+            source: first,
+            start: start(),
+            through: end(5),
+            counted: BTreeMap::new(),
+        },
+    );
+    voter.machine.hear(
+        0,
+        FrameMessage::Decided {
+            ballot: first,
+            through: end(3),
+        },
+    );
+    for i in 0..3 {
+        voter.machine.hear(0, part(3, i));
+    }
+    for i in 0..5 {
+        voter.machine.hear(2, part(5, i));
+    }
+    let turn = voter.machine.turn();
+    assert!(turn.batches.len() > 1);
+    let most = Limits::default().batch;
+    assert!(turn.batches.iter().all(|b| bytes(b) <= most));
+    assert!(voter.machine.label() == next && voter.machine.entries() == log);
+    voter.batches.extend(turn.batches);
+    while let Some(id) = Sim::finish_one(&mut voter) {
+        voter.machine.durable(id);
+        let disk = held(&voter.disk);
+        assert!(log.starts_with(&disk.entries));
+        boot(domain(1, 3), &voter.disk, 0);
+    }
+
+    // As many rows as a record takes, and one more for a promise or the log row.
+    let many = Domain {
+        limits: Limits {
+            frame: 1,
+            batch: Limits::default().batch,
+            open: 2 * BATCH_UPDATES,
+        },
+        ..domain(1, 3)
+    };
+    for promise in [false, true] {
+        let mut voter = Machine::new(many.clone(), first, false).unwrap();
+        voter.finish();
+        for c in 1..=BATCH_UPDATES as u64 {
+            voter.take_ahead(command(c)).unwrap();
+        }
+        if promise {
+            voter.receive(replica(2), incarnation(), Say::Campaign(next));
+        } else {
+            voter.hear(0, frame(first, &[1]));
+        }
+        let updates: Vec<_> = voter
+            .turn()
+            .batches
+            .iter()
+            .map(|b| b.updates.len())
+            .collect();
+        assert_eq!(updates, [BATCH_UPDATES, 1]);
+    }
+}
+
+/// The first frame after a Sync is lost. The next one shows it, and nothing was
+/// sent again so far, so the leader does so without a tick.
+#[test]
+fn the_first_frame_after_a_sync_is_sent_again() {
+    let mut leader = Machine::new(domain(0, 3), ballot(1, 0), true).unwrap();
+    leader.finish();
+    let accepted = |through| FrameMessage::Accepted {
+        ballot: ballot(1, 0),
+        replica: replica(1),
+        through,
+    };
+    leader.hear(1, accepted(start()));
+    assert!(leader.turn().sends.is_empty());
+    leader.propose(command(1)).unwrap();
+    leader.turn();
+    leader.hear(1, accepted(start()));
+    let sends = leader.turn().sends;
+    assert!(
+        matches!(&sends[..], [Send { say: Say::Frame(FrameMessage::Frame { after, .. }), .. }] if *after == start())
+    );
+}
+
+/// Reviewer's test on #495: with several batches in a turn, each message waits
+/// for the one that has its rows.
+#[test]
+fn a_message_waits_for_its_own_batch() {
+    let first = ballot(1, 0);
+    let log: Vec<LogEntry> = (1..=8).map(mib).collect();
+    let through = start().after(&log).unwrap();
+    let last = |batches: &[Batch]| batches.len() - 1;
+    let part = |i: usize| FrameMessage::Part {
+        log: through,
+        after: start().after(&log[..i]).unwrap(),
+        entries: vec![log[i].clone()],
+    };
+    // Votes ahead, and a report.
+    for report in [false, true] {
+        let mut voter = started(1);
+        for entry in &log {
+            voter.take_ahead(entry.clone()).unwrap();
+        }
+        if report {
+            voter.receive(replica(2), incarnation(), Say::Campaign(ballot(2, 2)));
+        }
+        let turn = voter.turn();
+        assert!(turn.batches.len() > 1 && turn.sends.is_empty());
+        for batch in &turn.batches[..last(&turn.batches)] {
+            voter.durable(batch.id);
+            assert!(voter.turn().sends.is_empty(), "report {report}");
+        }
+        voter.durable(turn.batches[last(&turn.batches)].id);
+        assert_eq!(voter.turn().sends.len(), 1);
+    }
+    // What asks for promises.
+    let mut candidate = started(1);
+    for entry in &log {
+        candidate.take_ahead(entry.clone()).unwrap();
+    }
+    candidate.campaign(ballot(2, 1));
+    let turn = candidate.turn();
+    assert!(turn.batches.len() > 1 && turn.sends.is_empty());
+    for batch in &turn.batches[..last(&turn.batches)] {
+        candidate.durable(batch.id);
+        assert!(candidate.turn().sends.is_empty());
+    }
+    candidate.durable(turn.batches[last(&turn.batches)].id);
+    assert_eq!(candidate.turn().sends.len(), 2);
+    // The leader's own vote.
+    let mut leader = Machine::new(domain(0, 3), first, true).unwrap();
+    leader.finish();
+    for entry in &log {
+        leader.propose(entry.clone()).unwrap();
+    }
+    let turn = leader.turn();
+    leader.hear(
+        1,
+        FrameMessage::Accepted {
+            ballot: first,
+            replica: replica(1),
+            through,
+        },
+    );
+    for batch in &turn.batches {
+        leader.durable(batch.id);
+        assert!(leader.decided() <= leader.journaled());
+    }
+    assert_eq!(leader.decided(), 8);
+    // A Sync's acknowledgement.
+    let mut voter = started(1);
+    voter.hear(
+        2,
+        FrameMessage::Sync {
+            ballot: ballot(2, 2),
+            source: first,
+            start: start(),
+            through,
+            counted: BTreeMap::new(),
+        },
+    );
+    let mut turn = voter.turn();
+    for i in 0..8 {
+        voter.hear(2, part(i));
+        turn = voter.turn();
+    }
+    assert!(turn.batches.len() > 1);
+    for batch in &turn.batches[..last(&turn.batches)] {
+        voter.durable(batch.id);
+        assert!(voter.turn().sends.is_empty());
+    }
+    // A candidate binds a log that it had to fetch.
+    let mut candidate = started(1);
+    candidate.campaign(ballot(2, 1));
+    candidate.finish();
+    for (v, end) in [(0, through), (2, start())] {
+        candidate.hear(
+            v,
+            FrameMessage::Report {
+                ballot: ballot(2, 1),
+                replica: replica(v),
+                store: StoreInstanceId([9; 16]),
+                label: first,
+                executed: start().position,
+                log: Some(LogReport {
+                    start: start(),
+                    accepted: end,
+                    tail: Vec::new(),
+                }),
+            },
+        );
+        turn = candidate.turn();
+    }
+    for i in 0..8 {
+        candidate.hear(0, part(i));
+        turn = candidate.turn();
+    }
+    assert!(turn.batches.len() > 1);
+    for batch in &turn.batches[..last(&turn.batches)] {
+        candidate.durable(batch.id);
+        assert_eq!(candidate.leads(), None);
+        assert!(candidate.turn().sends.is_empty());
+    }
+    candidate.durable(turn.batches[last(&turn.batches)].id);
+    assert!(candidate.leads().is_some());
+}
+
+/// A voter takes no more ahead than a report can name.
+#[test]
+fn a_tail_is_no_longer_than_a_report_takes() {
+    let mut voter = started(1);
+    for c in 0..MAX_TAIL as u64 {
+        voter.take_ahead(command(10_000 + c)).unwrap();
+    }
+    assert!(voter.take_ahead(command(1)).is_err());
 }
