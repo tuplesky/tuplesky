@@ -15437,6 +15437,99 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
     }
 }
 
+/// A candidate accepted D in an older ballot and lost its payload. The only
+/// payload left is at voter 2, under other facts, and the selection only
+/// proposes D again (Astra on #487). It can't take that one: its next report
+/// would give an acceptance that never was. Each campaign it was due raised
+/// the ballot, and voter 2 waited for it anew. It holds the first one back,
+/// with its acceptance as it was, and voter 2 leads. Where voter 2 is lost too,
+/// the next goes ahead. Where voter 2 has the payload that the candidate
+/// accepted, the candidate takes it and leads.
+#[test]
+fn a_candidate_that_can_take_no_copy_of_what_it_accepted_lets_another_lead() {
+    // Whether the rule is on, voter 2 has the payload accepted, and it is lost.
+    for (ruled, same, alone) in [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        let mut cluster = Cluster::new(3);
+        cluster.cut = (0..3u8)
+            .flat_map(|a| (0..3u8).map(move |b| (a, b)))
+            .filter(|(a, b)| a != b)
+            .collect();
+        let d = cluster.admit_presented(1, 1, &[2], 9);
+        cluster.admit_presented(1, 1, &[1], if same { 9 } else { 10 });
+        let x = cluster.admit_at(3, 3, &[1, 2]);
+        cluster.settle();
+        let own = facts_of(&cluster.nodes[1], &d).unwrap();
+        let other = facts_of(&cluster.nodes[2], &d).unwrap();
+        let facts_x = facts_of(&cluster.nodes[2], &x).unwrap();
+        assert_eq!(own == other, same);
+
+        let b1 = ballot(1, 0);
+        let accepted = sync_entry(d, Phase::Accept, own);
+        install_sync_at(&mut cluster, 1, b1, vec![accepted], BTreeSet::from([x]));
+        cluster.crash(1);
+        let lost = coord_consensus::rows::payload_delete(&d);
+        lose_row(&mut cluster.nodes[1].storage, lost);
+        cluster.revive(1, quorum(b1));
+        let mut after = sync_entry(x, Phase::Accept, facts_x);
+        after.deps = vec![d];
+        let again = BTreeSet::from([d]);
+        install_sync_at(&mut cluster, 2, ballot(2, 0), vec![after], again);
+
+        // Only its own asks: the runtime would ask again for as long as the
+        // campaign waits.
+        cluster.no_fetch = vec![1];
+        cluster.cut = vec![(0, 1), (1, 0), (0, 2), (2, 0)];
+        for i in [1, 2] {
+            let f = cluster.nodes[i].follower_mut();
+            if ruled {
+                f.set_selection_rules(DECIDE_NOTHING);
+            }
+            f.set_report_wait(false);
+        }
+        let b3 = ballot(3, 1);
+        cluster.campaign(1, b3);
+        cluster.settle();
+        let leads = |cluster: &Cluster, i: usize| {
+            let role = &cluster.nodes[i].role;
+            matches!(role, Some(Role::Leader(_)))
+        };
+        assert_eq!(leads(&cluster, 1), same);
+        if same {
+            continue;
+        }
+        let f = cluster.nodes[1].follower_mut();
+        f.take_rejections();
+        assert!(f.campaign(ballot(4, 1)).is_empty());
+        let unsupplied = FollowerRejection::Unsupplied { command: d };
+        assert_eq!(f.take_rejections(), [unsupplied]);
+        assert_eq!(f.campaign_state().map(|c| c.ballot()), Some(b3));
+        assert_eq!(f.missing_payloads(), [d]);
+        let record = f.table().record(&d).unwrap();
+        assert_eq!((record.phase, record.payload), (Phase::Accept, Some(own)));
+
+        if alone {
+            let raised = ballot(4, 1);
+            assert!(!f.campaign(raised).is_empty());
+            assert_eq!(f.campaign_state().map(|c| c.ballot()), Some(raised));
+            continue;
+        }
+
+        cluster.no_fetch.clear();
+        cluster.campaign(2, ballot(5, 2));
+        cluster.settle();
+        assert!(leads(&cluster, 2));
+        let f = cluster.nodes[1].follower();
+        assert_eq!(f.table().record(&d).unwrap().payload, Some(other));
+        assert!(f.payload(&d).is_some());
+    }
+}
+
 /// Voter 1 of three, which voted for D under facts of its own, and then X. With
 /// it D and X, D's payload as voter 2 took it, and X's facts. A crash can have
 /// lost voter 1's own payload of D.

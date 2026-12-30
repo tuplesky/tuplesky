@@ -292,6 +292,14 @@ pub enum FollowerRejection {
         /// The acceptance no reporter holds a payload for.
         command: CommandId,
     },
+    /// A campaign was not started: the one in progress still waits for the
+    /// payload of `command`, which this replica accepted in an older ballot
+    /// and lost, and no voter that promised has sent one that it can take
+    /// ([`Follower::cannot_back`]). The next one goes ahead.
+    Unsupplied {
+        /// The acceptance whose payload this replica lost.
+        command: CommandId,
+    },
     /// A campaign was not started: a window of pulled commands is
     /// installed and not yet executed, and its comparison with the donor
     /// is the follower's to make (task-d25). It executes first.
@@ -685,6 +693,9 @@ pub struct Follower {
     /// command with no payload anywhere, every voter answered (task-d79);
     /// cleared when it installs a Sync.
     unbacked: Option<CommandId>,
+    /// The campaign in progress that last held the next one back
+    /// ([`Follower::cannot_back`]).
+    unsupplied: Option<Ballot>,
     /// The highest position a voter ahead has named to this replica: one
     /// that refused its campaign (task-d10), or a candidate it promised
     /// (task-d33). It has that much history to fetch, and holds its
@@ -1160,6 +1171,7 @@ impl Follower {
             nothing_decided: 0,
             nothing_kept_by_drop: 0,
             unbacked: None,
+            unsupplied: None,
             behind_voters: None,
             campaign_held_at: None,
             report_due: None,
@@ -1379,6 +1391,7 @@ impl Follower {
             nothing_decided: 0,
             nothing_kept_by_drop: 0,
             unbacked: None,
+            unsupplied: None,
             behind_voters: None,
             campaign_held_at: None,
             // A report owed to a candidate is an obligation of the replica,
@@ -1598,6 +1611,29 @@ impl Follower {
         Some((executed, needed))
     }
 
+    /// The ballot of the campaign in progress, where its selection only
+    /// proposes again a command that this replica accepted in an older ballot
+    /// and lost the payload of, and it still waits for that payload.
+    ///
+    /// It takes none under other facts than its acceptance's: written over,
+    /// its next report would give an acceptance that never was (`sought`).
+    /// The selection counts one as a supply all the same. Where no other is
+    /// left, another voter can lead and this one can't, but each campaign due
+    /// here raised the ballot, and the other waited for it anew (Astra on
+    /// #487). So the first one due while the campaign waits is held back. The
+    /// open one goes on asking the voters that promised it, and binds if the
+    /// payload comes. The next one due goes ahead, since the other voter may
+    /// be lost and one with the payload back.
+    fn cannot_back(&self) -> Option<(Ballot, CommandId)> {
+        let campaign = self.campaign.as_ref()?;
+        let command = campaign.awaited()?.iter().find(|c| {
+            self.selection_lacks(c)
+                && self.selected_admission(c).is_none()
+                && self.table.phase_of(c) == Some(Phase::Accept)
+        })?;
+        Some((campaign.ballot(), *command))
+    }
+
     /// Start a campaign for `ballot` (this replica must be its leader):
     /// promise to itself durably, then ask every other voter.
     pub fn campaign(&mut self, ballot: Ballot) -> Vec<Effect> {
@@ -1615,6 +1651,14 @@ impl Follower {
         if let Some(command) = self.unbacked {
             self.rejections
                 .push(FollowerRejection::Unbacked { command });
+            return Vec::new();
+        }
+        if let Some((open, command)) = self.cannot_back()
+            && self.unsupplied != Some(open)
+        {
+            self.unsupplied = Some(open);
+            self.rejections
+                .push(FollowerRejection::Unsupplied { command });
             return Vec::new();
         }
         if !self.catch_up.running.is_empty() {
