@@ -153,6 +153,45 @@ impl FrameLog {
         }
     }
 
+    /// Puts at the end what `entries` has after its first `skip`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+            skip <= entries@.len(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@ + entries@.skip(skip as int),
+            final(self).root() == old(self).root(),
+    ))]
+    pub fn append(&mut self, entries: &[Entry], skip: usize) {
+        let mut k = skip;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self@ =~= old(self)@ + entries@.subrange(skip as int, k as int));
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                skip <= k <= entries@.len(),
+                self.inv(),
+                self.root() == old(self).root(),
+                self@ == old(self)@ + entries@.subrange(skip as int, k as int),
+            decreases
+                entries@.len() - k,
+        ))]
+        while k < entries.len() {
+            self.push(entries[k]);
+            k += 1;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self@ =~= old(self)@ + entries@.subrange(skip as int, k as int));
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self@ =~= old(self)@ + entries@.skip(skip as int));
+        }
+    }
+
     /// Keeps the first `n` entries.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires

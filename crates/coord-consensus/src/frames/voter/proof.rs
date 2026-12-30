@@ -77,6 +77,27 @@ impl Held {
         Held { acc, durable: acc.len(), tail: tail_after(self.full(), acc), ..self }
     }
 
+    pub open spec fn learned(self, g: Seq<Entry>) -> Held {
+        if g.len() <= self.com.len() {
+            self
+        } else if starts(g, self.acc) {
+            Held { com: g, ..self }
+        } else {
+            Held { acc: g, durable: g.len(), tail: tail_after(self.full(), g), com: g, ..self }
+        }
+    }
+
+    pub open spec fn installed(self, ballot: Ballot, p: Seq<Entry>) -> Held {
+        let acc = longer(p, self.com);
+        Held { label: ballot, acc, durable: acc.len(), tail: Seq::empty(), ..self }
+    }
+
+    pub open spec fn restarted(self, n: nat) -> Held {
+        let com = self.com.take(n as int);
+        let acc = longer(self.acc.take(self.durable as int), com);
+        Held { acc, durable: acc.len(), com, ..self }
+    }
+
     pub open spec fn pre_accepted(self, entry: Entry) -> Held {
         Held { tail: self.tail.push(entry), ..self }
     }
@@ -102,7 +123,33 @@ pub open spec fn clash(root: Digest32, a: Seq<Entry>, b: Seq<Entry>) -> bool {
         0 <= n <= a.len() && n <= b.len() && #[trigger] collide(root, a.take(n), b.take(n))
 }
 
-pub proof fn lemma_frame_entry(
+/// A log told whole from `from` on.
+pub open spec fn is_whole(
+    root: Digest32,
+    p: Seq<Entry>,
+    from: nat,
+    before: Digest32,
+    entries: Seq<Entry>,
+) -> bool {
+    &&& p.len() == from + entries.len()
+    &&& is_frame(root, p, from, before, entries)
+}
+
+/// The report says what the voter holds.
+pub open spec fn reports(root: Digest32, report: Report, held: Held) -> bool {
+    &&& report.label == held.label
+    &&& report.accepted == held.acc.len()
+    &&& report.digest == through(root, held.acc)
+    &&& report.tail@.len() == held.tail.len()
+    &&& forall|i: int|
+        0 <= i < held.tail.len() ==> #[trigger] report.tail@[i] == through(
+            root,
+            held.full().take(held.acc.len() + i + 1),
+        )
+}
+
+/// Chaining a frame's entries from the digest at its start gives the log's.
+pub proof fn lemma_after(
     root: Digest32,
     p: Seq<Entry>,
     from: nat,
@@ -112,17 +159,68 @@ pub proof fn lemma_frame_entry(
 )
     requires
         is_frame(root, p, from, before, frame),
-        0 <= i < frame.len(),
+        0 <= i <= frame.len(),
     ensures
-        through(root, p.take(from + i + 1)) == super::super::proof::link(
-            through(root, p.take(from + i)),
-            frame[i],
-        ),
+        through(root, p.take(from + i)) == through(before, frame.take(i)),
+    decreases i,
 {
-    let next = p.take(from + i + 1);
-    assert(next.drop_last() =~= p.take(from + i));
-    assert(p.subrange(from as int, (from + frame.len()) as int)[i] == p[from + i]);
-    assert(next.last() == frame[i]);
+    if i > 0 {
+        lemma_after(root, p, from, before, frame, i - 1);
+        assert(p.take(from + i).drop_last() =~= p.take(from + i - 1));
+        assert(frame.take(i).drop_last() =~= frame.take(i - 1));
+        assert(p.subrange(from as int, (from + frame.len()) as int)[i - 1] == p[from + i - 1]);
+    }
+}
+
+pub proof fn lemma_clash_longer(root: Digest32, a: Seq<Entry>, longer: Seq<Entry>, b: Seq<Entry>)
+    requires
+        starts(a, longer),
+        clash(root, a, b),
+    ensures
+        clash(root, longer, b),
+{
+    let n = choose|n: int|
+        0 <= n <= a.len() && n <= b.len() && #[trigger] collide(root, a.take(n), b.take(n));
+    assert(a.take(n) =~= longer.take(n));
+}
+
+/// What a decided log that agrees with all it holds says of its parts.
+pub proof fn lemma_learned_agrees(log: VoterLog, g: Seq<Entry>)
+    requires
+        log.inv(),
+        agree(log@.full(), g),
+    ensures
+        agree(log@.com, g),
+        agree(log@.acc, g),
+        starts(g, log@.acc) == (g.len() <= log@.acc.len()),
+        starts(g, log@.full()) == (g.len() <= log@.full().len()),
+{
+    let full = log@.full();
+    assert(full =~= log.log@);
+    let n = if g.len() < full.len() {
+        g.len()
+    } else {
+        full.len()
+    };
+    assert forall|i: int| 0 <= i < n implies #[trigger] full[i] == g[i] by {}
+    assert forall|i: int| 0 <= i < log@.com.len() && i < g.len() implies #[trigger] log@.com[i]
+        == g[i] by {
+        assert(full[i] == g[i]);
+    }
+    assert forall|i: int| 0 <= i < log@.acc.len() && i < g.len() implies #[trigger] log@.acc[i]
+        == g[i] by {
+        assert(full[i] == g[i]);
+    }
+    if g.len() <= log@.com.len() {
+        assert(starts(g, log@.com));
+    } else {
+        assert(starts(log@.com, g));
+    }
+    if g.len() <= log@.acc.len() {
+        assert(starts(g, log@.acc));
+    } else {
+        assert(starts(log@.acc, g));
+    }
 }
 
 /// The digests at the last position that both logs have say whether the logs
