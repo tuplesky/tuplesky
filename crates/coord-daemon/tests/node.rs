@@ -2045,7 +2045,7 @@ fn lending_the_journal_results_are_those_of_a_node_that_appends_on_its_own_threa
 fn the_release_rule_switch_carries_the_selection_rule_across_a_role_change() {
     let rules = |node: &Node<StoreWorker<ModelEngine>>| match node.machine() {
         Machine::Follower(f) => f.selection_rules().leave_out_unheld,
-        Machine::Leader(_) => panic!("a follower"),
+        _ => panic!("a follower"),
     };
     let mut node = follower(BootId([9; 16]));
     assert!(!rules(&node), "off by default");
@@ -2073,7 +2073,7 @@ fn the_release_rule_switch_carries_the_selection_rule_across_a_role_change() {
 fn deciding_a_nothing_is_on_only_under_both_switches() {
     let rules = |node: &Node<StoreWorker<ModelEngine>>| match node.machine() {
         Machine::Follower(f) => f.selection_rules(),
-        Machine::Leader(_) => panic!("a follower"),
+        _ => panic!("a follower"),
     };
     let mut node = follower(BootId([12; 16]));
     assert!(!rules(&node).decide_nothing, "off by default");

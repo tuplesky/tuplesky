@@ -2453,18 +2453,7 @@ impl Leader {
     /// lease, a rebound key, a superseded authority epoch -- executes
     /// as a no-op at its own position rather than deleting anything.
     pub fn propose_service(&mut self, frame: &[u8]) -> Vec<Effect> {
-        let permitted = match decode_stream(frame).as_deref() {
-            Ok([MessageV1::Request(r)]) => r.logical().is_ok_and(|l| {
-                matches!(
-                    l.operation,
-                    coord_types::logical_v1::CanonicalOperation::EstablishLeaseAuthority { .. }
-                        | coord_types::logical_v1::CanonicalOperation::ExpireLease { .. }
-                        | coord_types::logical_v1::CanonicalOperation::RetireSession { .. }
-                )
-            }),
-            _ => false,
-        };
-        if !permitted {
+        if !is_service_request(frame) {
             self.rejections.push(Rejection::MalformedRequest);
             return Vec::new();
         }
@@ -4029,6 +4018,21 @@ pub(crate) fn relayed_command(frame: &[u8]) -> Option<CommandId> {
     };
     let logical = request.logical().ok()?;
     CommandId::derive(&request.retry_key, &logical).ok()
+}
+
+/// Whether a frame has one of the service's own commands, and no other.
+pub(crate) fn is_service_request(frame: &[u8]) -> bool {
+    match decode_stream(frame).as_deref() {
+        Ok([MessageV1::Request(r)]) => r.logical().is_ok_and(|l| {
+            matches!(
+                l.operation,
+                coord_types::logical_v1::CanonicalOperation::EstablishLeaseAuthority { .. }
+                    | coord_types::logical_v1::CanonicalOperation::ExpireLease { .. }
+                    | coord_types::logical_v1::CanonicalOperation::RetireSession { .. }
+            )
+        }),
+        _ => false,
+    }
 }
 
 /// Whether a proposal batch writes the command's payload row (task-d90).

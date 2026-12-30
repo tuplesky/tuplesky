@@ -1770,6 +1770,63 @@ fn early_proposal(active: &std::collections::BTreeSet<coord_types::formats::Feat
     active.contains(&coord_types::formats::Feature::EarlyProposal)
 }
 
+/// The voter of a frame ballot that TIP-0003's measured build starts
+/// (`frame-ballots-without-activation`), from its rows or new. `None` in every
+/// other build, which refuses a store that has a frame log: its rules would
+/// count the domain's decisions another way.
+fn frame_replica(
+    applier: &coord_storage::Applier<store::Persistence>,
+    identity: coord_consensus::ConfigurationIdentity,
+    frontend: coord_core::effect::PeerId,
+    capacity: usize,
+    (promised, executed): (
+        coord_types::ids::Ballot,
+        coord_types::ids::ExecutionPosition,
+    ),
+    (first, fresh): (coord_types::ids::Ballot, bool),
+) -> Result<Option<coord_consensus::frames::replica::Replica>, String> {
+    use coord_consensus::frames::replica::{Replica, ReplicaConfig};
+    use coord_storage::Persistence;
+    let rows = {
+        let gated = applier.store().reader().snapshot();
+        let gated = gated.map_err(|e| format!("the frame log cannot be read: {e:?}"))?;
+        let budget = coord_storage::views::ViewBudget::default();
+        coord_storage::protocol::read_frame_log(&gated.view(), first.epoch, budget)
+            .map_err(|e| format!("the frame log cannot be read: {e:?}"))?
+    };
+    if !cfg!(feature = "frame-ballots-without-activation") {
+        return match rows {
+            Some(_) => Err("this store has a frame log (TIP-0003), which this build \
+                            reads and does not vote with"
+                .into()),
+            None => Ok(None),
+        };
+    }
+    eprintln!(
+        "coordd: built with frame-ballots-without-activation, TIP-0003's measured build: \
+         no activation, no trimming and no change of voters. Never for a store that is kept"
+    );
+    let config = ReplicaConfig {
+        identity,
+        frontend,
+        capacity,
+        start: executed,
+        limits: coord_consensus::frames::machine::Limits::default(),
+    };
+    let replica = match rows {
+        Some(rows) => {
+            let at = (promised, executed);
+            let (entries, staged) = (rows.entries, rows.staged);
+            Replica::restore(config, at, &rows.log, entries, staged)
+                .map_err(|e| format!("the frame log is not this voter's: {e:?}"))?
+        }
+        None if fresh => Replica::new(config, first, true)
+            .map_err(|e| format!("this voter cannot start in a frame ballot: {e:?}"))?,
+        None => return Err("a frame ballot needs a new store until TIP-0003's phase F4".into()),
+    };
+    Ok(Some(replica))
+}
+
 /// This node's voter, booted, over the store it will write.
 ///
 /// The role it takes is not a setting. The committed configuration says
@@ -1936,7 +1993,16 @@ fn voter(
     // Read before the records move into the follower below.
     let resumable_sync = recovered.resumable_sync(&placed.replica).is_some();
     let building = std::time::Instant::now();
-    let machine = if placed.replica == ballot.leader && promised == ballot && fresh {
+    let machine = if let Some(replica) = frame_replica(
+        &applier,
+        identity.clone(),
+        collector,
+        capacity,
+        (promised, executed_through),
+        (ballot, fresh),
+    )? {
+        coord_daemon::Machine::Frame(Box::new(replica))
+    } else if placed.replica == ballot.leader && promised == ballot && fresh {
         let mut leader = Leader::new_sealed(
             LeaderConfig {
                 identity,

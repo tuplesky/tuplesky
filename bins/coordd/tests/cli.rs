@@ -4060,6 +4060,93 @@ fn an_unfinished_initialization_is_finished_by_init_and_refused_by_a_start() {
     assert!(again.err.contains("already exists"), "{}", again.err);
 }
 
+/// TIP-0003: a build that decides by command opens no store that has a frame
+/// log, neither to serve it nor to back it up: a backup would have none of what is
+/// in the log.
+#[test]
+#[cfg(not(feature = "frame-ballots-without-activation"))]
+fn a_store_with_a_frame_log_is_neither_served_nor_backed_up() {
+    use coord_consensus::frames::rows::{LogRowV1, log_update};
+    use coord_storage::Persistence;
+    use coord_types::ids::{Ballot, ClusterId, ConfigurationEpoch, DomainId, ReplicaId};
+    use coord_types::ids::{ExecutionPosition, ReplicaIncarnation};
+
+    let dir = workspace("frame-log");
+    let path = config(&dir);
+    let init = run(&path, &["init"]);
+    assert_eq!(init.code, Some(0), "{}{}", init.out, init.err);
+    {
+        let (cluster, domain) = (ClusterId(CLUSTER), DomainId(DOMAIN));
+        let replica = ReplicaId([1; 16]);
+        let incarnation = ReplicaIncarnation::new(1).expect("positive");
+        let generation = coord_storage_redb::lifecycle::Generation::open_existing(
+            &dir.join("state"),
+            coord_storage_redb::lifecycle::StoreIdentity {
+                cluster_id: cluster,
+                domain_id: domain,
+                replica_id: replica,
+                incarnation,
+            },
+            coord_storage_redb::lifecycle::OpenOptions::default(),
+        );
+        let (engine, _lock, _) = generation.expect("the store opens").into_parts();
+        let journal = coord_journal_raft_engine::journal::RaftEngineJournal::open_existing(
+            &dir.join("journal"),
+            coord_journal_raft_engine::journal::JournalIdentity { cluster, replica },
+            &coord_journal_raft_engine::journal::JournalOptions::default(),
+        );
+        let journal = journal.expect("the journal opens");
+        let boot = coord_core::effect::BootId([9; 16]);
+        let limits = coord_storage::JournalLimits::default();
+        let mut store = coord_storage::journaled::JournaledStore::open(
+            journal,
+            cluster,
+            replica,
+            incarnation,
+            boot,
+            limits,
+        )
+        .expect("the journal is this voter's");
+        let shard = coord_journal_api::ShardId::new(0).expect("shard zero");
+        store.attach(domain, shard, engine).expect("attached");
+        let label = Ballot {
+            epoch: ConfigurationEpoch::new(1).expect("epoch"),
+            number: 0,
+            leader: replica,
+        };
+        let start = ExecutionPosition::ZERO;
+        let start = coord_consensus::frames::replica::start_of(&domain, start);
+        let log = LogRowV1 {
+            label,
+            start,
+            accepted: start,
+            staged: None,
+        };
+        let mut barriers = coord_core::outbox::BarrierAllocator::new(incarnation, boot);
+        let mut domain =
+            coord_storage::JournaledDomain::new(store, domain, label).expect("attached");
+        let batch = coord_core::effect::PersistBatch {
+            barrier: barriers.allocate(),
+            base: None,
+            updates: vec![log_update(label.epoch, &log).expect("a row")],
+        };
+        let kind = coord_storage::journaled::TransitionKind::Protocol;
+        domain.submit(batch, kind).expect("submitted");
+        while domain.queued() > 0 {
+            domain.lower().expect("journaled");
+        }
+    }
+
+    let served = comes_up(&path).expect_err("a store with a frame log was served");
+    let out = dir.join("backup");
+    let taken = run(&path, &["backup", "--out", out.to_str().unwrap()]);
+    for refused in [served, taken] {
+        assert_eq!(refused.code, Some(2), "{}{}", refused.out, refused.err);
+        assert!(refused.err.contains("has a frame log"), "{}", refused.err);
+    }
+    assert!(!out.exists());
+}
+
 /// An initialization that stopped before it wrote the genesis policy is
 /// finished by `init`, which writes the policy and only then pins, and
 /// the finished node serves a caller that policy admits.
