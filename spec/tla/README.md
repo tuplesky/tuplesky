@@ -1169,9 +1169,10 @@ out with each entry right after its dependency, as long as the ballot can still 
 | `start-ballots` | pr | 3, 1, 0-2, 1 | 0.25M | 1 min |
 | `start-mixed` | pr | 3, 1, 0-3, 0 | 0.65M | 2 min |
 | `start-crash` | weekly | 3, 2, 0-1, 1 | 1.35M | 5 min |
-| `start-late` | weekly | 5, 2, 0-2, 0, steered (`LateCandidate`) | WLATE |
-| `start-late-skips` | weekly | the same, and voters that can't compare what they executed | WSKIP |
-| `start-two-commands` | weekly | 3, 2, 0-2, 0 | WTWO |
+| `start-late` | weekly | 5, 2, 0-2, 0, steered (`LateCandidate`) | 3.77M | 36 min |
+| `start-late-skips` | weekly | the same, and voters that can't compare what they executed | 3.79M | 36 min |
+| `start-two-commands` | weekly | 3, 2, 0-2, 0 | 6.09M | 26 min |
+| `start-three-commands` | weekly | 3, 3, 0-1, 0 | 11.21M | 56 min |
 
 `start-late-skips` is for a voter that was restored from a checkpoint or trimmed its
 records. It skips the comparison past the start, and its log may then differ from what

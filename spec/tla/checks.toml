@@ -2460,3 +2460,13 @@ config = "bounds/start-two-commands.cfg"
 parallel = true
 minutes = 90
 expect = "holds"
+
+[[check]]
+name = "start-three-commands"
+set = "weekly"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-three-commands.cfg"
+parallel = true
+minutes = 90
+expect = "holds"
