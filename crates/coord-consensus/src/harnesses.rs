@@ -19,6 +19,7 @@ use serde::ser::{self, Serialize, Serializer};
 
 use crate::commands::CommandRecord;
 use crate::digest::{DigestHasher, DigestState};
+use crate::frames::wire::{FrameMessage, LogEntry, LogReport, Place};
 use crate::handoff::Transition;
 use crate::messages::{
     CatchUpEntry, FeatureRecord, FramedProposal, ProtocolMessage, SubmissionRefusal,
@@ -616,6 +617,13 @@ encodes! {
     a_transition_encodes Transition
     a_feature_record_encodes FeatureRecord
     a_refusal_encodes SubmissionRefusal
+    a_place_encodes Place
+    digests_encode Vec<Digest32>
+    a_log_entry_encodes LogEntry
+    log_entries_encode Vec<LogEntry>
+    a_log_report_encodes LogReport
+    a_log_report_or_none_encodes Option<LogReport>
+    a_frame_message_encodes FrameMessage
 }
 
 /// The bytes of an identity and of a digest.
@@ -678,6 +686,7 @@ messages! {
         Refused { ballot, command, refusal }
         FeatureSupport { epoch, features }
         FeatureHeld { record }
+        FrameLog { 0 }
     }
     a_message_encodes_4 {
         FastAck { 0 }
