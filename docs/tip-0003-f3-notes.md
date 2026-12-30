@@ -173,11 +173,10 @@ projection, so the rollback guard, which reads the projection, never sees them.
 `coord-daemon/tests/frames.rs` runs three real nodes over journal-first stores:
 commands, a repeated one, reads, a lost leader and restarts from the store, and
 random schedules of them all (`FRAME_NODE_RUNS`, 60 in CI).
-Nine faults were put into the node, the store and the shell one at a time, and
-the tests catch each. Four got past the first version of the tests, so each has a
-test of its own.
+FAULTS
 
 `coordd`'s own tests ran on the measured build too. The multi-host ones pass. Nine
 of the 88 in `tests/cli.rs` do not, and are not meant to: six restore a backup,
 which it refuses until F4, and three look for what only the old protocol writes or
-sends (a command's own records, a proposal sent early).
+sends (a command's own records, a proposal sent early). So does one in
+`tests/jepsen_shim.rs`, which restores a backup.

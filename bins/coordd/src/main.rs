@@ -1806,23 +1806,22 @@ fn frame_replica(
         "coordd: built with frame-ballots-without-activation, TIP-0003's measured build: \
          no activation, no trimming and no change of voters. Never for a store that is kept"
     );
+    let config = ReplicaConfig {
+        identity,
+        frontend,
+        capacity,
+        start: executed,
+        limits: coord_consensus::frames::machine::Limits::default(),
+    };
     let replica = match rows {
         Some(rows) => {
             let at = (promised, executed);
             let (entries, staged) = (rows.entries, rows.staged);
-            Replica::restore(identity, frontend, capacity, at, &rows.log, entries, staged)
+            Replica::restore(config, at, &rows.log, entries, staged)
                 .map_err(|e| format!("the frame log is not this voter's: {e:?}"))?
         }
-        None if fresh => {
-            let config = ReplicaConfig {
-                identity,
-                frontend,
-                capacity,
-                start: executed,
-            };
-            Replica::new(config, first, true)
-                .map_err(|e| format!("this voter cannot start in a frame ballot: {e:?}"))?
-        }
+        None if fresh => Replica::new(config, first, true)
+            .map_err(|e| format!("this voter cannot start in a frame ballot: {e:?}"))?,
         None => return Err("a frame ballot needs a new store until TIP-0003's phase F4".into()),
     };
     Ok(Some(replica))

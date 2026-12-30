@@ -48,6 +48,8 @@ pub struct ReplicaConfig {
     pub capacity: usize,
     /// The position before the log's first command.
     pub start: ExecutionPosition,
+    /// The bounds of its messages, batches and open commands.
+    pub limits: Limits,
 }
 
 /// Where the log of a domain starts. Its digest says the domain and the position
@@ -132,11 +134,10 @@ impl Replica {
     }
 
     /// A voter from its store's rows, given with the position that each follows,
-    /// in key order. It had executed through `executed`.
+    /// in key order. It had executed through `executed`. The log starts where they
+    /// say, whatever `config` has.
     pub fn restore(
-        identity: ConfigurationIdentity,
-        frontend: PeerId,
-        capacity: usize,
+        config: ReplicaConfig,
         (promised, executed): (Ballot, ExecutionPosition),
         row: &LogRowV1,
         rows: Vec<(ExecutionPosition, EntriesRowV1)>,
@@ -152,10 +153,8 @@ impl Replica {
         let of_label = of_label.map(|(_, after, part)| (after, part));
         let restored = restore(row, rows, of_label).map_err(NotRestored::Log)?;
         let config = ReplicaConfig {
-            identity,
-            frontend,
-            capacity,
             start: restored.start,
+            ..config
         };
         let start = config.start.get();
         let done = executed.get().checked_sub(start);
@@ -690,7 +689,7 @@ fn domain(config: &ReplicaConfig) -> Domain {
         incarnation: identity.incarnation,
         voters: identity.voters.clone(),
         start: start_of(&identity.domain, config.start),
-        limits: Limits::default(),
+        limits: config.limits,
     }
 }
 
