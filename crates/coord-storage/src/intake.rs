@@ -1710,6 +1710,7 @@ mod tests {
             },
             start,
             accepted: start,
+            staged: None,
         };
         let mut base = IntakeIndex::default();
         let mut rows = Rows::default();
