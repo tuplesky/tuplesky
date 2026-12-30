@@ -39,7 +39,11 @@ VARIABLES
     hs,
     \* Whether the voter of the next line restarted for it.
     \* @type: Bool;
-    rs
+    rs,
+    \* The report that each promise left, by ballot and voter. `rep` has none once
+    \* the ballot is bound, since nothing in `FrameLog` reads it then.
+    \* @type: Int -> (Int -> {on: Bool, lab: Int, acc: Seq(Int), tail: Seq(Int)});
+    reps
 
 ObsOf(v) == [p |-> prom[v], y |-> lab[v], a |-> acc[v], d |-> dlen[v], t |-> tail[v], c |-> com[v]]
 
@@ -49,13 +53,14 @@ Holds(v, s) ==
     CASE s.k = "campaign" -> LeaderOf(s.b) = v /\ prom[v] >= s.b
       [] s.k = "frame" -> LeaderOf(s.b) = v /\ syn[s.b].on /\ IsPrefix(s.l, plog[s.b])
       [] s.k = "accepted" -> IsPrefix(s.l, aack[s.b][v])
-      [] s.k = "ahead" -> \A x \in s.m :
-            \/ x \in fack[s.b][v] \/ IsPrefix(x, aack[s.b][v])
-            \/ lab[v] = s.b /\ IsPrefix(x, Full(v))
-      [] s.k = "decided" -> LeaderOf(s.b) = v /\ IsPrefix(s.l, Committed(v))
-      [] s.k = "report" -> syn[s.b].on \/
-            /\ rep[s.b][v].on /\ rep[s.b][v].lab = s.y /\ rep[s.b][v].acc = s.l
-            /\ rep[s.b][v].acc \o rep[s.b][v].tail \in s.m
+      [] s.k = "ahead" -> /\ v \in FastSet(s.b) \ {LeaderOf(s.b)} /\ s.m # {}
+                          /\ \A x \in s.m :
+                                \/ x \in fack[s.b][v] \/ IsPrefix(x, aack[s.b][v])
+                                \/ lab[v] = s.b /\ IsPrefix(x, Full(v))
+      [] s.k = "decided" -> LeaderOf(s.b) = v /\ syn[s.b].on /\ IsPrefix(s.l, Committed(v))
+      [] s.k = "report" ->
+            LET r == reps[s.b][v]
+            IN r.on /\ r.lab = s.y /\ r.acc = s.l /\ r.acc \o r.tail \in s.m
       [] s.k = "sync" -> LeaderOf(s.b) = v /\ syn[s.b].on /\ syn[s.b].log = s.l
 
 At(l) == ObsOf(l.v) = l.o /\ (\A s \in l.m : Holds(l.v, s)) /\ rs = l.r
@@ -98,18 +103,25 @@ Toward(l) ==
              \/ TraceLearn(v, l.o.c)
              \/ \E b \in B : Promise(v, b) \/ TracePromise(v, b) \/ Install(v, b)
 
-TraceInit == Init /\ ti = 0 /\ hs = 0 /\ rs = FALSE
+\* What the step's promise reports, if it is one.
+Reports(v) ==
+    LET b == prom'[v]
+    IN reps' = IF b = prom[v] THEN reps
+               ELSE [reps EXCEPT ![b][v] =
+                        [on |-> TRUE, lab |-> ReportLabel(v), acc |-> acc[v], tail |-> tail[v]]]
+
+TraceInit == Init /\ ti = 0 /\ hs = 0 /\ rs = FALSE /\ reps = rep
 
 TraceNext ==
     /\ ti < Len(Trace)
     /\ LET l == Trace[ti + 1] IN
-       IF At(l) THEN ti' = ti + 1 /\ hs' = 0 /\ rs' = FALSE /\ UNCHANGED vars
-       ELSE hs < l.h /\ hs' = hs + 1 /\ ti' = ti /\ Toward(l)
+       IF At(l) THEN ti' = ti + 1 /\ hs' = 0 /\ rs' = FALSE /\ UNCHANGED <<vars, reps>>
+       ELSE hs < l.h /\ hs' = hs + 1 /\ ti' = ti /\ Toward(l) /\ Reports(l.v)
 
-TraceSpec == TraceInit /\ [][TraceNext]_<<vars, ti, hs, rs>>
+TraceSpec == TraceInit /\ [][TraceNext]_<<vars, ti, hs, rs, reps>>
 
 \* The steps taken so far tell no two states apart.
-TraceView == <<vars, ti, rs>>
+TraceView == <<vars, ti, rs, reps>>
 
 Unchecked == ti < Len(Trace)
 

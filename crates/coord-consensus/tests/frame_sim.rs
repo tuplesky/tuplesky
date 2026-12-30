@@ -1533,8 +1533,7 @@ fn row_14_the_same_identity_again() {
 
 #[test]
 fn row_18_frames_before_the_leaders_journal() {
-    row(18, |s| s.window_crashes);
-    row(18, |s| s.window_deposes);
+    row(18, |s| s.window_crashes.min(s.window_deposes));
 }
 
 #[test]

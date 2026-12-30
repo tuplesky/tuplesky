@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,7 +20,7 @@ BOOT = {"s": 2, "v": 1, "e": "boot", "o": {**START, "a": [1], "d": 1}, "m": []}
 END = {"end": {"healed": True}}
 
 
-class TraceTests(unittest.TestCase):
+class Checks(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -34,6 +35,8 @@ class TraceTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return ft.check(self.trace(*lines), None, 1)
 
+
+class TraceTests(Checks):
     def test_what_bounds_the_model_is_read(self):
         report = {**TOOK, "m": [{"k": "report", "b": 7, "l": [1], "y": 0, "m": [[1, 4]]}]}
         trace = ft.Trace(self.trace(HEAD, TOOK, BOOT, report, END))
@@ -59,8 +62,9 @@ class TraceTests(unittest.TestCase):
     def test_a_line_after_the_counters_is_refused(self):
         self.assertEqual(self.check(HEAD, END, TOOK), "unsupported")
 
-    # These run TLC.
 
+@unittest.skipUnless(shutil.which("tlc"), "needs tlc")
+class ModelTests(Checks):
     LEADS = {"s": 0, "v": 0, "e": "request", "o": {**START, "a": [1]}, "m": [{"k": "frame", "b": 0, "l": [1]}]}
 
     def test_a_vote_for_what_was_proposed_is_a_behaviour(self):
@@ -72,6 +76,38 @@ class TraceTests(unittest.TestCase):
     def test_a_vote_said_before_it_is_durable_is_refused(self):
         early = {**TOOK, "o": START}
         self.assertEqual(self.check(HEAD, self.LEADS, early, END), "refused")
+
+    # Voter 1 binds ballot 1 with voter 0's promise.
+    PROMISED = {**START, "p": 1}
+    REPORT = {"k": "report", "b": 1, "l": [], "y": 0, "m": [[]]}
+    BOUND = (
+        {"s": 0, "v": 1, "e": "timer", "o": PROMISED, "m": [{"k": "campaign", "b": 1, "l": []}]},
+        {"s": 1, "v": 0, "e": "frame", "o": PROMISED, "m": [REPORT]},
+        {"s": 2, "v": 1, "e": "frame", "o": {**PROMISED, "y": 1}, "m": [{"k": "sync", "b": 1, "l": []}]},
+    )
+
+    def late(self, o: dict, **said) -> str:
+        line = {"s": 3, "v": 2, "e": "frame", "o": o, "m": [{**self.REPORT, **said}]}
+        return self.check(HEAD, *self.BOUND, line, END)
+
+    def test_a_report_after_its_ballot_is_bound_is_checked_as_well(self):
+        self.assertEqual(self.late(self.PROMISED), "behaviour")
+        self.assertEqual(self.late(START), "refused")
+        self.assertEqual(self.late(self.PROMISED, y=1), "refused")
+        self.assertEqual(self.late(self.PROMISED, m=[[1]]), "refused")
+
+    def test_only_a_fast_follower_votes_ahead(self):
+        ahead = [{"k": "ahead", "b": 0, "l": [], "m": [[1]]}]
+        for v, outcome in ((0, "refused"), (1, "behaviour")):
+            view = {**START, "a": [1]} if v == 0 else {**START, "t": [1]}
+            line = {"s": 1, "v": v, "e": "request", "o": view, "m": ahead}
+            self.assertEqual(self.check(HEAD, line, END), outcome)
+        nothing = {"s": 1, "v": 1, "e": "request", "o": {**START, "t": [1]}, "m": [{**ahead[0], "m": []}]}
+        self.assertEqual(self.check(HEAD, nothing, END), "refused")
+
+    def test_a_ballot_that_is_not_bound_decides_nothing(self):
+        early = {"s": 1, "v": 1, "e": "timer", "o": self.PROMISED, "m": [{"k": "decided", "b": 1, "l": []}]}
+        self.assertEqual(self.check(HEAD, early, END), "refused")
 
 
 if __name__ == "__main__":

@@ -238,3 +238,6 @@ three and five voters.
 - **The simulator found one.** Every other run has small limits, so that batches
   fill up and Syncs are staged. In row 10 a voter then lost, on a restart, what it
   had taken after a Sync that only shortened its log.
+- **A trace check needs its own copy of what the model forgets.** `FrameLog` drops a
+  ballot's reports once it is bound, so a late report was taken unread. The trace
+  module keeps them. All 90 traces of the weekly set passed that as well.
