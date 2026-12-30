@@ -1,0 +1,1838 @@
+//! One voter of a domain in frame ballots (TIP-0003 phase F3,
+//! `docs/tip-0003-perf2.md`): it leads, follows, takes over and catches up.
+//! F1's code decides each step, and F2's messages and rows carry it.
+//!
+//! **A turn is one write.** The steps between two calls of [`Machine::turn`]
+//! change what the voter holds in memory. `turn` gives their rows as one batch,
+//! or as several if they do not fit one, and what may be said at once. What says
+//! that something is durable stays back until [`Machine::durable`] names that
+//! batch or a later one. Batches become durable in their order, and a voter whose
+//! batch failed must stop. After each batch the rows are a voter's: what has to
+//! be one durable step is in one batch, or behind the log row (`rows.rs`, the
+//! staged rows).
+//!
+//! **What a voter is behind by comes in two ways.** One that follows the leader's
+//! ballot gets the frames again, from where it acknowledged that it is. Any other
+//! asks for the log that it lacks, in parts.
+//!
+//! What the caller does: it sends what it is given over links that keep their
+//! order, though they may lose messages and repeat them; it executes the log
+//! through [`Machine::decided`], and materializes no more of that than
+//! [`Machine::journaled`]; it records what [`Machine::take_counted`] gives before
+//! it takes anything else in; and it calls [`Machine::tick`] at times, which sends
+//! again what seems lost.
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::vec::Vec;
+
+use coord_core::effect::StoreUpdate;
+use coord_store_api::engine::EngineError;
+use coord_store_api::registry::Collection;
+use coord_types::CommandId;
+use coord_types::identity::Digest32;
+use coord_types::ids::{Ballot, ExecutionPosition, ReplicaId, ReplicaIncarnation, StoreInstanceId};
+
+use super::Entry;
+use super::count::VoteCount;
+use super::rows::{
+    EntriesRowV1, LogRowV1, Restored, entries_key, entries_update, log_update, staged_key,
+    staged_update,
+};
+use super::select::{Said, select, top};
+use super::voter::{Refusal, Report, VoterLog, is_above};
+use super::wire::{FrameMessage, LogEntry, LogReport, MAX_FRAME_BYTES, MAX_TAIL, Place};
+use crate::quorum::BallotConfiguration;
+use crate::recovery::CountedStore;
+use crate::rows::{PromiseRecordV1, promise_update};
+
+/// The most that one batch's keys and values take, so that it fits one record of
+/// the journal. `coord-storage` holds its records to it.
+pub const BATCH_BYTES: usize = 4 * 1024 * 1024 - 128 * 1024;
+
+/// The most updates of one batch.
+pub const BATCH_UPDATES: usize = 4_000;
+
+/// The most commands that a leader proposes, or a voter takes ahead, past what it
+/// knows to be decided. A leader's are bounded past its own journal too: it can
+/// execute no further ahead of that. It is twice the largest table.
+pub const MAX_OPEN: usize = MAX_TAIL;
+
+// A step can delete a row for each command that is open. The rows that it writes
+// beside them are few.
+const _: () = assert!(MAX_OPEN + 64 <= BATCH_UPDATES);
+
+/// The bounds of a message, a batch and the open part of the log. A domain has the
+/// default ones. A simulator sets smaller ones, to meet what they lead to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The commands of one frame, part or row: [`MAX_FRAME_BYTES`].
+    pub frame: usize,
+    /// One batch: [`BATCH_BYTES`]. A step that has to be in one batch takes up to
+    /// two rows and a deletion for each open command, which it has to have room
+    /// for.
+    pub batch: usize,
+    /// [`MAX_OPEN`].
+    pub open: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            frame: MAX_FRAME_BYTES,
+            batch: BATCH_BYTES,
+            open: MAX_OPEN,
+        }
+    }
+}
+
+/// How many frames go at once to a voter that is behind.
+const REPAIR_FRAMES: usize = 4;
+
+/// What a key, or a row without its commands, takes at most.
+const ROW: usize = 256;
+
+/// What one voter says to another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Say {
+    /// A candidate asks for a promise: today's `NewLeader`.
+    Campaign(Ballot),
+    /// Everything else.
+    Frame(FrameMessage),
+}
+
+/// A message and who it is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Send {
+    /// The voter it goes to.
+    pub to: ReplicaId,
+    /// What it says.
+    pub say: Say,
+}
+
+/// Rows to be made durable as one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Batch {
+    /// Its number. A later batch has a higher one.
+    pub id: u64,
+    /// The rows, each key once.
+    pub updates: Vec<StoreUpdate>,
+}
+
+/// What a turn leaves to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Turn {
+    /// What to make durable, in this order.
+    pub batches: Vec<Batch>,
+    /// What to send now.
+    pub sends: Vec<Send>,
+}
+
+/// Why the voter must stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Two decisions differ.
+    Decided,
+    /// A row did not encode.
+    Row(EngineError),
+    /// The log is too long to say where it ends.
+    Full,
+}
+
+/// Why a voter does not start from what its store has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotAVoter {
+    /// The epoch has no such voter.
+    Voters,
+    /// The ballots, the log and the executed position are not one voter's.
+    State,
+}
+
+/// Who a voter is, and with whom.
+#[derive(Clone, Debug)]
+pub struct Domain {
+    /// This voter.
+    pub me: ReplicaId,
+    /// Its store.
+    pub store: StoreInstanceId,
+    /// Its incarnation.
+    pub incarnation: ReplicaIncarnation,
+    /// The epoch's voters.
+    pub voters: BTreeSet<ReplicaId>,
+    /// Where the log starts: the first frame ballot's start.
+    pub start: Place,
+    /// Its bounds.
+    pub limits: Limits,
+}
+
+impl Domain {
+    fn configuration(&self, ballot: &Ballot) -> Option<BallotConfiguration> {
+        BallotConfiguration::c2_default(ballot.epoch, *ballot, self.voters.clone()).ok()
+    }
+}
+
+/// What waits for a batch.
+#[derive(Clone, Debug)]
+enum Then {
+    Say(Send),
+    /// The voter's own report to its candidacy.
+    Heard(Ballot, Report),
+    /// The leader's own vote.
+    Journaled(Ballot, usize),
+    /// The ballot is bound, so its Sync can go out and its leader propose.
+    Bound(Ballot),
+}
+
+/// A batch on its way.
+#[derive(Clone, Debug)]
+struct Waiting {
+    id: u64,
+    /// How much of the log as it is now it brings the journal to.
+    end: usize,
+    then: Vec<Then>,
+}
+
+/// A batch of this turn that is full.
+#[derive(Clone, Debug)]
+struct Sealed {
+    updates: Updates,
+    end: usize,
+    then: Vec<Then>,
+}
+
+type Updates = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+/// A log to be had from another voter, from a point that both have.
+#[derive(Clone, Debug)]
+struct Fetch {
+    /// Who has it.
+    holder: ReplicaId,
+    /// Where it ends.
+    end: usize,
+    digest: Digest32,
+    /// What is held of it: what follows the first `from`, which end at
+    /// `before`.
+    from: usize,
+    before: Digest32,
+    /// Where `held` ends.
+    at: Digest32,
+    held: Vec<LogEntry>,
+    /// How much was held at the last tick.
+    ticked: Option<usize>,
+}
+
+/// What a follower's Sync said of itself.
+#[derive(Clone, Debug)]
+struct Sync {
+    ballot: Ballot,
+    counted: BTreeMap<ReplicaId, CountedStore>,
+}
+
+/// What a fetched log is for.
+#[derive(Clone, Debug)]
+enum Purpose {
+    Install(Sync),
+    /// The label it was selected at.
+    Bind(Ballot),
+}
+
+/// A candidate's reports.
+#[derive(Clone, Debug)]
+struct Candidacy {
+    ballot: Ballot,
+    said: Vec<Said>,
+    counted: BTreeMap<ReplicaId, CountedStore>,
+    /// The stores of the majority that it selected from. Reports still come in
+    /// after that, in case who holds the selection is lost.
+    selected: Option<BTreeMap<ReplicaId, CountedStore>>,
+}
+
+/// What a leader knows of another voter.
+#[derive(Clone, Copy, Debug)]
+struct Peer {
+    /// How far it accepted at this ballot; or nothing, before it has the Sync.
+    acked: Option<usize>,
+    /// That at the last tick.
+    ticked: Option<usize>,
+    /// The end of what it was last sent again. Up to there it says that it has
+    /// something twice because that came twice. If it was lost, a tick sends it.
+    again: Option<usize>,
+    /// How far that went, if there is more to send again.
+    repaired: Option<usize>,
+}
+
+/// A leader's ballot.
+#[derive(Clone, Debug)]
+struct Reign {
+    ballot: Ballot,
+    votes: VoteCount,
+    peers: BTreeMap<ReplicaId, Peer>,
+    /// The Sync, for who lacks it. The first ballot of a domain has none.
+    sync: Option<FrameMessage>,
+    /// Its row is durable. Until then it neither proposes nor speaks.
+    bound: bool,
+    /// How far it said that the log is decided.
+    announced: usize,
+}
+
+/// One voter of a domain in frame ballots.
+#[derive(Clone, Debug)]
+pub struct Machine {
+    domain: Domain,
+    /// The voters in order: a place among them is a voter's number in F1.
+    voters: Vec<ReplicaId>,
+    log: VoterLog,
+    /// The log's commands, as many as `log` has.
+    bytes: Vec<LogEntry>,
+    /// The entries rows: what each follows, how many it has, and at which
+    /// ballot it was accepted.
+    rows: BTreeMap<usize, (usize, Option<Ballot>)>,
+    /// How far the rows go. Past it are this turn's proposals, or commands
+    /// taken ahead.
+    written: usize,
+    reign: Option<Reign>,
+    candidacy: Option<Candidacy>,
+    /// A ballot to promise once the leader's own log is durable.
+    wanted: Option<Ballot>,
+    /// The Sync or the selection that is being fetched.
+    taking: Option<(Purpose, Fetch)>,
+    /// The decided log that is being fetched.
+    learning: Option<Fetch>,
+    /// The end of a longer one, which is fetched after it, and who said it.
+    further: Option<(ReplicaId, usize, Digest32)>,
+    /// From here on the log is in staged rows, while they are moved.
+    staged: Option<usize>,
+    /// The stores that an installed Sync counted.
+    counted: BTreeMap<ReplicaId, CountedStore>,
+
+    // This turn.
+    sealed: Vec<Sealed>,
+    updates: Updates,
+    /// The bytes of `updates`.
+    pending: usize,
+    sends: Vec<Send>,
+    then: Vec<Then>,
+    /// The end this follower accepted at a ballot, and the place it has there.
+    ack: Option<(Ballot, usize, Place)>,
+    /// From where on the log has commands taken ahead in this turn.
+    ahead: Option<usize>,
+
+    /// The last batch given out, and the last one durable.
+    last: u64,
+    done: u64,
+    waiting: VecDeque<Waiting>,
+    /// How much of the log as it is now the journal has.
+    durable_end: usize,
+    fault: Option<Fault>,
+}
+
+/// About how many bytes the entry takes in a message.
+fn size(entry: &LogEntry) -> usize {
+    match entry {
+        LogEntry::Command(payload) => 512 + payload.logical.len(),
+        LogEntry::Nothing(_) => 40,
+    }
+}
+
+/// How many of the entries go in one frame of so many bytes: at least one.
+fn portion(entries: &[LogEntry], most: usize) -> usize {
+    let mut bytes = 0;
+    let fit = entries
+        .iter()
+        .take_while(|e| {
+            bytes += size(e);
+            bytes <= most
+        })
+        .count();
+    fit.max(1).min(entries.len())
+}
+
+/// What rows with these commands take at most, however they are split.
+fn weight(entries: &[LogEntry]) -> usize {
+    entries.iter().map(|e| size(e) + ROW).sum()
+}
+
+fn names(entries: &[LogEntry]) -> Vec<Entry> {
+    entries.iter().map(LogEntry::entry).collect()
+}
+
+impl Machine {
+    /// A voter of a new domain, which starts at `first`. Its leader leads if
+    /// `leads`, which only a voter whose store was never used may say.
+    pub fn new(domain: Domain, first: Ballot, leads: bool) -> Result<Self, NotAVoter> {
+        let leads = leads && first.leader == domain.me;
+        let log = VoterLog::new(domain.start.digest, first, leads);
+        let mut machine = Self::with(domain, log, Vec::new(), BTreeMap::new())?;
+        machine.write_promise();
+        machine.write_log_row();
+        if leads {
+            machine.reign = Some(machine.new_reign(first, None).ok_or(NotAVoter::State)?);
+            machine.then.push(Then::Bound(first));
+        }
+        Ok(machine)
+    }
+
+    /// Rule 11: a voter from its rows, with the ballot it promised and the
+    /// position it had executed through. It leads nothing.
+    ///
+    /// `rows` are all its entries rows: what each follows, how many commands it
+    /// has, and the ballot that it was accepted at. `staged` are the keys of all
+    /// its staged rows. Those that are not of the log go with the first batch.
+    pub fn resume(
+        domain: Domain,
+        promised: Ballot,
+        executed: ExecutionPosition,
+        restored: Restored,
+        rows: impl IntoIterator<Item = (ExecutionPosition, usize, Option<Ballot>)>,
+        staged: impl IntoIterator<Item = (Ballot, ExecutionPosition)>,
+    ) -> Result<Self, NotAVoter> {
+        if restored.start != domain.start.position
+            || restored.log.digest_at(0) != Some(domain.start.digest)
+        {
+            return Err(NotAVoter::State);
+        }
+        let start = domain.start.position;
+        let index = |position: ExecutionPosition| {
+            position
+                .get()
+                .checked_sub(start.get())
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(NotAVoter::State)
+        };
+        let rows = rows
+            .into_iter()
+            .map(|(after, count, ballot)| Ok((index(after)?, (count, ballot))))
+            .collect::<Result<_, NotAVoter>>()?;
+        // It may have executed commands that it had taken ahead, and crashed
+        // before its rows said that they were accepted. What was executed is
+        // decided, so it is accepted too, as when the voter learned it.
+        let executed = index(executed)?;
+        let accepted = restored.accepted.max(executed);
+        let log = VoterLog::resume(promised, restored.label, restored.log, accepted, executed)
+            .ok_or(NotAVoter::State)?;
+        let (label, moved) = (restored.label, restored.moved);
+        let mut machine = Self::with(domain, log, restored.entries, rows)?;
+        machine.written = moved.unwrap_or(machine.bytes.len());
+        machine.durable_end = machine.written;
+        machine.staged = moved;
+        if accepted > restored.accepted {
+            // Before any row that counts on it.
+            machine.write_log_row();
+        }
+        let mut live = Vec::new();
+        for (ballot, after) in staged {
+            match index(after) {
+                Ok(from) if ballot == label && moved.is_some_and(|moved| from >= moved) => {
+                    live.push(from);
+                }
+                // Of a Sync that was never installed.
+                _ => machine.delete(staged_key(&ballot, after)),
+            }
+        }
+        if let Some(moved) = moved {
+            let stale = machine.rows.split_off(&moved).into_keys().collect();
+            let ends = live.iter().skip(1).copied();
+            let ends = ends.chain([machine.bytes.len()]).collect::<Vec<_>>();
+            machine.move_staged(stale, live.into_iter().zip(ends).collect());
+        }
+        Ok(machine)
+    }
+
+    fn with(
+        domain: Domain,
+        log: VoterLog,
+        bytes: Vec<LogEntry>,
+        rows: BTreeMap<usize, (usize, Option<Ballot>)>,
+    ) -> Result<Self, NotAVoter> {
+        let first = domain
+            .configuration(&log.label())
+            .ok_or(NotAVoter::Voters)?;
+        let voters: Vec<ReplicaId> = first.voters().iter().copied().collect();
+        if !voters.contains(&domain.me) {
+            return Err(NotAVoter::Voters);
+        }
+        if bytes.len() != log.log().len() {
+            return Err(NotAVoter::State);
+        }
+        let durable_end = bytes.len();
+        Ok(Machine {
+            written: bytes.len(),
+            domain,
+            voters,
+            log,
+            bytes,
+            rows,
+            reign: None,
+            candidacy: None,
+            wanted: None,
+            taking: None,
+            learning: None,
+            further: None,
+            staged: None,
+            counted: BTreeMap::new(),
+            sealed: Vec::new(),
+            updates: Updates::new(),
+            pending: 0,
+            sends: Vec::new(),
+            then: Vec::new(),
+            ack: None,
+            ahead: None,
+            last: 0,
+            done: 0,
+            waiting: VecDeque::new(),
+            durable_end,
+            fault: None,
+        })
+    }
+
+    /// Why the voter must stop, if it must.
+    pub fn fault(&self) -> Option<&Fault> {
+        self.fault.as_ref()
+    }
+
+    /// The ballot it leads, once it may propose.
+    pub fn leads(&self) -> Option<Ballot> {
+        let reign = self.reign.as_ref()?;
+        (reign.bound && self.wanted.is_none()).then_some(reign.ballot)
+    }
+
+    /// The ballot it promised last. It confirms a read of that one alone.
+    pub fn promised(&self) -> Ballot {
+        self.log.promised()
+    }
+
+    /// The ballot whose Sync it installed last.
+    pub fn label(&self) -> Ballot {
+        self.log.label()
+    }
+
+    /// The log, the tail with it, after the domain's start.
+    pub fn entries(&self) -> &[LogEntry] {
+        &self.bytes
+    }
+
+    /// How many of [`Machine::entries`] are decided: what it may execute.
+    pub fn decided(&self) -> usize {
+        self.log.decided()
+    }
+
+    /// How many of [`Machine::entries`] its journal has. The projection takes no
+    /// more (rule 11).
+    pub fn journaled(&self) -> usize {
+        self.durable_end
+    }
+
+    /// Where a command stands in [`Machine::entries`].
+    pub fn position_of(&self, command: &CommandId) -> Option<usize> {
+        self.log.log().find(command)
+    }
+
+    /// The stores that a Sync counted which this voter bound or installed since
+    /// the last call. They have to be recorded before the voter hears anything
+    /// more, and be in the journal before the batches of this turn: the rows do
+    /// not hold them.
+    pub fn take_counted(&mut self) -> BTreeMap<ReplicaId, CountedStore> {
+        core::mem::take(&mut self.counted)
+    }
+
+    /// Whether it is a candidate that may still come to lead: it waits for
+    /// promises, for the log that it selected or for its own journal.
+    pub fn campaigning(&self) -> bool {
+        self.candidacy.is_some()
+            || self.reign.as_ref().is_some_and(|r| !r.bound)
+            || self.wanted.is_some_and(|w| w.leader == self.domain.me)
+    }
+
+    // Normal operation.
+
+    /// Whether a leader proposes more ([`MAX_OPEN`]).
+    pub fn has_room(&self) -> bool {
+        let known = self.log.decided().min(self.durable_end);
+        self.bytes.len() - known < self.domain.limits.open
+    }
+
+    /// Rules 1 and 2: the leader puts a command at the end of its log. Its frame
+    /// leaves with the turn. It is refused as a gap if there is no room.
+    pub fn propose(&mut self, entry: LogEntry) -> Result<usize, Refusal> {
+        let ballot = self.leads().ok_or(Refusal::Leads)?;
+        if !self.has_room() {
+            return Err(Refusal::Gap);
+        }
+        let end = self.log.propose(&ballot, entry.entry())?;
+        self.bytes.push(entry);
+        Ok(end)
+    }
+
+    /// Rule 5: a fast-set follower takes a command before its frame. Its vote
+    /// leaves once the turn's rows are durable.
+    pub fn take_ahead(&mut self, entry: LogEntry) -> Result<usize, Refusal> {
+        let label = self.log.label();
+        if label.leader == self.domain.me {
+            return Err(Refusal::Leads);
+        }
+        let fast = self.domain.configuration(&label);
+        if !fast.is_some_and(|c| c.fast_set().contains(&self.domain.me)) {
+            return Err(Refusal::Ballot);
+        }
+        // What is decided was accepted, so this bounds the tail as well.
+        if self.bytes.len() - self.log.decided() >= self.domain.limits.open {
+            return Err(Refusal::Gap);
+        }
+        let (end, _) = self.log.pre_accept(&label, entry.entry())?;
+        // A cut earlier in the turn may have left the log shorter than it was.
+        let from = self.bytes.len();
+        self.ahead = Some(self.ahead.map_or(from, |a| a.min(from)));
+        self.bytes.push(entry);
+        Ok(end)
+    }
+
+    /// Asks for the voters' promises of a ballot of its own, above any that it
+    /// promised.
+    pub fn campaign(&mut self, ballot: Ballot) {
+        if ballot.leader == self.domain.me && is_above(&ballot, &self.log.promised()) {
+            self.promise(ballot, true);
+        }
+    }
+
+    /// What another voter says, over a link that says who and which incarnation
+    /// it is.
+    pub fn receive(&mut self, from: ReplicaId, incarnation: ReplicaIncarnation, say: Say) {
+        if from == self.domain.me || !self.voters.contains(&from) {
+            return;
+        }
+        let message = match say {
+            Say::Campaign(ballot) => {
+                if ballot.leader == from {
+                    self.on_campaign(ballot);
+                }
+                return;
+            }
+            Say::Frame(message) => message,
+        };
+        if !message.is_well_formed() {
+            return;
+        }
+        match message {
+            FrameMessage::Frame {
+                ballot,
+                after,
+                entries,
+            } if ballot.leader == from => self.on_frame(ballot, after, entries),
+            FrameMessage::Accepted {
+                ballot,
+                replica,
+                through,
+            } if replica == from => self.on_accepted(ballot, from, through),
+            FrameMessage::Ahead {
+                ballot,
+                replica,
+                first,
+                digests,
+            } if replica == from => self.on_ahead(ballot, from, first, &digests),
+            FrameMessage::Decided { ballot, through }
+                if ballot.leader == from && ballot.epoch == self.log.label().epoch =>
+            {
+                self.on_decided(ballot, through);
+            }
+            FrameMessage::Report {
+                ballot,
+                replica,
+                store,
+                label,
+                log: Some(log),
+                ..
+            } if replica == from => {
+                let counted = CountedStore { incarnation, store };
+                self.on_report(ballot, from, counted, label, log);
+            }
+            FrameMessage::Sync {
+                ballot,
+                start,
+                through,
+                counted,
+                ..
+            } if ballot.leader == from => {
+                self.on_sync(Sync { ballot, counted }, start, through);
+            }
+            FrameMessage::PartRequest { after, log } => self.on_part_request(from, after, log),
+            FrameMessage::Part {
+                log,
+                after,
+                entries,
+            } => self.on_part(from, log, after, entries),
+            // Of somebody else's ballot or in another's name; or a report from
+            // before the log, which F4 reads.
+            _ => {}
+        }
+    }
+
+    fn on_frame(&mut self, ballot: Ballot, after: Place, frame: Vec<LogEntry>) {
+        // A restarted leader still follows its ballot, but takes nothing of it.
+        if ballot.leader == self.domain.me || !self.log.follows(&ballot) {
+            return;
+        }
+        let Some(from) = self.index(after.position) else {
+            return;
+        };
+        self.flush();
+        let had = self.log.accepted();
+        let entries = names(&frame);
+        let same = self.shared(from, &entries);
+        match self.log.take_frame(&ballot, from, &after.digest, &entries) {
+            Ok(end) => {
+                if same < frame.len() {
+                    self.keep(from, same, frame, Some(ballot));
+                } else if self.log.accepted() > had {
+                    self.room(ROW, 1);
+                    self.write_log_row();
+                }
+                self.acknowledge(ballot, end);
+            }
+            // The frames before it are lost. What the voter has says where to
+            // go on from.
+            Err(Refusal::Gap) => self.acknowledge(ballot, had),
+            // It learned what a higher ballot decided.
+            Err(_) => {}
+        }
+    }
+
+    fn on_accepted(&mut self, ballot: Ballot, from: ReplicaId, through: Place) {
+        let Some(end) = self.index(through.position) else {
+            return;
+        };
+        if self.log.log().digest_at(end) != Some(through.digest) {
+            return;
+        }
+        let voter = self.number(&from);
+        let Some(reign) = self.reign_of(&ballot) else {
+            return;
+        };
+        let Some(peer) = reign.peers.get_mut(&from) else {
+            return;
+        };
+        let before = peer.acked;
+        peer.acked = before.max(Some(end));
+        // It has the Sync, and nothing that was proposed since.
+        let lacks = before.is_none()
+            // It says so twice, as frames came that do not follow what it has.
+            || before == Some(end) && peer.again.is_none_or(|sent| end > sent)
+            // It has what it was sent again, and that was not all.
+            || peer.repaired.is_some_and(|sent| sent <= end);
+        reign.votes.accept(voter, end);
+        if lacks {
+            self.send_again(from, end, REPAIR_FRAMES);
+        }
+        self.advance();
+    }
+
+    fn on_ahead(
+        &mut self,
+        ballot: Ballot,
+        from: ReplicaId,
+        first: ExecutionPosition,
+        digests: &[Digest32],
+    ) {
+        let (Some(first), voter) = (self.index(first), self.number(&from)) else {
+            return;
+        };
+        let Some(reign) = self.reign_of(&ballot) else {
+            return;
+        };
+        for (i, digest) in digests.iter().enumerate() {
+            reign.votes.vote(voter, first + i, *digest);
+        }
+        self.advance();
+    }
+
+    /// Rule 6, at the leader: learns what the votes decide.
+    fn advance(&mut self) {
+        let known = self.log.decided();
+        let Some(reign) = self.reign.as_mut().filter(|r| r.bound) else {
+            return;
+        };
+        let end = reign.votes.frontier(self.log.log(), known);
+        if end > known
+            && let Some(digest) = self.log.log().digest_at(end)
+        {
+            reign.votes.settle(end);
+            self.learn(end, &digest, Vec::new());
+        }
+    }
+
+    fn on_decided(&mut self, ballot: Ballot, through: Place) {
+        let Some(end) = self.index(through.position) else {
+            return;
+        };
+        let ours = self.log.log().digest_at(end);
+        if ours == Some(through.digest) {
+            self.learn(end, &through.digest, Vec::new());
+        } else if end <= self.log.decided() {
+            self.stop(Fault::Decided);
+        } else if self.log.follows(&ballot) {
+            // Frames are lost. Its leader sends them again from here. What it has
+            // of that leader's log is before the end, so it is decided too.
+            let has = self.log.accepted();
+            if has < end
+                && let Some(digest) = self.log.log().digest_at(has)
+            {
+                self.learn(has, &digest, Vec::new());
+            }
+            self.acknowledge(ballot, has);
+        } else {
+            let from = ballot.leader;
+            // What is being fetched is not given up for a longer log: under load
+            // that comes sooner than any part does.
+            if self.further.is_none_or(|(_, known, _)| known < end) {
+                self.further = Some((from, end, through.digest));
+            }
+            match &mut self.learning {
+                // Whoever says it last is up, and has what is before it too.
+                Some(fetch) if fetch.end <= end && fetch.holder != from => {
+                    fetch.holder = from;
+                    self.ask(false, true);
+                }
+                Some(_) => {}
+                None => self.fetch_further(),
+            }
+        }
+    }
+
+    /// Fetches the longest log that is known to be decided, unless the voter has
+    /// it by now.
+    fn fetch_further(&mut self) {
+        self.learning = None;
+        let Some((holder, end, digest)) = self.further.take() else {
+            return;
+        };
+        if self.log.log().digest_at(end) == Some(digest) {
+            self.learn(end, &digest, Vec::new());
+        } else if end > self.log.decided() {
+            self.learning = self.fetch(holder, end, digest);
+            self.ask(false, true);
+        }
+    }
+
+    /// Rule 6: the log is decided through `entries`, which follow the first
+    /// `from`. It is so through any of them, so they are learned a row at a time,
+    /// and each step fits a batch.
+    fn learn(&mut self, from: usize, before: &Digest32, entries: Vec<LogEntry>) {
+        self.flush();
+        let (mut at, mut before) = (from, *before);
+        let mut rest = entries.into_iter();
+        loop {
+            let count = portion(rest.as_slice(), self.domain.limits.frame);
+            let part: Vec<LogEntry> = rest.by_ref().take(count).collect();
+            let list = names(&part);
+            let same = self.shared(at, &list);
+            match self.log.learn(at, &before, &list) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if same < part.len() {
+                        self.keep(at, same, part, None);
+                    } else {
+                        self.room(ROW, 1);
+                    }
+                    self.write_log_row();
+                    // Others decided what this leader did not have.
+                    self.reign = None;
+                }
+                Err(Refusal::Decided) => return self.stop(Fault::Decided),
+                Err(_) => return,
+            }
+            at += count;
+            if rest.as_slice().is_empty() {
+                return;
+            }
+            let Some(digest) = self.log.log().digest_at(at) else {
+                return;
+            };
+            before = digest;
+        }
+    }
+
+    // Taking over.
+
+    fn on_campaign(&mut self, ballot: Ballot) {
+        let promised = self.log.promised();
+        if is_above(&ballot, &promised) {
+            self.promise(ballot, true);
+        } else if ballot == promised && self.log.label() != ballot {
+            // The report was lost, or the candidate asks again too soon.
+            if let Ok(report) = self.log.report() {
+                self.say_report(ballot, &report);
+            }
+        }
+    }
+
+    /// Rule 7. A leader whose log is not durable yet promises once it is, and
+    /// proposes nothing until then.
+    fn promise(&mut self, ballot: Ballot, tell: bool) {
+        self.flush();
+        match self.log.promise(&ballot) {
+            Ok(report) => {
+                self.wanted = None;
+                self.reign = None;
+                self.candidacy = None;
+                self.taking = None;
+                self.room(ROW, 1);
+                self.write_promise();
+                if ballot.leader == self.domain.me {
+                    self.candidacy = Some(Candidacy {
+                        ballot,
+                        said: Vec::new(),
+                        counted: BTreeMap::new(),
+                        selected: None,
+                    });
+                    self.then.push(Then::Heard(ballot, report));
+                    for to in self.others() {
+                        let say = Say::Campaign(ballot);
+                        self.then.push(Then::Say(Send { to, say }));
+                    }
+                } else if tell {
+                    self.say_report(ballot, &report);
+                }
+            }
+            Err(Refusal::NotDurable) => {
+                if self.wanted.is_none_or(|w| is_above(&ballot, &w)) {
+                    self.wanted = Some(ballot);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn say_report(&mut self, ballot: Ballot, report: &Report) {
+        let (Some(accepted), Some(executed)) =
+            (self.place(report.accepted), self.place(self.log.decided()))
+        else {
+            return self.stop(Fault::Full);
+        };
+        let message = FrameMessage::Report {
+            ballot,
+            replica: self.domain.me,
+            store: self.domain.store,
+            label: report.label,
+            executed: executed.position,
+            log: Some(LogReport {
+                start: self.domain.start,
+                accepted,
+                tail: report.tail.clone(),
+            }),
+        };
+        self.after(ballot.leader, message);
+    }
+
+    fn on_report(
+        &mut self,
+        ballot: Ballot,
+        from: ReplicaId,
+        counted: CountedStore,
+        label: Ballot,
+        log: LogReport,
+    ) {
+        if log.start != self.domain.start {
+            return;
+        }
+        let Some(accepted) = self.index(log.accepted.position) else {
+            return;
+        };
+        let report = Report {
+            label,
+            accepted,
+            digest: log.accepted.digest,
+            tail: log.tail,
+        };
+        self.hear(ballot, from, counted, report);
+    }
+
+    fn hear(&mut self, ballot: Ballot, from: ReplicaId, counted: CountedStore, report: Report) {
+        let voter = self.number(&from);
+        let Some(candidacy) = self.candidacy.as_mut().filter(|c| c.ballot == ballot) else {
+            return;
+        };
+        if candidacy.said.iter().any(|s| s.voter == voter) {
+            return;
+        }
+        candidacy.said.push(Said { voter, report });
+        candidacy.counted.insert(from, counted);
+        self.select();
+    }
+
+    /// Rule 8, once a majority has reported. Whether it asks for the selection.
+    fn select(&mut self) -> bool {
+        let Some(candidacy) = self.candidacy.as_mut().filter(|c| c.selected.is_none()) else {
+            return false;
+        };
+        let Some(best) = top(&candidacy.said, self.voters.len()) else {
+            return false;
+        };
+        let label = candidacy.said[best].report.label;
+        let Some(of) = self.domain.configuration(&label) else {
+            return false;
+        };
+        let fast: Vec<bool> = self
+            .voters
+            .iter()
+            .map(|v| of.fast_set().contains(v))
+            .collect();
+        let found = select(&candidacy.said, best, &fast);
+        let holder = self.voters[candidacy.said[found.holder].voter];
+        candidacy.selected = Some(candidacy.counted.clone());
+        if self.log.log().digest_at(found.end) == Some(found.digest) {
+            self.bind(label, found.end, &found.digest, Vec::new());
+        } else if let Some(fetch) = self
+            .fetch(holder, found.end, found.digest)
+            .filter(|_| holder != self.domain.me)
+        {
+            self.taking = Some((Purpose::Bind(label), fetch));
+            self.ask(true, false);
+            return true;
+        } else {
+            // It denies what this voter knows to be decided.
+            self.candidacy = None;
+        }
+        false
+    }
+
+    /// Rule 9: who holds the selection gave nothing between two ticks. The
+    /// candidate drops its report and selects again from who it still hears.
+    /// Whether it asks for that.
+    fn reselect(&mut self) -> bool {
+        let Some((Purpose::Bind(_), fetch)) = &mut self.taking else {
+            return false;
+        };
+        if !fetch.stalls() {
+            return false;
+        }
+        let holder = fetch.holder;
+        self.taking = None;
+        self.pass_over(holder)
+    }
+
+    fn pass_over(&mut self, holder: ReplicaId) -> bool {
+        let voter = self.number(&holder);
+        if let Some(candidacy) = &mut self.candidacy {
+            candidacy.said.retain(|s| s.voter != voter);
+            candidacy.counted.remove(&holder);
+            candidacy.selected = None;
+        }
+        self.select()
+    }
+
+    /// Rule 9, with every byte of the selection in hand.
+    fn bind(&mut self, label: Ballot, from: usize, before: &Digest32, entries: Vec<LogEntry>) {
+        let Some(candidacy) = self.candidacy.take() else {
+            return;
+        };
+        let ballot = candidacy.ballot;
+        let counted = candidacy.selected.unwrap_or_default();
+        self.flush();
+        let list = names(&entries);
+        let same = self.shared(from, &list);
+        // A majority went on without it, or it promised a higher ballot.
+        let Ok(end) = self.log.bind(&ballot, from, before, &list) else {
+            return;
+        };
+        self.installed(from, same, entries);
+        self.counted.extend(&counted);
+        let Some(through) = self.place(end) else {
+            return self.stop(Fault::Full);
+        };
+        let sync = FrameMessage::Sync {
+            ballot,
+            source: label,
+            start: self.domain.start,
+            through,
+            counted,
+        };
+        self.reign = self.new_reign(ballot, Some(sync));
+        self.then.push(Then::Journaled(ballot, end));
+        self.then.push(Then::Bound(ballot));
+    }
+
+    fn on_sync(&mut self, sync: Sync, start: Place, through: Place) {
+        let ballot = sync.ballot;
+        if start != self.domain.start || ballot.leader == self.domain.me {
+            return;
+        }
+        let Some(end) = self.index(through.position) else {
+            return;
+        };
+        let has = self.log.log().digest_at(end) == Some(through.digest);
+        if self.log.follows(&ballot) {
+            // The acknowledgement was lost. It is for the Sync's end, whatever
+            // else this voter knows: the leader may know no more.
+            if has && end <= self.log.accepted() {
+                self.acknowledge(ballot, end);
+            }
+            return;
+        }
+        if is_above(&ballot, &self.log.promised()) {
+            // It heard nothing of the candidate. A majority promised, so nobody
+            // needs its report.
+            self.promise(ballot, false);
+        }
+        if self.log.promised() != ballot {
+            return;
+        }
+        if has {
+            self.install(sync, end, &through.digest, Vec::new());
+        } else if !matches!(&self.taking, Some((Purpose::Install(s), _)) if s.ballot == ballot)
+            && let Some(fetch) = self.fetch(ballot.leader, end, through.digest)
+        {
+            self.taking = Some((Purpose::Install(sync), fetch));
+            self.ask(true, false);
+        }
+    }
+
+    /// Rule 10, with every byte of the Sync in hand.
+    fn install(&mut self, sync: Sync, from: usize, before: &Digest32, entries: Vec<LogEntry>) {
+        self.flush();
+        let list = names(&entries);
+        let same = self.shared(from, &list);
+        // A late candidate's Sync is no fault.
+        if let Ok(end) = self.log.install(&sync.ballot, from, before, &list) {
+            self.installed(from, same, entries);
+            self.counted.extend(&sync.counted);
+            self.acknowledge(sync.ballot, end);
+        }
+    }
+
+    /// The step just taken made the log its first `from + same` commands, and what
+    /// else there is of `entries`. That is durable in one step (rule 10): one
+    /// batch, or the log row that switches staged rows in.
+    fn installed(&mut self, from: usize, same: usize, mut entries: Vec<LogEntry>) {
+        self.reign = None;
+        self.taking = None;
+        // What it knows to be decided may go on past the Sync.
+        let keep = if same < entries.len() {
+            from + same
+        } else {
+            self.log.log().len()
+        };
+        let more = entries.split_off(same);
+        let (bytes, updates) = self.cost(keep, &more);
+        if bytes <= self.domain.limits.batch && updates <= BATCH_UPDATES {
+            self.room(bytes, updates);
+            self.replace(keep, more, None);
+            self.write_log_row();
+            self.write_promise();
+            return;
+        }
+        let ballot = self.log.label();
+        self.cut(keep);
+        self.bytes.extend(more);
+        let mut staged = Vec::new();
+        let mut at = keep;
+        while at < self.bytes.len() {
+            let end = at + portion(&self.bytes[at..], self.domain.limits.frame);
+            self.room(weight(&self.bytes[at..end]), 1);
+            let Some((after, row)) = self.row(at, end, None) else {
+                return;
+            };
+            self.write(staged_update(&ballot, after, &row));
+            staged.push((at, end));
+            at = end;
+        }
+        // The step.
+        let stale = self.rows.split_off(&keep).into_keys().collect();
+        self.room(self.crossing(keep) + 2 * ROW, 3);
+        self.shorten(keep);
+        self.staged = Some(keep);
+        self.write_log_row();
+        self.write_promise();
+        self.move_staged(stale, staged);
+    }
+
+    /// Deletes the entries rows that a staged log left behind, and moves the
+    /// staged rows, given by where each starts and ends, to entries rows. The log
+    /// is the same after each batch.
+    fn move_staged(&mut self, stale: Vec<usize>, staged: Vec<(usize, usize)>) {
+        let ballot = self.log.label();
+        for after in stale {
+            if let Some(position) = self.position(after) {
+                self.delete(entries_key(ballot.epoch, position));
+            }
+        }
+        for (from, end) in staged {
+            self.room(weight(&self.bytes[from..end]) + 2 * ROW, 3);
+            self.write_row(from, end, None);
+            self.written = end;
+            if let Some(position) = self.position(from) {
+                self.update(staged_key(&ballot, position), None);
+            }
+            self.staged = (end < self.bytes.len()).then_some(end);
+            self.write_log_row();
+        }
+        if self.staged.take().is_some() {
+            // Nothing was staged: only rows past the log had to go.
+            self.room(ROW, 1);
+            self.write_log_row();
+        }
+    }
+
+    // Catching up.
+
+    /// What to ask for the log that ends at `end`: what follows the decided part.
+    /// Nothing if it denies that.
+    fn fetch(&self, holder: ReplicaId, end: usize, digest: Digest32) -> Option<Fetch> {
+        let from = self.log.decided();
+        let before = self.log.log().digest_at(from)?;
+        (end > from).then_some(Fetch {
+            holder,
+            end,
+            digest,
+            from,
+            before,
+            at: before,
+            held: Vec::new(),
+            ticked: None,
+        })
+    }
+
+    /// Asks for the next part of the Sync or the selection that is being fetched,
+    /// and of the decided log.
+    fn ask(&mut self, taking: bool, learning: bool) {
+        let takes = self.taking.iter().map(|(_, f)| f).filter(|_| taking);
+        let asks: Vec<_> = takes
+            .chain(self.learning.iter().filter(|_| learning))
+            .map(|f| (f.holder, f.from + f.held.len(), f.end, f.digest))
+            .collect();
+        for (holder, after, end, digest) in asks {
+            let (Some(after), Some(position)) = (self.position(after), self.position(end)) else {
+                continue;
+            };
+            let log = Place { position, digest };
+            self.say(holder, FrameMessage::PartRequest { after, log });
+        }
+    }
+
+    fn on_part_request(&mut self, from: ReplicaId, after: ExecutionPosition, log: Place) {
+        let (Some(after), Some(end)) = (self.index(after), self.index(log.position)) else {
+            return;
+        };
+        if self.log.log().digest_at(end) != Some(log.digest) {
+            return;
+        }
+        let Some(place) = self.place(after) else {
+            return;
+        };
+        let rest = &self.bytes[after..end];
+        let entries = rest[..portion(rest, self.domain.limits.frame)].to_vec();
+        let part = FrameMessage::Part {
+            log,
+            after: place,
+            entries,
+        };
+        self.say(from, part);
+    }
+
+    fn on_part(&mut self, from: ReplicaId, log: Place, after: Place, entries: Vec<LogEntry>) {
+        let (Some(end), Some(start)) = (self.index(log.position), self.index(after.position))
+        else {
+            return;
+        };
+        let fits = |f: &Fetch| {
+            f.holder == from
+                && f.end == end
+                && f.digest == log.digest
+                && start == f.from + f.held.len()
+        };
+        let (mut takes, mut learns) = (false, false);
+        if let Some((purpose, mut fetch)) = self.taking.take_if(|(_, f)| fits(f)) {
+            match fetch.take(&after, entries.clone()) {
+                Some(true) => match purpose {
+                    Purpose::Install(sync) => {
+                        self.install(sync, fetch.from, &fetch.before, fetch.held);
+                    }
+                    Purpose::Bind(label) => {
+                        self.bind(label, fetch.from, &fetch.before, fetch.held);
+                    }
+                },
+                Some(false) => {
+                    self.taking = Some((purpose, fetch));
+                    takes = true;
+                }
+                // Another log than was asked for, or one that denies what is
+                // decided.
+                None => {
+                    if matches!(purpose, Purpose::Bind(_)) {
+                        self.pass_over(from);
+                    }
+                }
+            }
+        }
+        if let Some(mut fetch) = self.learning.take_if(|f| fits(f)) {
+            match fetch.take(&after, entries) {
+                Some(true) => {
+                    self.learn(fetch.from, &fetch.before, fetch.held);
+                    self.fetch_further();
+                }
+                Some(false) => {
+                    self.learning = Some(fetch);
+                    learns = true;
+                }
+                None => self.fetch_further(),
+            }
+        }
+        self.ask(takes, learns);
+    }
+
+    /// Says again what seems lost. Whoever calls this waits longer than a round
+    /// trip between two calls.
+    pub fn tick(&mut self) {
+        let asked = self.reselect();
+        if let Some(candidacy) = &self.candidacy {
+            let ballot = candidacy.ballot;
+            let said: Vec<usize> = candidacy.said.iter().map(|s| s.voter).collect();
+            for to in self.others() {
+                // Only once the voter itself has promised durably.
+                if !said.is_empty() && !said.contains(&self.number(&to)) {
+                    let say = Say::Campaign(ballot);
+                    self.sends.push(Send { to, say });
+                }
+            }
+        }
+        self.ask(!asked, false);
+        // Who has the decided log gave nothing between two ticks. Whoever says
+        // next how far it goes is asked instead.
+        if self.learning.as_mut().is_some_and(Fetch::stalls) {
+            self.fetch_further();
+        } else {
+            self.ask(false, true);
+        }
+        let written = self.written;
+        let Some(reign) = self.reign.as_mut().filter(|r| r.bound) else {
+            return;
+        };
+        let sync = reign.sync.clone();
+        let mut behind = Vec::new();
+        for (to, peer) in &mut reign.peers {
+            match peer.acked {
+                None => behind.push((*to, None)),
+                Some(end) if end < written && peer.ticked == peer.acked => {
+                    behind.push((*to, Some(end)));
+                }
+                Some(_) => {}
+            }
+            peer.ticked = peer.acked;
+        }
+        reign.announced = 0;
+        for (to, end) in behind {
+            match (end, &sync) {
+                // One frame is enough to hear whether it is there.
+                (Some(end), _) => self.send_again(to, end, 1),
+                (None, Some(sync)) => self.say(to, sync.clone()),
+                (None, None) => {}
+            }
+        }
+    }
+
+    // The turn.
+
+    /// The batch is durable, and all before it.
+    pub fn durable(&mut self, id: u64) {
+        while self.waiting.front().is_some_and(|w| w.id <= id) {
+            let Some(batch) = self.waiting.pop_front() else {
+                break;
+            };
+            self.done = batch.id;
+            self.durable_end = batch.end;
+            for then in batch.then {
+                self.carry_out(then);
+            }
+        }
+        if let Some(ballot) = self.wanted.take() {
+            self.promise(ballot, true);
+        }
+        self.advance();
+    }
+
+    fn carry_out(&mut self, then: Then) {
+        match then {
+            Then::Say(send) => self.sends.push(send),
+            Then::Heard(ballot, report) => {
+                let counted = CountedStore {
+                    incarnation: self.domain.incarnation,
+                    store: self.domain.store,
+                };
+                self.hear(ballot, self.domain.me, counted, report);
+            }
+            Then::Journaled(ballot, end) => {
+                if self.log.leads() && self.log.label() == ballot && self.log.journaled(end) {
+                    let me = self.number(&self.domain.me);
+                    if let Some(reign) = self.reign_of(&ballot) {
+                        reign.votes.accept(me, end);
+                    }
+                }
+            }
+            Then::Bound(ballot) => {
+                if let Some(reign) = self.reign_of(&ballot) {
+                    reign.bound = true;
+                    if let Some(sync) = reign.sync.clone() {
+                        for to in self.others() {
+                            self.say(to, sync.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ends the turn: what to write, and what to send now.
+    pub fn turn(&mut self) -> Turn {
+        if self.fault.is_some() {
+            return Turn::default();
+        }
+        loop {
+            self.flush();
+            self.vote_ahead();
+            if let Some((ballot, _, through)) = self.ack.take() {
+                let message = FrameMessage::Accepted {
+                    ballot,
+                    replica: self.domain.me,
+                    through,
+                };
+                self.after(ballot.leader, message);
+            }
+            if !self.updates.is_empty() || self.then.is_empty() {
+                break;
+            }
+            let then = core::mem::take(&mut self.then);
+            let sealed = self.sealed.last_mut().map(|b| &mut b.then);
+            if let Some(last) = sealed.or(self.waiting.back_mut().map(|b| &mut b.then)) {
+                last.extend(then);
+                break;
+            }
+            // All that it waits for is durable.
+            for then in then {
+                self.carry_out(then);
+            }
+            self.advance();
+        }
+        self.announce();
+        if self.fault.is_some() {
+            return Turn::default();
+        }
+        self.seal();
+        let mut batches = Vec::new();
+        for Sealed { updates, end, then } in core::mem::take(&mut self.sealed) {
+            self.last += 1;
+            let id = self.last;
+            self.waiting.push_back(Waiting { id, end, then });
+            let update = |(key, value)| StoreUpdate {
+                collection: Collection::ProtocolV1.id(),
+                key,
+                value,
+            };
+            let updates = updates.into_iter().map(update).collect();
+            batches.push(Batch { id, updates });
+        }
+        Turn {
+            batches,
+            sends: core::mem::take(&mut self.sends),
+        }
+    }
+
+    /// Ends the batch: what comes next goes in another.
+    fn seal(&mut self) {
+        if !self.updates.is_empty() {
+            self.pending = 0;
+            self.sealed.push(Sealed {
+                updates: core::mem::take(&mut self.updates),
+                end: self.written,
+                then: core::mem::take(&mut self.then),
+            });
+        }
+    }
+
+    /// Before a step that writes so much, and has to be in one batch.
+    fn room(&mut self, bytes: usize, updates: usize) {
+        if self.pending + bytes > self.domain.limits.batch
+            || self.updates.len() + updates > BATCH_UPDATES
+        {
+            self.seal();
+        }
+    }
+
+    /// Rule 6: the leader tells the others its frontier.
+    fn announce(&mut self) {
+        let end = self.log.decided();
+        let Some(through) = self.place(end) else {
+            return;
+        };
+        let Some(reign) = self.reign.as_mut().filter(|r| r.bound && r.announced < end) else {
+            return;
+        };
+        reign.announced = end;
+        let ballot = reign.ballot;
+        for to in self.synced() {
+            self.say(to, FrameMessage::Decided { ballot, through });
+        }
+    }
+
+    /// Writes what the turn added to the log. A leader's frames leave at once.
+    fn flush(&mut self) {
+        while self.written < self.bytes.len() {
+            let from = self.written;
+            let label = self.log.label();
+            let leads = self.log.leads();
+            let end = from + portion(&self.bytes[from..], self.domain.limits.frame);
+            self.room(weight(&self.bytes[from..end]), 1);
+            self.write_row(from, end, leads.then_some(label));
+            self.written = end;
+            if leads {
+                for to in self.synced() {
+                    self.send_frame(to, from, end);
+                }
+                self.then.push(Then::Journaled(label, end));
+            }
+        }
+    }
+
+    /// Rule 5: votes for the commands taken ahead in this turn that are still in
+    /// the tail. One that went, or was accepted, or that a promise followed,
+    /// needs no vote any more.
+    fn vote_ahead(&mut self) {
+        let Some(from) = self.ahead.take() else {
+            return;
+        };
+        let label = self.log.label();
+        let from = from.max(self.log.accepted());
+        if from >= self.bytes.len() || !self.log.follows(&label) {
+            return;
+        }
+        let log = self.log.log();
+        let ends = from + 1..=self.bytes.len();
+        let digests = ends.filter_map(|n| log.digest_at(n)).collect();
+        let Some(first) = self.position(from + 1) else {
+            return self.stop(Fault::Full);
+        };
+        let message = FrameMessage::Ahead {
+            ballot: label,
+            replica: self.domain.me,
+            first,
+            digests,
+        };
+        self.after(label.leader, message);
+    }
+
+    // The log and its rows.
+
+    /// How many of `entries` the log has where they stand, after `from`.
+    fn shared(&self, from: usize, entries: &[Entry]) -> usize {
+        let ours = self.log.log().entries().get(from..).unwrap_or_default();
+        ours.iter().zip(entries).take_while(|(a, b)| a == b).count()
+    }
+
+    /// The step just taken left of the log what `entries` agree with, `same` of
+    /// them after `from`, and put the others there.
+    /// There is room after it for the log row.
+    fn keep(&mut self, from: usize, same: usize, mut entries: Vec<LogEntry>, by: Option<Ballot>) {
+        entries.drain(..same);
+        let (bytes, updates) = self.cost(from + same, &entries);
+        self.room(bytes, updates);
+        self.replace(from + same, entries, by);
+    }
+
+    /// What a cut after the first `keep` commands takes at most, with `more` after
+    /// it, the log row and the promise.
+    fn cost(&self, keep: usize, more: &[LogEntry]) -> (usize, usize) {
+        let cut = self.rows.range(keep..).count();
+        let bytes = self.crossing(keep) + weight(more) + (cut + 2) * ROW;
+        (bytes, cut + more.len() + 3)
+    }
+
+    /// The row that goes on past the first `keep` commands: where it starts, and
+    /// who accepted it.
+    fn over(&self, keep: usize) -> Option<(usize, Option<Ballot>)> {
+        let (&after, &(count, accepted)) = self.rows.range(..keep).next_back()?;
+        (after + count > keep).then_some((after, accepted))
+    }
+
+    /// What writing that row again takes at most.
+    fn crossing(&self, keep: usize) -> usize {
+        let row = self
+            .over(keep)
+            .and_then(|(after, _)| self.bytes.get(after..keep));
+        row.map_or(0, weight)
+    }
+
+    /// Writes that row again, as far as it is kept.
+    fn shorten(&mut self, keep: usize) {
+        if let Some((after, accepted)) = self.over(keep) {
+            self.write_row(after, keep, accepted);
+        }
+    }
+
+    /// The log's bytes are its first `keep` commands.
+    fn cut(&mut self, keep: usize) {
+        if keep < self.bytes.len() {
+            self.bytes.truncate(keep);
+            // It no longer has what this turn would have acknowledged.
+            if self.ack.is_some_and(|(_, end, _)| end > keep) {
+                self.ack = None;
+            }
+            self.durable_end = self.durable_end.min(keep);
+            for batch in &mut self.waiting {
+                batch.end = batch.end.min(keep);
+            }
+            for batch in &mut self.sealed {
+                batch.end = batch.end.min(keep);
+            }
+        }
+        self.written = keep;
+    }
+
+    /// The log's bytes and rows are its first `keep` commands and `more`.
+    fn replace(&mut self, keep: usize, more: Vec<LogEntry>, by: Option<Ballot>) {
+        let epoch = self.log.label().epoch;
+        for (after, _) in self.rows.split_off(&keep) {
+            if let Some(position) = self.position(after) {
+                self.update(entries_key(epoch, position), None);
+            }
+        }
+        self.shorten(keep);
+        self.cut(keep);
+        self.bytes.extend(more);
+        while self.written < self.bytes.len() {
+            let rest = &self.bytes[self.written..];
+            let end = self.written + portion(rest, self.domain.limits.frame);
+            self.write_row(self.written, end, by);
+            self.written = end;
+        }
+        debug_assert_eq!(self.bytes.len(), self.log.log().len());
+    }
+
+    /// The entries row of what follows the first `from`, through `end`.
+    fn write_row(&mut self, from: usize, end: usize, accepted: Option<Ballot>) {
+        if let Some((after, row)) = self.row(from, end, accepted) {
+            self.rows.insert(from, (end - from, accepted));
+            self.write(entries_update(self.log.label().epoch, after, &row));
+        }
+    }
+
+    /// What such a row holds, and the position that it follows.
+    fn row(
+        &mut self,
+        from: usize,
+        end: usize,
+        accepted: Option<Ballot>,
+    ) -> Option<(ExecutionPosition, EntriesRowV1)> {
+        let (Some(after), Some(_)) = (self.place(from), self.position(end)) else {
+            self.stop(Fault::Full);
+            return None;
+        };
+        let row = EntriesRowV1 {
+            before: after.digest,
+            accepted,
+            entries: self.bytes[from..end].to_vec(),
+        };
+        Some((after.position, row))
+    }
+
+    fn write_log_row(&mut self) {
+        let staged = self.staged.map(|from| self.place(from));
+        let (Some(accepted), None | Some(Some(_))) = (self.place(self.log.accepted()), staged)
+        else {
+            return self.stop(Fault::Full);
+        };
+        let row = LogRowV1 {
+            label: self.log.label(),
+            start: self.domain.start,
+            accepted,
+            staged: staged.flatten(),
+        };
+        self.write(log_update(row.label.epoch, &row));
+    }
+
+    fn write_promise(&mut self) {
+        let row = PromiseRecordV1 {
+            promised: self.log.promised(),
+            synced: self.log.label(),
+        };
+        self.write(promise_update(row.promised.epoch, &row));
+    }
+
+    fn write(&mut self, update: Result<StoreUpdate, EngineError>) {
+        match update {
+            Ok(update) => self.update(update.key, update.value),
+            Err(error) => self.stop(Fault::Row(error)),
+        }
+    }
+
+    /// Deletes a row that is not of the log.
+    fn delete(&mut self, key: Vec<u8>) {
+        self.room(ROW, 1);
+        self.update(key, None);
+    }
+
+    fn update(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        let takes = |value: &Option<Vec<u8>>| value.as_ref().map_or(0, Vec::len);
+        self.pending += key.len() + takes(&value);
+        let key_bytes = key.len();
+        if let Some(old) = self.updates.insert(key, value) {
+            self.pending -= key_bytes + takes(&old);
+        }
+    }
+
+    fn stop(&mut self, fault: Fault) {
+        self.fault.get_or_insert(fault);
+    }
+
+    // Small things.
+
+    fn new_reign(&self, ballot: Ballot, sync: Option<FrameMessage>) -> Option<Reign> {
+        let of = self.domain.configuration(&ballot)?;
+        let fast = self.voters.iter().map(|v| of.fast_set().contains(v));
+        // A domain's voters all start with the first ballot's empty Sync.
+        let acked = if sync.is_some() { None } else { Some(0) };
+        let peer = Peer {
+            acked,
+            ticked: None,
+            again: None,
+            repaired: None,
+        };
+        Some(Reign {
+            ballot,
+            votes: VoteCount::new(self.number(&self.domain.me), fast.collect())?,
+            peers: self.others().into_iter().map(|v| (v, peer)).collect(),
+            sync,
+            bound: false,
+            announced: 0,
+        })
+    }
+
+    fn reign_of(&mut self, ballot: &Ballot) -> Option<&mut Reign> {
+        self.reign.as_mut().filter(|r| r.ballot == *ballot)
+    }
+
+    /// The end of a frame that this follower accepted at the ballot.
+    fn acknowledge(&mut self, ballot: Ballot, end: usize) {
+        let Some(place) = self.place(end) else {
+            return self.stop(Fault::Full);
+        };
+        match &self.ack {
+            Some((of, before, _)) if *of == ballot && *before >= end => {}
+            _ => self.ack = Some((ballot, end, place)),
+        }
+    }
+
+    /// Sends the voter again what follows the first `from`, some frames of it. If
+    /// that is all there is, what is proposed next follows it. If not, the rest
+    /// goes once the voter has these.
+    fn send_again(&mut self, to: ReplicaId, from: usize, frames: usize) {
+        let mut at = from;
+        for _ in 0..frames {
+            if at < self.written {
+                let rest = &self.bytes[at..self.written];
+                let end = at + portion(rest, self.domain.limits.frame);
+                self.send_frame(to, at, end);
+                at = end;
+            }
+        }
+        let all = at >= self.written;
+        let peer = self.reign.as_mut().and_then(|r| r.peers.get_mut(&to));
+        if let Some(peer) = peer {
+            if at > from {
+                peer.again = Some(at);
+            }
+            peer.repaired = (!all).then_some(at);
+        }
+    }
+
+    fn send_frame(&mut self, to: ReplicaId, from: usize, end: usize) {
+        let (Some(after), ballot) = (self.place(from), self.log.label()) else {
+            return self.stop(Fault::Full);
+        };
+        let entries = self.bytes[from..end].to_vec();
+        self.say(
+            to,
+            FrameMessage::Frame {
+                ballot,
+                after,
+                entries,
+            },
+        );
+    }
+
+    fn say(&mut self, to: ReplicaId, message: FrameMessage) {
+        let say = Say::Frame(message);
+        self.sends.push(Send { to, say });
+    }
+
+    /// Says it once this turn's rows are durable.
+    fn after(&mut self, to: ReplicaId, message: FrameMessage) {
+        let say = Say::Frame(message);
+        self.then.push(Then::Say(Send { to, say }));
+    }
+
+    fn others(&self) -> Vec<ReplicaId> {
+        let me = self.domain.me;
+        self.voters.iter().copied().filter(|v| *v != me).collect()
+    }
+
+    /// The voters that have this leader's Sync.
+    fn synced(&self) -> Vec<ReplicaId> {
+        let Some(reign) = self.reign.as_ref().filter(|r| r.bound) else {
+            return Vec::new();
+        };
+        let peers = reign.peers.iter();
+        peers
+            .filter(|(_, p)| p.acked.is_some())
+            .map(|(v, _)| *v)
+            .collect()
+    }
+
+    /// A voter's number, or one past them all.
+    fn number(&self, voter: &ReplicaId) -> usize {
+        self.voters
+            .binary_search(voter)
+            .unwrap_or(self.voters.len())
+    }
+
+    fn position(&self, n: usize) -> Option<ExecutionPosition> {
+        let n = u64::try_from(n).ok()?;
+        let position = self.domain.start.position.get().checked_add(n)?;
+        ExecutionPosition::new(position).ok()
+    }
+
+    fn place(&self, n: usize) -> Option<Place> {
+        Some(Place {
+            position: self.position(n)?,
+            digest: self.log.log().digest_at(n)?,
+        })
+    }
+
+    fn index(&self, position: ExecutionPosition) -> Option<usize> {
+        let n = position
+            .get()
+            .checked_sub(self.domain.start.position.get())?;
+        usize::try_from(n).ok()
+    }
+}
+
+impl Fetch {
+    /// Whether nothing came between the last tick and this one.
+    fn stalls(&mut self) -> bool {
+        let held = Some(self.held.len());
+        let stalls = self.ticked == held;
+        self.ticked = held;
+        stalls
+    }
+
+    /// Takes the next part. Returns whether that was the last, or nothing if it
+    /// is not of the log that was asked for.
+    fn take(&mut self, after: &Place, entries: Vec<LogEntry>) -> Option<bool> {
+        if after.digest != self.at {
+            return None;
+        }
+        let part = after.after(&entries)?;
+        self.at = part.digest;
+        self.held.extend(entries);
+        match (self.from + self.held.len()).cmp(&self.end) {
+            core::cmp::Ordering::Less => Some(false),
+            core::cmp::Ordering::Equal if self.at == self.digest => Some(true),
+            _ => None,
+        }
+    }
+}

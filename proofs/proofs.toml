@@ -8975,6 +8975,28 @@ new = ""
 fails = ["frames::voter::VoterLog::restart"]
 
 [[mutant]]
+name = "frames-resumed-past-the-log"
+what = "a voter starts from a store that executed more than it accepted"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = "        if executed > accepted || accepted > log.len() {"
+new = "        if accepted > log.len() {"
+fails = ["frames::voter::VoterLog::resume"]
+
+[[mutant]]
+name = "frames-cut-command-is-known"
+what = "a cut log still says that it has the commands it lost"
+crate = "coord-consensus"
+file = "frames.rs"
+old = '''
+            if self.places.get(&command).copied() == Some(at) {
+                self.places.remove(&command);
+            }
+'''
+new = ""
+fails = ["frames::FrameLog::cut"]
+
+[[mutant]]
 name = "frames-vote-past-the-log"
 what = "a leader's vote is for more than its log"
 crate = "coord-consensus"

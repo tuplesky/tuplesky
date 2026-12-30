@@ -654,7 +654,7 @@ fn the_rows_give_back_the_log_after_every_step() {
         let moved = disk.log.staged.map_or(read.entries.len(), |from| {
             (from.position.get() - start().position.get()) as usize
         });
-        assert_eq!(read.moved, moved);
+        assert_eq!(read.moved, disk.log.staged.map(|_| moved));
     }
     let (mut covered, mut dropped, mut cut, mut stepped, mut stale) = (0, 0, 0, 0, 0);
     for _ in 0..2_000 {
@@ -802,9 +802,13 @@ fn rows_that_are_not_a_log_are_refused() {
         [row(2, 4, None)],
     )
     .unwrap();
-    assert_eq!((ok.log.len(), ok.accepted, ok.moved), (4, 4, 2));
+    assert_eq!((ok.log.len(), ok.accepted, ok.moved), (4, 4, Some(2)));
     let none = restore(&log(0), [row(0, 2, None)], [row(2, 4, None)]).unwrap();
-    assert_eq!((none.log.len(), none.moved), (2, 2), "nothing names them");
+    assert_eq!(
+        (none.log.len(), none.moved),
+        (2, None),
+        "nothing names them"
+    );
     let refused_staged = |log: &LogRowV1, rows: Vec<_>, staged: Vec<_>| {
         restore(log, rows, staged).map(|r| r.log.len()).unwrap_err()
     };

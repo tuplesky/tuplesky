@@ -1,0 +1,134 @@
+# TIP-0003 notes: phase F3
+
+The machine of [TIP-0003](tip-0003-perf2.md)'s frame ballots. **Being built.** The
+core is there with its simulator ([task-d182](archive/tuplesky-alpha-prs-plan.md#task-d182)); the node and `protocol_sim` are next.
+
+## The parts
+
+One machine for every role, beside today's `Leader` and `Follower` and not inside
+them. Those two are mostly bookkeeping for each command, which one log replaces.
+
+1. **The core** (`frames/machine.rs`): F1's `VoterLog`, `VoteCount` and `select`
+   driven by F2's messages and rows. It leads, follows, takes over and catches
+   up. What goes in is a command, a message or a row made durable. What comes
+   out is a row to write, a message with the row it waits for, and the decided
+   log to execute. It has a simulator of its own, at three and five voters.
+2. **The node:** the core as a third `Machine` in `coord-daemon`, with
+   admission, execution, releases and reads. Nothing turns it on but a test's
+   setting, since no build knows the feature before F5.
+3. **The whole system's simulator:** `protocol_sim` starts domains in a frame
+   ballot, and its traces are checked against `FrameLog.tla`.
+
+Then the gate, against today's performance branch.
+
+## What the core has to keep
+
+From F1's `requires` and F2's notes:
+
+- Nothing is said of a step before its row is durable. The leader's frames are
+  the exception (rule 2), but for a domain's first leader, which waits once.
+- A candidate binds a ballot once.
+- Frames and Syncs of a ballot that the voter itself led are dropped. After a
+  restart it leads nothing but still follows that ballot.
+- The peer store rows that a frame Sync teaches are in the journal before its
+  log row, or with it.
+- A Sync that does not fit one batch goes through staged rows. While they are being
+  moved, a row for a later command, another Sync's rows and a second attempt at the
+  same ballot would each spoil the log ([review of
+  #494](https://github.com/tuplesky/tuplesky/pull/494#discussion_r5096453515)). So
+  an install gives out all its batches in one turn, the move among them, and a voter
+  that restarts within one first deletes what was never switched in and finishes the
+  move. Nothing it does later can be in the journal before that.
+- A tail has at most `MAX_TAIL` commands.
+- In-memory executions ahead of the leader's own journal have a bound: the
+  machine proposes at most `MAX_OPEN` commands past its journal, and past what is
+  decided.
+- At three voters the fast-set follower does not decide by its own count if
+  reads are to wait for the leader's commit alone.
+
+## What building the core showed
+
+- **A turn is one write, in one batch or a few.** What claims that something is
+  durable waits for the batch that has its rows. A batch takes effect whole, and
+  each step of the model is within one, so a crash comes between two steps.
+- **A voter can execute more than its rows say it accepted.** It takes a command
+  ahead, learns that it is decided, and executes it, since its journal has the
+  bytes. A crash can then come before the row that calls it accepted. The first
+  version refused to start from such a store. What was executed now counts as
+  accepted, as in the model's restart.
+- **The log finds a command by an index of its own.** F1's search read the whole
+  log for each command. The index is proved to say what the search said, so rule 1
+  still rests on nothing that the machine keeps beside it.
+- **What a turn gives up again is not spoken of.** A voter can take a command
+  ahead, or a frame, and lose it in the same turn to a decision or a Sync. Its
+  vote would break nothing, as if it had voted first. But nobody has a use for it.
+- **A Sync that comes again is acknowledged at its own end.** The first version
+  acknowledged all that the voter had accepted. That can be more than the leader
+  knows, which then took no notice and sent its Sync for ever.
+- **A restart writes at once that it accepted what it executed.** Else rows
+  written later leave a tail on the disk that is longer than there may be, and
+  the next restart refuses it.
+- **A selection can need bytes that only a lost voter had.** The candidate goes on
+  taking reports until it binds. If the holder gives nothing between two ticks,
+  its report is dropped and the selection made again from who is still heard. The
+  Sync counts the stores of the majority that was selected from, and no others.
+- **A Sync sent before its ballot is bound durably** broke nothing in the
+  simulator. A ballot is bound once, whatever happens to its candidate, so the
+  wait in rule 9 may not be needed for safety. It stays: the proof has it.
+
+- **A turn can be larger than a journal record.** The first version gave a turn's
+  rows as one batch, so four 1 MiB puts in one turn stopped a leader, and a voter
+  that lacked 4 MiB died again on each restart (review on
+  [#495](https://github.com/tuplesky/tuplesky/pull/495)). A turn now gives as many
+  batches as it needs, cut between steps. What a voter learns to be decided is
+  learned a row at a time. A Sync's install is one step, so a large one is staged:
+  its rows, then the log row that switches them in, then their move, in the same
+  turn. A crash after any of these batches leaves a voter that finishes the move.
+- **Under load, a fetch must not start again for each decision.** It did, so a
+  voter that was behind threw every part away and asked for the log once more. A
+  fetch now goes on to its end, and the longest decision that came meanwhile is
+  fetched after it.
+- **A voter that follows the leader needs no fetch.** It acknowledges where it is
+  whenever a frame or a decision shows a gap. The leader sends four frames from
+  there, and four more once those are acknowledged, until the voter is on the live
+  frames again. In a test at 120 commands a step it missed 24,000 while 33,600 more
+  came, and was sent 62,640. Before, it was sent 3.75 million and never got there.
+  Four frames are at most 4 MiB, once a round trip. That is far above any load on a
+  LAN. A voter behind a long link and a load above that does not catch up.
+- **A frame that comes twice is acknowledged twice, and is no gap.** The leader took
+  it for one and sent the live frames again, which then came twice too, for ever.
+  It now keeps the end of what it sent again, and goes by a repeated acknowledgement
+  only past that.
+- **A voter that is being repaired learns as it goes.** A decision past what it has
+  covers what it has.
+- **A Sync can take the staged way with nothing to stage.** One that only shortens
+  the log, by more rows than a batch deletes, left its mark in the log row for
+  good. The voter went on, and a restart lost what it had taken since. Part 3's
+  simulator found it. The mark now goes with the last deletion, and a voter that
+  finds one finishes that first.
+- **Each step has to make room for itself.** The first version of the batches
+  checked that a small Sync fits one, and not that it fits what the turn had
+  already. The tests had one large step in each turn.
+
+## What the simulator covers
+
+`tests/frame_machine.rs` runs domains of three and five voters. Links lose and
+repeat messages, some journals are slow, voters crash with any part of their
+batches durable and start again from their rows, and candidates compete. A voter's
+turn takes in several events at times. All decide one log, what may be
+materialized is on the disk, and once nothing is lost every voter gets it all
+and the domain goes on. After that, messages are lost again under the settled
+leader, and what a voter missed has to come without another ballot. Every other
+domain has small bounds (`Limits`), so that logs come in many parts and most Syncs
+are staged; voters crash with only some of those batches durable. CI runs 1,000
+domains (`FRAME_RUNS`).
+
+Fifty-one faults were put into the machine one at a time, and the tests catch 48.
+Among them: an acknowledgement, a vote ahead, a report or the leader's own vote
+before it is durable; rows left past a cut, or not shortened; each step of a staged
+install left out; each part of the repair left out; and the counted stores lost.
+The random runs alone do not find those that say something too early in every
+setting, nor those that only make repair slow, so a test of its own pins each. The
+three that pass change nothing that can be seen: a restarted voter that takes staged
+commands for journaled (they are), what would wait for a batch that is always there,
+and one of two ends that are equal after an install.

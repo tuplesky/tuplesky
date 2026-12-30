@@ -218,9 +218,10 @@ pub struct Restored {
     pub log: FrameLog,
     /// How many of its commands were accepted.
     pub accepted: usize,
-    /// How many of its commands are in entries rows. The others are in staged
-    /// rows still.
-    pub moved: usize,
+    /// If the log row names staged rows, how many of its commands are in entries
+    /// rows. The others, which may be none, are staged. A voter goes on only once
+    /// the log row names none.
+    pub moved: Option<usize>,
     /// Its commands with their bytes, in order.
     pub entries: Vec<LogEntry>,
 }
@@ -274,7 +275,7 @@ pub fn restore(
         start: row.start.position,
         log: read.log,
         accepted,
-        moved,
+        moved: row.staged.map(|_| moved),
         entries: read.entries,
     })
 }

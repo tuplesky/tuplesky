@@ -61,6 +61,15 @@ pub open spec fn collide(start: Digest32, a: Seq<Entry>, b: Seq<Entry>) -> bool 
     exists|i: int| #[trigger] collide_at(start, a, b, i)
 }
 
+/// `places` has each command of the log, at the first place where it stands.
+pub open spec fn places_are(places: Map<CommandId, usize>, log: Seq<Entry>) -> bool {
+    &&& forall|c: CommandId| #[trigger]
+        places.contains_key(c) ==> places[c] < log.len() && log[places[c] as int].command == c
+    &&& forall|i: int|
+        0 <= i < log.len() ==> places.contains_key((#[trigger] log[i]).command)
+            && places[log[i].command] <= i
+}
+
 impl View for FrameLog {
     type V = Seq<Entry>;
 
@@ -76,6 +85,7 @@ impl FrameLog {
 
     pub open(in crate::frames) spec fn inv(&self) -> bool {
         &&& self.heads@.len() == self.entries@.len()
+        &&& places_are(self.places@, self.entries@)
         &&& forall|i: int|
             0 <= i < self.entries@.len() ==> #[trigger] self.heads@[i] == through(
                 self.start,
