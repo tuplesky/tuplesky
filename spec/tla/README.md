@@ -1163,8 +1163,8 @@ ballot that its candidate has given up since.
 **What is checked:** `scripts/ci/check_traces.py --sim frame` runs the rows of
 [`frame-traces.toml`](frame-traces.toml), each at three and at five voters, with
 eight commands. A pull request checks one seed of each and the weekly run three.
-The run must heal, and the row's own faults must have happened in it. Seeds 1 to 3
-of every row at both sizes, 84 traces, were behaviours of the model as well. Then
+The run must heal, and the row's own faults must have happened in it. The
+weekly set is 90 traces. Then
 six guards are taken out of the machine one at a time, and the traces must be
 refused. In those runs `frame_sim`'s own checks found nothing wrong.
 
