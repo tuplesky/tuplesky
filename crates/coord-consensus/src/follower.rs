@@ -706,9 +706,10 @@ pub struct Follower {
     /// time linear in its entries and edges rather than rescanning every
     /// pending entry each round.
     sync_waiters: Waiters,
-    /// The ballot of this replica's own selection that some of them were
-    /// examined under, and may wait on: they are examined again without it.
-    sync_held_back: Option<Ballot>,
+    /// This replica's own selection that some of them were examined under, and
+    /// may wait on: they are examined again without it. Its ballot, and which
+    /// of the campaign's it is, since one can be made again.
+    sync_held_back: Option<(Ballot, u64)>,
     /// How many times a pending Sync entry was examined for
     /// installation, ever: what installing a Sync cost (task-d26).
     sync_examined: u64,
@@ -3045,8 +3046,7 @@ impl Follower {
     /// Whether entries were examined under a selection that no longer stands:
     /// they are examined again, by `examine_waiting`.
     fn sync_released_from_selection(&self) -> bool {
-        self.sync_held_back.is_some()
-            && self.sync_held_back != self.standing_selection().map(|d| d.ballot)
+        self.sync_held_back.is_some() && self.sync_held_back != self.standing_selection_made()
     }
 
     /// What a pending Sync entry waits on before it can be installed, or
@@ -3086,7 +3086,7 @@ impl Follower {
                 self.sync_held_back = None;
                 self.sync_waiters.examine_all();
             }
-            let standing = self.standing_selection().map(|d| d.ballot);
+            let standing = self.standing_selection_made();
             let mut ready = Vec::new();
             let raised = self.table.take_raised();
             for command in self
@@ -7625,6 +7625,14 @@ impl Follower {
             .as_ref()
             .filter(|c| c.ballot() != self.config.quorum.ballot())
             .and_then(Campaign::decision)
+    }
+
+    /// Which selection stands, to tell one from the next: the campaign of a
+    /// ballot can make its selection again.
+    fn standing_selection_made(&self) -> Option<(Ballot, u64)> {
+        let decision = self.standing_selection()?;
+        let made = self.campaign.as_ref().map_or(0, Campaign::made);
+        Some((decision.ballot, made))
     }
 
     /// The standing selection, where it carries `command`.

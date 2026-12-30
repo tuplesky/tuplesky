@@ -10802,9 +10802,9 @@ fn a_payload_arriving_while_a_sync_marker_is_in_flight_installs_nothing() {
     );
 }
 
-/// `f`, r1, campaigns for `b` under task-d121's rule with no report wait, its
-/// promise durable, and has r2's promise and report: `entries`, synchronized
-/// to `synced`. What the last page led to is returned, not made durable.
+/// `f`, r1, campaigns for `b` under task-d121's rule, its promise durable, and
+/// has r2's promise and report: `entries`, synchronized to `synced`. What the
+/// last page led to is returned, not made durable.
 fn campaign_with_report(
     f: &mut Follower,
     synced: Ballot,
@@ -10812,28 +10812,39 @@ fn campaign_with_report(
     entries: Vec<coord_consensus::ReportEntry>,
 ) -> Vec<Effect> {
     f.set_selection_rules(DECIDE_NOTHING);
-    f.set_report_wait(false);
     let effects = f.campaign(b);
     for e in durable_events(&effects) {
         f.step(e);
     }
-    let store = coord_types::ids::StoreInstanceId(r(2).0);
+    answer_campaign(f, 2, synced, b, entries)
+}
+
+/// `voter`'s promise and report of `campaign_with_report`.
+fn answer_campaign(
+    f: &mut Follower,
+    voter: u8,
+    synced: Ballot,
+    ballot: Ballot,
+    entries: Vec<coord_consensus::ReportEntry>,
+) -> Vec<Effect> {
+    let replica = r(voter);
+    let store = coord_types::ids::StoreInstanceId(replica.0);
     let promise = ProtocolMessage::Promise {
-        ballot: b,
+        ballot,
         synced,
-        replica: r(2),
+        replica,
         store,
     };
-    f.step(peer_event(r(2), promise));
+    f.step(peer_event(replica, promise));
     let report = RecoveryReport {
-        replica: r(2),
-        ballot: b,
+        replica,
+        ballot,
         committed_ballot: synced,
         entries,
     };
     let mut effects = Vec::new();
     for page in coord_consensus::paginate(&report, store, coord_consensus::MAX_PAGE_ENTRIES) {
-        effects.extend(f.step(peer_event(r(2), ProtocolMessage::ReportPage(page))));
+        effects.extend(f.step(peer_event(replica, ProtocolMessage::ReportPage(page))));
     }
     effects
 }
@@ -10972,6 +10983,72 @@ fn an_older_syncs_entry_that_waited_for_the_selected_facts_installs_once_the_cam
     assert!(f.campaign_state().is_none());
     assert_eq!(f.table().phase_of(&d), Some(Phase::Accept));
     assert_eq!(f.table().record(&d).unwrap().payload, Some(facts));
+}
+
+/// The same where the campaign makes its selection again (review of #487).
+/// b1's Sync has D as nothing, after z. The first selection proposes D again,
+/// for a payload that nobody sends, and D's entry waits as z's payload
+/// arrives. The last voter's report is of a later ballot, which has D as
+/// nothing: so has the next selection, and the entry installs.
+#[test]
+fn an_older_syncs_entry_held_back_for_a_selection_is_examined_under_the_next_one() {
+    let (b1, b2, b3, b4) = (ballot(1, 0), ballot(2, 0), ballot(3, 0), ballot(4, 1));
+    let mut f = standalone(1, 32);
+    let d = admission(1, 1).0;
+    let ((x, admit_x), (z, admit_z)) = (admission(2, 2), admission(3, 3));
+    let (payload_x, payload_z) = (payload_record(admit_x), payload_record(admit_z));
+    let promise = ProtocolMessage::NewLeader {
+        ballot: b1,
+        executed: ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    drive_durable(&mut f, peer_event(r(0), promise));
+    let mut nothing = sync_entry(d, Phase::Accept, coord_consensus::NOTHING_ADMISSION);
+    nothing.deps = vec![z];
+    let first = sync_entry(z, Phase::Accept, payload_z.admission_digest());
+    let older = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([(z, first), (d, nothing)]),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(older)));
+
+    let after_d = coord_consensus::ReportEntry {
+        admission: Some(payload_x.admission_digest()),
+        ..accepted_entry(x, &[d])
+    };
+    let entries = vec![
+        after_d.clone(),
+        coord_consensus::ReportEntry {
+            phase: Phase::PreAccept,
+            payload_present: false,
+            ..accepted_entry(d, &[])
+        },
+    ];
+    campaign_with_report(&mut f, b2, b4, entries);
+    let decided = |f: &Follower| f.campaign_state().unwrap().decision().unwrap().clone();
+    assert!(decided(&f).reproposed.contains(&d));
+    let answer = ProtocolMessage::PayloadResponse {
+        command: z,
+        payload: payload_z,
+    };
+    drive_durable(&mut f, peer_event(r(0), answer));
+    assert_eq!(f.table().phase_of(&z), Some(Phase::Accept));
+    assert_eq!(f.table().phase_of(&d), None);
+
+    // X's payload is still to come, so this one isn't bound yet either.
+    let nothing = coord_consensus::ReportEntry {
+        admission: Some(coord_consensus::NOTHING_ADMISSION),
+        ..accepted_entry(d, &[])
+    };
+    answer_campaign(&mut f, 0, b3, b4, vec![after_d, nothing]);
+    let named = decided(&f).entries.get(&d).and_then(|e| e.admission);
+    assert_eq!(named, Some(coord_consensus::NOTHING_ADMISSION));
+    assert!(f.campaign_state().unwrap().binding().is_none());
+    assert!(f.table().record(&d).is_some_and(|r| r.is_nothing()));
 }
 
 /// An older Sync's entry of a command this voter executed under other facts is
