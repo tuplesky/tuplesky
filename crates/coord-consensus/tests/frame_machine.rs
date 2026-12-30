@@ -73,10 +73,10 @@ fn domain(voter: usize, n: usize) -> Domain {
     }
 }
 
-/// One command to a frame, some five to a batch, and few open: what a voter lacks
+/// Two commands to a frame, some five to a batch, and few open: what a voter lacks
 /// comes in many parts, and most Syncs go through staged rows.
 const SMALL: Limits = Limits {
-    frame: 1_500,
+    frame: 3_000,
     batch: 7_500,
     open: 14,
 };
@@ -273,6 +273,16 @@ impl Sim {
         }
         let Some(id) = last else { return };
         voter.machine.durable(id);
+        if self.limits != Limits::default() {
+            // What it says that its journal has, its journal has.
+            let has = voter.machine.journaled();
+            assert_eq!(
+                held(&voter.disk).entries.get(..has),
+                voter.machine.entries().get(..has),
+                "seed {}",
+                self.seed
+            );
+        }
         self.turn(v);
         let voter = &mut self.voters[v];
         // The projection takes what is decided and in the journal.
@@ -1440,4 +1450,67 @@ fn a_leader_stays_near_its_journal() {
     assert_eq!((leader.decided(), leader.has_room()), (5, false));
     leader.durable(turn.batches[0].id);
     leader.propose(command(6)).unwrap();
+}
+
+/// The same when the load has stopped: one frame shows what is missing, and the
+/// whole log comes without a timer.
+#[test]
+fn a_voter_catches_up_after_the_load() {
+    let mut domain = Pipes::new();
+    domain.cut = Some(2);
+    for _ in 0..200 {
+        domain.step(120, 0);
+    }
+    domain.cut = None;
+    let missed = domain.behind();
+    assert!(missed > 20_000);
+    domain.step(1, 0);
+    for _ in 0..40 + missed / 100 {
+        domain.step(0, 0);
+    }
+    assert_eq!(domain.voters[2].entries(), domain.voters[0].entries());
+    // That it is decided comes with the leader's next word.
+    domain.voters[0].tick();
+    for _ in 0..2 * DELAY {
+        domain.step(0, 0);
+    }
+    assert_eq!(domain.behind(), 0);
+}
+
+/// A follower says where it is as soon as a frame or a decision shows a gap. With
+/// another voter down nothing is decided without it, so the frame has to do.
+#[test]
+fn a_follower_says_where_it_is_at_a_gap() {
+    let first = ballot(1, 0);
+    let gaps = [
+        FrameMessage::Frame {
+            ballot: first,
+            after: place(&[1, 2]),
+            entries: vec![command(3)],
+        },
+        FrameMessage::Decided {
+            ballot: first,
+            through: place(&[1, 2]),
+        },
+    ];
+    for gap in gaps {
+        let mut voter = started(1);
+        voter.hear(
+            0,
+            FrameMessage::Frame {
+                ballot: first,
+                after: start(),
+                entries: vec![command(1)],
+            },
+        );
+        voter.finish();
+        voter.hear(0, gap);
+        let said = voter.finish();
+        let here = FrameMessage::Accepted {
+            ballot: first,
+            replica: replica(1),
+            through: place(&[1]),
+        };
+        assert!(said.contains(&here), "{said:?}");
+    }
 }
