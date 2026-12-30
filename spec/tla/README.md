@@ -1059,7 +1059,7 @@ it waits for its index is not answered (`answer-deposed`).
 `Recovery.tla`. The same steps are proved for any number of voters, ballots and
 commands in [`frame_log`](../../crates/coord-consensus/src/frame_log.rs), and
 the code in [`frames`](../../crates/coord-consensus/src/frames.rs), which
-nothing calls yet, is proved to take them. The model is here
+no released build starts, is proved to take them. The model is here
 for what a proof does not give: a history when a rule is wrong, and that a
 domain can always go on.
 
@@ -1131,3 +1131,43 @@ last two leave out or replace one rule (`Broken`), and hold with the rule back:
 | `frame-read-below-sync` | A read at the leader's commit does not wait for its Sync's end. |
 | `frame-read-peer-learned` | Nothing in the rules, but a read waits for the leader's commit alone while voters learn by their own count. |
 | `frame-read-collector-answers` | As above, with voters that learn from the leader and a collector that answers on its own count. |
+
+### Traces of its simulator (task-d184)
+
+`frame_sim` runs whole voters in frame ballots through `protocol_sim`'s fault
+rows. With `FRAME_SIM_MODEL_TRACE` it writes a run as a trace, and
+[`FrameTrace.tla`](FrameTrace.tla) has TLC look for the same history in
+`FrameLog.tla`. `scripts/ci/frame_trace.py` ties the two together:
+
+```sh
+FRAME_SIM_SCALE=8,400 FRAME_SIM_ONE=18,5,1 FRAME_SIM_MODEL_TRACE=/tmp/t.jsonl \
+  cargo test -p coord-consensus --test frame_sim one_seed
+python3 scripts/ci/frame_trace.py check /tmp/t.jsonl
+```
+
+**A line** is one voter's: what the model has of it after a step (its promise,
+label, log, what of that is durable, its votes ahead and how much it knows to be
+decided), and what it said. Only that voter's steps may lead to its line. What it
+said has to be true of the model then: a vote is one that the model counts, a
+report is the one that its promise left, a frame is on its leader's log, and a
+Sync is the one that was bound. So a message that leaves too early is refused,
+though nothing went wrong in the run.
+
+**A follower is shown as its disk is,** since the model's follower steps are
+durable ones. A leader is shown as its memory is, with how much of it is durable.
+
+**Two steps are wider than `FrameLog`'s,** and are as the proof has them: a voter
+learns any log that is decided, from a message that may be old, and it promises a
+ballot that its candidate has given up since.
+
+**What is checked:** `scripts/ci/check_traces.py --sim frame` runs the rows of
+[`frame-traces.toml`](frame-traces.toml), each at three and at five voters, with
+eight commands. A pull request checks one seed of each and the weekly run three.
+The run must heal, and the row's own faults must have happened in it. The
+weekly set is 96 traces. Then
+six guards are taken out of the machine one at a time. Those traces must be
+refused, and be behaviours without the change. In those runs `frame_sim`'s own
+checks found nothing wrong.
+
+**Not covered:** what a trace does not show, which is reads, results, the
+collector and the bytes of a command; and runs of more commands than eight.

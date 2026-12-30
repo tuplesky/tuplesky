@@ -50,7 +50,9 @@ class CounterTests(unittest.TestCase):
 
 class TableTests(unittest.TestCase):
     def test_the_repository_table_is_sound(self):
-        self.assertEqual(ct.table_errors(tomllib.loads(ct.TABLE.read_text(encoding="utf-8"))), [])
+        for sim in ct.SIMS.values():
+            with self.subTest(sim.table.name):
+                self.assertEqual(ct.table_errors(tomllib.loads(sim.table.read_text(encoding="utf-8"))), [])
 
     def test_a_sound_table(self):
         self.assertEqual(errors({"row": [ROW], "mutant": [MUTANT]}), [])
@@ -90,11 +92,15 @@ class ShardTests(unittest.TestCase):
         every = ct.units(table, "weekly", None)
         self.assertEqual(len(every), 5)
         parts = [ct.shard_of(every, f"{k}/3") for k in (1, 2, 3)]
-        self.assertEqual(sorted((r["row"], s) for p in parts for r, s in p), sorted((r["row"], s) for r, s in every))
+        self.assertEqual(sorted((r["row"], s) for p in parts for r, s, _ in p), sorted((r["row"], s) for r, s, _ in every))
 
     def test_only_keeps_the_rows_named(self):
         table = {"row": [ROW, {**ROW, "row": 23}]}
-        self.assertEqual([r["row"] for r, _ in ct.units(table, "pr", [23])], [23])
+        self.assertEqual([r["row"] for r, *_ in ct.units(table, "pr", [23])], [23])
+
+    def test_every_seed_runs_at_each_number_of_voters(self):
+        found = [(s, n) for _, s, n in ct.units({"row": [ROW]}, "weekly", None, (3, 5))]
+        self.assertEqual(found, [(1, 3), (1, 5), (7, 3), (7, 5)])
 
     def test_a_shard_out_of_range(self):
         with self.assertRaises(ValueError):
@@ -118,7 +124,7 @@ class VerdictTests(unittest.TestCase):
                 mock.patch.object(ct, "replay", replay), \
                 mock.patch.object(ct.sim_trace, "Trace", return_value=mock.Mock(end=self.HEALED if end is None else end)), \
                 contextlib.redirect_stdout(out):
-            ok = ct.check_row(ROW, 1, 1, Path(work))
+            ok = ct.check_row(ct.SIMS["protocol"], ROW, 1, 3, 1, Path(work))
         self.replayed = replay.called
         self.assertEqual(ok, outcome == "behaviour" and end is None)
         return out.getvalue()

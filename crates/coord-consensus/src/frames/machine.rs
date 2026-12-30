@@ -297,6 +297,11 @@ pub struct Machine {
     wanted: Option<Ballot>,
     /// The last ballot whose promise is durable.
     kept: Option<Ballot>,
+    /// What the voter reported with its last promise, until it installs the
+    /// ballot. Rule 8 is proved for one report a promise, so this one is sent
+    /// again and never a newer one. A restart forgets it: then the candidate's
+    /// next ballot asks.
+    reported: Option<FrameMessage>,
     /// The Sync or the selection that is being fetched.
     taking: Option<(Purpose, Fetch)>,
     /// The decided log that is being fetched.
@@ -471,6 +476,7 @@ impl Machine {
             candidacy: None,
             wanted: None,
             kept: None,
+            reported: None,
             taking: None,
             learning: None,
             further: None,
@@ -919,8 +925,8 @@ impl Machine {
             self.promise(ballot, true);
         } else if ballot == promised && self.log.label() != ballot {
             // The report was lost, or the candidate asks again too soon.
-            if let Ok(report) = self.log.report() {
-                self.say_report(ballot, &report);
+            if let Some(report) = self.reported.clone() {
+                self.after(ballot.leader, report);
             }
         }
     }
@@ -938,6 +944,7 @@ impl Machine {
                 self.room(ROW, 1);
                 self.write_promise();
                 self.then.push(Then::Promised(ballot));
+                self.reported = None;
                 if ballot.leader == self.domain.me {
                     self.candidacy = Some(Candidacy {
                         ballot,
@@ -950,8 +957,11 @@ impl Machine {
                         let say = Say::Campaign(ballot);
                         self.then.push(Then::Say(Send { to, say }));
                     }
-                } else if tell {
-                    self.say_report(ballot, &report);
+                } else {
+                    self.keep_report(ballot, &report);
+                    if tell && let Some(report) = self.reported.clone() {
+                        self.after(ballot.leader, report);
+                    }
                 }
             }
             Err(Refusal::NotDurable) => {
@@ -963,13 +973,13 @@ impl Machine {
         }
     }
 
-    fn say_report(&mut self, ballot: Ballot, report: &Report) {
+    fn keep_report(&mut self, ballot: Ballot, report: &Report) {
         let (Some(accepted), Some(executed)) =
             (self.place(report.accepted), self.place(self.log.decided()))
         else {
             return self.stop(Fault::Full);
         };
-        let message = FrameMessage::Report {
+        self.reported = Some(FrameMessage::Report {
             ballot,
             replica: self.domain.me,
             store: self.domain.store,
@@ -980,8 +990,7 @@ impl Machine {
                 accepted,
                 tail: report.tail.clone(),
             }),
-        };
-        self.after(ballot.leader, message);
+        });
     }
 
     fn on_report(
@@ -1166,6 +1175,7 @@ impl Machine {
     fn installed(&mut self, from: usize, same: usize, mut entries: Vec<LogEntry>) {
         self.reign = None;
         self.taking = None;
+        self.reported = None;
         // What it knows to be decided may go on past the Sync.
         let keep = if same < entries.len() {
             from + same

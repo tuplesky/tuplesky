@@ -2,7 +2,10 @@
 
 The machine of [TIP-0003](tip-0003-perf2.md)'s frame ballots. **Being built.** The
 core is there with its simulator ([task-d182](archive/tuplesky-alpha-prs-plan.md#task-d182)), and the daemon runs it
-([task-d183](archive/tuplesky-alpha-prs-plan.md#task-d183)); `protocol_sim` is next.
+([task-d183](archive/tuplesky-alpha-prs-plan.md#task-d183)), and whole voters run through
+`protocol_sim`'s faults with their traces checked against the model
+([task-d184](archive/tuplesky-alpha-prs-plan.md#task-d184)). [The gate](#the-gate) was read, and one of its
+three conditions does not hold.
 
 ## The parts
 
@@ -18,8 +21,9 @@ them. Those two are mostly bookkeeping for each command, which one log replaces.
    admission, execution, releases and reads (`frames/replica.rs`). Nothing turns
    it on but the tests and one cargo feature, since no released build may know
    it before F5.
-3. **The whole system's simulator:** `protocol_sim` starts domains in a frame
-   ballot, and its traces are checked against `FrameLog.tla`.
+3. **The fault rows:** `tests/frame_sim.rs` runs the shell around the core
+   through `protocol_sim`'s rows, and its traces are checked against
+   `FrameLog.tla`.
 
 Then the gate, against today's performance branch.
 
@@ -202,3 +206,113 @@ of the 88 in `tests/cli.rs` do not, and are not meant to: six restore a backup,
 which it refuses until F4, and three look for what only the old protocol writes or
 sends (a command's own records, a proposal sent early). So does one in
 `tests/jepsen_shim.rs`, which restores a backup.
+
+## The fault rows
+
+`tests/frame_sim.rs` has whole voters with a journal each, a collector and its
+client, at three and five voters. It is a file of its own and not a mode of
+`protocol_sim`. That one's nodes are today's `Leader`, `Follower` and `Recovery`,
+and its rows reach into their messages. A row has the same number there as here,
+and most of its rates. These differ:
+
+- **Row 1:** the capacity is 8, not 32, so that its bursts go past it.
+- **Row 5:** a repeated command reaches as many voters as a new one.
+- **Row 18:** a command reaches 35% of the voters, and the leader is also deposed
+  when nothing of its own is undurable. Without both, an old leader hardly ever
+  gets a read that it could answer.
+- **Row 21:** any batch fails, at 3%, and not payload batches at 15%.
+- **Row 24:** 10% of the messages are lost, and catch-up is not slowed.
+- **Everywhere:** `protocol_sim` keeps a majority up through its own crashes, and
+  `frame_sim` does not.
+
+| Rows | Here |
+| --- | --- |
+| 1 to 5, 9, 10, 12, 14, 18, 19, 21 to 24 | The same fault, on a frame ballot. |
+| 16, 17: acknowledgements to followers are lost | There are none. A follower learns from its leader's `Decided`, and lost messages are in every row. |
+| 20: a crash between a command's payload and its order | There is no such place: an entries row has both. |
+
+**The crash matrix:** in one run each, a voter crashes once after each of its
+writes, before it hears that the write is durable and after. Every voter does, at
+three and five voters. One seed has small limits and lost messages, and 42 of its
+crashes leave staged rows on the disk.
+
+**What the traces showed:**
+
+- **They find what the simulator does not.** Six faults that let something out
+  too early, or leave something out of a report, pass `frame_sim`'s own checks in
+  the runs that were tried. The model refuses the trace of each. What such a
+  fault breaks needs a crash at the right moment, and the trace shows the missing
+  vote without one.
+- **They found one step that the proof does not have.** A voter that was asked again
+  for its report made a new one from the log as it was then. If it had learned a
+  decision since its promise, that was another report for the same ballot, and
+  rule 8 is proved for one. It may be harmless, since what it learned is decided,
+  but nothing shows that. The voter keeps the promise's report now and sends that
+  again. A restart forgets it, and the candidate's next ballot asks anew. A
+  reviewer found this in 4 of 4,000 runs, on seeds that the set did not have.
+- **The other refusals were the check's.** All that had to change was in the check:
+  the model lets a voter learn only what its leader knows now, and promise only
+  while the candidate still campaigns. A late message does neither. The proof has
+  both steps wider, so no rule changed.
+- **The simulator found one.** Every other run has small limits, so that batches
+  fill up and Syncs are staged. In row 10 a voter then lost, on a restart, what it
+  had taken after a Sync that only shortened its log.
+- **A trace check needs its own copy of what the model forgets.** `FrameLog` drops a
+  ballot's reports once it is bound, so a late report was taken unread. The trace
+  module keeps them.
+- **A refused trace needs a control.** Each mutant's run is checked without its
+  change too, and must be a behaviour then.
+
+## The gate
+
+Read on 2026-12-30: the measured build with F3 merged into the performance branch,
+against that branch (the base). Two of [the three conditions](tip-0003-perf2.md#the-f3-gate)
+hold, and the third does not. The owner chose to cut CPU before F4, with no change
+to the protocol.
+
+- **Base:** `a71b7706`, the head of `claude/youthful-hawking-ewpc68`.
+- **Measured build, for the local pair:** `cb08ed65`, the base with F3's node
+  (`66cb0a7f`) merged in, built with `frame-ballots-without-activation`.
+- **For milestone 2's runs:** `af43e96d` in `vicaya/tuplesky-perf`, which is `cb08ed65`
+  with that feature on by default. EPYC 9V74: [first](https://github.com/vicaya/tuplesky-perf/actions/runs/52759353055) and
+  [second](https://github.com/vicaya/tuplesky-perf/actions/runs/52759355756). Xeon [6973P-C](https://github.com/vicaya/tuplesky-perf/actions/runs/52759359467)
+  and [6975P-C](https://github.com/vicaya/tuplesky-perf/actions/runs/52759363177).
+- All of it is from before a voter kept its promise's report (above).
+
+**1. The saving is real: yes.** One pair with the base run twice, five voters on
+three CPUs of a Xeon, state in memory:
+
+| Load | ops/s, base → frames | Servers' CPU an operation (µs) | p99 (ms) | Memory a voter (MiB) |
+| --- | --- | --- | --- | --- |
+| Mixed, 120 callers | 5,395 → 7,904 (1.47x) | 529 → 346 (104 less was asked for) | 38.7 → 29.6 | 64 → 80 |
+| Puts, 120 callers | 3,658 → 7,115 (1.95x) | 776 → 389 (131 less was asked for) | 55.6 → 31.2 | 76 → 96 |
+| Mixed, 30 callers | 3,689 → 5,193 (1.41x) | 706 → 509 | 15.6 → 11.3 | |
+| Puts, 30 callers | 3,301 → 5,281 (1.60x) | 781 → 493 | 17.7 → 10.8 | |
+
+Memory goes up since the whole log stays in it until F5.
+
+**2. Low load is no worse: yes.** p50 and p99 of puts, in ms:
+
+| Load | Base | Frames |
+| --- | --- | --- |
+| Mixed, 5 callers | 2.8 / 5.5 | 2.2 / 4.2 |
+| Puts, 5 callers | 3.0 / 6.5 | 2.3 / 4.6 |
+| Mixed, 1 caller | 1.2 / 2.3 | 1.0 / 1.9 |
+| Puts, 1 caller | 1.1 / 2.0 | 0.9 / 1.7 |
+
+**3. 120 writers at 1.0 times etcd on two CPU models: no, on one.** Milestone 2's own
+runs, three pairs of 60 s each. Throughput over etcd's, with the range of the
+pairs:
+
+| Load | EPYC 9V74 | EPYC 9V74 again | Xeon 6973P-C | Xeon 6975P-C |
+| --- | --- | --- | --- | --- |
+| Mixed, 1 caller | 1.30x | 1.65x | 1.45x | 1.57x |
+| Mixed, 30 callers | 1.42x | 1.72x | 1.33x | 1.33x |
+| Mixed, 120 callers | 1.25x | 1.24x | 1.14x | 1.13x |
+| Puts, 1 caller | 1.39x | 1.44x | 1.27x | 1.31x |
+| Puts, 30 callers | 1.30x | 1.41x | 1.18x | 1.18x |
+| Puts, 120 callers | 1.06x (0.98–1.12) | 1.14x (1.01–1.29) | **0.98x (0.97–0.99)** | **0.93x (0.91–0.95)** |
+
+p50 at one caller is 0.68 to 0.75 times etcd's in every run. The one cell that
+falls short is puts at 120 callers on the two Xeons. The EPYC runs are of one model
+and spread more. Arm64 was not read.

@@ -980,6 +980,34 @@ fn large_commands_of_one_turn_take_several_records() {
     }
 }
 
+/// Reviewer's case on #496: the turn is larger than the store's queue as well, and
+/// an append fails while room is made in it. What is left of the turn does not
+/// follow: the leader stops, and starts again from a log without gaps.
+#[test]
+fn an_append_lost_within_a_turn_ends_it() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    for sequence in LARGEST..LARGEST + 20 {
+        w.submit(sequence, &[0], false);
+    }
+    let durable = |w: &Cluster| {
+        let store = w.voters[0].node().applier().store().store();
+        store.frontiers(DOMAIN).expect("attached").durable()
+    };
+    let before = durable(&w);
+    let store = w.voters[0].node_mut().applier_mut().store_mut().store_mut();
+    let journal = store.journal_mut().expect("no append out");
+    journal.script_append(AppendScript::DefinitelyNotCommitted);
+    assert!(w.voters[0].flush().is_err());
+    assert_eq!(durable(&w), before);
+    w.restart(0);
+    let Machine::Frame(replica) = w.voters[0].node().machine() else {
+        unreachable!()
+    };
+    assert_eq!(replica.machine().entries().len(), 1);
+}
+
 /// And a voter that was away lacks more than a record takes, in the same ballot
 /// or in another one. It comes back, through restarts too.
 #[test]

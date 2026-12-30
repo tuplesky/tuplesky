@@ -264,12 +264,12 @@ def write_run(trace: Trace, work: Path, hidden: int) -> None:
     )
 
 
-def run_tlc(work: Path, minutes: int) -> tuple[str, bool]:
-    """TLC's output, and whether it ended within the limit."""
+def run_tlc(work: Path, minutes: int, run: str = "TraceRun") -> tuple[str, bool]:
+    """TLC's output on the module ``run``, and whether it ended within the limit."""
     log = work / "tlc.log"
     with log.open("w") as out:
         proc = subprocess.Popen(
-            ["tlc", "-workers", "auto", "-deadlock", "-cleanup", "-config", "TraceRun.cfg", "TraceRun.tla"],
+            ["tlc", "-workers", "auto", "-deadlock", "-cleanup", "-config", f"{run}.cfg", f"{run}.tla"],
             cwd=work,
             stdout=out,
             stderr=subprocess.STDOUT,

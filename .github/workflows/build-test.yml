@@ -205,7 +205,8 @@ jobs:
     # manual full runs); its trace must be a behaviour of the model, its run
     # must heal and the row's fault counters must show its faults fired. The
     # last job then takes each listed guard out of a machine and the checker
-    # must refuse that trace.
+    # must refuse that trace. task-d184 does the same for frame_sim's rows,
+    # with frame-traces.toml and FrameLog.tla, at three and five voters.
     name: traces (TLA+) ${{ matrix.shard }}/${{ strategy.job-total }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.full && 150 || 75 }}
@@ -237,13 +238,18 @@ jobs:
         run: cargo xtask check-tools --models
       - name: Check the trace table and job
         working-directory: scripts/ci
-        run: python3 -m unittest -v test_check_traces
-      - name: Build protocol_sim
-        run: cargo test -q --locked -p coord-consensus --test protocol_sim --no-run
+        run: python3 -m unittest -v test_check_traces test_frame_trace
+      - name: Build the simulators
+        run: cargo test -q --locked -p coord-consensus --test protocol_sim --test frame_sim --no-run
       - name: Check the traces
         run: >-
           python3 scripts/ci/check_traces.py --set ${{ inputs.full && 'weekly' || 'pr' }}
           --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+      - name: Check the frame traces (task-d184)
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 scripts/ci/check_traces.py --sim frame --set ${{ inputs.full && 'weekly' || 'pr' }}
+          --shard ${{ matrix.shard }}/${{ strategy.job-total }} --minutes 10
 
   proofs:
     # task-d137: the Verus proofs (proofs/README.md). Everything the proofs

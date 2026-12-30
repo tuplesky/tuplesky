@@ -2963,6 +2963,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** No released build starts a frame ballot. Trimming, checkpoints and a change of voters are phase F5, and the first frame ballot of a running domain is F4.
 
+<a id="task-d184"></a>
+### task-d184: TIP-0003 F3: the fault rows and the model's check of their traces
+
+**Prerequisites:** task-d182, task-d183, task-d135.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Sections 7 and 8. What was decided on the way is in [its notes](../tip-0003-f3-notes.md#the-fault-rows).
+
+**Why.** The proof covers the log's rules and the model covers their histories. Neither says that the machine around them keeps to those steps. In particular, nothing says that a message waits for the row that it depends on.
+
+**Implement.** `coord-consensus`'s `tests/frame_sim.rs`: `protocol_sim`'s rows over whole voters in frame ballots, at three and five voters, and a crash after each write. `spec/tla/FrameTrace.tla` with `scripts/ci/frame_trace.py`: a run's trace as a behaviour of `FrameLog.tla`. The `traces (TLA+)` jobs check the rows of `spec/tla/frame-traces.toml`.
+
+**Acceptance:** Every row passes at both sizes with its own fault in it, or the notes say why it has no counterpart. The traces are behaviours of the model. With a guard taken out of the machine, the model refuses the trace.
+
+**Review boundary:** Tests, the trace check and CI. The machine does not change.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 
