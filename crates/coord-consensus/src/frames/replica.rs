@@ -3,7 +3,8 @@
 //! have them. [`Machine`] decides; here are admission, execution and results.
 //!
 //! **A turn is the runtime's.** Everything that a voter took since the last
-//! [`Replica::cut`] is one batch. So the runtime has to lower in groups.
+//! [`Replica::cut`] is in as few batches as it fits. So the runtime has to lower
+//! in groups.
 //!
 //! **What executes** is decided and in a batch given out already. The store's
 //! journal takes batches in order, so it has a command's row before its
@@ -25,8 +26,8 @@ use coord_types::ids::{
 use coord_types::wire_v1::{MessageV1, RequestV1, decode_stream};
 use coord_types::{CommandId, RetryKey};
 
-use super::machine::{Domain, Fault, Machine, NotAVoter, Say, Send};
-use super::rows::{EntriesRowV1, LogRowV1, NotALog, Restored, restore};
+use super::machine::{Domain, Fault, Limits, Machine, NotAVoter, Say, Send};
+use super::rows::{EntriesRowV1, LogRowV1, NotALog, restore};
 use super::wire::{LogEntry, Place};
 use crate::ballot::ConfigurationIdentity;
 use crate::leader::is_service_request;
@@ -81,7 +82,7 @@ pub enum NotRestored {
 pub enum FrameRejection {
     /// A request that is not one.
     MalformedRequest,
-    /// Too many commands wait to be executed.
+    /// Too many commands wait to be executed, decided or journaled.
     Backpressure,
     /// The command was admitted before under other facts.
     OtherFacts(CommandId),
@@ -110,8 +111,6 @@ pub struct Replica {
     batches: VecDeque<(u64, u64)>,
     /// How many of the log's commands were executed.
     executed: usize,
-    /// The stores counted by the Sync that the last turn installed.
-    counted: Option<(ReplicaId, BTreeMap<ReplicaId, CountedStore>)>,
     /// The command that the last admitted request became.
     admitted: Option<CommandId>,
     /// Commands that this voter proposed for clients.
@@ -141,36 +140,30 @@ impl Replica {
         (promised, executed): (Ballot, ExecutionPosition),
         row: &LogRowV1,
         rows: Vec<(ExecutionPosition, EntriesRowV1)>,
+        staged: Vec<(Ballot, ExecutionPosition, EntriesRowV1)>,
     ) -> Result<Self, NotRestored> {
         let parts: Vec<_> = rows
             .iter()
             .map(|(after, part)| (*after, part.entries.len(), part.accepted))
             .collect();
-        let restored = restore(row, rows).map_err(NotRestored::Log)?;
+        let keys: Vec<_> = staged.iter().map(|(b, after, _)| (*b, *after)).collect();
+        // Those of another ballot are of a Sync that was never switched in.
+        let of_label = staged.into_iter().filter(|(b, ..)| *b == row.label);
+        let of_label = of_label.map(|(_, after, part)| (after, part));
+        let restored = restore(row, rows, of_label).map_err(NotRestored::Log)?;
         let config = ReplicaConfig {
             identity,
             frontend,
             capacity,
             start: restored.start,
         };
-        Self::resume(config, promised, executed, restored, parts).map_err(NotRestored::Voter)
-    }
-
-    /// A voter from its rows, which had executed through `executed`.
-    fn resume(
-        config: ReplicaConfig,
-        promised: Ballot,
-        executed: ExecutionPosition,
-        restored: Restored,
-        rows: impl IntoIterator<Item = (ExecutionPosition, usize, Option<Ballot>)>,
-    ) -> Result<Self, NotAVoter> {
-        let done = executed
-            .get()
-            .checked_sub(config.start.get())
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or(NotAVoter::State)?;
-        let machine = Machine::resume(domain(&config), promised, executed, restored, rows)?;
-        Self::over(config, machine, done)
+        let start = config.start.get();
+        let done = executed.get().checked_sub(start);
+        let done = done.and_then(|n| usize::try_from(n).ok());
+        let done = done.ok_or(NotRestored::Voter(NotAVoter::State))?;
+        Machine::resume(domain(&config), promised, executed, restored, parts, keys)
+            .and_then(|machine| Self::over(config, machine, done))
+            .map_err(NotRestored::Voter)
     }
 
     fn over(config: ReplicaConfig, machine: Machine, executed: usize) -> Result<Self, NotAVoter> {
@@ -182,7 +175,6 @@ impl Replica {
             boot: None,
             batches: VecDeque::new(),
             executed,
-            counted: None,
             admitted: None,
             entered: 0,
             relayed: false,
@@ -215,19 +207,16 @@ impl Replica {
 
     // A turn.
 
-    /// Ends the turn: its batch, and what may be said at once.
+    /// Ends the turn: its batches, in their order, and what may be said at once.
     pub fn cut(&mut self) -> Vec<Effect> {
         let Some((_, alloc)) = self.boot.as_mut() else {
             return Vec::new();
         };
         let turn = self.machine.turn();
-        let mut effects = Vec::with_capacity(turn.sends.len() + 1);
-        if let Some(batch) = turn.batch {
+        let mut effects = Vec::with_capacity(turn.sends.len() + turn.batches.len());
+        for batch in turn.batches {
             let barrier = alloc.allocate();
             self.batches.push_back((barrier.sequence, batch.id));
-            if !batch.counted.is_empty() {
-                self.counted = Some((self.machine.label().leader, batch.counted));
-            }
             effects.push(Effect::Persist(PersistBatch {
                 barrier,
                 base: None,
@@ -283,10 +272,13 @@ impl Replica {
         self.sends()
     }
 
-    /// The stores counted by a Sync that the last [`Replica::cut`] installed, and
-    /// its leader. They have to be in the journal before that turn's batch.
+    /// The stores counted by a Sync that the voter installed or bound since the
+    /// last call, and its leader. They have to be recorded before the voter hears
+    /// anything more, and be in the journal before the next [`Replica::cut`]'s
+    /// batches.
     pub fn take_counted(&mut self) -> Option<(ReplicaId, BTreeMap<ReplicaId, CountedStore>)> {
-        self.counted.take()
+        let counted = self.machine.take_counted();
+        (!counted.is_empty()).then(|| (self.machine.label().leader, counted))
     }
 
     fn send(&self, sends: Vec<Send>, effects: &mut Vec<Effect>) {
@@ -449,7 +441,7 @@ impl Replica {
             let _ = self.machine.take_ahead(entry);
             return Vec::new();
         }
-        if self.unexecuted() >= self.config.capacity {
+        if self.unexecuted() >= self.config.capacity || !self.machine.has_room() {
             self.rejections.push(FrameRejection::Backpressure);
         } else if self.machine.propose(entry).is_ok() && client {
             self.entered += 1;
@@ -576,10 +568,9 @@ impl Replica {
         self.boot.is_some() && self.machine.leads().is_some()
     }
 
-    /// Whether it asks for promises, or gathers what it selected.
+    /// Whether it is a candidate that may still come to lead.
     pub fn campaigning(&self) -> bool {
-        let promised = self.machine.promised();
-        promised.leader == self.config.identity.replica && promised != self.machine.label()
+        self.machine.campaigning()
     }
 
     /// Why it has to stop, if it has.
@@ -699,6 +690,7 @@ fn domain(config: &ReplicaConfig) -> Domain {
         incarnation: identity.incarnation,
         voters: identity.voters.clone(),
         start: start_of(&identity.domain, config.start),
+        limits: Limits::default(),
     }
 }
 

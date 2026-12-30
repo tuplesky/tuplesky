@@ -32,10 +32,13 @@ From F1's `requires` and F2's notes:
 - A candidate binds a ballot once.
 - Frames and Syncs of a ballot that the voter itself led are dropped. After a
   restart it leads nothing but still follows that ballot.
-- A frame Sync's install writes, in one batch, its log row and the peer store
-  rows it teaches.
+- The peer store rows that a frame Sync teaches are in the journal before its
+  log row, or with it.
+- A Sync that does not fit one batch goes through staged rows.
 - A tail has at most `MAX_TAIL` commands.
-- In-memory executions ahead of the leader's own journal have a bound.
+- In-memory executions ahead of the leader's own journal have a bound: the
+  machine proposes at most `MAX_OPEN` commands past its journal, and past what is
+  decided.
 - At three voters the fast-set follower does not decide by its own count if
   reads are to wait for the leader's commit alone.
 
@@ -71,6 +74,24 @@ From F1's `requires` and F2's notes:
   simulator. A ballot is bound once, whatever happens to its candidate, so the
   wait in rule 9 may not be needed for safety. It stays: the proof has it.
 
+- **A turn can be larger than a journal record.** The first version gave a turn's
+  rows as one batch, so four 1 MiB puts in one turn stopped a leader, and a voter
+  that lacked 4 MiB died again on each restart (review on
+  [#495](https://github.com/tuplesky/tuplesky/pull/495)). A turn now gives as many
+  batches as it needs, cut between steps. What a voter learns to be decided is
+  learned a row at a time. A Sync's install is one step, so a large one is staged:
+  its rows, then the log row that switches them in, then their move, in the same
+  turn. A crash after any of these batches leaves a voter that finishes the move.
+- **Under load, a fetch must not start again for each decision.** It did, so a
+  voter that was behind threw every part away and asked for the log once more. A
+  fetch now goes on to its end, and the longest decision that came meanwhile is
+  fetched after it.
+- **A voter that follows the leader needs no fetch.** It acknowledges where it is
+  whenever a frame or a decision shows a gap. The leader sends four frames from
+  there, and four more once those are acknowledged, until the voter is on the live
+  frames again. In a test at 120 commands a step it missed 24,000 while 33,600 more
+  came, and was sent 62,640. Before, it was sent 3.75 million and never got there.
+
 ## What the simulator covers
 
 `tests/frame_machine.rs` runs domains of three and five voters. Links lose and
@@ -78,7 +99,11 @@ repeat messages, some journals are slow, voters crash with any part of their
 batches durable and start again from their rows, and candidates compete. A voter's
 turn takes in several events at times. All decide one log, what may be
 materialized is on the disk, and once nothing is lost every voter gets it all
-and the domain goes on. CI runs 1,000 domains (`FRAME_RUNS`).
+and the domain goes on. After that, messages are lost again under the settled
+leader, and what a voter missed has to come without another ballot. Every other
+domain has small bounds (`Limits`), so that logs come in many parts and most Syncs
+are staged; voters crash with only some of those batches durable. CI runs 1,000
+domains (`FRAME_RUNS`).
 
 Ten faults were put into the machine one at a time, and the tests catch each: an
 acknowledgement, a vote ahead, a report or the leader's own vote before it is
@@ -91,7 +116,8 @@ too early in every setting, so a test of its own pins each.
 
 **What it takes from today's:** admission, execution, the applier, the releases,
 the read rounds, the peer stores' check and the flush. The machine's turn is the
-runtime's flush, so what a voter does between two flushes is one batch.
+runtime's flush, so what a voter does between two flushes is one batch, or as few
+as a journal record's size allows.
 
 - **A command executes only from a batch that was given out.** Decided is not
   enough: the leader's frames go before its own journal has them, and a follower
@@ -103,9 +129,17 @@ runtime's flush, so what a voter does between two flushes is one batch.
   a frame log it now takes one without, since nothing trims the entries before F5.
   So until F5 a voter of such a domain serves nobody executed history the old way,
   and a checkpoint of it has no payloads.
+- **For F4: that rule goes by position alone.** The store keeps the lowest start of
+  a frame log that it ever saw. TIP Section 7 lets a per-command ballot follow a
+  frame ballot that no majority installed. A voter that did install that one would
+  then take any later execution without a payload. F4 has to check that an entries
+  row covers the position, or to clear the start when such a ballot is left.
 - **The peer stores that a Sync teaches are journaled in a batch before the one
   that installs it.** F2's notes said the same batch. Earlier does as well: a
-  crash between the two leaves a voter that knows more stores than it needs.
+  crash between the two leaves a voter that knows more stores than it needs. The
+  voter records them as the Sync is installed and not at the turn's end: a wiped
+  peer that spoke in between was taken for the one that the Sync counted (reviews
+  on [#496](https://github.com/tuplesky/tuplesky/pull/496)).
 - **A promise can come late, and the voter has to follow it then.** A leader
   promises a higher ballot only once its own log is durable, so the machine can
   move as a batch completes and not as a message arrives. The voter around it
@@ -121,7 +155,11 @@ runtime's flush, so what a voter does between two flushes is one batch.
 
 **The measured build.** `coordd` with the cargo feature
 `frame-ballots-without-activation` starts a new domain in frame ballots. It is for
-the gate alone. Every other build refuses a store that has a frame log.
+the gate alone. Every other build refuses to open a store that has a frame log, to
+serve it or to back it up. It looks after the attach, through the read gate: a
+journal-first store has its protocol rows in the recovery map and not in the
+projection, so the rollback guard, which reads the projection, never sees them.
+`--check` opens no store, so it says nothing of it.
 
 `coord-daemon/tests/frames.rs` runs three real nodes over journal-first stores:
 commands, a repeated one, reads, a lost leader and restarts from the store, and

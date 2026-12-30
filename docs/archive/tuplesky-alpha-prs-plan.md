@@ -2906,7 +2906,7 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Why.** A build that sends or writes a new kind may only run beside builds that already read it. So the readers come a release before phase F3's machine and F4's activation.
 
-**Implement.** `coord-consensus`'s `frames::wire`: the messages of a frame ballot, in one appended `ProtocolMessage` variant. `frames::rows`: the entries row and the log row of `protocol_v1`, and `restore`, which puts a voter's log together from them. The notes list who decodes each, by role.
+**Implement.** `coord-consensus`'s `frames::wire`: the messages of a frame ballot, in one appended `ProtocolMessage` variant. `frames::rows`: the entries row, the staged row and the log row of `protocol_v1`, and `restore`, which puts a voter's log together from them. The notes list who decodes each, by role.
 
 **Acceptance:** Frozen bytes for every kind; the rows give back the log after each step of random runs; damaged rows are refused; today's machines, recovery and trimming leave the new kinds alone.
 

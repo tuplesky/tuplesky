@@ -24,7 +24,7 @@ use coord_membership::membership::Membership;
 use coord_state::policy::{Action as PolicyAction, KeyInterval, PolicyRule};
 use coord_storage::journaled::{JournalLimits, JournaledStore, Submission, TransitionKind};
 use coord_storage::policy::{bootstrap_session, rule_update};
-use coord_storage::protocol::{executed_between, read_frame_log, read_promise};
+use coord_storage::protocol::{FrameLogRows, executed_between, read_frame_log, read_promise};
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, JournaledDomain, Persistence};
 use coord_store_testkit::journal::ModelJournal;
@@ -202,12 +202,25 @@ fn retry_key(sequence: u64) -> RetryKey {
     }
 }
 
+/// Commands from these on are of 64 KiB, and of 1 MiB.
+const LARGE: u64 = 10_000;
+const LARGEST: u64 = 20_000;
+
 fn put(sequence: u64) -> LogicalRequest {
+    let mut value = format!("v{sequence}").into_bytes();
+    value.resize(
+        match sequence {
+            ..LARGE => value.len(),
+            LARGE..LARGEST => 64 * 1024,
+            LARGEST.. => 1024 * 1024 - 1024,
+        },
+        0,
+    );
     let mut logical = LogicalRequest::new(
         NS,
         CanonicalOperation::Put(PutOp {
             key: b"k".to_vec(),
-            value: format!("v{sequence}").into_bytes(),
+            value,
             lease: None,
             prev_kv: false,
         }),
@@ -280,9 +293,17 @@ fn voter_over(me: u8, boot: BootId, mut applier: Applier<Journaled>) -> Voter<Jo
     let promise = read_promise(gated.view(), epoch()).expect("the promise's row");
     drop(gated);
     let replica = match (rows, promise) {
-        (Some((row, rows)), Some(promise)) => {
+        (
+            Some(FrameLogRows {
+                log,
+                entries,
+                staged,
+            }),
+            Some(promise),
+        ) => {
             let at = (promise.promised, executed);
-            Replica::restore(identity(me), FRONTEND, 256, at, &row, rows).expect("its own rows")
+            Replica::restore(identity(me), FRONTEND, 256, at, &log, entries, staged)
+                .expect("its own rows")
         }
         (None, None) => {
             let config = ReplicaConfig {
@@ -784,6 +805,128 @@ fn campaign_of(w: &Cluster, i: usize, number: u64) -> (PeerProvenance, Ballot, V
     };
     let from = PeerProvenance::from_local_voter(r(i as u8), inc());
     (from, ballot, asks.encode())
+}
+
+/// The same as soon as the Sync is installed: what its owner says next, before
+/// the turn ends or after, does not put another store in that one's place.
+#[test]
+fn a_counted_store_is_known_before_the_turn_ends() {
+    for flush_between in [false, true] {
+        let mut w = Cluster::new();
+        w.submit(1, &ALL, false);
+        w.settle();
+        w.down = Some(0);
+        w.campaign(1);
+        w.repair();
+        w.down = Some(2);
+        let next = w.voters[1].ballot();
+        let out = w.voters[1].resend_proposals().expect("resent");
+        w.carry(1, out);
+        w.flush(1);
+        let label = |w: &Cluster| match w.voters[0].node().machine() {
+            Machine::Frame(replica) => replica.machine().label(),
+            _ => unreachable!(),
+        };
+        while label(&w) != next {
+            assert!(w.deliver(), "no Sync came");
+        }
+        w.peers.clear();
+        if flush_between {
+            w.flush(0);
+        }
+        let say = |w: &mut Cluster, store: StoreInstanceId| {
+            let machine = w.voters[2].node().machine();
+            let report = ProtocolMessage::FrameLog(FrameMessage::Report {
+                ballot: Ballot {
+                    number: next.number + 1,
+                    leader: r(0),
+                    ..next
+                },
+                replica: r(2),
+                store,
+                label: ballot(),
+                executed: machine.executed_through(),
+                log: None,
+            });
+            let from = PeerProvenance::from_local_voter(r(2), inc());
+            let out = w.voters[0].on_peer(from, report.encode()).expect("driven");
+            w.carry(0, out);
+            w.flush(0);
+        };
+        let counted = w.voters[2].node().machine().identity().store;
+        for _ in 0..2 {
+            say(&mut w, StoreInstanceId([0x77; 16]));
+            let gated = w.voters[0].node().applier().read_view().unwrap();
+            let row = coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(2), inc());
+            assert_eq!(row.unwrap().map(|row| row.store), Some(counted));
+            drop(gated);
+            w.restart(0);
+        }
+    }
+}
+
+/// Reviews' case on #496: a turn is larger than a journal record.
+#[test]
+fn large_commands_of_one_turn_take_several_records() {
+    let mut w = Cluster::new();
+    let commands: Vec<u64> = (LARGEST..LARGEST + 10).collect();
+    for sequence in &commands {
+        w.submit(*sequence, &[0], false);
+    }
+    w.repair();
+    let commands: Vec<_> = commands.into_iter().map(command).collect();
+    for i in ALL {
+        assert_eq!(w.executed(i), commands, "voter {i}");
+    }
+}
+
+/// And a voter that was away lacks more than a record takes, in the same ballot
+/// or in another one. It comes back, through restarts too.
+#[test]
+fn a_voter_comes_back_from_a_long_absence() {
+    for another_ballot in [false, true] {
+        let mut w = Cluster::new();
+        w.submit(1, &ALL, false);
+        w.settle();
+        w.down = Some(1);
+        let mut commands = vec![command(1)];
+        for sequence in LARGE..LARGE + 150 {
+            w.submit(sequence, &[0, 2], false);
+            commands.push(command(sequence));
+            if sequence % 50 == 49 {
+                w.settle();
+            }
+        }
+        w.settle();
+        if another_ballot {
+            w.campaign(2);
+            w.settle();
+            assert!(w.voters[2].leads());
+        }
+        w.down = None;
+        for round in 0..40 {
+            if round % 4 == 3 && round < 16 {
+                w.restart(1);
+            }
+            for i in ALL {
+                let out = w.voters[i].resend_proposals().expect("resent");
+                w.carry(i, out);
+                w.flush(i);
+            }
+            // It stops with messages and commands on their way.
+            for _ in 0..if round < 16 { 9 } else { usize::MAX } {
+                if !w.deliver() {
+                    break;
+                }
+                for i in ALL {
+                    w.flush(i);
+                }
+            }
+        }
+        for i in ALL {
+            assert!(w.executed(i) == commands, "voter {i}, {another_ballot}");
+        }
+    }
 }
 
 /// A leader promises a higher ballot once its own log is durable. The voter

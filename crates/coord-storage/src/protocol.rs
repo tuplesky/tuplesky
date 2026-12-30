@@ -9,7 +9,8 @@ mod payloads;
 use std::ops::Bound;
 
 use coord_consensus::frames::rows::{
-    ENTRIES_TAG, EntriesRowV1, LogRowV1, decode_entries, decode_log, entries_position, log_key,
+    ENTRIES_TAG, EntriesRowV1, LogRowV1, STAGED_TAG, decode_entries, decode_log, entries_position,
+    log_key, staged_position,
 };
 use coord_consensus::rows::{
     DEPENDENCY_TAG, PromiseRecordV1, SYNC_TAG, SealRecordV1, decode_dependency, decode_payload,
@@ -39,9 +40,55 @@ pub fn read_promise<V: OrderedRead>(
     }
 }
 
-/// A voter's frame log as its rows have it (TIP-0003): the log row, and the
-/// entries rows with the position that each follows.
-pub type FrameLogRows = (LogRowV1, Vec<(ExecutionPosition, EntriesRowV1)>);
+/// A voter's frame log as its rows have it (TIP-0003).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameLogRows {
+    /// The log row.
+    pub log: LogRowV1,
+    /// The entries rows, with the position that each follows.
+    pub entries: Vec<(ExecutionPosition, EntriesRowV1)>,
+    /// The staged rows, with their ballot and the position that each follows.
+    pub staged: Vec<(Ballot, ExecutionPosition, EntriesRowV1)>,
+}
+
+/// The first epoch that the voter has a frame log of, if any.
+pub fn first_frame_log<V: OrderedRead>(
+    view: &V,
+    budget: ViewBudget,
+) -> Result<Option<ConfigurationEpoch>, EngineError> {
+    let mut lower = Bound::Unbounded;
+    loop {
+        let page = view.scan_page(
+            Collection::ProtocolV1.id(),
+            &ScanRequest {
+                lower,
+                upper: Bound::Unbounded,
+                direction: Direction::Forward,
+                resume_after: None,
+                max_rows: core::num::NonZeroU32::MIN,
+                max_bytes: budget.max_bytes.max(1).try_into().expect("non-zero"),
+            },
+        )?;
+        // Each key starts with its epoch. The next one is looked for past this.
+        let Some(prefix) = page.rows.first().and_then(|r| r.key.first_chunk::<8>()) else {
+            return Ok(None);
+        };
+        let number = u64::from_be_bytes(*prefix);
+        if let Ok(epoch) = ConfigurationEpoch::new(number)
+            && view
+                .get(Collection::ProtocolV1.id(), &log_key(epoch))?
+                .is_some()
+        {
+            return Ok(Some(epoch));
+        }
+        let Some(next) = number.checked_add(1) else {
+            return Ok(None);
+        };
+        lower = Bound::Included(next.to_be_bytes().to_vec());
+    }
+}
+
+type Row<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), EngineError> + 'a;
 
 /// The epoch's frame log, if the voter has one.
 pub fn read_frame_log<V: OrderedRead>(
@@ -52,24 +99,31 @@ pub fn read_frame_log<V: OrderedRead>(
     let Some(row) = view.get(Collection::ProtocolV1.id(), &log_key(epoch))? else {
         return Ok(None);
     };
-    let row = decode_log(&row)?;
-    let mut lower = epoch.to_be_bytes().to_vec();
-    let mut upper = lower.clone();
-    lower.push(ENTRIES_TAG);
-    upper.push(ENTRIES_TAG + 1);
-    let mut rows = Vec::new();
-    scan_between(
-        view,
-        Collection::ProtocolV1,
-        (Bound::Included(lower), Bound::Excluded(upper)),
-        budget,
-        |key, value| {
-            let after = entries_position(key).ok_or_else(|| corrupt("an entries row's key"))?;
-            rows.push((after, decode_entries(value)?));
-            Ok(())
-        },
-    )?;
-    Ok(Some((row, rows)))
+    let log = decode_log(&row)?;
+    let (mut entries, mut staged) = (Vec::new(), Vec::new());
+    let scan = |tag: u8, f: &mut Row<'_>| {
+        let mut lower = epoch.to_be_bytes().to_vec();
+        let mut upper = lower.clone();
+        lower.push(tag);
+        upper.push(tag + 1);
+        let between = (Bound::Included(lower), Bound::Excluded(upper));
+        scan_between(view, Collection::ProtocolV1, between, budget, f)
+    };
+    scan(ENTRIES_TAG, &mut |key, value| {
+        let after = entries_position(key).ok_or_else(|| corrupt("an entries row's key"))?;
+        entries.push((after, decode_entries(value)?));
+        Ok(())
+    })?;
+    scan(STAGED_TAG, &mut |key, value| {
+        let (ballot, after) = staged_position(key).ok_or_else(|| corrupt("a staged row's key"))?;
+        staged.push((ballot, after, decode_entries(value)?));
+        Ok(())
+    })?;
+    Ok(Some(FrameLogRows {
+        log,
+        entries,
+        staged,
+    }))
 }
 
 /// Everything a restarted replica recovers its consensus role from
