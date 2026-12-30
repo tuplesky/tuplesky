@@ -2392,14 +2392,34 @@ minutes = 5
 expect = "violates:NoExecutedStart"
 
 [[check]]
-name = "start-waiting-entry"
+name = "start-carried-commit"
 set = "pr"
 tool = "tlc"
 module = "FrameStartMC"
-config = "bounds/start-waiting-entry.cfg"
+config = "bounds/start-carried-commit.cfg"
 parallel = true
 minutes = 5
-expect = "violates:NoWaitingEntry"
+expect = "violates:NoCarriedCommit"
+
+[[check]]
+name = "start-layouts"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-layouts.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
+name = "start-layouts-again-last"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-layouts-again-last.cfg"
+parallel = true
+minutes = 5
+expect = "violates:LayoutCases"
 
 [[check]]
 name = "start-command-after"

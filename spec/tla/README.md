@@ -1140,7 +1140,8 @@ has the way there, [Section 7](../../docs/tip-0003-perf2.md#7-starting-it-in-a-r
 of the design: some leaders lead by frame already and others do not.
 
 **What it keeps:** ballots of either kind, chosen when a candidate binds; per-command
-acceptance in any order, with each command's dependency; commits that a voter can't
+acceptance in any order, with each command's dependency, which is more than the code
+does (it accepts a command only after what it depends on); commits that a voter can't
 execute yet; executions, and those that a crash takes back; catch-up at any time,
 in a campaign too, which writes the commits it pulled first and executes them later;
 the reports as they stood; what today's rules select, and every way to lay it out
@@ -1168,6 +1169,7 @@ out with each entry right after its dependency, as long as the ballot can still 
 | `start-commands` | pr | 3, 2, 0-1, 0 | 0.17M | 1 min |
 | `start-ballots` | pr | 3, 1, 0-2, 1 | 0.25M | 1 min |
 | `start-mixed` | pr | 3, 1, 0-3, 0 | 0.65M | 2 min |
+| `start-layouts` | pr | none: the layout of given selections (`LayoutCases`) | | seconds |
 | `start-crash` | weekly | 3, 2, 0-1, 1 | 1.35M | 5 min |
 | `start-late` | weekly | 5, 2, 0-2, 0, steered (`LateCandidate`) | 3.77M | 36 min |
 | `start-late-skips` | weekly | the same, and voters that can't compare what they executed | 3.79M | 36 min |
@@ -1184,6 +1186,7 @@ Each of these leaves out one rule, and must violate what is named:
 | --- | --- | --- |
 | `start-behind` | The first frame ballot's candidate binds before it has executed as far as each reporter. | `SyncComplete` |
 | `start-again-last` | All entries come first, also one that depends on a command proposed again. | `SyncComplete` |
+| `start-layouts-again-last` | The same, on a selection the code can meet: an entry that was accepted, after a command proposed again (task-d34). | `LayoutCases` |
 | `start-volatile` | A voter installs a frame ballot before what it executed is durable. | `StartHeld` |
 | `start-volatile-frame` | The same, only for a voter that comes from another frame ballot. | `StartHeld` |
 | `start-back` | A candidate goes by command though the newest label it reads is a frame ballot. | `SyncComplete` |
@@ -1192,10 +1195,11 @@ Each of these leaves out one rule, and must violate what is named:
 | `start-no-compare` | A voter that executed past the start does not compare that with the Sync. | `StartHeld` |
 
 And these are witnesses. Each must find its history: `start-executed` (a frame ballot
-decides from an executed start), `start-waiting-entry` (the same with a commit that
-nobody executed and that depends on a command proposed again), `start-command-after`
+decides from an executed start), `start-carried-commit` (the same with a commit that
+nobody executed, after the entry it depends on), `start-command-after`
 (a per-command ballot decides after a frame ballot that no majority installed), and
-`start-no-order` (a late candidate reads reports that no order fits).
+`start-no-order` (a late candidate has reports that no order fits, whatever it learned
+since).
 
 ### Traces of its simulator (task-d184)
 

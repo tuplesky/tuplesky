@@ -2987,7 +2987,7 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Implement.** `spec/tla/FrameStart.tla`: ballots of either kind, the executed start, today's selection laid out after it, installation by voters behind and past the start, and the executions that a crash takes back. Its runs join `spec/tla/checks.toml`.
 
-**Acceptance:** The rules hold over the whole state graph of each bound. With any one of its rules left out, a run finds the history it allows. The cases that Section 7 names are reached: an executed start, a commit that nobody executed after a command proposed again, a per-command ballot after a frame ballot that no majority installed, and a late candidate whose reports no order fits.
+**Acceptance:** The rules hold over the whole state graph of each bound. With any one of its rules left out, a run finds the history it allows. The cases that Section 7 names are reached: an executed start, a commit that nobody executed, an accepted entry after a command proposed again (on the layout itself), a per-command ballot after a frame ballot that no majority installed, and a late candidate whose reports no order fits.
 
 **Review boundary:** The model, its runs and two sentences of the design. No code.
 
