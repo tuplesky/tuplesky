@@ -190,8 +190,8 @@ projection, so the rollback guard, which reads the projection, never sees them.
 `coord-daemon/tests/frames.rs` runs three real nodes over journal-first stores:
 commands, a repeated one, reads, a lost leader and restarts from the store, and
 random schedules of them all (`FRAME_NODE_RUNS`, 60 in CI).
-Eighteen faults were put into the node, the store and the shell one at a time, and
-the tests catch 17. The other leaves out a look at the machine's ballot that the end
+Seventeen faults were put into the node, the store and the shell one at a time, and
+the tests catch 16. The other leaves out a look at the machine's ballot that the end
 of the turn repeats. Several got past the first version of the tests, so each has a
 test of its own.
 
