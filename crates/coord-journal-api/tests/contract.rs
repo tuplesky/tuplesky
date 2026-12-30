@@ -200,6 +200,29 @@ fn chained_records_verify_and_round_trip_exactly() {
     assert!(records[4].body().updates().is_empty());
 }
 
+/// A record sealed over a body its writer shares is the record sealed from
+/// that body, and holds the body itself rather than a copy.
+#[test]
+fn a_shared_body_seals_the_same_record() {
+    let genesis = genesis();
+    for body in [protocol(), application()] {
+        let shared = std::sync::Arc::new(body.clone());
+        let record =
+            JournalRecordV1::seal_shared(origin(), seq(2), genesis.digest(), shared.clone())
+                .unwrap();
+        let sealed = JournalRecordV1::seal(RecordDraft {
+            origin: origin(),
+            seq: seq(2),
+            predecessor: genesis.digest(),
+            body,
+        })
+        .unwrap();
+        assert_eq!(record, sealed);
+        assert_eq!(record.encode().unwrap(), sealed.encode().unwrap());
+        assert!(std::ptr::eq(record.body(), &*shared));
+    }
+}
+
 /// The three ways to encode a record agree (task-d60): `encoded_len`
 /// is the length counted when the record was sealed or decoded,
 /// `encode_into` appends after what a buffer already holds, and both give

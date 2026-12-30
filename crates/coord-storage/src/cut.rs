@@ -637,6 +637,29 @@ mod tests {
         out
     }
 
+    /// A borrowed key orders and equals as the owned one does, which the
+    /// map's `Borrow` lookups rest on.
+    #[test]
+    fn a_borrowed_row_key_orders_as_the_owned_one() {
+        let keys: Vec<(CollectionId, Vec<u8>)> = [1u16, 2, 256]
+            .into_iter()
+            .flat_map(|c| {
+                [&b""[..], b"\0", b"a", b"a\0", b"ab", b"b", b"\xff"]
+                    .map(|k| (CollectionId(c), k.to_vec()))
+            })
+            .collect();
+        for a in &keys {
+            for b in &keys {
+                let (x, y) = ((a.0, a.1.as_slice()), (b.0, b.1.as_slice()));
+                let (x, y) = (&x as &dyn RowKey, &y as &dyn RowKey);
+                assert_eq!(x.cmp(y), a.cmp(b));
+                assert_eq!(x == y, a == b);
+                let owned: &dyn RowKey = Borrow::<dyn RowKey>::borrow(a);
+                assert_eq!(owned.cmp(y), a.cmp(b));
+            }
+        }
+    }
+
     #[test]
     fn the_cut_shows_journaled_rows_and_hides_journaled_tombstones() {
         let cut = cut(
