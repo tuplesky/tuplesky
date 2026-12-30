@@ -64,6 +64,10 @@ TIP's. The code is `crates/coord-consensus/src/frames`, and nothing calls it.
   sent, of the ballot it names; that a candidate binds a ballot once; and that a
   voter says nothing of a step before its row is durable. The first ballot's
   Sync is taken as bound (rule 2's wait, which only the TLA+ model checks).
+- **A leader that restarts** no longer leads in its `VoterLog`, but still follows
+  its ballot. `take_frame`, `pre_accept` and `install` require that the voter is
+  not the ballot's leader, so F3 has to drop frames and Syncs of a ballot the
+  voter itself led.
 - **Reports** are taken to be shorter than `usize::MAX` entries.
 
 ## Left for later phases

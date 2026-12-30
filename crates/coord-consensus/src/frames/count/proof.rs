@@ -33,7 +33,14 @@ pub open spec fn no_votes(leader: nat, fast: Seq<bool>) -> Votes {
 
 /// One for each member.
 pub open spec fn ones(members: Seq<bool>) -> Seq<nat> {
-    members.map_values(|member: bool| if member { 1nat } else { 0 })
+    members.map_values(
+        |member: bool|
+            if member {
+                1nat
+            } else {
+                0
+            },
+    )
 }
 
 pub open spec fn is_majority(members: Seq<bool>) -> bool {
