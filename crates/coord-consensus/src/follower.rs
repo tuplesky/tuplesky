@@ -1553,7 +1553,9 @@ impl Follower {
         if !c.end_report_wait() {
             return Vec::new();
         }
-        self.advance_campaign()
+        let mut effects = self.advance_campaign();
+        effects.extend(self.examine_waiting());
+        effects
     }
 
     /// Start a campaign for `ballot` (this replica must be its leader):
@@ -2421,6 +2423,7 @@ impl Follower {
             && self.sync_behind_promise.is_none()
             && !self.sync_reinstall
             && !self.sync_examine
+            && !self.sync_released_from_selection()
             && !self.catch_up_reinstall
             && self.unwritten.is_empty()
             && self.payload_unwritten.is_empty()
@@ -3031,16 +3034,12 @@ impl Follower {
     fn selected_otherwise(&self, command: &CommandId, entry: &SyncEntry) -> bool {
         entry.phase < Phase::Commit
             && entry.admission.is_some()
-            && self
-                .standing_selection()
-                .is_some_and(|d| match d.entries.get(command) {
-                    Some(selected) => selected.admission != entry.admission,
-                    None => d.reproposed.contains(command),
-                })
+            && self.selection_of(command).is_some()
+            && self.selected_admission(command) != entry.admission
     }
 
     /// Whether entries were held back for a selection that no longer stands:
-    /// they are examined again, at the end of the step that lost it.
+    /// they are examined again, by `examine_waiting`.
     fn sync_released_from_selection(&self) -> bool {
         self.sync_held_back.is_some()
             && self.sync_held_back != self.standing_selection().map(|d| d.ballot)
@@ -3598,7 +3597,7 @@ impl Follower {
         // before any nothing of an earlier ballot (`sought`).
         debug_assert!(
             out.iter().all(|c| {
-                self.selection_lacking(c).is_some()
+                self.selection_lacks(c)
                     || !proposes_nothing(&self.held, c)
                         && !carries_nothing(&self.sync_pending, c)
                         && (!holds_nothing(&self.table, c)
@@ -5147,12 +5146,12 @@ impl Follower {
 
     /// The admission digest a selection names for `command` (task-d14):
     /// this replica's own until its ballot is active, or the synchronized
-    /// one.
+    /// one where its own doesn't carry the command.
     fn selected_admission(&self, command: &CommandId) -> Option<Digest32> {
-        self.standing_selection()
-            .and_then(|d| d.entries.get(command))
-            .and_then(|e| e.admission)
-            .or_else(|| self.named_facts.get(command).copied())
+        match self.selection_of(command) {
+            Some(d) => d.entries.get(command).and_then(|e| e.admission),
+            None => self.named_facts.get(command).copied(),
+        }
     }
 
     /// Whether this replica holds `command` below COMMIT under other facts
@@ -7522,11 +7521,12 @@ impl Follower {
                 let mut out = self.on_payload(command, payload);
                 // Counted only as an answer to the outstanding ask, and
                 // once: see `payloads_answered`.
-                if asked
-                    && self.history.payloads.contains_key(&command)
-                    && !self.awaits_rebind(&command)
-                    && !self.awaits_selected_facts(&command)
-                {
+                let wanted = if self.selection_of(&command).is_some() {
+                    self.selection_lacks(&command)
+                } else {
+                    self.awaits_rebind(&command) || self.awaits_selected_facts(&command)
+                };
+                if asked && self.history.payloads.contains_key(&command) && !wanted {
                     self.payloads_asked.remove(&command);
                     self.payloads_answered = self.payloads_answered.saturating_add(1);
                 }
@@ -7610,13 +7610,17 @@ impl Follower {
             .and_then(Campaign::decision)
     }
 
-    /// The standing selection, where it carries `command` and waits for its
+    /// The standing selection, where it carries `command`.
+    fn selection_of(&self, command: &CommandId) -> Option<&SyncDecision> {
+        self.standing_selection()
+            .filter(|d| d.entries.contains_key(command) || d.reproposed.contains(command))
+    }
+
+    /// Whether the standing selection carries `command` and waits for its
     /// payload ([`binding::is_lacking`]).
-    fn selection_lacking(&self, command: &CommandId) -> Option<&SyncDecision> {
-        self.standing_selection().filter(|d| {
-            (d.entries.contains_key(command) || d.reproposed.contains(command))
-                && binding::is_lacking(&self.table, &self.history.payloads, d, command)
-        })
+    fn selection_lacks(&self, command: &CommandId) -> bool {
+        self.selection_of(command)
+            .is_some_and(|d| binding::is_lacking(&self.table, &self.history.payloads, d, command))
     }
 
     /// What a payload of `command` under `facts` is waited for here for.
@@ -7632,20 +7636,15 @@ impl Follower {
     /// facts, or under the last Sync's, which it waits to be rebound to.
     fn sought(&self, command: &CommandId, facts: &Digest32) -> Sought {
         let held = self.held.get(command);
-        let selection = self.selection_lacking(command);
+        let selected = self.selection_lacks(command);
         let recorded = self.table.record(command).and_then(|r| r.payload);
-        let rebound = self
-            .named_facts
-            .get(command)
-            .copied()
-            .filter(|named| recorded.is_some_and(|own| own != *facts) && !is_nothing(named));
+        let rebound = self.named_facts.get(command).copied().filter(|named| {
+            selected && recorded.is_some_and(|own| own != *facts) && !is_nothing(named)
+        });
         Sought {
-            named: match selection {
-                Some(d) => d.entries.get(command).and_then(|e| e.admission).or(rebound),
-                None => self.selected_admission(command),
-            },
+            named: self.selected_admission(command).or(rebound),
             proposed: held.map(|h| h.proposal.admission),
-            as_nothing: selection.is_none()
+            as_nothing: !selected
                 && (proposes_nothing(&self.held, command)
                     || carries_nothing(&self.sync_pending, command)),
             releasing: self.sync_barrier.is_some() && self.sync_released.contains(command),
@@ -7930,7 +7929,7 @@ impl DeterministicMachine for Follower {
             effects.extend(self.retry_sync_behind_execution());
         }
         if !failure {
-            if core::mem::take(&mut self.sync_reinstall) || self.sync_released_from_selection() {
+            if core::mem::take(&mut self.sync_reinstall) {
                 self.sync_examine = true;
             }
             effects.extend(self.examine_waiting());
@@ -7945,7 +7944,8 @@ impl DeterministicMachine for Follower {
 
 impl Follower {
     /// Look again at what waits on a command that this step brought here
-    /// (`sync_examine`): the Sync's entries, then the held proposals, until
+    /// (`sync_examine`), or held back for a selection that this step lost: the
+    /// Sync's entries, then the held proposals, until
     /// neither unblocks the other. Each turn after the first follows an
     /// installation or an adoption, so there are no more turns than those.
     /// Left to the next message, it could be left for good in a quiet
@@ -7957,6 +7957,9 @@ impl Follower {
     /// drops or replaces stays held until its next copy comes. `coordd`
     /// stops on a failed batch.
     fn examine_waiting(&mut self) -> Vec<Effect> {
+        if self.sync_released_from_selection() {
+            self.sync_examine = true;
+        }
         let mut effects = Vec::new();
         while core::mem::take(&mut self.sync_examine) {
             effects.extend(self.advance_sync());

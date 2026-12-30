@@ -10910,6 +10910,84 @@ fn a_payload_arrives_for_an_older_nothing(lost: bool) {
     assert!(f.payload(&d).is_some());
 }
 
+/// A payload that a candidate's selection waited for is an answer to its ask,
+/// though the last Sync names other facts for the command (review of #487).
+/// The candidate asks for the next batch once each ask is answered: counted as
+/// still wanted under the older facts, the command held that up until the
+/// runtime asked again, and was asked for again itself.
+#[test]
+fn a_payload_taken_for_a_selection_answers_its_ask_over_an_older_syncs_facts() {
+    let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 1));
+    let mut f = standalone(1, 32);
+    let (d, admit_d) = admission(1, 1);
+    let (x, admit_x) = admission(2, 2);
+    let (payload_d, payload_x) = (payload_record(admit_d), payload_record(admit_x));
+    let promise = ProtocolMessage::NewLeader {
+        ballot: b1,
+        executed: ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    drive_durable(&mut f, peer_event(r(0), promise));
+    let older = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([(d, sync_entry(d, Phase::Accept, Digest32([7; 32])))]),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(older)));
+
+    // b2's voter accepted X after D, and has D's payload under its own facts.
+    f.set_selection_rules(DECIDE_NOTHING);
+    f.set_report_wait(false);
+    let effects = f.campaign(b3);
+    for e in durable_events(&effects) {
+        f.step(e);
+    }
+    let store = coord_types::ids::StoreInstanceId(r(2).0);
+    let promise = ProtocolMessage::Promise {
+        ballot: b3,
+        synced: b2,
+        replica: r(2),
+        store,
+    };
+    f.step(peer_event(r(2), promise));
+    let report = RecoveryReport {
+        replica: r(2),
+        ballot: b3,
+        committed_ballot: b2,
+        entries: vec![
+            coord_consensus::ReportEntry {
+                admission: Some(payload_x.admission_digest()),
+                ..accepted_entry(x, &[d])
+            },
+            coord_consensus::ReportEntry {
+                phase: Phase::PreAccept,
+                admission: Some(payload_d.admission_digest()),
+                ..accepted_entry(d, &[])
+            },
+        ],
+    };
+    for page in coord_consensus::paginate(&report, store, coord_consensus::MAX_PAGE_ENTRIES) {
+        f.step(peer_event(r(2), ProtocolMessage::ReportPage(page)));
+    }
+    let campaign = f.campaign_state().expect("campaigning");
+    let decision = campaign.decision().expect("selected");
+    assert!(decision.reproposed.contains(&d), "{decision:?}");
+    assert_eq!(f.missing_payloads().len(), 2);
+
+    for (command, payload, missing) in [(d, payload_d, vec![x]), (x, payload_x, vec![])] {
+        let answered = f.payloads_answered();
+        let message = ProtocolMessage::PayloadResponse { command, payload };
+        f.step(peer_event(r(2), message));
+        assert_eq!(f.payloads_answered(), answered + 1);
+        assert_eq!(f.missing_payloads(), missing);
+    }
+    let campaign = f.campaign_state().expect("campaigning");
+    assert!(campaign.binding().is_some());
+}
+
 /// Gemini on #487: a Sync whose marker is durable after a higher promise
 /// overtook it supersedes the proposals held of its commands from an earlier
 /// ballot, and the facts an earlier Sync named, as one that activates does.
