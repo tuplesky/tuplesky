@@ -15,6 +15,7 @@ use coord_types::identity::{Digest32, HashDomain};
 use vstd::prelude::*;
 
 pub mod count;
+pub mod select;
 pub mod voter;
 
 #[cfg(verus_keep_ghost)]
