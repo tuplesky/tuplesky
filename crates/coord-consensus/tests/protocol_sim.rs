@@ -6972,7 +6972,7 @@ fn seed_4410_decides_both_shapes_as_nothing_at_five_voters_and_the_survivors_lea
     );
     // The selection counter's positive control (Astra on #337): the
     // selection that leads decides `c175` as a re-proposal and marks the
-    // four adopted entries, five in all, which the zero of seeds 3509 and
+    // four adopted entries, five in all, which the zero of seeds 8770 and
     // 10776 is read against.
     assert_eq!(
         (gone.nothing_selected, gone.nothing_marked),
@@ -8117,15 +8117,19 @@ fn a_selection_is_superseded_only_by_a_quorum_of_durable_later_promises() {
     );
 }
 
-/// Seeds 3509 and 10776 (row 10, three voters, task-d119's targeted
+/// Seeds 8770 and 10776 (row 10, three voters, task-d119's targeted
 /// schedule, no catch-up): without the rule each gives a campaign up as
 /// `Behind` on a command no voter executed. With the rule neither gives
 /// up, and neither decides a nothing (lead on #336): where its selection
 /// would decide the command as nothing, the campaign first waits
 /// task-d120's bound for the payload's holders, and the command commits
 /// with its payload. No selection that leads decides a nothing.
+///
+/// 8770 took the place of 3509, whose campaigns run in another order since
+/// task-d179 ends the wait on a voter ahead: without the rule it no longer
+/// gives one up on such a command.
 #[test]
-fn seeds_3509_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
+fn seeds_8770_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
     let knobs = |rule: bool| Knobs {
         peer_ack_loss: 750_000,
         hold: 160_000,
@@ -8134,7 +8138,7 @@ fn seeds_3509_and_10776_lead_under_the_rule_where_they_gave_up_as_behind() {
         decide_nothing: Some(rule),
         ..Knobs::row(10)
     };
-    for seed in [3509, 10776] {
+    for seed in [8770, 10776] {
         let ruled = run_knobs(3, knobs(true), seed, Some(false)).unwrap();
         assert_eq!(ruled.behind, 0, "seed {seed}: {ruled:?}");
         assert!(ruled.healed, "seed {seed}: {ruled:?}");
