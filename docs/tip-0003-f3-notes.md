@@ -2,7 +2,9 @@
 
 The machine of [TIP-0003](tip-0003-perf2.md)'s frame ballots. **Being built.** The
 core is there with its simulator ([task-d182](archive/tuplesky-alpha-prs-plan.md#task-d182)), and the daemon runs it
-([task-d183](archive/tuplesky-alpha-prs-plan.md#task-d183)); `protocol_sim` is next.
+([task-d183](archive/tuplesky-alpha-prs-plan.md#task-d183)), and whole voters run through
+`protocol_sim`'s faults with their traces checked against the model
+([task-d184](archive/tuplesky-alpha-prs-plan.md#task-d184)). The gate is next.
 
 ## The parts
 
@@ -18,8 +20,9 @@ them. Those two are mostly bookkeeping for each command, which one log replaces.
    admission, execution, releases and reads (`frames/replica.rs`). Nothing turns
    it on but the tests and one cargo feature, since no released build may know
    it before F5.
-3. **The whole system's simulator:** `protocol_sim` starts domains in a frame
-   ballot, and its traces are checked against `FrameLog.tla`.
+3. **The fault rows:** `tests/frame_sim.rs` runs the shell around the core
+   through `protocol_sim`'s rows, and its traces are checked against
+   `FrameLog.tla`.
 
 Then the gate, against today's performance branch.
 
@@ -129,3 +132,33 @@ test of its own.
 of the 88 in `tests/cli.rs` do not, and are not meant to: six restore a backup,
 which it refuses until F4, and three look for what only the old protocol writes or
 sends (a command's own records, a proposal sent early).
+
+## The fault rows
+
+`tests/frame_sim.rs` has whole voters with a journal each, a collector and its
+client, at three and five voters. It is a file of its own and not a mode of
+`protocol_sim`. That one's nodes are today's `Leader`, `Follower` and `Recovery`,
+and its rows reach into their messages. A row has the same number and the same
+rates there as here.
+
+| Rows | Here |
+| --- | --- |
+| 1 to 5, 9, 10, 12, 14, 18, 19, 21 to 24 | The same fault, on a frame ballot. |
+| 16, 17: acknowledgements to followers are lost | There are none. A follower learns from its leader's `Decided`, and lost messages are in every row. |
+| 20: a crash between a command's payload and its order | There is no such place: an entries row has both. |
+
+**The crash matrix:** in one run each, a voter crashes once after each of its
+writes, before it hears that the write is durable and after. Every voter does, at
+three and five voters.
+
+**What the traces showed:**
+
+- **They find what the simulator does not.** Six faults that let something out
+  too early, or leave something out of a report, pass `frame_sim`'s own checks in
+  the runs that were tried. The model refuses the trace of each. What such a
+  fault breaks needs a crash at the right moment, and the trace shows the missing
+  vote without one.
+- **They found no fault in the machine.** All that had to change was in the check:
+  the model lets a voter learn only what its leader knows now, and promise only
+  while the candidate still campaigns. A late message does neither. The proof has
+  both steps wider, so no rule changed.

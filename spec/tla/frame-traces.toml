@@ -1,0 +1,216 @@
+# What the frame trace job checks (task-d184, scripts/ci/check_traces.py --sim frame).
+#
+# Each `row` is one of frame_sim's rows, run with eight commands for its `steps`
+# (FRAME_SIM_SCALE=8,steps) at three and at five voters on each seed of the set:
+# `pr` on a pull request, `weekly` on the weekly and manual full runs. Its trace
+# must be a behaviour of FrameLog.tla (frame_trace.py), its run must heal, and
+# each counter in `fired` must be above zero as the faults stopped, so the row's
+# faults happened in the run that the model accepted. The seeds are the first
+# three on which they do at both sizes; every seed tried is a behaviour
+# (spec/tla/README.md).
+#
+# Each `mutant` takes a guard out of the machine: `old`, which must occur once in
+# `file`, becomes `new` while frame_sim runs the mutant's row, voters and seed,
+# and the checker must refuse that trace.
+
+[[row]]
+row = 1
+what = "bursts past the table, the leader crashed"
+steps = 400
+pr = [3]
+weekly = [3, 8, 9]
+fired = ["leader_crashes"]
+
+[[row]]
+row = 2
+what = "admissions that reach a random few, lost messages, the leader crashed"
+steps = 400
+pr = [7]
+weekly = [7, 16, 17]
+fired = ["leader_crashes"]
+
+[[row]]
+row = 3
+what = "one key, admissions that miss most voters"
+steps = 400
+pr = [4]
+weekly = [4, 12, 17]
+fired = ["crashes", "votes_ahead"]
+
+[[row]]
+row = 4
+what = "followers get the payload first, admissions presented again"
+steps = 400
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["retries", "votes_ahead"]
+
+[[row]]
+row = 5
+what = "the collector restarts, the client presents again"
+steps = 400
+pr = [2]
+weekly = [2, 3, 4]
+fired = ["collector_restarts"]
+
+[[row]]
+row = 9
+what = "a candidate crashes in its election"
+steps = 400
+pr = [68]
+weekly = [68, 73, 91]
+fired = ["candidate_crashes"]
+
+[[row]]
+row = 10
+what = "messages of old ballots held back and let go"
+steps = 400
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["held"]
+
+[[row]]
+row = 12
+what = "most answers to the front end are lost"
+steps = 400
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["releases_lost"]
+
+[[row]]
+row = 14
+what = "one identity presented again, with another payload too"
+steps = 400
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["released_again", "new_payloads"]
+
+[[row]]
+row = 18
+what = "frames leave before the leader's journal has them: it crashes, or is deposed"
+steps = 400
+pr = [1]
+weekly = [1, 4, 16]
+fired = ["window_crashes", "window_deposes"]
+
+[[row]]
+row = 19
+what = "every voter crashes with results out"
+steps = 400
+pr = [1]
+weekly = [1, 2, 3]
+fired = ["total_crashes"]
+
+[[row]]
+row = 21
+what = "a batch fails, the voter stops"
+steps = 400
+pr = [3]
+weekly = [3, 5, 6]
+fired = ["batch_failures"]
+
+[[row]]
+row = 22
+what = "the leader crashes with a decision its journal lacks"
+steps = 400
+pr = [3]
+weekly = [3, 4, 9]
+fired = ["gate_crashes"]
+
+[[row]]
+row = 23
+what = "rows 18 and 19 at once"
+steps = 400
+pr = [5]
+weekly = [5, 6, 10]
+fired = ["window_crashes", "total_crashes"]
+
+[[row]]
+row = 24
+what = "a voter that gives another its log crashes"
+steps = 400
+pr = [10]
+weekly = [10, 21, 28]
+fired = ["donor_crashes"]
+
+[[mutant]]
+name = "ack-before-durable"
+what = "a follower acknowledges what its journal has not"
+file = "crates/coord-consensus/src/frames/machine.rs"
+old = '''
+                self.after(ballot.leader, message);
+            }
+            if !self.updates'''
+new = '''
+                self.say(ballot.leader, message);
+            }
+            if !self.updates'''
+row = 9
+steps = 400
+seed = 1
+
+[[mutant]]
+name = "ahead-before-durable"
+what = "a vote ahead leaves before it is durable"
+file = "crates/coord-consensus/src/frames/machine.rs"
+old = '''
+        self.after(label.leader, message);'''
+new = '''
+        self.say(label.leader, message);'''
+row = 9
+steps = 400
+seed = 1
+
+[[mutant]]
+name = "report-before-durable"
+what = "a report leaves before the promise and the log are durable"
+file = "crates/coord-consensus/src/frames/machine.rs"
+old = '''
+        self.after(ballot.leader, message);
+    }
+
+    fn on_report'''
+new = '''
+        self.say(ballot.leader, message);
+    }
+
+    fn on_report'''
+row = 9
+steps = 400
+seed = 1
+
+[[mutant]]
+name = "leader-counts-early"
+what = "a leader counts itself for what its journal has not"
+file = "crates/coord-consensus/src/frames/machine.rs"
+old = '''
+                self.then.push(Then::Journaled(label, end));'''
+new = '''
+                self.carry_out(Then::Journaled(label, end));'''
+row = 9
+steps = 400
+seed = 2
+
+[[mutant]]
+name = "sync-before-bound"
+what = "a Sync leaves before its ballot is bound durably"
+file = "crates/coord-consensus/src/frames/machine.rs"
+old = '''
+        self.then.push(Then::Bound(ballot));'''
+new = '''
+        self.carry_out(Then::Bound(ballot));'''
+row = 9
+steps = 400
+seed = 1
+
+[[mutant]]
+name = "tails-left-out"
+what = "a report leaves out what the voter voted for ahead"
+file = "crates/coord-consensus/src/frames/machine.rs"
+old = '''
+                tail: report.tail.clone(),'''
+new = '''
+                tail: Vec::new(),'''
+row = 9
+steps = 400
+seed = 3
