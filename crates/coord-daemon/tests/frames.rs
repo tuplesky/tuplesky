@@ -8,8 +8,9 @@ use coord_collector::wire::{
 };
 use coord_collector::{KIND_EVIDENCE, KIND_RELEASE, MonotonicMillis, ReadOutcomeV1};
 use coord_consensus::frames::machine::Limits;
-use coord_consensus::frames::replica::{Replica, ReplicaConfig};
-use coord_consensus::frames::wire::{FrameMessage, Place};
+use coord_consensus::frames::replica::{Replica, ReplicaConfig, start_of};
+use coord_consensus::frames::rows::{EntriesRowV1, LogRowV1};
+use coord_consensus::frames::wire::{FrameMessage, LogEntry, Place};
 use coord_consensus::{ConfigurationIdentity, ProtocolMessage, ReplicaRole};
 use coord_core::effect::{BootId, PeerId};
 use coord_core::event::PeerProvenance;
@@ -819,6 +820,19 @@ fn a_counted_store_is_known_before_the_turn_ends() {
         w.repair();
         w.down = Some(2);
         let next = w.voters[1].ballot();
+        // It promised the ballot before: moving to another one ends a turn.
+        let (from, asked, asks) = campaign_of(&w, 1, next.number);
+        assert_eq!(asked, next);
+        let out = w.voters[0].on_peer(from, asks).expect("driven");
+        w.carry(0, out);
+        w.flush(0);
+        w.peers.clear();
+        let known = |w: &Cluster| {
+            let gated = w.voters[0].node().applier().read_view().unwrap();
+            let row = coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(2), inc());
+            row.unwrap().map(|row| row.store)
+        };
+        assert_eq!(known(&w), None);
         let out = w.voters[1].resend_proposals().expect("resent");
         w.carry(1, out);
         w.flush(1);
@@ -855,13 +869,64 @@ fn a_counted_store_is_known_before_the_turn_ends() {
         let counted = w.voters[2].node().machine().identity().store;
         for _ in 0..2 {
             say(&mut w, StoreInstanceId([0x77; 16]));
-            let gated = w.voters[0].node().applier().read_view().unwrap();
-            let row = coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(2), inc());
-            assert_eq!(row.unwrap().map(|row| row.store), Some(counted));
-            drop(gated);
+            assert_eq!(known(&w), Some(counted));
             w.restart(0);
         }
     }
+}
+
+/// A voter that crashed within a large install starts from the staged rows of its
+/// log row's ballot, whatever others there are, and moves them.
+#[test]
+fn a_voter_starts_from_staged_rows() {
+    let start = coord_types::ids::ExecutionPosition::ZERO;
+    let mut place = start_of(&DOMAIN, start);
+    let (first, mut parts) = (place, Vec::new());
+    for sequence in 1..=3 {
+        let entries = vec![LogEntry::Nothing(command(sequence))];
+        let after = place;
+        place = after.after(&entries).unwrap();
+        let accepted = Some(ballot());
+        let row = EntriesRowV1 {
+            before: after.digest,
+            entries,
+            accepted,
+        };
+        parts.push((after, row));
+    }
+    let log = LogRowV1 {
+        label: ballot(),
+        start: first,
+        accepted: place,
+        staged: Some(parts[1].0),
+    };
+    let other = Ballot {
+        number: 7,
+        ..ballot()
+    };
+    let part = |i: usize| (parts[i].0.position, parts[i].1.clone());
+    let staged = [(ballot(), 1), (ballot(), 2), (other, 0)];
+    let staged = staged.map(|(ballot, i)| (ballot, part(i).0, part(i).1));
+    let config = ReplicaConfig {
+        identity: identity(1),
+        frontend: FRONTEND,
+        capacity: 256,
+        start,
+        limits: Limits::default(),
+    };
+    let rows = vec![part(0)];
+    let replica = Replica::restore(config, (other, start), &log, rows, staged.to_vec());
+    let replica = replica.expect("a log");
+    let log: Vec<_> = replica.machine().entries().iter().collect();
+    assert_eq!(
+        log,
+        parts.iter().flat_map(|p| &p.1.entries).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        replica.machine().journaled(),
+        1,
+        "the others are being moved"
+    );
 }
 
 /// Reviews' case on #496: a turn is larger than a journal record.
