@@ -297,6 +297,19 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
         after: at(after),
         log: start(),
     };
+    // The start's position with another digest: no log has both.
+    let other = Place {
+        digest: Digest32([0xEE; 32]),
+        ..start()
+    };
+    let mut torn_report = report(ballot(3, 1), 40, 0);
+    if let FrameMessage::Report { log: Some(log), .. } = &mut torn_report {
+        log.accepted = other;
+    }
+    let mut torn_sync = sync(ballot(3, 1), 40);
+    if let FrameMessage::Sync { through, .. } = &mut torn_sync {
+        *through = other;
+    }
     for good in [
         ahead(at(1), digests(MAX_TAIL)),
         ahead(ExecutionPosition::MAX, digests(1)),
@@ -324,6 +337,8 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
         sync(ballot(4, 2), 40),
         sync(ballot(3, 1), 39),
         ask(40),
+        torn_report,
+        torn_sync,
     ] {
         assert!(!bad.is_well_formed(), "{bad:?}");
     }

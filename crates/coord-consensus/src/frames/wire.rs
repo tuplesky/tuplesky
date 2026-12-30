@@ -40,6 +40,12 @@ pub struct Place {
 }
 
 impl Place {
+    /// Whether one log can have both places, this one no later than `end`: at
+    /// one position it has one digest.
+    fn can_precede(&self, end: &Place) -> bool {
+        self.position < end.position || self == end
+    }
+
     /// Where the log is after `entries` follow this place, or `None` past the
     /// last position there is.
     pub fn after(&self, entries: &[LogEntry]) -> Option<Place> {
@@ -243,7 +249,7 @@ impl FrameMessage {
             } => {
                 super::voter::is_above(ballot, label)
                     && log.as_ref().is_none_or(|log| {
-                        log.start.position <= log.accepted.position
+                        log.start.can_precede(&log.accepted)
                             && log.tail.len() <= MAX_TAIL
                             && ends(&log.accepted.position, log.tail.len())
                     })
@@ -254,7 +260,7 @@ impl FrameMessage {
                 start,
                 through,
                 ..
-            } => super::voter::is_above(ballot, source) && start.position <= through.position,
+            } => super::voter::is_above(ballot, source) && start.can_precede(through),
             FrameMessage::PartRequest { after, log } => *after < log.position,
         }
     }
