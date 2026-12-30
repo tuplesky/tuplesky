@@ -2748,6 +2748,11 @@ fn voters_behind_a_lost_candidate_elect_a_leader() {
 /// The same with one voter lost of three (task-d179): the leader executes
 /// five commands its followers hear no commit of, restarts, campaigns, and
 /// is lost again once both promised it.
+///
+/// r1 misses the five proposals too, so they are decided by r0 and r2, on
+/// the slow path. At three voters r1 would otherwise learn a fast decision
+/// from the proposal and its own vote, execute as far as r0, and wait for
+/// nobody.
 #[test]
 fn the_followers_of_a_leader_lost_twice_elect_a_leader() {
     let mut cluster = Cluster::new(43);
@@ -2756,20 +2761,21 @@ fn the_followers_of_a_leader_lost_twice_elect_a_leader() {
         cluster.settle();
     }
     cluster.drop_committed = vec![(0, 1), (0, 2)];
+    cluster.drop_proposals = vec![(0, 1)];
     for n in 20..25u64 {
         cluster.admit(n + 1, 1);
         cluster.settle();
     }
     cluster.crash(0);
     cluster.revive(0, quorum(ballot(0, 0)));
-    assert_eq!(cluster.nodes[0].executed.len(), 25);
+    let executed: Vec<usize> = cluster.nodes.iter().map(|n| n.executed.len()).collect();
+    assert_eq!(executed, [25, 20, 20]);
     cluster.cut = vec![(1, 0), (2, 0)];
     cluster.campaign(0, ballot(1, 0));
     cluster.settle();
     cluster.crash(0);
     cluster.cut.clear();
     for i in [1usize, 2] {
-        assert_eq!(cluster.nodes[i].executed.len(), 20, "node {i}");
         assert_eq!(
             cluster.nodes[i].follower().ballots().promised(),
             ballot(1, 0),
@@ -2787,6 +2793,11 @@ fn the_followers_of_a_leader_lost_twice_elect_a_leader() {
     for i in [1usize, 2] {
         assert_eq!(cluster.nodes[i].executed.len(), 26, "node {i}");
         assert_eq!(cluster.nodes[i].executed.last(), Some(&next), "node {i}");
+        assert_eq!(
+            cluster.nodes[i].executed[..25],
+            cluster.nodes[0].executed[..25],
+            "node {i} executed what r0 did, in its order"
+        );
     }
 }
 
