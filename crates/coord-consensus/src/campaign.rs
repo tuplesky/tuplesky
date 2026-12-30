@@ -97,8 +97,7 @@ pub struct Campaign {
     /// (`recovery/premises.rs`).
     #[cfg(debug_assertions)]
     asked: Option<Asked>,
-    /// How many selections it made, for a test to tell one from the next.
-    #[cfg(debug_assertions)]
+    /// How many selections it made, to tell one from the next.
     made: u64,
 }
 
@@ -126,7 +125,6 @@ impl Campaign {
             kept_by_drop: 0,
             #[cfg(debug_assertions)]
             asked: None,
-            #[cfg(debug_assertions)]
             made: 0,
         }
     }
@@ -668,8 +666,8 @@ impl Campaign {
                 {
                     let (config, sources) = (&self.answers.config, &self.sources);
                     self.asked = Some(Asked::new(config, sources, self.rules, &_held));
-                    self.made += 1;
                 }
+                self.made = self.made.saturating_add(1);
                 let counts = last.into_inner();
                 self.selected_past_unreported = counts.unreported.get() > 0;
                 self.selected_past_undecided = counts.unreported_undecided.get() > 0;
@@ -724,8 +722,6 @@ impl Campaign {
 
     /// How many selections it made: one that waits for a payload can be made
     /// again from more reports, or under task-d121's rule.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
     pub const fn made(&self) -> u64 {
         self.made
     }

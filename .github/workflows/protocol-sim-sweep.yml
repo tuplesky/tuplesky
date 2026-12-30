@@ -23,7 +23,10 @@
 # commands (`answer-on-release`, below every command, since a row checks
 # what its unmarked commands learned) and task-d102's relay and proposal
 # frames (`relay`, a share of the marked commands, and `frames`), each in
-# parts per million; the weekly run leaves them off.
+# parts per million. The Friday run marks half the commands, with the rule
+# off: row 10's seed 949 at five voters (task-d178) fails only with some
+# marked, and no weekly run had any but `relayed_rows`. The other weekly
+# runs leave all three off.
 #
 # Each job first checks that its `--exact` name lists a test: with a name
 # that matches nothing, libtest runs no test and passes, so a row renamed
@@ -103,11 +106,13 @@ on:
         default: ""
   schedule:
     # Weekly with the rule off (Sundays 04:41 UTC), apart from CI's Monday
-    # run, and weekly with the rule on (Wednesdays 04:41 UTC). A job reads
+    # run, weekly with the rule on (Wednesdays 04:41 UTC), and weekly with
+    # the rule off and answers on release (Fridays 04:41 UTC). A job reads
     # which one started it from `github.event.schedule`, so a change to
-    # the Wednesday line must change the expressions that name it.
+    # the Wednesday or Friday line must change the expressions that name it.
     - cron: "41 4 * * 0"
     - cron: "41 4 * * 3"
+    - cron: "41 4 * * 5"
   # GitHub takes `schedule` and `workflow_dispatch` only from the default
   # branch, so these two start the copy on `main`. A schedule sweeps
   # `main` itself, and a dispatch its `ref` input, `main` by default.
@@ -142,6 +147,9 @@ env:
   DECIDE_NOTHING: ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && '1' || '' }}
   # "1" where this run has the simulator's fence off, empty otherwise.
   FENCE_OFF: ${{ inputs.fence_off && '1' || '' }}
+  # The share of commands answered on release, in parts per million: a
+  # dispatch's own, half in the Friday run, and otherwise empty for none.
+  ANSWER_ON_RELEASE: ${{ inputs.answer-on-release || (github.event.schedule == '41 4 * * 5' && '500000' || '') }}
 
 jobs:
   # A rule-on run of a simulator that doesn't read the rule's variable
@@ -183,7 +191,7 @@ jobs:
           fi
 
   sweep:
-    name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}${{ inputs.fence_off && ', fence off' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
+    name: row ${{ matrix.row }} (${{ matrix.catch-up }}, peer-ack loss ${{ matrix.peer-ack-loss || 'of the row' }}${{ inputs.fence_off && ', fence off' || '' }}${{ (inputs.answer-on-release || github.event.schedule == '41 4 * * 5') && format(', answers on release {0} ppm', inputs.answer-on-release || '500000') || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
     needs: preflight
     runs-on: ubuntu-24.04
@@ -249,7 +257,6 @@ jobs:
           NO_CATCH_UP: ${{ matrix.catch-up == 'no-catch-up' && '1' || '' }}
           ROW: ${{ matrix.row }}
           PEER_ACK_LOSS: ${{ matrix.peer-ack-loss }}
-          ANSWER_ON_RELEASE: ${{ inputs.answer-on-release }}
           RELAY: ${{ inputs.relay }}
           FRAMES: ${{ inputs.frames }}
         run: |
@@ -286,7 +293,9 @@ jobs:
 
   checked:
     name: ${{ matrix.test == '' && inputs.checked_test || matrix.name }}${{ matrix.slice && format(', slice {0} of {1}', matrix.slice, matrix.slices) || '' }} (debug checks${{ inputs.fence_off && ', fence off' || '' }}, rule ${{ (inputs.decide_nothing || github.event.label.name == 'run-sweep-rule-on' || github.event.schedule == '41 4 * * 3') && 'on' || 'off' }})
-    if: github.event_name != 'pull_request' || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
+    # Not on Fridays: these jobs take no marked commands (a few tests set
+    # their own), so they would only repeat Sunday's.
+    if: (github.event_name != 'pull_request' && github.event.schedule != '41 4 * * 5') || github.event.label.name == 'run-sweep' || github.event.label.name == 'run-sweep-rule-on'
     needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 120
