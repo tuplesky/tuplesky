@@ -616,7 +616,8 @@ impl<P: Persistence> Voter<P> {
         // down and campaigning through [`Voter::campaign`] goes above the
         // refused ballot; the refused voter promises and follows. It costs
         // an election per refused campaign, bounded because the refused
-        // voter does not campaign again until it has caught up.
+        // voter then has this leader to follow, and holds its campaigns
+        // back while it catches up (`Follower::campaign`).
         if self.leads()
             && self
                 .node

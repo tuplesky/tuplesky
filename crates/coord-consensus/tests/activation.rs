@@ -2669,6 +2669,252 @@ fn a_refused_replica_campaigns_again_once_it_executed_as_far_as_the_refuser() {
     assert!(matches!(cluster.nodes[2].role, Some(Role::Leader(_))));
 }
 
+/// What `campaign` was held back for at node `i` since this was last
+/// asked: how far it had executed, and how far it waits to.
+fn held_back(cluster: &mut Cluster, i: usize) -> Vec<(u64, u64)> {
+    cluster.nodes[i]
+        .follower_mut()
+        .take_rejections()
+        .iter()
+        .filter_map(|x| match x {
+            FollowerRejection::BehindVoters { executed, needed } => {
+                Some((executed.get(), needed.get()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The voters behind a candidate that is lost elect a leader (task-d179).
+///
+/// Of five voters, r1 alone executes the last five commands r0 decided:
+/// the others hold them and hear no commit. r0 is lost. r1 campaigns, the
+/// others promise it, and it is lost before it hears one of them. Each of
+/// the three left then waited to execute as far as r1 had, which none of
+/// them could bring the others to, and no voter campaigned again: two lost
+/// voters of five stopped the domain.
+#[test]
+fn voters_behind_a_lost_candidate_elect_a_leader() {
+    let mut cluster = Cluster::with_voters(41, 1_024, 5);
+    for n in 0..20u64 {
+        cluster.admit(n + 1, 1);
+        cluster.settle();
+    }
+    cluster.drop_committed = vec![(0, 2), (0, 3), (0, 4)];
+    for n in 20..25u64 {
+        cluster.admit(n + 1, 1);
+        cluster.settle();
+    }
+    let executed = |cluster: &Cluster| -> Vec<usize> {
+        cluster.nodes.iter().map(|n| n.executed.len()).collect()
+    };
+    assert_eq!(executed(&cluster), [25, 25, 20, 20, 20]);
+    cluster.crash(0);
+    cluster.cut = vec![(2, 1), (3, 1), (4, 1)];
+    cluster.campaign(1, ballot(1, 1));
+    cluster.settle();
+    assert!(!matches!(cluster.nodes[1].role, Some(Role::Leader(_))));
+    cluster.crash(1);
+    cluster.cut.clear();
+
+    // Each holds its first campaign back, for what r1 had executed.
+    for i in 2..5usize {
+        assert_eq!(
+            cluster.nodes[i].follower().ballots().promised(),
+            ballot(1, 1),
+            "node {i} promised r1"
+        );
+        cluster.campaign(i, ballot(i as u64, i as u8));
+        cluster.settle();
+        assert_eq!(held_back(&mut cluster, i), [(20, 25)], "node {i}");
+    }
+    // Nothing came of the wait, so the next goes ahead, and wins.
+    cluster.campaign(2, ballot(5, 2));
+    cluster.settle();
+    assert!(matches!(cluster.nodes[2].role, Some(Role::Leader(_))));
+    let next = cluster.admit(1_000, 1);
+    cluster.settle();
+    for i in 2..5usize {
+        assert_eq!(cluster.nodes[i].executed.len(), 26, "node {i}");
+        assert_eq!(cluster.nodes[i].executed.last(), Some(&next), "node {i}");
+        assert_eq!(
+            cluster.nodes[i].executed[..25],
+            cluster.nodes[1].executed[..25],
+            "node {i} executed what r1 did, in its order"
+        );
+    }
+}
+
+/// The same with one voter lost of three (task-d179): the leader executes
+/// five commands its followers hear no commit of, restarts, campaigns, and
+/// is lost again once both promised it.
+///
+/// r1 misses the five proposals too, so they are decided by r0 and r2, on
+/// the slow path. At three voters r1 would otherwise learn a fast decision
+/// from the proposal and its own vote, execute as far as r0, and wait for
+/// nobody.
+#[test]
+fn the_followers_of_a_leader_lost_twice_elect_a_leader() {
+    let mut cluster = Cluster::new(43);
+    for n in 0..20u64 {
+        cluster.admit(n + 1, 1);
+        cluster.settle();
+    }
+    cluster.drop_committed = vec![(0, 1), (0, 2)];
+    cluster.drop_proposals = vec![(0, 1)];
+    for n in 20..25u64 {
+        cluster.admit(n + 1, 1);
+        cluster.settle();
+    }
+    cluster.crash(0);
+    cluster.revive(0, quorum(ballot(0, 0)));
+    let executed: Vec<usize> = cluster.nodes.iter().map(|n| n.executed.len()).collect();
+    assert_eq!(executed, [25, 20, 20]);
+    cluster.cut = vec![(1, 0), (2, 0)];
+    cluster.campaign(0, ballot(1, 0));
+    cluster.settle();
+    cluster.crash(0);
+    cluster.cut.clear();
+    for i in [1usize, 2] {
+        assert_eq!(
+            cluster.nodes[i].follower().ballots().promised(),
+            ballot(1, 0),
+            "node {i} promised r0"
+        );
+        cluster.campaign(i, ballot(1 + i as u64, i as u8));
+        cluster.settle();
+        assert_eq!(held_back(&mut cluster, i), [(20, 25)], "node {i}");
+    }
+    cluster.campaign(1, ballot(4, 1));
+    cluster.settle();
+    assert!(matches!(cluster.nodes[1].role, Some(Role::Leader(_))));
+    let next = cluster.admit(1_000, 1);
+    cluster.settle();
+    for i in [1usize, 2] {
+        assert_eq!(cluster.nodes[i].executed.len(), 26, "node {i}");
+        assert_eq!(cluster.nodes[i].executed.last(), Some(&next), "node {i}");
+        assert_eq!(
+            cluster.nodes[i].executed[..25],
+            cluster.nodes[0].executed[..25],
+            "node {i} executed what r0 did, in its order"
+        );
+    }
+}
+
+/// A refusal starts the wait again, and so does anything executed during
+/// it (task-d179): a voter that one still up refuses campaigns at most
+/// every second time it is due, and one that is catching up waits.
+#[test]
+fn a_refusal_or_progress_starts_the_wait_on_a_voter_ahead_again() {
+    let mut cluster = Cluster::new(53);
+    for n in 0..10u64 {
+        cluster.admit(n + 1, 1);
+        cluster.settle();
+    }
+    cluster.crash(2);
+    for n in 10..15u64 {
+        cluster.admit(n + 1, 1);
+        cluster.settle();
+    }
+    cluster.revive(2, quorum(ballot(0, 0)));
+    // r2 hears nobody, and nobody hears it: only what the test hands it.
+    cluster.cut = vec![(0, 2), (1, 2), (2, 0), (2, 1)];
+    let refused = |cluster: &mut Cluster, b: Ballot, at: u64| {
+        let refusal = ProtocolMessage::PromiseRefused {
+            ballot: b,
+            replica: r(1),
+            executed: ExecutionPosition::new(at).unwrap(),
+        };
+        let effects = cluster.nodes[2].step(peer_event(r(1), refusal));
+        cluster.handle(2, effects);
+    };
+    let promised = |cluster: &Cluster| cluster.nodes[2].follower().ballots().promised();
+
+    cluster.campaign(2, ballot(1, 2));
+    refused(&mut cluster, ballot(1, 2), 15);
+    // Held back once, and then it goes ahead.
+    cluster.campaign(2, ballot(2, 2));
+    assert_eq!(held_back(&mut cluster, 2), [(10, 15)]);
+    assert_eq!(promised(&cluster), ballot(1, 2));
+    cluster.campaign(2, ballot(3, 2));
+    cluster.settle();
+    assert_eq!(held_back(&mut cluster, 2), []);
+    assert_eq!(promised(&cluster), ballot(3, 2));
+    // Refused again, at a position it already waited for: held back again.
+    refused(&mut cluster, ballot(3, 2), 15);
+    cluster.campaign(2, ballot(4, 2));
+    assert_eq!(held_back(&mut cluster, 2), [(10, 15)]);
+    assert_eq!(promised(&cluster), ballot(3, 2));
+
+    // r1 leads, r2 follows it and executes some of what it lacks, still
+    // short of a position no voter will reach here.
+    refused(&mut cluster, ballot(3, 2), 1_000);
+    cluster.cut.clear();
+    cluster.campaign(2, ballot(5, 2));
+    refused(&mut cluster, ballot(5, 2), 1_000);
+    held_back(&mut cluster, 2);
+    cluster.campaign(2, ballot(6, 2));
+    assert_eq!(held_back(&mut cluster, 2), [(10, 1_000)]);
+    cluster.campaign(1, ballot(7, 1));
+    cluster.settle();
+    cluster.admit(1_000, 1);
+    cluster.settle();
+    let now = cluster.nodes[2].executed.len() as u64;
+    assert!(now > 10, "r2 executed {now}");
+    // It moved, so it waits again before it goes ahead.
+    cluster.campaign(2, ballot(8, 2));
+    assert_eq!(held_back(&mut cluster, 2), [(now, 1_000)]);
+    cluster.campaign(2, ballot(9, 2));
+    assert_eq!(held_back(&mut cluster, 2), []);
+    assert_eq!(promised(&cluster), ballot(9, 2));
+}
+
+/// So does a promise to a candidate ahead, at a position already waited
+/// for (task-d179, Gemini on #491): the voter that refuses a campaign leads
+/// again above it, and its `NewLeader` can arrive before its refusal, which
+/// then finds no campaign to stop.
+#[test]
+fn a_promise_to_a_voter_ahead_starts_the_wait_again() {
+    let mut cluster = Cluster::new(53);
+    for n in 0..10u64 {
+        cluster.admit(n + 1, 1);
+        cluster.settle();
+    }
+    cluster.cut = vec![(0, 2), (1, 2), (2, 0), (2, 1)];
+    let at = ExecutionPosition::new(15).unwrap();
+    let hear = |cluster: &mut Cluster, message: ProtocolMessage| {
+        let effects = cluster.nodes[2].step(peer_event(r(1), message));
+        cluster.handle(2, effects);
+        cluster.settle();
+    };
+    let asked = |b: Ballot| ProtocolMessage::NewLeader {
+        ballot: b,
+        executed: at,
+        store: coord_types::ids::StoreInstanceId(r(1).0),
+    };
+    let refused = |b: Ballot| ProtocolMessage::PromiseRefused {
+        ballot: b,
+        replica: r(1),
+        executed: at,
+    };
+    let promised = |cluster: &Cluster| cluster.nodes[2].follower().ballots().promised();
+
+    hear(&mut cluster, asked(ballot(1, 1)));
+    cluster.campaign(2, ballot(2, 2));
+    assert_eq!(held_back(&mut cluster, 2), [(10, 15)]);
+    cluster.campaign(2, ballot(3, 2));
+    cluster.settle();
+    assert_eq!(promised(&cluster), ballot(3, 2), "it goes ahead");
+
+    hear(&mut cluster, asked(ballot(4, 1)));
+    hear(&mut cluster, refused(ballot(3, 2)));
+    assert_eq!(promised(&cluster), ballot(4, 1));
+    held_back(&mut cluster, 2);
+    cluster.campaign(2, ballot(5, 2));
+    assert_eq!(held_back(&mut cluster, 2), [(10, 15)]);
+    assert_eq!(promised(&cluster), ballot(4, 1));
+}
+
 /// A leader keeps the highest of the Syncs ahead of it, and only from
 /// their ballots' leaders (task-d05).
 ///

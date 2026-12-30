@@ -3,6 +3,24 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: losing the voter furthest ahead no longer stops elections
+
+In alpha.2 and before, a domain could stay without a leader with a
+majority of its voters up (task-d179).
+
+- **When.** The voter that had executed furthest campaigned, the others
+  promised it, and it was lost before it led. Each of the others then
+  waited to execute as far as it had, which only it could bring them to.
+  It took two lost voters of five, or one of three where a leader
+  restarted, campaigned and was lost again.
+- **Seeing it on alpha.2.** The voters that are up log `BehindVoters`,
+  with the same `executed` each time, and none of them leads.
+- **What to do on alpha.2.** Bring the lost voter back, or restart one of
+  the voters that are up. A restart clears the wait.
+- **Now.** A voter ends the wait by itself when it is due to campaign a
+  second time and has executed nothing in between, so the domain elects a
+  leader a few seconds later than otherwise.
+
 ## After alpha.2: a voter that cannot catch up is marked for replacement
 
 When a voter's catch-up reserve runs its 10 minutes and the voter is
