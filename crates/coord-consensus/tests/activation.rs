@@ -566,6 +566,11 @@ impl Cluster {
                 let Some(Role::Follower(follower)) = self.nodes[i].role.take() else {
                     unreachable!()
                 };
+                assert_eq!(
+                    follower.halted(),
+                    None,
+                    "node {i} leads though it is halted"
+                );
                 let decision = follower.won().cloned().unwrap();
                 self.selection_reads[i] = follower.campaign_selection_reads();
                 let q = follower.quorum().clone();
@@ -11043,6 +11048,540 @@ fn a_payload_arriving_while_a_sync_marker_is_in_flight_installs_nothing() {
     );
 }
 
+/// `f`, r1, campaigns for `b` under task-d121's rule, its promise durable, and
+/// has r2's promise and report: `entries`, synchronized to `synced`. What the
+/// last page led to is returned, not made durable.
+fn campaign_with_report(
+    f: &mut Follower,
+    synced: Ballot,
+    b: Ballot,
+    entries: Vec<coord_consensus::ReportEntry>,
+) -> Vec<Effect> {
+    f.set_selection_rules(DECIDE_NOTHING);
+    let effects = f.campaign(b);
+    for e in durable_events(&effects) {
+        f.step(e);
+    }
+    answer_campaign(f, 2, synced, b, entries)
+}
+
+/// `voter`'s promise and report of `campaign_with_report`.
+fn answer_campaign(
+    f: &mut Follower,
+    voter: u8,
+    synced: Ballot,
+    ballot: Ballot,
+    entries: Vec<coord_consensus::ReportEntry>,
+) -> Vec<Effect> {
+    let replica = r(voter);
+    let store = coord_types::ids::StoreInstanceId(replica.0);
+    let promise = ProtocolMessage::Promise {
+        ballot,
+        synced,
+        replica,
+        store,
+    };
+    f.step(peer_event(replica, promise));
+    let report = RecoveryReport {
+        replica,
+        ballot,
+        committed_ballot: synced,
+        entries,
+    };
+    let mut effects = Vec::new();
+    for page in coord_consensus::paginate(&report, store, coord_consensus::MAX_PAGE_ENTRIES) {
+        effects.extend(f.step(peer_event(replica, ProtocolMessage::ReportPage(page))));
+    }
+    effects
+}
+
+/// task-d121 (review of #487): an entry of an older Sync isn't installed over
+/// what a candidate's own selection has of its command.
+///
+/// b1's Sync left D as nothing, after z, whose payload isn't here yet. The
+/// candidate holds D with its payload, and its selection carries D with those
+/// facts, from a voter of b2. z's payload arrived once the selection was
+/// bound: D's nothing was installed over D, and the payload it had bound by
+/// was gone as it took the lead. It never proposed D. Once the campaign is
+/// lost, the entry installs.
+#[test]
+fn a_payload_arriving_while_a_bound_selection_is_in_flight_installs_no_older_nothing() {
+    for lost in [false, true] {
+        a_payload_arrives_for_an_older_nothing(lost);
+    }
+}
+
+fn a_payload_arrives_for_an_older_nothing(lost: bool) {
+    let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 1));
+    let (mut f, d) = follower_with_x_promised(b1);
+    let facts = f.payload(&d).unwrap().admission_digest();
+    let (z, admit_z) = admission(2, 2);
+    let payload_z = payload_record(admit_z);
+    let mut nothing = sync_entry(d, Phase::Accept, coord_consensus::NOTHING_ADMISSION);
+    nothing.deps = vec![z];
+    let older = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([
+            (
+                z,
+                sync_entry(z, Phase::Accept, payload_z.admission_digest()),
+            ),
+            (d, nothing),
+        ]),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(older)));
+    assert_eq!(f.ballots().synced(), b1);
+
+    let report = coord_consensus::ReportEntry {
+        admission: Some(facts),
+        ..accepted_entry(d, &[])
+    };
+    let bound = campaign_with_report(&mut f, b2, b3, vec![report]);
+    let campaign = f.campaign_state().expect("campaigning");
+    assert!(campaign.binding().is_some() && !campaign.is_durable());
+    assert_eq!(
+        campaign.decision().unwrap().entries[&d].admission,
+        Some(facts)
+    );
+
+    let installs = f.step(peer_event(
+        r(0),
+        ProtocolMessage::PayloadResponse {
+            command: z,
+            payload: payload_z,
+        },
+    ));
+    assert_eq!(f.table().record(&d).unwrap().payload, Some(facts));
+    if lost {
+        let promise = ProtocolMessage::NewLeader {
+            ballot: ballot(4, 0),
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        };
+        drive_durable(&mut f, peer_event(r(0), promise));
+        assert!(f.campaign_state().is_none());
+    }
+    for effects in [bound, installs] {
+        for e in durable_events(&effects) {
+            drive_durable(&mut f, e);
+        }
+    }
+    if lost {
+        assert!(f.table().record(&d).unwrap().is_nothing());
+        assert!(f.payload(&d).is_none());
+        return;
+    }
+    assert_eq!(f.ballots().synced(), b3);
+    let record = f.table().record(&d).expect("held");
+    assert_eq!(record.payload, Some(facts), "D as the selection has it");
+    assert!(f.payload(&d).is_some());
+}
+
+/// The other way an older Sync's entry waits on a selection (review of #487):
+/// b1's Sync has D as the voter holds it, after z, and the selection names
+/// other facts, whose payload the campaign waits for. z's payload arrives, and
+/// D's entry waits for the selected facts too. It installs once the campaign
+/// is lost, though nothing else changes D then.
+#[test]
+fn an_older_syncs_entry_that_waited_for_the_selected_facts_installs_once_the_campaign_is_lost() {
+    let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 1));
+    let (mut f, d) = follower_with_x_promised(b1);
+    let facts = f.payload(&d).unwrap().admission_digest();
+    let (z, admit_z) = admission(2, 2);
+    let payload_z = payload_record(admit_z);
+    let mut entry = sync_entry(d, Phase::Accept, facts);
+    entry.deps = vec![z];
+    let first = sync_entry(z, Phase::Accept, payload_z.admission_digest());
+    let older = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([(z, first), (d, entry)]),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(older)));
+    let report = coord_consensus::ReportEntry {
+        admission: Some(Digest32([7; 32])),
+        ..accepted_entry(d, &[])
+    };
+    campaign_with_report(&mut f, b2, b3, vec![report]);
+    let answer = ProtocolMessage::PayloadResponse {
+        command: z,
+        payload: payload_z,
+    };
+    drive_durable(&mut f, peer_event(r(0), answer));
+    let campaign = f.campaign_state().expect("campaigning");
+    assert!(campaign.decision().is_some() && campaign.binding().is_none());
+    assert_eq!(f.table().phase_of(&z), Some(Phase::Accept));
+    assert_eq!(f.table().phase_of(&d), Some(Phase::PreAccept));
+
+    let promise = ProtocolMessage::NewLeader {
+        ballot: ballot(4, 0),
+        executed: ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    drive_durable(&mut f, peer_event(r(0), promise));
+    assert!(f.campaign_state().is_none());
+    assert_eq!(f.table().phase_of(&d), Some(Phase::Accept));
+    assert_eq!(f.table().record(&d).unwrap().payload, Some(facts));
+}
+
+/// The same where the campaign makes its selection again (review of #487).
+/// b1's Sync has D as nothing, after z. The first selection proposes D again,
+/// for a payload that nobody sends, and D's entry waits as z's payload
+/// arrives. The last voter's report is of a later ballot, which has D as
+/// nothing: so has the next selection, and the entry installs.
+#[test]
+fn an_older_syncs_entry_held_back_for_a_selection_is_examined_under_the_next_one() {
+    let (b1, b2, b3, b4) = (ballot(1, 0), ballot(2, 0), ballot(3, 0), ballot(4, 1));
+    let mut f = standalone(1, 32);
+    let d = admission(1, 1).0;
+    let ((x, admit_x), (z, admit_z)) = (admission(2, 2), admission(3, 3));
+    let (payload_x, payload_z) = (payload_record(admit_x), payload_record(admit_z));
+    let promise = ProtocolMessage::NewLeader {
+        ballot: b1,
+        executed: ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    drive_durable(&mut f, peer_event(r(0), promise));
+    let mut nothing = sync_entry(d, Phase::Accept, coord_consensus::NOTHING_ADMISSION);
+    nothing.deps = vec![z];
+    let first = sync_entry(z, Phase::Accept, payload_z.admission_digest());
+    let older = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([(z, first), (d, nothing)]),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(older)));
+
+    let after_d = coord_consensus::ReportEntry {
+        admission: Some(payload_x.admission_digest()),
+        ..accepted_entry(x, &[d])
+    };
+    let entries = vec![
+        after_d.clone(),
+        coord_consensus::ReportEntry {
+            phase: Phase::PreAccept,
+            payload_present: false,
+            ..accepted_entry(d, &[])
+        },
+    ];
+    campaign_with_report(&mut f, b2, b4, entries);
+    let decided = |f: &Follower| f.campaign_state().unwrap().decision().unwrap().clone();
+    assert!(decided(&f).reproposed.contains(&d));
+    let answer = ProtocolMessage::PayloadResponse {
+        command: z,
+        payload: payload_z,
+    };
+    drive_durable(&mut f, peer_event(r(0), answer));
+    assert_eq!(f.table().phase_of(&z), Some(Phase::Accept));
+    assert_eq!(f.table().phase_of(&d), None);
+
+    // X's payload is still to come, so this one isn't bound yet either.
+    let nothing = coord_consensus::ReportEntry {
+        admission: Some(coord_consensus::NOTHING_ADMISSION),
+        ..accepted_entry(d, &[])
+    };
+    answer_campaign(&mut f, 0, b3, b4, vec![after_d, nothing]);
+    let named = decided(&f).entries.get(&d).and_then(|e| e.admission);
+    assert_eq!(named, Some(coord_consensus::NOTHING_ADMISSION));
+    assert!(f.campaign_state().unwrap().binding().is_none());
+    assert!(f.table().record(&d).is_some_and(|r| r.is_nothing()));
+}
+
+/// An older Sync's entry of a command this voter executed under other facts is
+/// a second decision, and stops the voter while its own selection carries the
+/// command as executed too (review of #487).
+#[test]
+fn an_older_syncs_nothing_for_a_command_executed_under_facts_stops_a_candidate() {
+    let (mut cluster, x, held) = retired_and_forgotten();
+    let rows = dependency_rows(&cluster.nodes[1].storage);
+    let row = rows.into_iter().find(|(c, _)| *c == x).map(|(_, r)| r);
+    assert!(row.is_some());
+    let Some(Role::Follower(mut f)) = cluster.nodes[1].role.take() else {
+        panic!("a follower");
+    };
+    // Past the initial leader's ballot, as the voter has executed.
+    let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 1));
+    let promise = ProtocolMessage::NewLeader {
+        ballot: b1,
+        executed: f.executed_through(),
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    drive_durable(&mut f, peer_event(r(0), promise));
+    let nothing = sync_entry(x, Phase::Accept, coord_consensus::NOTHING_ADMISSION);
+    let older = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([(x, nothing)]),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(older)));
+    assert_eq!(f.halted(), None);
+    assert!(f.executed_rows_wanted().contains(&x));
+    // Decided, so the selection waits for no row of its own.
+    let report = coord_consensus::ReportEntry {
+        phase: Phase::Commit,
+        admission: Some(held),
+        ..accepted_entry(x, &[])
+    };
+    campaign_with_report(&mut f, b2, b3, vec![report]);
+    assert!(f.campaign_state().is_some_and(|c| c.decision().is_some()));
+    f.executed_rows([(x, row)]);
+    assert_eq!(f.halted(), Some(x));
+}
+
+/// A payload that a candidate's selection waited for is an answer to its ask,
+/// though the last Sync names other facts for the command (review of #487).
+/// The candidate asks for the next batch once each ask is answered: counted as
+/// still wanted under the older facts, the command held that up until the
+/// runtime asked again, and was asked for again itself.
+///
+/// Where the candidate holds the command as nothing from a ballot before that
+/// Sync's, the selection needs no payload of it, and none is asked for.
+#[test]
+fn a_payload_taken_for_a_selection_answers_its_ask_over_an_older_syncs_facts() {
+    for held_nothing in [false, true] {
+        a_selection_reproposes_what_an_older_sync_names(held_nothing);
+    }
+}
+
+fn a_selection_reproposes_what_an_older_sync_names(held_nothing: bool) {
+    let (b0, b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 0), ballot(4, 1));
+    let mut f = standalone(1, 32);
+    let (d, admit_d) = admission(1, 1);
+    let (x, admit_x) = admission(2, 2);
+    let (payload_d, payload_x) = (payload_record(admit_d), payload_record(admit_x));
+    let mut older = vec![(b1, Digest32([7; 32]))];
+    if held_nothing {
+        older.insert(0, (b0, coord_consensus::NOTHING_ADMISSION));
+    }
+    for (ballot, admission) in older {
+        let promise = ProtocolMessage::NewLeader {
+            ballot,
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        };
+        drive_durable(&mut f, peer_event(r(0), promise));
+        let sync = SyncDecision {
+            ballot,
+            source_ballot: self::ballot(0, 0),
+            entries: BTreeMap::from([(d, sync_entry(d, Phase::Accept, admission))]),
+            reproposed: BTreeSet::new(),
+            counted: Default::default(),
+            nothing: Default::default(),
+        };
+        drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(sync)));
+    }
+    let held = f.table().record(&d).is_some_and(|r| r.is_nothing());
+    assert_eq!(held, held_nothing);
+    assert_eq!(f.missing_payloads(), [d]);
+
+    // b2's voter accepted X after D, and has D's payload under its own facts.
+    let entries = vec![
+        coord_consensus::ReportEntry {
+            admission: Some(payload_x.admission_digest()),
+            ..accepted_entry(x, &[d])
+        },
+        coord_consensus::ReportEntry {
+            phase: Phase::PreAccept,
+            admission: Some(payload_d.admission_digest()),
+            ..accepted_entry(d, &[])
+        },
+    ];
+    campaign_with_report(&mut f, b2, b3, entries);
+    let campaign = f.campaign_state().expect("campaigning");
+    let decision = campaign.decision().expect("selected");
+    assert!(decision.reproposed.contains(&d), "{decision:?}");
+    let mut answers = vec![(x, payload_x, vec![])];
+    if held_nothing {
+        assert_eq!(f.missing_payloads(), [x]);
+    } else {
+        assert_eq!(f.missing_payloads().len(), 2);
+        answers.insert(0, (d, payload_d, vec![x]));
+    }
+    for (command, payload, missing) in answers {
+        let answered = f.payloads_answered();
+        let message = ProtocolMessage::PayloadResponse { command, payload };
+        f.step(peer_event(r(2), message));
+        assert_eq!(f.payloads_answered(), answered + 1);
+        assert_eq!(f.missing_payloads(), missing);
+    }
+    let campaign = f.campaign_state().expect("campaigning");
+    assert!(campaign.binding().is_some());
+}
+
+/// A candidate asks for no payload on account of a proposal held from an
+/// earlier ballot, where its own selection has what it needs of the command
+/// (review of #487). It would drop the answer, count it, and ask again at once
+/// until its ballot was active. It asks again once the campaign is lost.
+#[test]
+fn a_candidate_asks_for_no_payload_of_a_held_proposal_its_selection_overrides() {
+    let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 1));
+    for selected_nothing in [false, true] {
+        let (mut f, d) = follower_with_x_promised(b1);
+        let facts = f.payload(&d).unwrap().admission_digest();
+        // Not here, so what is ordered after it is held.
+        let e = admission(2, 2).0;
+        let sync = SyncDecision {
+            ballot: b1,
+            source_ballot: ballot(0, 0),
+            entries: BTreeMap::new(),
+            reproposed: BTreeSet::from([d]),
+            counted: Default::default(),
+            nothing: Default::default(),
+        };
+        drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(sync)));
+        let proposal = coord_consensus::FastAck {
+            replica: r(0),
+            ballot: b1,
+            command: d,
+            deps: vec![e],
+            paths: Vec::new(),
+            path: coord_consensus::empty_path(),
+            admission: Digest32([7; 32]),
+            seqnum: Some(1),
+        };
+        drive_durable(
+            &mut f,
+            peer_event(r(0), ProtocolMessage::Proposal(proposal)),
+        );
+        // Its turn has come, so it is asked for first.
+        let committed = ProtocolMessage::Committed {
+            ballot: b1,
+            through: 1,
+        };
+        drive_durable(&mut f, peer_event(r(0), committed));
+        assert_eq!(f.missing_payloads(), [d]);
+
+        let admission = if selected_nothing {
+            coord_consensus::NOTHING_ADMISSION
+        } else {
+            facts
+        };
+        let report = coord_consensus::ReportEntry {
+            admission: Some(admission),
+            ..accepted_entry(d, &[])
+        };
+        campaign_with_report(&mut f, b2, b3, vec![report]);
+        let campaign = f.campaign_state().expect("campaigning");
+        assert!(campaign.binding().is_some());
+        let named = campaign.decision().unwrap().entries[&d].admission;
+        assert_eq!(named, Some(admission));
+        assert!(f.missing_payloads().is_empty());
+        assert_eq!(f.missing_payload_count(1), 0);
+        let asks = f.payload_asks();
+        f.request_payloads(r(0));
+        assert_eq!(f.payload_asks(), asks);
+
+        let promise = ProtocolMessage::NewLeader {
+            ballot: ballot(4, 0),
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        };
+        drive_durable(&mut f, peer_event(r(0), promise));
+        assert!(f.campaign_state().is_none());
+        assert_eq!(f.missing_payloads(), [d]);
+    }
+}
+
+/// Gemini on #487: a Sync whose marker is durable after a higher promise
+/// overtook it supersedes the proposals held of its commands from an earlier
+/// ballot, and the facts an earlier Sync named, as one that activates does.
+///
+/// b1's leader proposed D, held for its payload. b2's Sync has D as something
+/// else, still to be installed. Where that was a nothing, the payload was
+/// still asked for, and dropped at every answer. Where the proposal was the
+/// nothing, b2's facts were asked for, and their payload was dropped.
+#[test]
+fn an_overtaken_sync_supersedes_the_proposals_held_from_an_earlier_ballot() {
+    let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 0));
+    let nothing = coord_consensus::NOTHING_ADMISSION;
+    let promise = |ballot| {
+        let message = ProtocolMessage::NewLeader {
+            ballot,
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        };
+        peer_event(r(0), message)
+    };
+    let sync = |ballot, entries: Vec<coord_consensus::SyncEntry>, again| {
+        let decision = SyncDecision {
+            ballot,
+            source_ballot: self::ballot(0, 0),
+            entries: entries.into_iter().map(|e| (e.command, e)).collect(),
+            reproposed: BTreeSet::from([again]),
+            counted: Default::default(),
+            nothing: Default::default(),
+        };
+        peer_event(r(0), ProtocolMessage::Sync(decision))
+    };
+    for proposed_nothing in [false, true] {
+        let mut f = standalone(1, 32);
+        let (d, admit_d) = admission(1, 1);
+        let payload = payload_record(admit_d);
+        let facts = payload.admission_digest();
+        // Not here, so what is ordered after it waits.
+        let e = admission(2, 2).0;
+        let (proposed, selected) = if proposed_nothing {
+            (nothing, facts)
+        } else {
+            (facts, nothing)
+        };
+        drive_durable(&mut f, promise(b1));
+        let mut first = sync_entry(d, Phase::Accept, nothing);
+        first.deps = vec![e];
+        let first = if proposed_nothing {
+            vec![first]
+        } else {
+            vec![]
+        };
+        let again = if proposed_nothing { e } else { d };
+        drive_durable(&mut f, sync(b1, first, again));
+        let proposal = coord_consensus::FastAck {
+            replica: r(0),
+            ballot: b1,
+            command: d,
+            deps: vec![e],
+            paths: Vec::new(),
+            path: coord_consensus::empty_path(),
+            admission: proposed,
+            seqnum: Some(1),
+        };
+        let proposal = peer_event(r(0), ProtocolMessage::Proposal(proposal));
+        drive_durable(&mut f, proposal);
+        assert_eq!(f.missing_payloads().contains(&d), !proposed_nothing);
+
+        drive_durable(&mut f, promise(b2));
+        let mut entry = sync_entry(d, Phase::Accept, selected);
+        entry.deps = vec![e];
+        let marker = f.step(sync(b2, vec![entry], e));
+        drive_durable(&mut f, promise(b3));
+        for e in durable_events(&marker) {
+            drive_durable(&mut f, e);
+        }
+        assert_eq!(f.take_rejections(), [FollowerRejection::SyncSuperseded(b2)]);
+        assert_eq!(f.missing_payloads().contains(&d), proposed_nothing);
+        let answer = ProtocolMessage::PayloadResponse {
+            command: d,
+            payload,
+        };
+        drive_durable(&mut f, peer_event(r(0), answer));
+        assert_eq!(f.payload(&d).is_some(), proposed_nothing);
+        assert!(!f.missing_payloads().contains(&d));
+    }
+}
+
 /// task-d178 (found by the protocol simulator, row 10, five voters, seed
 /// 949, with answers on release): a vote that carries the rows of an
 /// acceptance the Sync marker in flight demotes writes it demoted.
@@ -13423,8 +13962,19 @@ fn install_sync_reproposing(
     entries: Vec<coord_consensus::SyncEntry>,
     reproposed: BTreeSet<CommandId>,
 ) -> Vec<FollowerRejection> {
-    let executed = cluster.nodes[1].executed_through();
-    let effects = cluster.nodes[1].step(peer_event(
+    install_sync_at(cluster, 1, b, entries, reproposed)
+}
+
+/// [`install_sync_reproposing`] at node `i`.
+fn install_sync_at(
+    cluster: &mut Cluster,
+    i: usize,
+    b: Ballot,
+    entries: Vec<coord_consensus::SyncEntry>,
+    reproposed: BTreeSet<CommandId>,
+) -> Vec<FollowerRejection> {
+    let executed = cluster.nodes[i].executed_through();
+    let effects = cluster.nodes[i].step(peer_event(
         b.leader,
         ProtocolMessage::NewLeader {
             ballot: b,
@@ -13432,7 +13982,7 @@ fn install_sync_reproposing(
             store: coord_types::ids::StoreInstanceId([0; 16]),
         },
     ));
-    cluster.handle(1, effects);
+    cluster.handle(i, effects);
     let decision = SyncDecision {
         ballot: b,
         source_ballot: ballot(0, 0),
@@ -13441,10 +13991,10 @@ fn install_sync_reproposing(
         counted: Default::default(),
         nothing: Default::default(),
     };
-    let effects = cluster.nodes[1].step(peer_event(b.leader, ProtocolMessage::Sync(decision)));
-    cluster.handle(1, effects);
-    assert_eq!(cluster.nodes[1].follower().ballots().synced(), b);
-    cluster.nodes[1].follower_mut().take_rejections()
+    let effects = cluster.nodes[i].step(peer_event(b.leader, ProtocolMessage::Sync(decision)));
+    cluster.handle(i, effects);
+    assert_eq!(cluster.nodes[i].follower().ballots().synced(), b);
+    cluster.nodes[i].follower_mut().take_rejections()
 }
 
 /// task-d121, C2: a Sync entry carrying a command as nothing replaces
@@ -14075,17 +14625,7 @@ fn a_decided_nothing_is_refused_after_a_restart_past_its_dependency_row() {
         .expect("the nothing's row");
     let mut delete = coord_consensus::rows::dependency_update(epoch(), &d, &row).unwrap();
     delete.value = None;
-    let barrier = BarrierId {
-        node_generation: ReplicaIncarnation::new(1).unwrap(),
-        boot_id: BootId([0x6d; 16]),
-        sequence: 1,
-    };
-    cluster.nodes[1].storage.submit(PersistBatch {
-        barrier,
-        base: None,
-        updates: vec![delete],
-    });
-    cluster.nodes[1].storage.complete(barrier).unwrap();
+    lose_row(&mut cluster.nodes[1].storage, delete);
     assert!(
         !dependency_rows(&cluster.nodes[1].storage)
             .iter()
@@ -14724,6 +15264,378 @@ fn a_candidate_binds_a_selection_carrying_a_nothing_without_its_payload() {
         Some(coord_consensus::NOTHING_ADMISSION),
         "{decision:?}"
     );
+}
+
+/// Apply `delete`, a row's deletion, to a stopped node's durable rows.
+fn lose_row(storage: &mut StorageModel, delete: coord_core::effect::StoreUpdate) {
+    let barrier = BarrierId {
+        node_generation: ReplicaIncarnation::new(1).unwrap(),
+        boot_id: BootId([0x6d; 16]),
+        sequence: 1,
+    };
+    storage.submit(PersistBatch {
+        barrier,
+        base: None,
+        updates: vec![delete],
+    });
+    storage.complete(barrier).unwrap();
+}
+
+/// What a candidate has of D from an earlier ballot that its table does not
+/// hold yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Older {
+    /// The last Sync it installed has D as nothing.
+    NothingInSync,
+    /// It holds a proposal of D as nothing, in that Sync's ballot.
+    NothingHeld,
+    /// The last Sync it installed has D under facts no later ballot names.
+    FactsInSync,
+    /// The same, with no dependency to wait for but the payload.
+    FactsInSyncFirst,
+    /// The last Sync it installed has D under the facts of the later ballot.
+    /// A crash lost the payload of its own record of D, and left its row.
+    SameFactsInSync,
+    /// The same, but the Sync has D under the facts of the candidate's record.
+    OwnFactsInSync,
+}
+
+impl Older {
+    /// Whether a crash lost the payload of the candidate's record of D.
+    fn payload_lost(self) -> bool {
+        matches!(self, Older::SameFactsInSync | Older::OwnFactsInSync)
+    }
+}
+
+/// task-d121 (Gemini on #487): a candidate still has D as nothing, or under
+/// facts since given up, from an earlier ballot, behind a dependency it lacks.
+/// Its table has no record of D, or one under other facts. Its own selection,
+/// from a voter of a later ballot, carries D. The payload it asks for is taken
+/// when it comes, and the selection is bound. Dropped at every answer for the
+/// older ballot's sake, it was asked for again, and the campaign never bound.
+#[test]
+fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
+    for older in [
+        Older::NothingInSync,
+        Older::NothingHeld,
+        Older::FactsInSync,
+        Older::FactsInSyncFirst,
+        Older::SameFactsInSync,
+        Older::OwnFactsInSync,
+    ] {
+        for other_facts in [false, true] {
+            for reproposed in [false, true] {
+                let case = (older, other_facts, reproposed);
+                let mut cluster = Cluster::new(3);
+                cluster.cut = (0..3u8)
+                    .flat_map(|a| (0..3u8).map(move |b| (a, b)))
+                    .filter(|(a, b)| a != b)
+                    .collect();
+                let d = cluster.admit_presented(1, 1, &[2], 9);
+                if other_facts {
+                    cluster.admit_presented(1, 1, &[1], 10);
+                }
+                // Only voter 0 has E, which D is ordered after.
+                let e = cluster.admit_at(2, 2, &[0]);
+                let x = cluster.admit_at(3, 3, &[1, 2]);
+                cluster.settle();
+                let facts = facts_of(&cluster.nodes[2], &d).unwrap();
+                let facts_x = facts_of(&cluster.nodes[2], &x).unwrap();
+
+                // The candidate's last ballot.
+                let b1 = ballot(1, 0);
+                match older {
+                    Older::NothingHeld => {
+                        // Re-proposed, so its record is kept.
+                        let again = BTreeSet::from([d]);
+                        install_sync_reproposing(&mut cluster, b1, vec![], again);
+                        let effects = cluster.nodes[1].step(peer_event(
+                            b1.leader,
+                            ProtocolMessage::Proposal(coord_consensus::FastAck {
+                                replica: b1.leader,
+                                ballot: b1,
+                                command: d,
+                                deps: vec![e],
+                                paths: Vec::new(),
+                                path: coord_consensus::empty_path(),
+                                admission: coord_consensus::NOTHING_ADMISSION,
+                                seqnum: Some(1),
+                            }),
+                        ));
+                        cluster.handle(1, effects);
+                    }
+                    _ => {
+                        let named = match older {
+                            Older::NothingInSync => coord_consensus::NOTHING_ADMISSION,
+                            Older::SameFactsInSync => facts,
+                            Older::OwnFactsInSync => {
+                                facts_of(&cluster.nodes[1], &d).unwrap_or(facts)
+                            }
+                            _ => Digest32([7; 32]),
+                        };
+                        let mut entry = sync_entry(d, Phase::Accept, named);
+                        if older != Older::FactsInSyncFirst {
+                            entry.deps = vec![e];
+                        }
+                        let again = BTreeSet::from([e]);
+                        install_sync_reproposing(&mut cluster, b1, vec![entry], again);
+                        if older.payload_lost() {
+                            cluster.crash(1);
+                            lose_row(
+                                &mut cluster.nodes[1].storage,
+                                coord_consensus::rows::payload_delete(&d),
+                            );
+                            cluster.revive(1, quorum(b1));
+                        }
+                    }
+                }
+                let table = cluster.nodes[1].follower().table();
+                let held = table.record(&d).and_then(|r| r.payload);
+                assert_ne!(held, Some(coord_consensus::NOTHING_ADMISSION), "{case:?}");
+                assert_eq!(held.is_some(), other_facts, "{case:?}");
+
+                // A later ballot, which only voter 2 synchronized with, has D
+                // with facts: as an entry, or as a dependency of X.
+                let b2 = ballot(2, 0);
+                let mut after = sync_entry(x, Phase::Accept, facts_x);
+                after.deps = vec![d];
+                if reproposed {
+                    install_sync_at(&mut cluster, 2, b2, vec![after], BTreeSet::from([d]));
+                } else {
+                    let first = sync_entry(d, Phase::Accept, facts);
+                    install_sync_at(&mut cluster, 2, b2, vec![first, after], BTreeSet::new());
+                }
+
+                let b3 = ballot(3, 1);
+                cluster.cut = vec![(0, 1), (1, 0), (0, 2), (2, 0)];
+                let f = cluster.nodes[1].follower_mut();
+                f.set_selection_rules(DECIDE_NOTHING);
+                f.set_report_wait(false);
+                cluster.campaign(1, b3);
+                cluster.settle();
+                assert!(
+                    matches!(cluster.nodes[1].role, Some(Role::Leader(_))),
+                    "{case:?}: the selection is bound and the candidate leads"
+                );
+                let bound = sync_rows(&cluster.nodes[1].storage)
+                    .into_iter()
+                    .find(|s| s.ballot == b3)
+                    .expect("the selection is bound");
+                let named = bound.entries.get(&d).and_then(|e| e.admission);
+                assert_eq!(named, (!reproposed).then_some(facts), "{case:?}");
+                assert_eq!(bound.reproposed.contains(&d), reproposed, "{case:?}");
+                let written = payload_rows(&cluster.nodes[1].storage)
+                    .into_iter()
+                    .find(|(c, _)| *c == d)
+                    .map(|(_, p)| p.admission_digest());
+                // Only a selection that names no facts keeps the voter's own.
+                let own = reproposed && other_facts && !older.payload_lost();
+                assert_eq!(written == Some(facts), !own, "{case:?}");
+                assert!(written.is_some(), "{case:?}");
+            }
+        }
+    }
+}
+
+/// A candidate accepted D in an older ballot and lost its payload. The only
+/// payload left is at voter 2, under other facts, and the selection only
+/// proposes D again (Astra on #487). It can't take that one: its next report
+/// would give an acceptance that never was. Each campaign it was due raised
+/// the ballot, and voter 2 waited for it anew. It holds the first one back,
+/// with its acceptance as it was, and voter 2 leads. Where voter 2 is lost too,
+/// the next goes ahead. Where voter 2 has the payload that the candidate
+/// accepted, the candidate takes it and leads.
+#[test]
+fn a_candidate_that_can_take_no_copy_of_what_it_accepted_lets_another_lead() {
+    // Whether the rule is on, voter 2 has the payload accepted, and it is lost.
+    for (ruled, same, alone) in [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        let mut cluster = Cluster::new(3);
+        cluster.cut = (0..3u8)
+            .flat_map(|a| (0..3u8).map(move |b| (a, b)))
+            .filter(|(a, b)| a != b)
+            .collect();
+        let d = cluster.admit_presented(1, 1, &[2], 9);
+        cluster.admit_presented(1, 1, &[1], if same { 9 } else { 10 });
+        let x = cluster.admit_at(3, 3, &[1, 2]);
+        cluster.settle();
+        let own = facts_of(&cluster.nodes[1], &d).unwrap();
+        let other = facts_of(&cluster.nodes[2], &d).unwrap();
+        let facts_x = facts_of(&cluster.nodes[2], &x).unwrap();
+        assert_eq!(own == other, same);
+
+        let b1 = ballot(1, 0);
+        let accepted = sync_entry(d, Phase::Accept, own);
+        install_sync_at(&mut cluster, 1, b1, vec![accepted], BTreeSet::from([x]));
+        cluster.crash(1);
+        let lost = coord_consensus::rows::payload_delete(&d);
+        lose_row(&mut cluster.nodes[1].storage, lost);
+        cluster.revive(1, quorum(b1));
+        let mut after = sync_entry(x, Phase::Accept, facts_x);
+        after.deps = vec![d];
+        let again = BTreeSet::from([d]);
+        install_sync_at(&mut cluster, 2, ballot(2, 0), vec![after], again);
+
+        // Only its own asks: the runtime would ask again for as long as the
+        // campaign waits.
+        cluster.no_fetch = vec![1];
+        cluster.cut = vec![(0, 1), (1, 0), (0, 2), (2, 0)];
+        for i in [1, 2] {
+            let f = cluster.nodes[i].follower_mut();
+            if ruled {
+                f.set_selection_rules(DECIDE_NOTHING);
+            }
+            f.set_report_wait(false);
+        }
+        let b3 = ballot(3, 1);
+        cluster.campaign(1, b3);
+        cluster.settle();
+        let leads = |cluster: &Cluster, i: usize| {
+            let role = &cluster.nodes[i].role;
+            matches!(role, Some(Role::Leader(_)))
+        };
+        assert_eq!(leads(&cluster, 1), same);
+        if same {
+            continue;
+        }
+        let f = cluster.nodes[1].follower_mut();
+        f.take_rejections();
+        assert!(f.campaign(ballot(4, 1)).is_empty());
+        let unsupplied = FollowerRejection::Unsupplied { command: d };
+        assert_eq!(f.take_rejections(), [unsupplied]);
+        assert_eq!(f.campaign_state().map(|c| c.ballot()), Some(b3));
+        assert_eq!(f.missing_payloads(), [d]);
+        let record = f.table().record(&d).unwrap();
+        assert_eq!((record.phase, record.payload), (Phase::Accept, Some(own)));
+
+        if alone {
+            let raised = ballot(4, 1);
+            assert!(!f.campaign(raised).is_empty());
+            assert_eq!(f.campaign_state().map(|c| c.ballot()), Some(raised));
+            continue;
+        }
+
+        cluster.no_fetch.clear();
+        cluster.campaign(2, ballot(5, 2));
+        cluster.settle();
+        assert!(leads(&cluster, 2));
+        let f = cluster.nodes[1].follower();
+        assert_eq!(f.table().record(&d).unwrap().payload, Some(other));
+        assert!(f.payload(&d).is_some());
+    }
+}
+
+/// Voter 1 of three, which voted for D under facts of its own, and then X. With
+/// it D and X, D's payload as voter 2 took it, and X's facts. A crash can have
+/// lost voter 1's own payload of D.
+fn voter_of_d_under_other_facts(
+    lost: bool,
+) -> (
+    Follower,
+    CommandId,
+    CommandId,
+    coord_consensus::PayloadRecordV1,
+    Digest32,
+) {
+    let mut cluster = Cluster::new(3);
+    cluster.cut = (0..3u8)
+        .flat_map(|a| (0..3u8).map(move |b| (a, b)))
+        .filter(|(a, b)| a != b)
+        .collect();
+    let d = cluster.admit_presented(1, 1, &[2], 9);
+    cluster.admit_presented(1, 1, &[1], 10);
+    let x = cluster.admit_at(3, 3, &[1, 2]);
+    cluster.settle();
+    let facts_x = facts_of(&cluster.nodes[2], &x).unwrap();
+    let mut held = payload_rows(&cluster.nodes[2].storage).into_iter();
+    let payload = held.find(|(c, _)| *c == d).unwrap().1;
+    if lost {
+        cluster.crash(1);
+        let lost = coord_consensus::rows::payload_delete(&d);
+        lose_row(&mut cluster.nodes[1].storage, lost);
+        cluster.revive(1, quorum(ballot(0, 0)));
+    }
+    let Some(Role::Follower(f)) = cluster.nodes[1].role.take() else {
+        panic!("a follower");
+    };
+    let record = f.table().record(&d).unwrap();
+    assert_eq!(record.phase, Phase::PreAccept);
+    assert_ne!(record.payload, Some(payload.admission_digest()));
+    assert_ne!(record.path, coord_consensus::demoted_path());
+    (f, d, x, payload, facts_x)
+}
+
+/// A payload of D under other facts than voter 1 voted for replaces its own:
+/// the row written keeps its order and its path. Demoted, it would no longer
+/// say to a selection what D follows (`recovery`,
+/// `a_demoted_record_hides_what_a_fast_vote_waits_on`).
+fn takes_other_facts_in_its_order(
+    f: &mut Follower,
+    d: CommandId,
+    payload: coord_consensus::PayloadRecordV1,
+) {
+    let facts = payload.admission_digest();
+    let path = f.table().record(&d).unwrap().path;
+    let answer = ProtocolMessage::PayloadResponse {
+        command: d,
+        payload,
+    };
+    let taken = f.step(peer_event(r(2), answer));
+    let row = &rows_written(&taken).0[&d];
+    assert_eq!((row.phase, row.payload), (Phase::PreAccept, Some(facts)));
+    assert_eq!(row.path, path);
+}
+
+/// A follower holds the leader's proposal of D under other facts than it voted
+/// for, behind a dependency it lacks, and takes the leader's payload (Gemini
+/// on #487).
+#[test]
+fn a_payload_taken_under_other_facts_for_a_held_proposal_keeps_its_order() {
+    let (mut f, d, _, payload, _) = voter_of_d_under_other_facts(false);
+    let proposal = coord_consensus::FastAck {
+        replica: r(0),
+        ballot: ballot(0, 0),
+        command: d,
+        deps: vec![admission(2, 2).0],
+        paths: Vec::new(),
+        path: coord_consensus::empty_path(),
+        admission: payload.admission_digest(),
+        seqnum: Some(1),
+    };
+    f.step(peer_event(r(0), ProtocolMessage::Proposal(proposal)));
+    assert!(f.missing_payloads().contains(&d));
+    takes_other_facts_in_its_order(&mut f, d, payload);
+}
+
+/// The same for a candidate that takes the only copy left of a command its
+/// selection proposes again (review of #487).
+#[test]
+fn a_payload_taken_under_other_facts_for_a_selection_keeps_its_order() {
+    let (mut f, d, x, payload, facts_x) = voter_of_d_under_other_facts(true);
+    // D is only what X is ordered after.
+    let entries = vec![
+        coord_consensus::ReportEntry {
+            admission: Some(facts_x),
+            ..accepted_entry(x, &[d])
+        },
+        coord_consensus::ReportEntry {
+            phase: Phase::PreAccept,
+            admission: Some(payload.admission_digest()),
+            path: coord_consensus::demoted_path(),
+            ..accepted_entry(d, &[])
+        },
+    ];
+    campaign_with_report(&mut f, ballot(1, 0), ballot(2, 1), entries);
+    let campaign = f.campaign_state().expect("campaigning");
+    let decision = campaign.decision().expect("selected");
+    assert!(decision.reproposed.contains(&d), "{decision:?}");
+    assert_eq!(f.missing_payloads(), [d]);
+    takes_other_facts_in_its_order(&mut f, d, payload);
 }
 
 /// task-d121, C2: a command adopted as nothing from a proposal is not
