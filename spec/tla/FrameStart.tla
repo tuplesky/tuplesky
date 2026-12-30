@@ -35,21 +35,26 @@ VARIABLES
     exe, dex,
     \* v's per-command records: what it accepted at its label, each with its
     \* dependency; what it holds undecided from below; and what it knows to be
-    \* committed, which it keeps in memory only.
+    \* committed, learned from the votes or
+    \* pulled from a voter that executed it.
     acc, kno, com,
     \* v's log, if its label is a frame ballot.
     log,
     \* A ballot's kind ("none" until its Sync is bound), its start, its Sync's
-    \* order, the commands of it that are selected entries, and the leader's order.
+    \* order, the commands of it that are selected entries (of a first frame ballot
+    \* for the witnesses alone), and the leader's order.
     kind, st, slog, ent, plog,
     live, camp, rep,
     \* The votes: the commands a voter accepted at a per-command ballot, and
     \* the log it acknowledged at a frame ballot.
     vote, aack,
+    \* The voters that installed a ballot's Sync, its leader included: a Sync may be
+    \* empty, and says nothing in the votes then.
+    inst,
     restarts
 
 vars == <<prom, lab, exe, dex, acc, kno, com, log, kind, st, slog, ent, plog,
-          live, camp, rep, vote, aack, restarts>>
+          live, camp, rep, vote, aack, inst, restarts>>
 
 Empty == <<>>
 NoRep == [on |-> FALSE, lab |-> 0, exe |-> Empty, acc |-> {}, kno |-> {}, com |-> {}, log |-> Empty]
@@ -103,6 +108,7 @@ Init ==
     /\ rep = [b \in Ballots |-> [v \in Voters |-> NoRep]]
     /\ vote = [b \in Ballots |-> [v \in Voters |-> {}]]
     /\ aack = [b \in Ballots |-> [v \in Voters |-> Empty]]
+    /\ inst = [b \in Ballots |-> IF b = 0 THEN Voters ELSE {}]
     /\ restarts = 0
 
 ----------------------------------------------------------------------------
@@ -118,21 +124,30 @@ Propose(b, c) ==
        THEN /\ acc' = [acc EXCEPT ![l] = @ \union {Rec(p, c)}]
             /\ kno' = [kno EXCEPT ![l] = @ \ {c}]
             /\ vote' = [vote EXCEPT ![b][l] = @ \union {c}]
-            /\ UNCHANGED <<log, aack>>
+            /\ UNCHANGED <<log, aack, inst>>
        ELSE /\ log' = [log EXCEPT ![l] = p]
             /\ aack' = [aack EXCEPT ![b][l] = p]
-            /\ UNCHANGED <<acc, kno, vote>>
-    /\ UNCHANGED <<prom, lab, exe, dex, com, kind, st, slog, ent, live, camp, rep, restarts>>
+            /\ UNCHANGED <<acc, kno, vote, inst>>
+    /\ UNCHANGED <<prom, lab, exe, dex, com, kind, st, slog, ent, live, camp, rep, inst, restarts>>
 
-\* v takes the next commands that another voter executed, from its own position.
+\* v takes the next commands that another voter executed, from its own position. In
+\* a frame ballot it executes them as it takes them.
 CatchUp(v, w) ==
-    /\ Len(exe[w]) > Len(exe[v])
+    /\ kind[lab[v]] = "frame" /\ Len(exe[w]) > Len(exe[v])
     /\ LET e == exe[v] \o Past(exe[w], Len(exe[v])) IN
        /\ exe' = [exe EXCEPT ![v] = e]
-       /\ log' = [log EXCEPT ![v] = IF kind[lab[v]] # "frame" \/ IsPrefix(e, @) THEN @ ELSE e]
+       /\ log' = [log EXCEPT ![v] = IF IsPrefix(e, @) THEN @ ELSE e]
        \* A leader that learns of an order its own does not begin with was deposed.
        /\ live' = [b \in Ballots |-> live[b] /\ ~(LeaderOf(b) = v /\ ~IsPrefix(e, plog[b]))]
-    /\ UNCHANGED <<prom, lab, dex, acc, kno, com, kind, st, slog, ent, plog, camp, rep, vote, aack, restarts>>
+    /\ UNCHANGED <<prom, lab, dex, acc, kno, com, kind, st, slog, ent, plog, camp, rep, vote, aack, inst, restarts>>
+
+\* In a per-command ballot v writes what it pulled as commits, and executes it later
+\* (`ExecuteCmd`). It may report in between.
+Pull(v, w) ==
+    LET got == {Rec(exe[w], c) : c \in In(exe[w]) \ (In(exe[v]) \union Of(com[v]))} IN
+    /\ kind[lab[v]] = "cmd" /\ got # {}
+    /\ com' = [com EXCEPT ![v] = @ \union got]
+    /\ UNCHANGED <<prom, lab, exe, dex, acc, kno, log, kind, st, slog, ent, plog, live, camp, rep, vote, aack, inst, restarts>>
 
 \* Nobody reads the reports of a campaign that ended: leaving them out only makes
 \* fewer states.
@@ -147,50 +162,56 @@ Promise(v, b) ==
     /\ rep' = IF kind[b] # "none" THEN Campaigning(rep, camp')
               ELSE [Campaigning(rep, camp') EXCEPT ![b][v] =
                 [on |-> TRUE, lab |-> lab[v], exe |-> exe[v],
-                 \* Not what it executed: it no longer has those records.
-                 acc |-> {r \in acc[v] : r[1] \notin In(exe[v])},
-                 kno |-> kno[v] \ In(exe[v]),
+                 \* Not what it executed: it no longer has those records. A commit
+                 \* stands for its record.
+                 acc |-> {r \in acc[v] : r[1] \notin In(exe[v]) \union Of(com[v])},
+                 kno |-> kno[v] \ (In(exe[v]) \union Of(com[v])),
                  com |-> {r \in com[v] : r[1] \notin In(exe[v])},
                  log |-> log[v]]]
-    /\ UNCHANGED <<lab, exe, dex, acc, kno, com, log, kind, st, slog, ent, plog, vote, aack, restarts>>
+    /\ UNCHANGED <<lab, exe, dex, acc, kno, com, log, kind, st, slog, ent, plog, vote, aack, inst, restarts>>
 
-\* v loses the executions that were in memory only, and what it knew committed.
+\* v loses the executions that were in memory only. What it knew committed is
+\* durable where it pulled it, and not where it heard of it: it may lose that too,
+\* and has what it accepted then.
 Restart(v) ==
     /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1
     /\ \E n \in dex[v]..Len(exe[v]) :
         /\ exe' = [exe EXCEPT ![v] = Upto(@, n)]
         /\ dex' = [dex EXCEPT ![v] = n]
-    /\ com' = [com EXCEPT ![v] = {}]
+    /\ \E kept \in {{}, com[v]} : com' = [com EXCEPT ![v] = kept]
     /\ live' = [b \in Ballots |-> live[b] /\ LeaderOf(b) # v]
     /\ camp' = [b \in Ballots |-> camp[b] /\ LeaderOf(b) # v]
     /\ rep' = Campaigning(rep, camp')
-    /\ UNCHANGED <<prom, lab, acc, kno, log, kind, st, slog, ent, plog, vote, aack>>
+    /\ UNCHANGED <<prom, lab, acc, kno, log, kind, st, slog, ent, plog, vote, aack, inst>>
 
 ----------------------------------------------------------------------------
 (* Per-command ballots *)
 
+\* A voter takes no record that contradicts a commit it holds.
+Agrees(v, R) == \A x \in R, y \in com[v] : x[1] = y[1] => x = y
+
 AcceptCmd(v, b, c) ==
     /\ kind[b] = "cmd" /\ Follows(v, b) /\ v # LeaderOf(b)
-    /\ c \in In(plog[b]) \ vote[b][v]
+    /\ c \in In(plog[b]) \ vote[b][v] /\ Agrees(v, {Rec(plog[b], c)})
     /\ acc' = [acc EXCEPT ![v] = {r \in @ : r[1] # c} \union {Rec(plog[b], c)}]
     /\ kno' = [kno EXCEPT ![v] = @ \ {c}]
     /\ vote' = [vote EXCEPT ![b][v] = @ \union {c}]
-    /\ UNCHANGED <<prom, lab, exe, dex, com, log, kind, st, slog, ent, plog, live, camp, rep, aack, restarts>>
+    /\ UNCHANGED <<prom, lab, exe, dex, com, log, kind, st, slog, ent, plog, live, camp, rep, aack, inst, restarts>>
 
 \* v learns a commit that it cannot execute yet.
 CommitCmd(v, r) ==
     /\ r \in acc[v] \ com[v] /\ r[1] \notin In(exe[v]) /\ r[2] # LastOf(exe[v])
     /\ r \in DecidedCmds(lab[v])
     /\ com' = [com EXCEPT ![v] = @ \union {r}]
-    /\ UNCHANGED <<prom, lab, exe, dex, acc, kno, log, kind, st, slog, ent, plog, live, camp, rep, vote, aack, restarts>>
+    /\ UNCHANGED <<prom, lab, exe, dex, acc, kno, log, kind, st, slog, ent, plog, live, camp, rep, vote, aack, inst, restarts>>
 
 ExecuteCmd(v, r) ==
     /\ r[1] \notin In(exe[v]) /\ r[2] = LastOf(exe[v])
     /\ r \in com[v] \/ (r \in acc[v] /\ r \in DecidedCmds(lab[v]))
     /\ exe' = [exe EXCEPT ![v] = Append(@, r[1])]
     /\ com' = [com EXCEPT ![v] = @ \ {r}]
-    /\ UNCHANGED <<prom, lab, dex, acc, kno, log, kind, st, slog, ent, plog, live, camp, rep, vote, aack, restarts>>
+    /\ UNCHANGED <<prom, lab, dex, acc, kno, log, kind, st, slog, ent, plog, live, camp, rep, vote, aack, inst, restarts>>
 
 ----------------------------------------------------------------------------
 (* Frame ballots *)
@@ -203,21 +224,21 @@ AcceptFrame(v, b, j) ==
     /\ Comparable(Past(log[v], st[b]), Past(f, st[b]))
     /\ log' = [log EXCEPT ![v] = IF Len(f) > Len(@) THEN f ELSE @]
     /\ aack' = [aack EXCEPT ![b][v] = f]
-    /\ UNCHANGED <<prom, lab, exe, dex, acc, kno, com, kind, st, slog, ent, plog, live, camp, rep, vote, restarts>>
+    /\ UNCHANGED <<prom, lab, exe, dex, acc, kno, com, kind, st, slog, ent, plog, live, camp, rep, vote, inst, restarts>>
 
 ExecuteFrame(v) ==
     LET g == DecidedLog(lab[v]) IN
     /\ kind[lab[v]] = "frame"
     /\ Len(g) > Len(exe[v]) /\ IsPrefix(Past(g, st[lab[v]]), Past(log[v], st[lab[v]]))
     /\ exe' = [exe EXCEPT ![v] = @ \o Past(g, Len(@))]
-    /\ UNCHANGED <<prom, lab, dex, acc, kno, com, log, kind, st, slog, ent, plog, live, camp, rep, vote, aack, restarts>>
+    /\ UNCHANGED <<prom, lab, dex, acc, kno, com, log, kind, st, slog, ent, plog, live, camp, rep, vote, aack, inst, restarts>>
 
 ----------------------------------------------------------------------------
 (* Recovery *)
 
 \* What today's rules select from Q's reports after the executed order e. An
 \* entry is what the newest label accepted, or a commit of any per-command
-\* label. The other commands that Q holds, and one that an entry only names, are
+\* label, the candidate's own of this moment included. The other commands that Q holds, and one that an entry only names, are
 \* proposed again.
 Entries(b, Q, e) ==
     LET r == rep[b]
@@ -227,7 +248,7 @@ Entries(b, Q, e) ==
                  \union (IF "old-frame" \in Broken
                          THEN UNION {{Rec(r[v].log, c) : c \in In(r[v].log)} : v \in Q \ cmd}
                          ELSE {})
-    IN {x \in all : x[1] \notin In(e)}
+    IN {x \in all \union com[LeaderOf(b)] : x[1] \notin In(e)}
 Again(b, Q, e, E) ==
     LET r == rep[b] IN
     (UNION {Of(r[v].acc) \union r[v].kno : v \in {v \in Q : kind[r[v].lab] = "cmd"}}
@@ -238,7 +259,8 @@ Again(b, Q, e, E) ==
 Exact(e, E, A) == {p \in Orders(Of(E) \union A) : \A x \in E : Before(e \o p, x[1]) = x[2]}
 \* An entry only comes after what it depends on. That is all there is where a late
 \* candidate reads an execution of a higher ballot beside records from before it:
-\* the entry's place is taken then. Such a ballot can't win (`AlwaysExact`).
+\* the entry's place is taken then, or there is no order. Such a ballot can't win
+\* (`AlwaysExact`).
 \* "again-last" puts all entries first and what is proposed again after them.
 Loose(e, E, A) ==
     {p \in Orders(Of(E) \union A) :
@@ -257,19 +279,22 @@ Bound(b, how, start, l, entries) ==
     /\ plog' = [plog EXCEPT ![b] = l]
     /\ ent' = [ent EXCEPT ![b] = entries]
     /\ lab' = [lab EXCEPT ![LeaderOf(b)] = b]
+    /\ inst' = [inst EXCEPT ![b] = {LeaderOf(b)}]
     /\ live' = [live EXCEPT ![b] = TRUE]
     /\ camp' = [camp EXCEPT ![b] = FALSE]
     /\ rep' = [rep EXCEPT ![b] = [v \in Voters |-> NoRep]]
 
 \* v's step into a frame ballot: its log is l, its undecided records go, and what it
 \* executed is durable before that, since its journal has it before. "volatile"
-\* leaves that out.
+\* leaves that out, and "volatile-frame" where it had no such records any more.
 TakesLog(v, l) ==
     /\ log' = [log EXCEPT ![v] = IF Len(l) >= Len(exe[v]) THEN l ELSE exe[v]]
     /\ acc' = [acc EXCEPT ![v] = {}]
     /\ kno' = [kno EXCEPT ![v] = {}]
     /\ com' = [com EXCEPT ![v] = {}]
-    /\ dex' = [dex EXCEPT ![v] = IF "volatile" \in Broken THEN @ ELSE Len(exe[v])]
+    /\ dex' = [dex EXCEPT ![v] =
+         IF "volatile" \in Broken \/ ("volatile-frame" \in Broken /\ kind[lab[v]] = "frame")
+         THEN @ ELSE Len(exe[v])]
 
 \* v can take a frame ballot's order l that starts at s: it executed that far, and
 \* what it executed past there is on l, or l is on that.
@@ -307,7 +332,7 @@ BindFirst(b, Q) ==
     /\ kind[src] = "cmd"
     /\ \A v \in Q : Len(rep[b][v].exe) <= Len(e) \/ "behind" \in Broken
     /\ \E p \in Layouts(e, E, A) :
-        /\ Bound(b, "frame", Len(e), e \o p, {})
+        /\ Bound(b, "frame", Len(e), e \o p, Of(E))
         /\ TakesLog(l, e \o p)
         /\ aack' = [aack EXCEPT ![b][l] = e \o p]
     /\ UNCHANGED <<prom, exe, vote, restarts>>
@@ -343,8 +368,9 @@ InstallCmd(v, b) ==
     LET took == {Rec(slog[b], c) : c \in ent[b]}
         kept == {r \in com[v] : r[1] \notin Of(took)}
     IN
-    /\ Installs(v, b) /\ kind[b] = "cmd"
+    /\ Installs(v, b) /\ kind[b] = "cmd" /\ Agrees(v, took)
     /\ lab' = [lab EXCEPT ![v] = b]
+    /\ inst' = [inst EXCEPT ![b] = @ \union {v}]
     /\ acc' = [acc EXCEPT ![v] = took \union kept]
     /\ kno' = [kno EXCEPT ![v] = (@ \union Of(acc[v])) \ Of(took \union kept)]
     /\ log' = [log EXCEPT ![v] = Empty]
@@ -356,6 +382,7 @@ InstallFrame(v, b) ==
     /\ Installs(v, b) /\ kind[b] = "frame"
     /\ Fits(v, st[b], slog[b])
     /\ lab' = [lab EXCEPT ![v] = b]
+    /\ inst' = [inst EXCEPT ![b] = @ \union {v}]
     /\ TakesLog(v, o)
     /\ aack' = [aack EXCEPT ![b][v] = o]
     /\ UNCHANGED <<prom, exe, kind, st, slog, ent, plog, live, camp, rep, vote, restarts>>
@@ -372,7 +399,7 @@ Next ==
         \/ \E r \in acc[v] : CommitCmd(v, r)
         \/ \E r \in com[v] \union acc[v] : ExecuteCmd(v, r)
         \/ ExecuteFrame(v) \/ Restart(v)
-        \/ \E w \in Voters : CatchUp(v, w)
+        \/ \E w \in Voters : CatchUp(v, w) \/ Pull(v, w)
 
 Spec == Init /\ [][Next]_vars
 
@@ -396,7 +423,7 @@ SyncComplete ==
         \A a \in 0..(b - 1) :
             /\ \A x \in DecidedCmds(a) : x[1] \in In(slog[b]) /\ Rec(slog[b], x[1]) = x
             /\ IsPrefix(DecidedLog(a), slog[b])
-            /\ kind[b] = "cmd" => Cardinality({v \in Voters : kind[a] = "frame" /\ aack[a][v] # Empty}) < Maj
+            /\ kind[a] = "frame" /\ kind[b] = "cmd" => Cardinality(inst[a]) < Maj
 \* The start names a position alone, so what comes before it must be one order.
 OneStart ==
     \A a, b \in Ballots : kind[a] = "frame" /\ kind[b] = "frame" =>
@@ -408,23 +435,37 @@ StartHeld ==
         Len(exe[v]) >= st[lab[v]] /\ IsPrefix(exe[v], log[v])
 \* What was executed was decided.
 ExecutedDecided ==
-    \A v \in Voters : exe[v] = Empty \/
-        (\E b \in Ballots : IsPrefix(exe[v], DecidedLog(b)))
-        \/ \A c \in In(exe[v]) : \/ \E b \in Ballots : Rec(exe[v], c) \in DecidedCmds(b)
-                                 \/ \E b \in Ballots : c \in In(DecidedLog(b))
+    \A v \in Voters : \A i \in DOMAIN exe[v] : \E b \in Ballots :
+        \/ Rec(exe[v], exe[v][i]) \in DecidedCmds(b)
+        \/ i <= Len(DecidedLog(b)) /\ DecidedLog(b)[i] = exe[v][i]
+\* A voter that has no records of what it executed can't compare it. Its log may
+\* then say something else there (`StartHeld`'s second half), and nothing more.
+Uncompared == OneOrder /\ Once /\ OneDecision /\ SyncComplete /\ OneStart /\ ExecutedDecided
+    /\ \A v \in Voters : kind[lab[v]] = "frame" => Len(exe[v]) >= st[lab[v]]
 Safety == OneOrder /\ Once /\ OneDecision /\ SyncComplete /\ OneStart /\ StartHeld /\ ExecutedDecided
 
-\* Whatever majority a candidate hears, it can lay out what today's rules select,
-\* and exactly so as long as its ballot can still win.
+\* Whatever majority a candidate hears, and whatever it catches up on after, it can
+\* lay out what today's rules select, and exactly so, as long as its ballot can
+\* still win. Where it can't there may be no order at all: a pulled commit of a
+\* higher ballot stands against an acceptance from before it.
 AlwaysExact ==
-    \A b \in Ballots : \A Q \in SUBSET {v \in Voters : rep[b][v].on} :
-        LET src == Max({rep[b][v].lab : v \in Q})
-            e == Longest({rep[b][v].exe : v \in Q})
-            E == Entries(b, Q, e)
-            A == Again(b, Q, e, E)
-        IN Cardinality(Q) >= Maj /\ kind[src] = "cmd" =>
-            \/ Exact(e, E, A) # {}
-            \/ Loose(e, E, A) # {} /\ Cardinality({v \in Voters : prom[v] > b}) >= Maj
+    \A b \in Ballots : camp[b] =>
+        \A Q \in SUBSET {v \in Voters : rep[b][v].on} :
+            LET src == Max({rep[b][v].lab : v \in Q})
+                e == Longest({rep[b][v].exe : v \in Q} \union {exe[LeaderOf(b)]})
+                E == Entries(b, Q, e)
+            IN Cardinality(Q) >= Maj /\ LeaderOf(b) \in Q /\ kind[src] = "cmd" =>
+                \/ Exact(e, E, Again(b, Q, e, E)) # {}
+                \/ Cardinality({v \in Voters : prom[v] > b}) >= Maj
+\* With an order for each, which a pulled commit denies.
+AlwaysAnOrder ==
+    \A b \in Ballots : camp[b] =>
+        \A Q \in SUBSET {v \in Voters : rep[b][v].on} :
+            LET src == Max({rep[b][v].lab : v \in Q})
+                e == Longest({rep[b][v].exe : v \in Q} \union {exe[LeaderOf(b)]})
+                E == Entries(b, Q, e)
+            IN Cardinality(Q) >= Maj /\ LeaderOf(b) \in Q /\ kind[src] = "cmd" =>
+                Layouts(e, E, Again(b, Q, e, E)) # {}
 
 ----------------------------------------------------------------------------
 (* Witnesses: runs that must reach what the design names *)
@@ -433,12 +474,12 @@ AlwaysExact ==
 \* command proposed again.
 FrameAt(b) == kind[b] = "frame" /\ DecidedLog(b) = slog[b]
 NoExecutedStart == ~\E b \in Ballots : FrameAt(b) /\ st[b] > 0 /\ Len(slog[b]) > st[b]
-\* The same with a command that was committed, executed by nobody, and depends on
-\* one that was not decided before.
+\* The same with an entry that was committed, executed by nobody before, and depends
+\* on a command that is proposed again.
 NoWaitingEntry ==
     ~\E a, b \in Ballots : \E x \in DecidedCmds(a) :
-        /\ a < b /\ FrameAt(b) /\ st[b] > 0
-        /\ x[2] \notin {Nil} \union Of(DecidedCmds(a)) /\ x[1] \in In(Past(slog[b], st[b]))
+        /\ a < b /\ FrameAt(b) /\ st[b] > 0 /\ x[1] \in ent[b]
+        /\ x[2] \in In(Past(slog[b], st[b])) \ ent[b]
 \* A per-command ballot decides after a frame ballot that no majority installed.
 NoCommandAfterFrame ==
     ~\E a, b \in Ballots : a < b /\ kind[a] = "frame" /\ kind[b] = "cmd" /\ DecidedCmds(b) # {}

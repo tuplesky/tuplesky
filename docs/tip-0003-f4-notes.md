@@ -17,15 +17,25 @@ The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Secti
 
 ## What the model found
 
-- **What was executed must be durable before the records go.** A voter that installs a
-  frame ballot drops its undecided per-command records. If the executions it counts
-  in the start are only in memory then, a crash leaves it with neither. In one
-  journal the order of the writes gives this, so the code has to keep that order.
-- **An entry's place can be taken.** A voter that is still at an old label can learn
-  what a higher ballot decided, by catch-up, and then report both. A candidate that
-  reads this finds an entry whose place after its dependency is another command's.
-  Its ballot can't win any more: in every such state the model reached, a majority
-  had promised a higher one. So the layout only has to be total there, and may be anything.
+- **What was executed must be durable before a voter installs a frame ballot.**
+  Its undecided per-command records go in that step. If the executions that the start
+  counts are only in memory then, a crash leaves it with neither. It holds for a
+  voter that has no such records as well: one that comes from a frame ballot no
+  majority installed, whose start was lower, would be behind its new label's start.
+  In one journal the order of the writes gives this, so the code has to keep it.
+- **There may be no order at all.** Catch-up writes what it pulls as commits and
+  executes it later. So a voter that is still at an old label can report commits of a
+  higher ballot, which it has not executed, beside another's older acceptances. An
+  entry's place after its dependency may then be another command's, or two reports
+  ask for opposite orders. The candidate's ballot can't win any more: in every such
+  state the model reached, a majority had promised a higher one. The layout's code
+  needs an answer that says "no order", and the candidate gives up on it, as today's
+  selection does (`IncompatibleAccepted`).
 - **The comparison past the start matters from five voters on.** With three, a voter
   outside the later majority is the late candidate itself, so nobody is left to
-  install its Sync. Tests of the refusal need five voters.
+  install its Sync. Tests of the refusal need five voters. A voter that can't compare
+  (it was restored from a checkpoint, or trimmed its records) ends with a log that
+  differs from what it executed, and nothing else goes wrong for it.
+- **What the start covers has to be known without its names.** A candidate that was
+  restored from a checkpoint can't tell by name that a reported command is before its
+  start. The model has the names, so this is left to the layout's code.

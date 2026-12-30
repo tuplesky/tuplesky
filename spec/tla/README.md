@@ -1142,31 +1142,40 @@ of the design: some leaders lead by frame already and others do not.
 **What it keeps:** ballots of either kind, chosen when a candidate binds; per-command
 acceptance in any order, with each command's dependency; commits that a voter can't
 execute yet; executions, and those that a crash takes back; catch-up at any time,
-in a campaign too; the reports as they stood; what today's rules select, and every
-way to lay it out after the start; the start as a position alone, with nothing
-before it compared; and a per-command ballot after a frame ballot that no majority
-installed.
+in a campaign too, which writes the commits it pulled first and executes them later;
+the reports as they stood; what today's rules select, and every way to lay it out
+after the start; the start as a position alone, with nothing before it compared; and
+a per-command ballot after a frame ballot that no majority installed.
 
 **What it leaves out:** the fast path, commands decided as nothing, commands that do
 not conflict, trimming, and a leader's frames ahead of its journal. The first two
 change what today's rules select, which `Recovery.tla` checks, and not how it is
 laid out. The last is `FrameLog.tla`'s. A dependency here is the one command
-before, where the code names a set.
+before, where the code names a set. And no voter forgets what it executed: here a
+candidate knows by name what its start covers, and leaves it out. One that was
+restored from a checkpoint has no names for that part, so the layout's code has to
+settle it.
 
-**What it checks:** `Safety` (one order of execution; decisions of both kinds agree;
-each Sync holds what was decided below it, where it was decided; one order before
-the start; every voter in a frame ballot executed as far as its start, after a
-crash too) and `AlwaysExact` (any majority's reports can be laid out with each entry
-right after its dependency, as long as the ballot can still win).
+**What it checks:** `Safety` (one order of execution, all of it decided where it
+stands; decisions of both kinds agree; each Sync holds what was decided below it,
+where it was decided; no per-command ballot after a frame ballot that a majority
+installed; one order before the start; every voter in a frame ballot executed as far
+as its start, after a crash too) and `AlwaysExact` (any majority's reports can be laid
+out with each entry right after its dependency, as long as the ballot can still win).
 
-| Run | Set | Voters, commands, ballots, restarts | States | Time |
+| Run | Set | Voters, commands, ballots, restarts | States | Time, one worker |
 | --- | --- | --- | --- | --- |
-| `start-crash` | pr | 3, 2, 0-1, 1 | 0.46M | 97 s |
-| `start-ballots` | pr | 3, 1, 0-2, 1 | 0.09M | 18 s |
-| `start-mixed` | pr | 3, 1, 0-3, 0 | 0.22M | 54 s |
-| `start-late` | weekly | 5, 2, 0-2, 0, steered (`LateCandidate`) | 0.35M | 4 min |
-| `start-three-commands` | weekly | 3, 3, 0-1, 0 | 5.52M | 23 min on one core |
-| `start-two-commands` | weekly | 3, 2, 0-2, 0 | 2.15M | 5 min |
+| `start-commands` | pr | 3, 2, 0-1, 0 | 0.17M | 1 min |
+| `start-ballots` | pr | 3, 1, 0-2, 1 | 0.25M | 1 min |
+| `start-mixed` | pr | 3, 1, 0-3, 0 | 0.65M | 2 min |
+| `start-crash` | weekly | 3, 2, 0-1, 1 | 1.35M | 5 min |
+| `start-late` | weekly | 5, 2, 0-2, 0, steered (`LateCandidate`) | WLATE |
+| `start-late-skips` | weekly | the same, and voters that can't compare what they executed | WSKIP |
+| `start-two-commands` | weekly | 3, 2, 0-2, 0 | WTWO |
+
+`start-late-skips` is for a voter that was restored from a checkpoint or trimmed its
+records. It skips the comparison past the start, and its log may then differ from what
+it executed. The run holds everything else (`Uncompared`).
 
 Each of these leaves out one rule, and must violate what is named:
 
@@ -1174,15 +1183,18 @@ Each of these leaves out one rule, and must violate what is named:
 | --- | --- | --- |
 | `start-behind` | The first frame ballot's candidate binds before it has executed as far as each reporter. | `SyncComplete` |
 | `start-again-last` | All entries come first, also one that depends on a command proposed again. | `SyncComplete` |
-| `start-volatile` | A voter's records go before what it executed is durable. | `StartHeld` |
+| `start-volatile` | A voter installs a frame ballot before what it executed is durable. | `StartHeld` |
+| `start-volatile-frame` | The same, only for a voter that comes from another frame ballot. | `StartHeld` |
 | `start-back` | A candidate goes by command though the newest label it reads is a frame ballot. | `SyncComplete` |
+| `start-back-empty` | The same without any command: the frame ballot's Sync is empty. | `SyncComplete` |
 | `start-old-frame` | A candidate that goes by command takes the log of an older frame ballot as entries. | `AlwaysExact` |
 | `start-no-compare` | A voter that executed past the start does not compare that with the Sync. | `StartHeld` |
 
 And these are witnesses. Each must find its history: `start-executed` (a frame ballot
 decides from an executed start), `start-waiting-entry` (the same with a commit that
 nobody executed and that depends on a command proposed again), `start-command-after`
-(a per-command ballot decides after a frame ballot that no majority installed).
+(a per-command ballot decides after a frame ballot that no majority installed), and
+`start-no-order` (a late candidate reads reports that no order fits).
 
 ### Traces of its simulator (task-d184)
 

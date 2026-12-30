@@ -2267,15 +2267,16 @@ minutes = 10
 expect = "holds"
 
 # The first frame ballot (TIP-0003 F4), spec/tla/FrameStart.tla. Each run that
-# holds searches its whole state graph. The broken runs leave out one rule of the
-# design's Section 7, and the last three of the pull-request set are witnesses.
+# holds searches its whole state graph. Of the others in the pull-request set, those
+# with something in `Broken` leave out one rule of the design's Section 7, and the
+# last four are witnesses.
 
 [[check]]
-name = "start-crash"
+name = "start-commands"
 set = "pr"
 tool = "tlc"
 module = "FrameStartMC"
-config = "bounds/start-crash.cfg"
+config = "bounds/start-commands.cfg"
 parallel = true
 minutes = 5
 expect = "holds"
@@ -2297,7 +2298,7 @@ tool = "tlc"
 module = "FrameStartMC"
 config = "bounds/start-mixed.cfg"
 parallel = true
-minutes = 5
+minutes = 10
 expect = "holds"
 
 [[check]]
@@ -2331,11 +2332,31 @@ minutes = 5
 expect = "violates:StartHeld"
 
 [[check]]
+name = "start-volatile-frame"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-volatile-frame.cfg"
+parallel = true
+minutes = 5
+expect = "violates:StartHeld"
+
+[[check]]
 name = "start-back"
 set = "pr"
 tool = "tlc"
 module = "FrameStartMC"
 config = "bounds/start-back.cfg"
+parallel = true
+minutes = 5
+expect = "violates:SyncComplete"
+
+[[check]]
+name = "start-back-empty"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-back-empty.cfg"
 parallel = true
 minutes = 5
 expect = "violates:SyncComplete"
@@ -2391,23 +2412,43 @@ minutes = 5
 expect = "violates:NoCommandAfterFrame"
 
 [[check]]
+name = "start-no-order"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-no-order.cfg"
+parallel = true
+minutes = 5
+expect = "violates:AlwaysAnOrder"
+
+[[check]]
+name = "start-crash"
+set = "weekly"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-crash.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
 name = "start-late"
 set = "weekly"
 tool = "tlc"
 module = "FrameStartMC"
 config = "bounds/start-late.cfg"
 parallel = true
-minutes = 20
+minutes = 60
 expect = "holds"
 
 [[check]]
-name = "start-three-commands"
+name = "start-late-skips"
 set = "weekly"
 tool = "tlc"
 module = "FrameStartMC"
-config = "bounds/start-three-commands.cfg"
+config = "bounds/start-late-skips.cfg"
 parallel = true
-minutes = 45
+minutes = 60
 expect = "holds"
 
 [[check]]
@@ -2417,5 +2458,5 @@ tool = "tlc"
 module = "FrameStartMC"
 config = "bounds/start-two-commands.cfg"
 parallel = true
-minutes = 60
+minutes = 90
 expect = "holds"

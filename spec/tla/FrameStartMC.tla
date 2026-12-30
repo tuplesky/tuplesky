@@ -16,12 +16,11 @@ OneFrameBallot ==
     /\ \A b \in Ballots : kind[b] \in {"none", IF b = 1 THEN "frame" ELSE "cmd"}
     /\ \A b \in Ballots : b > 1 => plog[b] = slog[b]
 
-\* Five voters, and a late candidate: ballot 1's candidate has a command that
+\* Five voters, a late candidate, and any kinds of ballot: ballot 1's candidate has a command that
 \* only it and ballot 0's leader hold, and ballot 2 decides another one without
 \* those two. At three voters nobody is left to install such a Sync: whoever is
 \* not in the later majority is its candidate.
 LateCandidate ==
-    /\ \A b \in Ballots : kind[b] \in {"none", IF b = 1 THEN "frame" ELSE "cmd"}
     /\ prom[4] # 1 /\ plog[1] = slog[1]
     /\ \A v \in {0, 1} : prom[v] < 2
     /\ \A v \in {2, 3, 4} : vote[0][v] = {} /\ lab[v] # 1
