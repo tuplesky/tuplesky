@@ -10802,6 +10802,42 @@ fn a_payload_arriving_while_a_sync_marker_is_in_flight_installs_nothing() {
     );
 }
 
+/// `f`, r1, campaigns for `b` under task-d121's rule with no report wait, its
+/// promise durable, and has r2's promise and report: `entries`, synchronized
+/// to `synced`. What the last page led to is returned, not made durable.
+fn campaign_with_report(
+    f: &mut Follower,
+    synced: Ballot,
+    b: Ballot,
+    entries: Vec<coord_consensus::ReportEntry>,
+) -> Vec<Effect> {
+    f.set_selection_rules(DECIDE_NOTHING);
+    f.set_report_wait(false);
+    let effects = f.campaign(b);
+    for e in durable_events(&effects) {
+        f.step(e);
+    }
+    let store = coord_types::ids::StoreInstanceId(r(2).0);
+    let promise = ProtocolMessage::Promise {
+        ballot: b,
+        synced,
+        replica: r(2),
+        store,
+    };
+    f.step(peer_event(r(2), promise));
+    let report = RecoveryReport {
+        replica: r(2),
+        ballot: b,
+        committed_ballot: synced,
+        entries,
+    };
+    let mut effects = Vec::new();
+    for page in coord_consensus::paginate(&report, store, coord_consensus::MAX_PAGE_ENTRIES) {
+        effects.extend(f.step(peer_event(r(2), ProtocolMessage::ReportPage(page))));
+    }
+    effects
+}
+
 /// task-d121 (review of #487): an entry of an older Sync isn't installed over
 /// what a candidate's own selection has of its command.
 ///
@@ -10843,33 +10879,11 @@ fn a_payload_arrives_for_an_older_nothing(lost: bool) {
     drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(older)));
     assert_eq!(f.ballots().synced(), b1);
 
-    f.set_selection_rules(DECIDE_NOTHING);
-    f.set_report_wait(false);
-    let effects = f.campaign(b3);
-    for e in durable_events(&effects) {
-        f.step(e);
-    }
-    let store = coord_types::ids::StoreInstanceId(r(2).0);
-    let promise = ProtocolMessage::Promise {
-        ballot: b3,
-        synced: b2,
-        replica: r(2),
-        store,
+    let report = coord_consensus::ReportEntry {
+        admission: Some(facts),
+        ..accepted_entry(d, &[])
     };
-    f.step(peer_event(r(2), promise));
-    let report = RecoveryReport {
-        replica: r(2),
-        ballot: b3,
-        committed_ballot: b2,
-        entries: vec![coord_consensus::ReportEntry {
-            admission: Some(facts),
-            ..accepted_entry(d, &[])
-        }],
-    };
-    let mut bound = Vec::new();
-    for page in coord_consensus::paginate(&report, store, coord_consensus::MAX_PAGE_ENTRIES) {
-        bound.extend(f.step(peer_event(r(2), ProtocolMessage::ReportPage(page))));
-    }
+    let bound = campaign_with_report(&mut f, b2, b3, vec![report]);
     let campaign = f.campaign_state().expect("campaigning");
     assert!(campaign.binding().is_some() && !campaign.is_durable());
     assert_eq!(
@@ -10908,6 +10922,100 @@ fn a_payload_arrives_for_an_older_nothing(lost: bool) {
     let record = f.table().record(&d).expect("held");
     assert_eq!(record.payload, Some(facts), "D as the selection has it");
     assert!(f.payload(&d).is_some());
+}
+
+/// The other way an older Sync's entry waits on a selection (review of #487):
+/// b1's Sync has D as the voter holds it, after z, and the selection names
+/// other facts, whose payload the campaign waits for. z's payload arrives, and
+/// D's entry waits for the selected facts too. It installs once the campaign
+/// is lost, though nothing else changes D then.
+#[test]
+fn an_older_syncs_entry_that_waited_for_the_selected_facts_installs_once_the_campaign_is_lost() {
+    let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 1));
+    let (mut f, d) = follower_with_x_promised(b1);
+    let facts = f.payload(&d).unwrap().admission_digest();
+    let (z, admit_z) = admission(2, 2);
+    let payload_z = payload_record(admit_z);
+    let mut entry = sync_entry(d, Phase::Accept, facts);
+    entry.deps = vec![z];
+    let first = sync_entry(z, Phase::Accept, payload_z.admission_digest());
+    let older = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([(z, first), (d, entry)]),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(older)));
+    let report = coord_consensus::ReportEntry {
+        admission: Some(Digest32([7; 32])),
+        ..accepted_entry(d, &[])
+    };
+    campaign_with_report(&mut f, b2, b3, vec![report]);
+    let answer = ProtocolMessage::PayloadResponse {
+        command: z,
+        payload: payload_z,
+    };
+    drive_durable(&mut f, peer_event(r(0), answer));
+    let campaign = f.campaign_state().expect("campaigning");
+    assert!(campaign.decision().is_some() && campaign.binding().is_none());
+    assert_eq!(f.table().phase_of(&z), Some(Phase::Accept));
+    assert_eq!(f.table().phase_of(&d), Some(Phase::PreAccept));
+
+    let promise = ProtocolMessage::NewLeader {
+        ballot: ballot(4, 0),
+        executed: ExecutionPosition::ZERO,
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    drive_durable(&mut f, peer_event(r(0), promise));
+    assert!(f.campaign_state().is_none());
+    assert_eq!(f.table().phase_of(&d), Some(Phase::Accept));
+    assert_eq!(f.table().record(&d).unwrap().payload, Some(facts));
+}
+
+/// An older Sync's entry of a command this voter executed under other facts is
+/// a second decision, and stops the voter while its own selection carries the
+/// command as executed too (review of #487).
+#[test]
+fn an_older_syncs_nothing_for_a_command_executed_under_facts_stops_a_candidate() {
+    let (mut cluster, x, held) = retired_and_forgotten();
+    let rows = dependency_rows(&cluster.nodes[1].storage);
+    let row = rows.into_iter().find(|(c, _)| *c == x).map(|(_, r)| r);
+    assert!(row.is_some());
+    let Some(Role::Follower(mut f)) = cluster.nodes[1].role.take() else {
+        panic!("a follower");
+    };
+    // Past the initial leader's ballot, as the voter has executed.
+    let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 1));
+    let promise = ProtocolMessage::NewLeader {
+        ballot: b1,
+        executed: f.executed_through(),
+        store: coord_types::ids::StoreInstanceId([0; 16]),
+    };
+    drive_durable(&mut f, peer_event(r(0), promise));
+    let nothing = sync_entry(x, Phase::Accept, coord_consensus::NOTHING_ADMISSION);
+    let older = SyncDecision {
+        ballot: b1,
+        source_ballot: ballot(0, 0),
+        entries: BTreeMap::from([(x, nothing)]),
+        reproposed: BTreeSet::new(),
+        counted: Default::default(),
+        nothing: Default::default(),
+    };
+    drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(older)));
+    assert_eq!(f.halted(), None);
+    assert!(f.executed_rows_wanted().contains(&x));
+    // Decided, so the selection waits for no row of its own.
+    let report = coord_consensus::ReportEntry {
+        phase: Phase::Commit,
+        admission: Some(held),
+        ..accepted_entry(x, &[])
+    };
+    campaign_with_report(&mut f, b2, b3, vec![report]);
+    assert!(f.campaign_state().is_some_and(|c| c.decision().is_some()));
+    f.executed_rows([(x, row)]);
+    assert_eq!(f.halted(), Some(x));
 }
 
 /// A payload that a candidate's selection waited for is an answer to its ask,
@@ -10957,39 +11065,18 @@ fn a_selection_reproposes_what_an_older_sync_names(held_nothing: bool) {
     assert_eq!(f.missing_payloads(), [d]);
 
     // b2's voter accepted X after D, and has D's payload under its own facts.
-    f.set_selection_rules(DECIDE_NOTHING);
-    f.set_report_wait(false);
-    let effects = f.campaign(b3);
-    for e in durable_events(&effects) {
-        f.step(e);
-    }
-    let store = coord_types::ids::StoreInstanceId(r(2).0);
-    let promise = ProtocolMessage::Promise {
-        ballot: b3,
-        synced: b2,
-        replica: r(2),
-        store,
-    };
-    f.step(peer_event(r(2), promise));
-    let report = RecoveryReport {
-        replica: r(2),
-        ballot: b3,
-        committed_ballot: b2,
-        entries: vec![
-            coord_consensus::ReportEntry {
-                admission: Some(payload_x.admission_digest()),
-                ..accepted_entry(x, &[d])
-            },
-            coord_consensus::ReportEntry {
-                phase: Phase::PreAccept,
-                admission: Some(payload_d.admission_digest()),
-                ..accepted_entry(d, &[])
-            },
-        ],
-    };
-    for page in coord_consensus::paginate(&report, store, coord_consensus::MAX_PAGE_ENTRIES) {
-        f.step(peer_event(r(2), ProtocolMessage::ReportPage(page)));
-    }
+    let entries = vec![
+        coord_consensus::ReportEntry {
+            admission: Some(payload_x.admission_digest()),
+            ..accepted_entry(x, &[d])
+        },
+        coord_consensus::ReportEntry {
+            phase: Phase::PreAccept,
+            admission: Some(payload_d.admission_digest()),
+            ..accepted_entry(d, &[])
+        },
+    ];
+    campaign_with_report(&mut f, b2, b3, entries);
     let campaign = f.campaign_state().expect("campaigning");
     let decision = campaign.decision().expect("selected");
     assert!(decision.reproposed.contains(&d), "{decision:?}");

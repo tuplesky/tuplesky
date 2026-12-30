@@ -706,8 +706,8 @@ pub struct Follower {
     /// time linear in its entries and edges rather than rescanning every
     /// pending entry each round.
     sync_waiters: Waiters,
-    /// The ballot of this replica's own selection that some of them wait on
-    /// instead (`selected_otherwise`).
+    /// The ballot of this replica's own selection that some of them were
+    /// examined under, and may wait on: they are examined again without it.
     sync_held_back: Option<Ballot>,
     /// How many times a pending Sync entry was examined for
     /// installation, ever: what installing a Sync cost (task-d26).
@@ -3031,14 +3031,18 @@ impl Follower {
     /// so the leader proposed the command as nothing, or found no value to
     /// propose. Other facts read as a second decision, and stopped the voter
     /// (review of #487).
+    ///
+    /// One of a command decided here is examined as any: `install` reports a
+    /// second decision.
     fn selected_otherwise(&self, command: &CommandId, entry: &SyncEntry) -> bool {
         entry.phase < Phase::Commit
+            && self.table.phase_of(command) < Some(Phase::Commit)
             && entry.admission.is_some()
             && self.selection_of(command).is_some()
             && self.selected_admission(command) != entry.admission
     }
 
-    /// Whether entries were held back for a selection that no longer stands:
+    /// Whether entries were examined under a selection that no longer stands:
     /// they are examined again, by `examine_waiting`.
     fn sync_released_from_selection(&self) -> bool {
         self.sync_held_back.is_some()
@@ -3100,6 +3104,8 @@ impl Follower {
                     }
                     None => ready.push(command),
                     Some(blocker) => {
+                        // It can wait for what the selection names.
+                        self.sync_held_back = standing;
                         if blocker == command && self.retired_unread(&command) {
                             self.retired_wanted.insert(command);
                         }
