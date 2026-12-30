@@ -248,6 +248,16 @@ why = "each asks for what every function that makes one of these ensures: the pa
 "ClosureCursor::step" = "self.collections(), forall|c: &CommandId| #[trigger] deps_of.requires((c,))"
 
 [[trust]]
+file = "crates/coord-consensus/src/frames.rs"
+kind = "precondition"
+why = "each asks for the log's own invariant, that its digest at every position is of the entries through it, which every function that makes or changes one ensures; `cut` also asks for no more entries than there are"
+
+[trust.requires]
+"FrameLog::digest_at" = "self.inv()"
+"FrameLog::push" = "old(self).inv()"
+"FrameLog::cut" = "old(self).inv(), n <= old(self)@.len()"
+
+[[trust]]
 file = "crates/coord-consensus/src/ballot/proof.rs"
 kind = "external_type_specification"
 names = ["ConfigurationIdentity", "PromiseRejection", "SealRejection", "SyncRejection", "PromiseInFlight", "PromiseEffects", "PromiseOutcome", "SealEffects", "PromiseRecordV1", "SealRecordV1"]
