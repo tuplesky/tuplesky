@@ -410,6 +410,39 @@ impl Machine {
         self.log.log().find(command)
     }
 
+    /// How many of [`Machine::entries`] are in batches given out. The voter
+    /// executes no more: its journal then has the rows before the executions,
+    /// whatever a crash leaves of it (rule 11).
+    pub fn given(&self) -> usize {
+        self.waiting.back().map_or(self.durable_end, |b| b.end)
+    }
+
+    /// Whether [`Machine::turn`] has something to give.
+    pub fn has_turn(&self) -> bool {
+        self.written < self.bytes.len()
+            || !self.updates.is_empty()
+            || !self.then.is_empty()
+            || self.ack.is_some()
+            || self.ahead.is_some()
+            || self.has_sends()
+    }
+
+    /// Whether [`Machine::take_sends`] has something to give.
+    pub fn has_sends(&self) -> bool {
+        let owed = |r: &Reign| r.bound && r.announced < self.log.decided();
+        self.fault.is_none() && (!self.sends.is_empty() || self.reign.as_ref().is_some_and(owed))
+    }
+
+    /// What may be said now, within a turn: what a batch released, and a
+    /// leader's frontier.
+    pub fn take_sends(&mut self) -> Vec<Send> {
+        self.announce();
+        if self.fault.is_some() {
+            return Vec::new();
+        }
+        core::mem::take(&mut self.sends)
+    }
+
     // Normal operation.
 
     /// Rules 1 and 2: the leader puts a command at the end of its log. Its frame

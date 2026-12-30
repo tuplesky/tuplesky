@@ -59,8 +59,9 @@
 //! * rule (b): an executed row with no pending payload to move is refused,
 //!   so `payload_v1` has no hole at a position, except at a command
 //!   decided as nothing (task-d121), whose record holds the marker and
-//!   which has no payload by decision. A payload put under such a record
-//!   is refused.
+//!   which has no payload by decision, and past the start of a frame log
+//!   (TIP-0003), whose entries rows hold the payloads and are kept. A
+//!   payload put under a record decided as nothing is refused.
 //!
 //! **The bound** (the lead on #237, #240's proposal): the same transaction
 //! deletes the command's dependency rows, and the leader's proposal rows,
@@ -76,6 +77,7 @@ use std::collections::BTreeSet;
 use std::ops::Bound;
 
 use coord_consensus::digest::DigestMap;
+use coord_consensus::frames::rows::{LOG_TAG, decode_log};
 use coord_consensus::rows::{DEPENDENCY_TAG, PROPOSAL_TAG, decode_dependency};
 use coord_core::effect::{CollectionId, StoreUpdate};
 use coord_store_api::engine::{Direction, EngineError, ErrorClass, OrderedRead, ScanRequest};
@@ -426,6 +428,9 @@ pub struct IntakeIndex {
     /// The executed part (step 2): each kept `execution_v1` row, as the
     /// command's prefix and the position.
     executed: Executed,
+    /// Where the frame log starts, if there is one (TIP-0003): the positions
+    /// past it have their payloads in its entries rows.
+    log_start: Option<u64>,
     /// The journal sequence of the last commit published into it.
     stamp: u64,
 }
@@ -473,25 +478,30 @@ impl IntakeIndex {
             stamp,
             ..IntakeIndex::default()
         };
-        scan_all(view, Collection::ProtocolV1, |key, _| match parse(key) {
-            ProtocolKey::Intake {
-                epoch,
-                tag,
-                order,
-                command,
-            } => {
-                index.insert(command, RowAt::new(epoch, tag, order));
-                Ok(())
-            }
-            ProtocolKey::ByCommand { .. } => Err(EngineError::new(
-                ErrorClass::Unsupported,
-                format!(
-                    "store format 1 (dependency rows keyed by command, before task-d113) is \
+        scan_all(view, Collection::ProtocolV1, |key, value| {
+            match parse(key) {
+                ProtocolKey::Intake {
+                    epoch,
+                    tag,
+                    order,
+                    command,
+                } => {
+                    index.insert(command, RowAt::new(epoch, tag, order));
+                    Ok(())
+                }
+                ProtocolKey::ByCommand { .. } => Err(EngineError::new(
+                    ErrorClass::Unsupported,
+                    format!(
+                        "store format 1 (dependency rows keyed by command, before task-d113) is \
                      not this build's ({STORE_FORMAT_VERSION}): a store of another layout is \
                      not converted"
-                ),
-            )),
-            ProtocolKey::Other => Ok(()),
+                    ),
+                )),
+                ProtocolKey::Other => {
+                    index.log_start = first(index.log_start, log_start(key, Some(value))?);
+                    Ok(())
+                }
+            }
         })?;
         scan_all(view, Collection::PendingPayloadV1, |key, _| {
             let (order, command) = parse_pending(key).ok_or_else(|| {
@@ -633,6 +643,7 @@ impl IntakeIndex {
         for e in delta.executed_added {
             self.executed.insert(e);
         }
+        self.log_start = first(self.log_start, delta.log_start);
         self.stamp = stamp;
     }
 
@@ -672,6 +683,24 @@ fn scan_all<V: OrderedRead>(
     }
 }
 
+/// Where the frame log starts, if this is its log row.
+fn log_start(key: &[u8], value: Option<&[u8]>) -> Result<Option<u64>, EngineError> {
+    match value {
+        Some(value) if key.len() == 9 && key[8] == LOG_TAG => {
+            Ok(Some(decode_log(value)?.start.position.get()))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The first of two starts: an epoch's log goes on where the one before ends.
+fn first(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => a.or(b),
+    }
+}
+
 fn describe(recorded: &[u8]) -> String {
     match <[u8; 4]>::try_from(recorded) {
         Ok(bytes) => u32::from_be_bytes(bytes).to_string(),
@@ -695,6 +724,8 @@ pub struct IndexDelta {
     pub(crate) recovery: crate::recovery_map::RecoveryDelta,
     executed_added: BTreeSet<(u64, u64)>,
     executed_removed: BTreeSet<(u64, u64)>,
+    /// The start of a frame log whose log row this writes.
+    log_start: Option<u64>,
     /// The stamp of the index it was made over, which
     /// [`IntakeIndex::publish`] checks in debug builds.
     base: u64,
@@ -706,6 +737,7 @@ impl IndexDelta {
         self.live.is_empty()
             && self.executed_added.is_empty()
             && self.executed_removed.is_empty()
+            && self.log_start.is_none()
             && self.kv.is_empty()
             && self.recovery.is_empty()
     }
@@ -1124,7 +1156,11 @@ impl<'a> Assigner<'a> {
             return Ok(Assigned::AsIs);
         }
         match parse(&update.key) {
-            ProtocolKey::Other => Ok(Assigned::AsIs),
+            ProtocolKey::Other => {
+                let start = log_start(&update.key, update.value.as_deref())?;
+                self.delta.log_start = first(self.delta.log_start, start);
+                Ok(Assigned::AsIs)
+            }
             // A row named by its intake key: a trim step's deletion. It is
             // lowered as it is, and the index follows it. No writer puts a
             // row under its intake key (every put names its row by command,
@@ -1324,6 +1360,13 @@ impl<'a> Assigner<'a> {
                 let mut writes = vec![row];
                 writes.extend(self.move_decided(&command, position, read)?);
                 return Ok(Assigned::Writes(writes));
+            }
+            let log = first(self.base.log_start, self.delta.log_start);
+            if log.is_some_and(|start| position.get() > start) {
+                // Its payload is in the frame log's entries row, which is
+                // kept, so it is not written a second time.
+                self.delta.execute((prefix(&command), position.get()));
+                return Ok(Assigned::Writes(vec![row]));
             }
             return Err(EngineError::new(
                 ErrorClass::Corrupt,

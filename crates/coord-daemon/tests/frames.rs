@@ -1,0 +1,775 @@
+//! A domain in frame ballots (TIP-0003 phase F3), as `coordd` runs its voters:
+//! the real node over journal-first stores, with time and links under the test.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use coord_collector::wire::{
+    ReadV1, SubmitV1, decode_evidence, decode_read_answer, decode_release, read_frame, submit_frame,
+};
+use coord_collector::{KIND_EVIDENCE, KIND_RELEASE, MonotonicMillis, ReadOutcomeV1};
+use coord_consensus::frames::replica::{Replica, ReplicaConfig};
+use coord_consensus::frames::wire::{FrameMessage, Place};
+use coord_consensus::{ConfigurationIdentity, ProtocolMessage, ReplicaRole};
+use coord_core::effect::{BootId, PeerId};
+use coord_core::event::PeerProvenance;
+use coord_core::outbox::BarrierAllocator;
+use coord_daemon::mailbox::{Ingress, IngressBudget};
+use coord_daemon::node::{Machine, Node, Outbound};
+use coord_daemon::peer_store::PeerStores;
+use coord_daemon::reads::ROUND_SPACING_MILLIS;
+use coord_daemon::voter::{Origin, Voter};
+use coord_journal_api::stream::ShardId;
+use coord_membership::genesis::{GenesisManifest, VoterSeed};
+use coord_membership::membership::Membership;
+use coord_state::policy::{Action as PolicyAction, KeyInterval, PolicyRule};
+use coord_storage::journaled::{JournalLimits, JournaledStore, Submission, TransitionKind};
+use coord_storage::policy::{bootstrap_session, rule_update};
+use coord_storage::protocol::{executed_between, read_frame_log, read_promise};
+use coord_storage::views::ViewBudget;
+use coord_storage::{Applier, JournaledDomain, Persistence};
+use coord_store_api::engine::OrderedRead;
+use coord_store_testkit::journal::ModelJournal;
+use coord_store_testkit::model::ModelEngine;
+use coord_types::identity::Digest32;
+use coord_types::ids::{
+    Ballot, ClientInstanceId, ClusterId, ConfigurationEpoch, DomainId, NamespaceId, PolicyRuleId,
+    PrincipalId, ReplicaId, ReplicaIncarnation, RequestSequence, SessionId, StoreInstanceId,
+};
+use coord_types::logical_v1::{CanonicalOperation, KeyRange, LogicalRequest, PutOp, RangeOp};
+use coord_types::wire_v1::{Frame, FrameReader, PeerRole, RequestV1};
+use coord_types::{CommandId, RetryKey};
+
+const NS: NamespaceId = NamespaceId([5; 16]);
+const SESSION: SessionId = SessionId([3; 16]);
+const ALICE: PrincipalId = PrincipalId([0xa; 16]);
+const CLUSTER: ClusterId = ClusterId([1; 16]);
+const DOMAIN: DomainId = DomainId([2; 16]);
+const FRONTEND: PeerId = PeerId {
+    replica: ReplicaId([0xf0; 16]),
+    incarnation: ReplicaIncarnation::ZERO,
+};
+
+type Journaled = JournaledDomain<ModelJournal, ModelEngine>;
+
+fn r(i: u8) -> ReplicaId {
+    ReplicaId([i; 16])
+}
+
+fn inc() -> ReplicaIncarnation {
+    ReplicaIncarnation::new(1).unwrap()
+}
+
+fn epoch() -> ConfigurationEpoch {
+    ConfigurationEpoch::new(1).unwrap()
+}
+
+fn ballot() -> Ballot {
+    Ballot {
+        epoch: epoch(),
+        number: 0,
+        leader: r(0),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(A[((n >> (18 - 6 * i)) & 0x3f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn membership() -> Membership {
+    let manifest = GenesisManifest {
+        cluster: hex(&CLUSTER.0),
+        domain: hex(&DOMAIN.0),
+        epoch: 1,
+        voters: (0u8..3)
+            .map(|n| VoterSeed {
+                node: hex(&[n; 16]),
+                incarnation: 1,
+                public_key: b64url(&[n + 1; 32]),
+            })
+            .collect(),
+        issuer_roots: vec![b64url(&[0xca; 8])],
+        wif_rules: vec![serde_json::json!({ "issuer": "test" })],
+        admin: hex(&[0xa; 16]),
+        protocol_version: 1,
+        features: Vec::new(),
+        restores: None,
+    };
+    Membership::from_genesis(&manifest).expect("membership")
+}
+
+fn identity(me: u8) -> ConfigurationIdentity {
+    ConfigurationIdentity {
+        cluster: CLUSTER,
+        domain: DOMAIN,
+        epoch: epoch(),
+        voters: (0..3).map(r).collect(),
+        replica: r(me),
+        incarnation: inc(),
+        store: StoreInstanceId(r(me).0),
+        role: ReplicaRole::Voter,
+    }
+}
+
+fn bootstrap_updates() -> Vec<coord_core::effect::StoreUpdate> {
+    let mut updates = bootstrap_session(&SESSION, ALICE, 64, true).unwrap();
+    for (i, action) in PolicyAction::ALL.iter().enumerate() {
+        updates.push(
+            rule_update(
+                &PolicyRuleId([i as u8 + 1; 16]),
+                &PolicyRule {
+                    principal: ALICE,
+                    action: *action,
+                    namespace: NS,
+                    interval: KeyInterval {
+                        lower: vec![],
+                        upper: Some(b"z".to_vec()),
+                    },
+                },
+            )
+            .unwrap(),
+        );
+    }
+    updates
+}
+
+/// A bootstrapped journal-first store, `coordd`'s serving profile.
+fn journaled_applier(boot: BootId, me: ReplicaId) -> Applier<Journaled> {
+    let mut store = JournaledStore::open(
+        ModelJournal::new(),
+        CLUSTER,
+        me,
+        inc(),
+        boot,
+        JournalLimits::default(),
+    )
+    .unwrap();
+    store
+        .attach(DOMAIN, ShardId::new(0).unwrap(), ModelEngine::new())
+        .unwrap();
+    let mut alloc = BarrierAllocator::new(inc(), boot);
+    let base = store.application_base(DOMAIN).unwrap();
+    let stamp = Ballot {
+        epoch: base.configuration,
+        number: 0,
+        leader: r(0),
+    };
+    store
+        .submit(Submission {
+            domain: DOMAIN,
+            ballot: stamp,
+            kind: TransitionKind::Application {
+                position: base.execution_position.checked_next().unwrap(),
+                revision: None,
+                result_digest: Digest32([0; 32]),
+            },
+            batch: coord_core::effect::PersistBatch {
+                barrier: alloc.allocate(),
+                base: Some(base),
+                updates: bootstrap_updates(),
+            },
+        })
+        .unwrap();
+    store.flush().unwrap();
+    let domain = JournaledDomain::new(store, DOMAIN, stamp).expect("attached");
+    Applier::new(domain, alloc).unwrap()
+}
+
+fn retry_key(sequence: u64) -> RetryKey {
+    RetryKey {
+        cluster_id: CLUSTER,
+        domain_id: DOMAIN,
+        session_id: SESSION,
+        client_instance_id: ClientInstanceId([4; 16]),
+        request_sequence: RequestSequence::new(sequence).unwrap(),
+    }
+}
+
+fn put(sequence: u64) -> LogicalRequest {
+    let mut logical = LogicalRequest::new(
+        NS,
+        CanonicalOperation::Put(PutOp {
+            key: b"k".to_vec(),
+            value: format!("v{sequence}").into_bytes(),
+            lease: None,
+            prev_kv: false,
+        }),
+    );
+    logical.canonicalize();
+    logical
+}
+
+fn command(sequence: u64) -> CommandId {
+    CommandId::derive(&retry_key(sequence), &put(sequence)).unwrap()
+}
+
+fn frame(bytes: &[u8]) -> Frame {
+    let mut reader = FrameReader::new();
+    reader.push(bytes).expect("bounded");
+    reader.next_frame().expect("well formed").expect("complete")
+}
+
+/// One `Submit` frame, as a collector puts it on the wire, for every voter or
+/// for the leader alone.
+fn submission(sequence: u64, relayed: bool) -> Frame {
+    let bytes = submit_frame(&SubmitV1 {
+        receipt: coord_core::AdmissionFacts {
+            attested: coord_core::AttestedAdmission {
+                cluster: CLUSTER,
+                domain: DOMAIN,
+                session: SESSION,
+                rule_generation: 1,
+                scope_ceiling: u32::MAX,
+                receipt_id: Digest32([7; 32]),
+                admitted_at_ticks: 0,
+            },
+            establishing: None,
+        },
+        request: RequestV1::new(retry_key(sequence), &put(sequence), 0, 0).unwrap(),
+    });
+    let mut frame = frame(&bytes.expect("submit frame"));
+    if relayed {
+        frame.version = coord_collector::VERSION_RELAYED;
+    }
+    frame
+}
+
+/// A current read of the one key.
+fn read(sequence: u64, ballot: Ballot) -> Frame {
+    let mut logical = LogicalRequest::new(
+        NS,
+        CanonicalOperation::Range(RangeOp {
+            range: KeyRange {
+                key: b"k".to_vec(),
+                range_end: None,
+            },
+            revision: None,
+            limit: 1,
+            keys_only: false,
+            count_only: false,
+        }),
+    );
+    logical.canonicalize();
+    let request = RequestV1::new(retry_key(sequence), &logical, 0, 0).unwrap();
+    frame(&read_frame(&ReadV1 { ballot, request }).expect("a read frame"))
+}
+
+/// Voter `me` over what its store has: a new one's, or a crashed one's.
+fn voter_over(me: u8, boot: BootId, mut applier: Applier<Journaled>) -> Voter<Journaled> {
+    let executed = applier.store().application_base().execution_position;
+    let gated = applier.store().reader().snapshot().expect("a snapshot");
+    let budget = ViewBudget::default();
+    let rows = read_frame_log(gated.view(), epoch(), budget).expect("the log's rows");
+    let promise = read_promise(gated.view(), epoch()).expect("the promise's row");
+    drop(gated);
+    let replica = match (rows, promise) {
+        (Some((row, rows)), Some(promise)) => {
+            let at = (promise.promised, executed);
+            Replica::restore(identity(me), FRONTEND, 256, at, &row, rows).expect("its own rows")
+        }
+        (None, None) => {
+            let config = ReplicaConfig {
+                identity: identity(me),
+                frontend: FRONTEND,
+                capacity: 256,
+                start: executed,
+            };
+            Replica::new(config, ballot(), true).expect("a voter")
+        }
+        other => panic!("half of a log: {other:?}"),
+    };
+    let promised = replica.promised();
+    let stores = PeerStores::new(inc(), boot);
+    applier.store_mut().follow_ballot(promised);
+    let mut node = Node::new(Machine::Frame(Box::new(replica)), applier, FRONTEND);
+    node.keep_peer_stores(stores);
+    let ingress = Ingress::new(
+        &membership(),
+        r(me),
+        PeerRole::Frontend,
+        IngressBudget::default(),
+    )
+    .expect("a committed voter");
+    let mut voter = Voter::new(node, ingress, (CLUSTER, DOMAIN), promised);
+    voter.boot(boot, inc()).expect("boot");
+    voter
+}
+
+struct Cluster {
+    voters: Vec<Voter<Journaled>>,
+    peers: VecDeque<(usize, PeerProvenance, Vec<u8>)>,
+    boots: u8,
+    /// How often each command was released, and its position.
+    released: BTreeMap<CommandId, (u64, usize)>,
+    refused: Vec<CommandId>,
+    reads: Vec<ReadOutcomeV1>,
+    /// A voter that nothing reaches.
+    down: Option<usize>,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        let voters = (0..3u8).map(|me| {
+            let boot = BootId([me + 1; 16]);
+            voter_over(me, boot, journaled_applier(boot, r(me)))
+        });
+        let mut cluster = Cluster {
+            voters: voters.collect(),
+            peers: VecDeque::new(),
+            boots: 3,
+            released: BTreeMap::new(),
+            refused: Vec::new(),
+            reads: Vec::new(),
+            down: None,
+        };
+        cluster.settle();
+        cluster
+    }
+
+    fn carry(&mut self, from: usize, out: Outbound) {
+        for bytes in &out.frontend {
+            let frame = frame(bytes);
+            match frame.kind {
+                KIND_RELEASE => {
+                    let result = decode_release(&frame).unwrap();
+                    let position = result.established().position().get();
+                    let entry = self
+                        .released
+                        .entry(result.established().command())
+                        .or_insert((position, 0));
+                    assert_eq!(entry.0, position, "one position for a command");
+                    entry.1 += 1;
+                }
+                KIND_EVIDENCE => match decode_evidence(&frame).unwrap() {
+                    ProtocolMessage::Refused { command, .. } => self.refused.push(command),
+                    other => panic!("a vote for the collector: {other:?}"),
+                },
+                other => panic!("{other}"),
+            }
+        }
+        for (_, bytes) in &out.reads {
+            let answer = decode_read_answer(&frame(bytes)).expect("a read answer");
+            self.reads.push(answer.outcome);
+        }
+        let provenance = self.voters[from].provenance();
+        for (to, frame) in out.peer {
+            let to = usize::from(to.replica.0[0]);
+            self.peers.push_back((to, provenance, frame));
+        }
+    }
+
+    /// The collector sends `sequence` to these voters.
+    fn submit(&mut self, sequence: u64, to: &[usize], relayed: bool) {
+        for &i in to {
+            let frame = submission(sequence, relayed);
+            let out = self.voters[i]
+                .on_submission(PeerRole::Frontend, &frame, Origin::Connection(7))
+                .expect("driven")
+                .expect("admitted");
+            self.carry(i, out);
+        }
+    }
+
+    /// The voter's flush, as `coordd`'s loop does it.
+    fn flush(&mut self, i: usize) {
+        while self.voters[i].owes_flush() {
+            let out = self.voters[i].flush().expect("flushed");
+            self.carry(i, out);
+            let out = self.voters[i].finish().expect("finished");
+            self.carry(i, out);
+            let out = self.voters[i].follow_machine().expect("followed");
+            self.carry(i, out);
+        }
+    }
+
+    fn deliver(&mut self) -> bool {
+        let Some((to, provenance, bytes)) = self.peers.pop_front() else {
+            return false;
+        };
+        if self.down != Some(to) && self.down != Some(usize::from(provenance.from().0[0])) {
+            let out = self.voters[to].on_peer(provenance, bytes).expect("driven");
+            self.carry(to, out);
+        }
+        true
+    }
+
+    fn settle(&mut self) {
+        loop {
+            for i in 0..3 {
+                self.flush(i);
+            }
+            if !self.deliver() {
+                return;
+            }
+        }
+    }
+
+    /// What seems lost is said again, until all is quiet.
+    fn repair(&mut self) {
+        for _ in 0..12 {
+            for i in 0..3 {
+                let out = self.voters[i].resend_proposals().expect("resent");
+                self.carry(i, out);
+            }
+            self.settle();
+        }
+    }
+
+    fn campaign(&mut self, i: usize) {
+        if let Some((_, out)) = self.voters[i].campaign().expect("driven") {
+            self.carry(i, out);
+        }
+    }
+
+    /// The voter stops where it is, and starts from its store.
+    fn restart(&mut self, i: usize) {
+        self.boots += 1;
+        let boot = BootId([self.boots; 16]);
+        let me = i as u8;
+        let next = Cluster::new_voter_after(self.voters.remove(i), me, boot);
+        self.voters.insert(i, next);
+    }
+
+    fn new_voter_after(voter: Voter<Journaled>, me: u8, boot: BootId) -> Voter<Journaled> {
+        let store = voter.into_node().into_applier().into_store().into_store();
+        let (journal, mut engines) = store.into_parts();
+        let (_, engine) = engines.pop().expect("one domain");
+        let limits = JournalLimits::default();
+        let mut store = JournaledStore::open(journal, CLUSTER, r(me), inc(), boot, limits).unwrap();
+        store
+            .attach(DOMAIN, ShardId::new(0).unwrap(), engine)
+            .unwrap();
+        let domain = JournaledDomain::new(store, DOMAIN, ballot()).expect("attached");
+        let applier = Applier::new(domain, BarrierAllocator::new(inc(), boot)).unwrap();
+        voter_over(me, boot, applier)
+    }
+
+    /// The commands that the voter's store has as executed, in order.
+    fn executed(&self, i: usize) -> Vec<CommandId> {
+        let gated = self.voters[i].node().applier().read_view().unwrap();
+        let through = self.voters[i].node().machine().executed_through();
+        let start = coord_types::ids::ExecutionPosition::ZERO;
+        let rows = executed_between(
+            gated.view(),
+            start,
+            through,
+            usize::MAX,
+            ViewBudget::default(),
+        );
+        let rows = rows.expect("executed rows").into_iter();
+        rows.map(|(_, row)| row.command).collect()
+    }
+
+    fn leader(&self) -> Option<usize> {
+        self.voters.iter().position(Voter::leads)
+    }
+}
+
+const ALL: [usize; 3] = [0, 1, 2];
+
+/// Commands go through every voter's log and are answered on the leader's
+/// release alone, whether every voter had them or only the leader.
+#[test]
+fn commands_execute_everywhere_and_are_released_once() {
+    let mut w = Cluster::new();
+    assert_eq!(w.leader(), Some(0));
+    for sequence in 1..=20 {
+        w.submit(
+            sequence,
+            if sequence % 2 == 0 { &[0] } else { &ALL },
+            sequence % 2 == 0,
+        );
+        if sequence % 5 == 0 {
+            w.settle();
+        }
+    }
+    w.settle();
+    let commands: Vec<_> = (1..=20).map(command).collect();
+    for i in ALL {
+        assert_eq!(w.executed(i), commands, "voter {i}");
+    }
+    assert_eq!(w.released.len(), 20);
+    assert!(w.released.values().all(|(_, times)| *times == 1));
+    assert!(w.refused.is_empty());
+
+    // Asked again, the leader answers from its record.
+    w.submit(7, &[0], true);
+    w.settle();
+    let out = w.voters[0].pump_reads(MonotonicMillis::ZERO);
+    w.carry(0, out);
+    assert_eq!(w.released[&command(7)].1, 2);
+    // A follower that a submission was relayed to says that it does not lead.
+    w.submit(21, &[2], true);
+    assert_eq!(w.refused, [command(21)]);
+}
+
+/// Rule 12: a read waits for what the log had when it came, and for a majority
+/// that confirms the ballot after that.
+#[test]
+fn a_read_waits_for_the_log_and_a_majority() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    // Proposed, and not decided.
+    let out = w.voters[0].on_read(
+        &read(2, ballot()),
+        Origin::Connection(9),
+        MonotonicMillis::ZERO,
+    );
+    assert!(out.reads.is_empty() && !out.peer.is_empty());
+    w.carry(0, out);
+    let later = MonotonicMillis::ZERO.plus(ROUND_SPACING_MILLIS);
+    let out = w.voters[0].pump_reads(later);
+    w.carry(0, out);
+    assert!(w.reads.is_empty());
+    w.settle();
+    let out = w.voters[0].pump_reads(later);
+    w.carry(0, out);
+    let [ReadOutcomeV1::Served { response }] = &w.reads[..] else {
+        panic!("{:?}", w.reads);
+    };
+    let response: coord_state::Response = postcard::from_bytes(response).unwrap();
+    let coord_state::Outcome::Range { items, .. } = response.outcome else {
+        panic!("{response:?}");
+    };
+    assert_eq!(items[0].entry.value, b"v1");
+
+    // Without a majority that still follows the ballot, no read is answered.
+    w.campaign(1);
+    w.settle();
+    assert_eq!(w.leader(), Some(1));
+    let out = w.voters[0].on_read(&read(3, ballot()), Origin::Connection(9), later);
+    w.carry(0, out);
+    assert_eq!(w.reads.len(), 2);
+    assert!(!matches!(w.reads[1], ReadOutcomeV1::Served { .. }));
+}
+
+/// The leader is lost. Another voter goes on with its log, and answers what the
+/// first one left without an answer.
+#[test]
+fn another_voter_goes_on_with_the_log() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.submit(2, &ALL, false);
+    w.flush(0);
+    w.deliver();
+    w.down = Some(0);
+    w.settle();
+    w.campaign(1);
+    w.repair();
+    assert_eq!(
+        w.leader(),
+        Some(0).filter(|_| w.voters[0].leads()).or(Some(1))
+    );
+    assert!(w.voters[1].leads());
+    for sequence in 2..=5 {
+        w.submit(sequence, &[1, 2], false);
+    }
+    w.settle();
+    // The first one comes back, and follows.
+    w.down = None;
+    w.restart(0);
+    w.repair();
+    assert_eq!(w.leader(), Some(1));
+    let commands: Vec<_> = (1..=5).map(command).collect();
+    for i in ALL {
+        assert_eq!(w.executed(i), commands, "voter {i}");
+    }
+    assert!(commands.iter().all(|c| w.released.contains_key(c)));
+}
+
+/// A Sync teaches its followers the stores that its majority reported from
+/// (task-d121, C1). A voter that heard nothing of the campaign knows them once
+/// the Sync is installed, from its rows too.
+#[test]
+fn a_sync_teaches_the_stores_it_counted() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.down = Some(0);
+    w.campaign(1);
+    w.repair();
+    w.down = None;
+    let stored = |w: &Cluster| {
+        let gated = w.voters[0].node().applier().read_view().unwrap();
+        let rows = gated.view().scan_page(
+            coord_store_api::registry::Collection::ProtocolV1.id(),
+            &coord_store_api::engine::ScanRequest {
+                lower: std::ops::Bound::Unbounded,
+                upper: std::ops::Bound::Unbounded,
+                direction: coord_store_api::engine::Direction::Forward,
+                resume_after: None,
+                max_rows: 1000.try_into().unwrap(),
+                max_bytes: (1 << 20).try_into().unwrap(),
+            },
+        );
+        let rows = rows.unwrap().rows.into_iter();
+        rows.filter(|row| row.key.windows(16).any(|w| w == r(2).0))
+            .count()
+    };
+    assert_eq!(stored(&w), 0);
+    // Voter 2 says nothing, so only the Sync can tell of its store.
+    w.down = Some(2);
+    w.repair();
+    assert_eq!(w.voters[0].node().machine().promised().number, 1);
+    assert_eq!(stored(&w), 1);
+}
+
+/// Two decisions differ. The voter goes no further, and its runtime hears why.
+#[test]
+fn a_voter_whose_decisions_differ_stops() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    let start = w.voters[1].node().machine().executed_through();
+    let message = ProtocolMessage::FrameLog(FrameMessage::Decided {
+        ballot: ballot(),
+        through: Place {
+            position: start,
+            digest: Digest32([9; 32]),
+        },
+    });
+    let provenance = PeerProvenance::from_local_voter(r(0), inc());
+    let voter = &mut w.voters[1];
+    let stopped = voter
+        .on_peer(provenance, message.encode())
+        .and_then(|_| voter.flush());
+    let error = stopped.expect_err("it stops").to_string();
+    assert!(error.contains("Decided"), "{error}");
+}
+
+/// Every voter restarts from its store. Nobody leads until one campaigns, and
+/// the log goes on where it was.
+#[test]
+fn a_domain_goes_on_after_every_voter_restarts() {
+    let mut w = Cluster::new();
+    for sequence in 1..=3 {
+        w.submit(sequence, &ALL, false);
+    }
+    w.settle();
+    w.submit(4, &ALL, false);
+    w.flush(0);
+    w.peers.clear();
+    for i in ALL {
+        w.restart(i);
+    }
+    w.repair();
+    assert_eq!(w.leader(), None);
+    w.campaign(2);
+    w.repair();
+    assert_eq!(w.leader(), Some(2));
+    w.submit(4, &ALL, false);
+    w.submit(5, &ALL, false);
+    w.repair();
+    let commands: Vec<_> = (1..=5).map(command).collect();
+    for i in ALL {
+        assert_eq!(w.executed(i), commands, "voter {i}");
+    }
+}
+
+/// Random schedules: links lose and repeat, voters stop and start again from
+/// their stores, candidates compete, and clients ask again. Every voter executes
+/// one order, and every command is answered.
+#[test]
+fn random_schedules_execute_one_order() {
+    let seeds = std::env::var("FRAME_NODE_RUNS").map_or(60, |n| n.parse().expect("a number"));
+    let mut restarts = 0;
+    for seed in 1..=seeds {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed) | 1;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % n
+        };
+        let mut w = Cluster::new();
+        let mut sent = 0;
+        for _ in 0..250 {
+            match below(40) {
+                0..=7 if sent < 40 => {
+                    let again = sent > 0 && below(4) == 0;
+                    sent += u64::from(!again);
+                    let sequence = if again {
+                        below(sent as usize) as u64 + 1
+                    } else {
+                        sent
+                    };
+                    match w.leader().filter(|_| below(2) == 0) {
+                        Some(leader) => w.submit(sequence, &[leader], true),
+                        None => w.submit(sequence, &ALL, false),
+                    }
+                }
+                8..=29 => {
+                    let n = w.peers.len();
+                    if n > 0 {
+                        match below(12) {
+                            0 => drop(w.peers.pop_front()),
+                            1 => {
+                                let again = w.peers[below(n)].clone();
+                                w.peers.push_back(again);
+                            }
+                            _ => drop(w.deliver()),
+                        }
+                    }
+                }
+                30..=37 => w.flush(below(3)),
+                38 if below(3) == 0 => {
+                    restarts += 1;
+                    w.restart(below(3));
+                }
+                39 if below(3) == 0 => w.campaign(below(3)),
+                _ => {
+                    let i = below(3);
+                    let out = w.voters[i].resend_proposals().expect("resent");
+                    w.carry(i, out);
+                }
+            }
+        }
+        // Then links hold, and voters campaign in turn, as their timers have
+        // them do: one that others are past, or that leads a ballot they left,
+        // gets nothing decided.
+        w.repair();
+        let first = below(3);
+        let done = (first..first + 6).any(|i| {
+            w.campaign(i % 3);
+            w.repair();
+            for sequence in 1..=sent {
+                w.submit(sequence, &ALL, false);
+            }
+            w.repair();
+            for i in ALL {
+                let out = w.voters[i].pump_reads(MonotonicMillis::ZERO);
+                w.carry(i, out);
+            }
+            ALL.iter().all(|i| w.executed(*i).len() as u64 == sent)
+        });
+        assert!(done, "seed {seed}");
+        let orders = ALL.map(|i| w.executed(i));
+        assert!(orders.iter().all(|o| *o == orders[0]), "seed {seed}");
+        for sequence in 1..=sent {
+            assert!(
+                w.released.contains_key(&command(sequence)),
+                "seed {seed}, {sequence}"
+            );
+        }
+    }
+    println!("{seeds} schedules, {restarts} restarts");
+}

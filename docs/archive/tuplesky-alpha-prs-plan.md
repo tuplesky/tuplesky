@@ -2926,6 +2926,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** Nothing calls the machine. The daemon, reads and `protocol_sim` are the phase's next parts.
 
+<a id="task-d183"></a>
+### task-d183: TIP-0003 F3: the daemon's node in frame ballots
+
+**Prerequisites:** task-d182.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Sections 3 and 8. What was decided on the way is in [its notes](../tip-0003-f3-notes.md).
+
+**Why.** The F3 gate measures frame ballots in the real daemon. So the daemon's node has to run task-d182's machine with its own admission, stores, execution, releases and reads.
+
+**Implement.** `coord-consensus`'s `frames::replica`: the machine behind the events and effects that the node drives. In `coord-daemon`, a third `Machine`. In `coord-storage`, the reader of the frame log's rows, and an execution whose payload stays in them. In `coordd`, the cargo feature `frame-ballots-without-activation`, for measured builds alone.
+
+**Acceptance:** Three nodes over journal-first stores execute one order and answer every command, through lost messages, restarts from the store and competing candidates. Today's tests pass unchanged in what they check. A build without the feature refuses a store with a frame log.
+
+**Review boundary:** No released build starts a frame ballot. Trimming, checkpoints and a change of voters are phase F5, and the first frame ballot of a running domain is F4.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

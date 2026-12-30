@@ -2314,9 +2314,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 let ledger = voter.node().machine().ledger();
                 let maps = voter.node().machine().history_maps();
                 coord_daemon::metrics::History {
-                    records: ledger.len() as u64,
-                    kept: ledger.swept_at() as u64,
-                    sweeps: ledger.sweeps(),
+                    records: ledger.map_or(0, |l| l.len() as u64),
+                    kept: ledger.map_or(0, |l| l.swept_at() as u64),
+                    sweeps: ledger.map_or(0, |l| l.sweeps()),
                     entries: maps.total() as u64,
                     largest_map: maps.largest() as u64,
                 }
@@ -2331,9 +2331,10 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     done: self.gc.done_at().map_or(0, |done| done.get()),
                 }
             },
-            table: {
-                let (waits, window) = voter.node().machine().table_waits();
-                coord_daemon::metrics::Table {
+            table: voter.node().machine().table_waits().map_or(
+                // A voter of a frame ballot has a log in place of a table.
+                coord_daemon::metrics::Table::default(),
+                |(waits, window)| coord_daemon::metrics::Table {
                     records: waits.records as u64,
                     capacity: waits.capacity.unwrap_or(0) as u64,
                     unexecuted: waits.unexecuted as u64,
@@ -2342,8 +2343,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     oldest_wait: waits
                         .oldest
                         .map(|(_, wait)| coord_daemon::metrics::OldestWait::of(wait)),
-                }
-            },
+                },
+            ),
             intake_index: {
                 let reader = voter.node().applier().store().reader();
                 let entries = reader.index_len() as u64;
@@ -4293,8 +4294,10 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         }
         // A proposal a voter never received -- not linked yet, refused by
         // a full lane, or ahead of its Sync -- is sent again by the
-        // leader, paced, until the voter has voted on it (task-d07).
-        if voter.leads() {
+        // leader, paced, until the voter has voted on it (task-d07). A voter
+        // of a frame ballot says again what it is owed an answer to, whatever
+        // its role (TIP-0003).
+        if voter.node().machine().resends() {
             let now = std::time::Instant::now();
             if self
                 .resent
@@ -11257,7 +11260,7 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             }
             let executed = match leader.node().machine() {
                 Machine::Leader(l) => l.executed_through(),
-                Machine::Follower(_) => unreachable!("a lone leader"),
+                _ => unreachable!("a lone leader"),
             };
             for _ in 0..8 {
                 if leader.node().applier().projected_through() >= executed {

@@ -2005,5 +2005,5 @@ fn record_of(
     voter: &Voter<StoreWorker<ModelEngine>>,
     command: &CommandId,
 ) -> Option<coord_consensus::CommandRecord> {
-    voter.node().machine().table().record(command).cloned()
+    voter.node().machine().table()?.record(command).cloned()
 }

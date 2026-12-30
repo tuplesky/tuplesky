@@ -38,6 +38,7 @@ use coord_collector::{
     FreshnessAnswerV1, IngressError, MonotonicMillis, ReadAnswerV1, ReadOutcomeV1, ReadRefusal,
     admitted_from_submit, decode_freshness, decode_read, freshness_answer_frame, read_answer_frame,
 };
+use coord_consensus::frames::wire::FrameMessage;
 use coord_core::effect::{BootId, PeerId};
 use coord_core::event::{AuthenticatedPeerMessage, Event, PeerProvenance};
 use coord_membership::membership::Membership;
@@ -439,6 +440,11 @@ impl<P: Persistence> Voter<P> {
         &self.node
     }
 
+    /// The node, once this voter is done.
+    pub fn into_node(self) -> Node<P> {
+        self.node
+    }
+
     /// The node, mutably.
     pub const fn node_mut(&mut self) -> &mut Node<P> {
         &mut self.node
@@ -730,6 +736,10 @@ impl<P: Persistence> Voter<P> {
         let store = match &message {
             Some(coord_consensus::ProtocolMessage::Promise { store, .. }) => Some(*store),
             Some(coord_consensus::ProtocolMessage::ReportPage(page)) => Some(page.store),
+            Some(coord_consensus::ProtocolMessage::FrameLog(FrameMessage::Report {
+                store,
+                ..
+            })) => Some(*store),
             _ => None,
         };
         // The stores the installed Sync counted are known before a frame
@@ -764,6 +774,18 @@ impl<P: Persistence> Voter<P> {
                     )
                 })
             }
+            Some(coord_consensus::ProtocolMessage::FrameLog(FrameMessage::Sync {
+                ballot,
+                counted,
+                ..
+            })) => counted.get(&ballot.leader).map(|own| {
+                (
+                    ballot.leader,
+                    own.incarnation,
+                    own.store,
+                    crate::peer_store::Named::SyncLeader,
+                )
+            }),
             _ => None,
         };
         if let Some((leader, incarnation, store, named)) = leader_store
@@ -948,10 +970,7 @@ impl<P: Persistence> Voter<P> {
         // nothing higher in flight, is a yes; anything else is silence.
         if let Some(coord_consensus::ProtocolMessage::ReadConfirm { ballot, round }) = &message
             && provenance.from() == ballot.leader
-            && let Machine::Follower(f) = self.node.machine()
-            && f.ballots().promised() == *ballot
-            && f.ballots().in_flight().is_none()
-            && f.quorum().ballot() == *ballot
+            && self.node.machine().confirms_read(ballot)
         {
             out.peer.push((
                 PeerId {
@@ -973,8 +992,7 @@ impl<P: Persistence> Voter<P> {
         }) = &message
             && *replica == provenance.from()
             && let Some(leading) = self.leading()
-            && let Machine::Leader(leader) = self.node.machine()
-            && leader.config_quorum().is_voter(replica)
+            && self.node.machine().configuration().is_voter(replica)
         {
             self.reads
                 .on_confirmed(*replica, *ballot, *round, leading.slow_size);
@@ -1004,10 +1022,17 @@ impl<P: Persistence> Voter<P> {
             );
             return Ok(out);
         }
-        out.absorb(self.node.on_event(
-            Event::Peer(AuthenticatedPeerMessage::new(provenance, frame)),
-            &self.ballot,
-        )?);
+        if self.node.by_frame() {
+            if let Some(message) = message {
+                self.node
+                    .hear_frame(provenance.from(), provenance.incarnation(), message);
+            }
+        } else {
+            out.absorb(self.node.on_event(
+                Event::Peer(AuthenticatedPeerMessage::new(provenance, frame)),
+                &self.ballot,
+            )?);
+        }
         if self.ballot != before {
             if self.node.machine().promised() == self.ballot {
                 // Promised: what is still queued under the ballot this
@@ -1094,8 +1119,7 @@ impl<P: Persistence> Voter<P> {
             let configured = self.domain_rate.as_mut().is_none_or(|r| r.allows(now));
             let reserved = self.reserve_rate.as_mut().is_none_or(|r| r.allows(now));
             if (!configured || !reserved)
-                && !command_of(&admitted.frame)
-                    .is_some_and(|c| known_to(self.node.machine().table(), &c))
+                && !command_of(&admitted.frame).is_some_and(|c| self.node.machine().knows(&c))
             {
                 match self.domain_rate.as_mut() {
                     Some(rate) if !configured => rate.refuse(),
@@ -1270,6 +1294,13 @@ impl<P: Persistence> Voter<P> {
                     slow_size: quorum.slow_size(),
                 })
             }
+            // A read waits for all that its log has: every decision before the
+            // read came is among it, whoever counted the votes (rule 12).
+            Machine::Frame(m) if m.leads() => Some(Leading {
+                ballot: m.quorum().ballot(),
+                index: Some(m.log_end()),
+                slow_size: m.quorum().slow_size(),
+            }),
             _ => None,
         }
     }
@@ -1371,54 +1402,39 @@ impl<P: Persistence> Voter<P> {
                 round,
             }
             .encode();
-            if let Machine::Leader(leader) = self.node.machine() {
-                for voter in leader.config_quorum().voters() {
-                    if *voter == l.ballot.leader {
-                        continue;
-                    }
-                    out.peer.push((
-                        PeerId {
-                            replica: *voter,
-                            incarnation: ReplicaIncarnation::ZERO,
-                        },
-                        frame.clone(),
-                    ));
+            for voter in self.node.machine().configuration().voters() {
+                if *voter == l.ballot.leader {
+                    continue;
                 }
+                out.peer.push((
+                    PeerId {
+                        replica: *voter,
+                        incarnation: ReplicaIncarnation::ZERO,
+                    },
+                    frame.clone(),
+                ));
             }
         }
         // The freshness asks first (#320): they share the reads' rounds,
         // and `take_due` drops the rounds that have aged out.
-        let answers = match self.node.machine() {
-            Machine::Leader(leader) => self.reads.take_due_asks(
-                leading,
-                now,
-                |index| leader.executed_below(index),
-                leader.executed_through(),
-            ),
-            Machine::Follower(_) => self.reads.take_due_asks(
-                None,
-                now,
-                |_| false,
-                coord_types::ids::ExecutionPosition::ZERO,
-            ),
-        };
+        let machine = self.node.machine();
+        let executed = machine.executed_through();
+        let answers = self.reads.take_due_asks(
+            leading,
+            now,
+            |index| machine.executed_below(index),
+            executed,
+        );
         for (origin, answer) in answers {
             push_freshness(&mut out, origin, &answer);
         }
-        let (due, refused) = match self.node.machine() {
-            Machine::Leader(leader) => self.reads.take_due(
-                leading,
-                now,
-                |index| leader.executed_below(index),
-                leader.executed_through(),
-            ),
-            Machine::Follower(_) => self.reads.take_due(
-                None,
-                now,
-                |_| false,
-                coord_types::ids::ExecutionPosition::ZERO,
-            ),
-        };
+        let machine = self.node.machine();
+        let (due, refused) = self.reads.take_due(
+            leading,
+            now,
+            |index| machine.executed_below(index),
+            executed,
+        );
         for (origin, answer) in refused {
             push_answer(&mut out, origin, &answer);
         }
@@ -1736,7 +1752,7 @@ impl<P: Persistence> Voter<P> {
 /// retired, or decided as nothing (task-d170). A submission of it is a
 /// retry, or a relay's ask for evidence, that a leader answers without a
 /// new proposal, so the domain's admission rate lets it through.
-fn known_to(table: &coord_consensus::CommandTable, command: &CommandId) -> bool {
+pub(crate) fn known_to(table: &coord_consensus::CommandTable, command: &CommandId) -> bool {
     table.is_initialized(command) || table.retired(command) || table.decided_nothing(command)
 }
 

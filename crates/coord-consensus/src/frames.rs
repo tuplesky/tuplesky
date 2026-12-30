@@ -17,6 +17,7 @@ use crate::index::CommandMap;
 
 pub mod count;
 pub mod machine;
+pub mod replica;
 pub mod rows;
 pub mod select;
 pub mod voter;

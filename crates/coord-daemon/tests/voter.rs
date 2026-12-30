@@ -2346,7 +2346,7 @@ fn a_leaders_saved_sync_is_refused_at_handoff_once_its_leader_is_recorded_under_
     assert!(voter.leads(), "a Sync alone does not depose");
     match voter.node().machine() {
         Machine::Leader(l) => assert!(l.pending_sync().is_some(), "the Sync is saved"),
-        Machine::Follower(_) => panic!("still the leader"),
+        _ => panic!("still the leader"),
     }
     assert_eq!(
         voter

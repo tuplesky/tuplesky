@@ -8,6 +8,9 @@ mod payloads;
 
 use std::ops::Bound;
 
+use coord_consensus::frames::rows::{
+    ENTRIES_TAG, EntriesRowV1, LogRowV1, decode_entries, decode_log, entries_position, log_key,
+};
 use coord_consensus::rows::{
     DEPENDENCY_TAG, PromiseRecordV1, SYNC_TAG, SealRecordV1, decode_dependency, decode_payload,
     decode_promise, decode_seal, decode_sync, promise_key, seal_key,
@@ -34,6 +37,39 @@ pub fn read_promise<V: OrderedRead>(
         Some(bytes) => Ok(Some(decode_promise(&bytes)?)),
         None => Ok(None),
     }
+}
+
+/// A voter's frame log as its rows have it (TIP-0003): the log row, and the
+/// entries rows with the position that each follows.
+pub type FrameLogRows = (LogRowV1, Vec<(ExecutionPosition, EntriesRowV1)>);
+
+/// The epoch's frame log, if the voter has one.
+pub fn read_frame_log<V: OrderedRead>(
+    view: &V,
+    epoch: ConfigurationEpoch,
+    budget: ViewBudget,
+) -> Result<Option<FrameLogRows>, EngineError> {
+    let Some(row) = view.get(Collection::ProtocolV1.id(), &log_key(epoch))? else {
+        return Ok(None);
+    };
+    let row = decode_log(&row)?;
+    let mut lower = epoch.to_be_bytes().to_vec();
+    let mut upper = lower.clone();
+    lower.push(ENTRIES_TAG);
+    upper.push(ENTRIES_TAG + 1);
+    let mut rows = Vec::new();
+    scan_between(
+        view,
+        Collection::ProtocolV1,
+        (Bound::Included(lower), Bound::Excluded(upper)),
+        budget,
+        |key, value| {
+            let after = entries_position(key).ok_or_else(|| corrupt("an entries row's key"))?;
+            rows.push((after, decode_entries(value)?));
+            Ok(())
+        },
+    )?;
+    Ok(Some((row, rows)))
 }
 
 /// Everything a restarted replica recovers its consensus role from
@@ -854,6 +890,18 @@ fn scan_rows<V: OrderedRead>(
     view: &V,
     collection: Collection,
     budget: ViewBudget,
+    f: impl FnMut(&[u8], &[u8]) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    scan_between(view, collection, all, budget, f)
+}
+
+/// [`scan_rows`], of the keys between two.
+fn scan_between<V: OrderedRead>(
+    view: &V,
+    collection: Collection,
+    (lower, upper): (Bound<Vec<u8>>, Bound<Vec<u8>>),
+    budget: ViewBudget,
     mut f: impl FnMut(&[u8], &[u8]) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
     let mut resume: Option<Vec<u8>> = None;
@@ -861,8 +909,8 @@ fn scan_rows<V: OrderedRead>(
         let page = view.scan_page(
             collection.id(),
             &ScanRequest {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
+                lower: lower.clone(),
+                upper: upper.clone(),
                 direction: Direction::Forward,
                 resume_after: resume.take(),
                 max_rows: budget.max_rows.max(1).try_into().expect("non-zero"),

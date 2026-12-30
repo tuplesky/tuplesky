@@ -56,14 +56,20 @@ pub enum Machine {
     Leader(Box<Leader>),
     /// Follower of the current ballot.
     Follower(Box<Follower>),
+    /// This voter in a domain that decides by frame (TIP-0003). One machine
+    /// for every role: which one it has is the machine's to say.
+    Frame(Box<coord_consensus::frames::replica::Replica>),
 }
 
 impl Machine {
     /// The command table this machine holds, in either role.
-    pub fn table(&self) -> &coord_consensus::CommandTable {
+    ///
+    /// A voter in frame ballots has none: its log is what it knows.
+    pub fn table(&self) -> Option<&coord_consensus::CommandTable> {
         match self {
-            Machine::Leader(m) => m.table(),
-            Machine::Follower(m) => m.table(),
+            Machine::Leader(m) => Some(m.table()),
+            Machine::Follower(m) => Some(m.table()),
+            Machine::Frame(_) => None,
         }
     }
 
@@ -71,7 +77,8 @@ impl Machine {
     /// still execute, learned or not.
     fn unexecuted(&self) -> std::collections::BTreeSet<CommandId> {
         self.table()
-            .records()
+            .into_iter()
+            .flat_map(coord_consensus::CommandTable::records)
             .filter(|(_, record)| record.phase < coord_consensus::Phase::Executed)
             .map(|(command, _)| *command)
             .collect()
@@ -82,6 +89,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.step(event),
             Machine::Follower(m) => m.step(event),
+            Machine::Frame(m) => m.step(event),
         }
     }
 
@@ -96,6 +104,7 @@ impl Machine {
                 .flat_map(|event| m.step(Event::Storage(event)))
                 .collect(),
             Machine::Follower(m) => m.step_storage(events),
+            Machine::Frame(m) => m.on_storage(&events),
         }
     }
 
@@ -143,6 +152,17 @@ impl Machine {
                     format!("{r:?}")
                 })
                 .collect(),
+            Machine::Frame(m) => m
+                .take_rejections()
+                .into_iter()
+                .map(|r| {
+                    backpressure += u64::from(matches!(
+                        r,
+                        coord_consensus::frames::replica::FrameRejection::Backpressure
+                    ));
+                    format!("{r:?}")
+                })
+                .collect(),
         };
         (rendered, backpressure)
     }
@@ -154,6 +174,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.propose_service(frame),
             Machine::Follower(_) => Vec::new(),
+            Machine::Frame(m) => m.propose_service(frame),
         }
     }
 
@@ -163,6 +184,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.takes_admission(),
             Machine::Follower(f) => f.takes_admission(),
+            Machine::Frame(_) => true,
         }
     }
 
@@ -172,6 +194,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.admitted(),
             Machine::Follower(f) => f.admitted(),
+            Machine::Frame(m) => m.admitted(),
         }
     }
 
@@ -181,6 +204,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.entered(),
             Machine::Follower(_) => 0,
+            Machine::Frame(m) => m.entered(),
         }
     }
 
@@ -197,6 +221,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.mark_next_admitted(),
             Machine::Follower(f) => f.mark_next_admitted(),
+            Machine::Frame(_) => {}
         }
     }
 
@@ -208,6 +233,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.mark_next_relayed(),
             Machine::Follower(f) => f.mark_next_relayed(),
+            Machine::Frame(m) => m.mark_next_relayed(),
         }
     }
 
@@ -218,6 +244,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.cut_frames(),
             Machine::Follower(_) => Vec::new(),
+            Machine::Frame(m) => m.cut(),
         }
     }
 
@@ -226,6 +253,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.frames_queued(),
             Machine::Follower(_) => false,
+            Machine::Frame(m) => m.owes_cut(),
         }
     }
 
@@ -235,6 +263,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.announce_advanced(),
             Machine::Follower(_) => Vec::new(),
+            Machine::Frame(m) => m.sends(),
         }
     }
 
@@ -245,6 +274,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.frontier_owed(),
             Machine::Follower(_) => false,
+            Machine::Frame(_) => false,
         }
     }
 
@@ -253,6 +283,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.answers_on_release(command),
             Machine::Follower(f) => f.answers_on_release(command),
+            Machine::Frame(m) => m.knows(command),
         }
     }
 
@@ -275,6 +306,7 @@ impl Machine {
             Machine::Follower(m) => {
                 m.missing_payload_count(coord_consensus::messages::MAX_PAYLOAD_TRANSFER)
             }
+            Machine::Frame(_) => 0,
         }
     }
 
@@ -284,6 +316,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => 0,
             Machine::Follower(m) => m.payload_asks(),
+            Machine::Frame(_) => 0,
         }
     }
 
@@ -301,6 +334,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => 0,
             Machine::Follower(m) => m.payloads_answered(),
+            Machine::Frame(_) => 0,
         }
     }
 
@@ -310,6 +344,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.take_resend_counts(),
             Machine::Follower(_) => coord_consensus::ResendCounts::default(),
+            Machine::Frame(_) => coord_consensus::ResendCounts::default(),
         }
     }
 
@@ -320,6 +355,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => coord_consensus::FastPathCounts::default(),
             Machine::Follower(m) => m.take_fast_path_counts(),
+            Machine::Frame(_) => coord_consensus::FastPathCounts::default(),
         }
     }
 
@@ -329,6 +365,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => coord_consensus::FastPathCounts::default(),
             Machine::Follower(m) => m.fast_path_counts(),
+            Machine::Frame(_) => coord_consensus::FastPathCounts::default(),
         }
     }
 
@@ -338,6 +375,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.take_missed_fast(command),
             Machine::Follower(m) => m.take_missed_fast(command),
+            Machine::Frame(_) => None,
         }
     }
 
@@ -355,6 +393,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.track_execution_durability(),
             Machine::Follower(m) => m.track_execution_durability(),
+            Machine::Frame(_) => {}
         }
     }
 
@@ -364,6 +403,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.executions_durable_through(position),
             Machine::Follower(m) => m.executions_durable_through(position),
+            Machine::Frame(_) => {}
         }
     }
 
@@ -379,6 +419,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.take_release_again(),
             Machine::Follower(_) => Vec::new(),
+            Machine::Frame(m) => m.take_release_again(),
         }
     }
 
@@ -387,6 +428,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.take_learned(),
             Machine::Follower(_) => Vec::new(),
+            Machine::Frame(_) => Vec::new(),
         }
     }
 
@@ -398,24 +440,27 @@ impl Machine {
         match self {
             Machine::Leader(_) => (0, std::collections::BTreeSet::new()),
             Machine::Follower(m) => m.table().unordered(),
+            Machine::Frame(_) => (0, std::collections::BTreeSet::new()),
         }
     }
 
     /// The durable command records this replica holds, in either role
     /// (task-d110).
-    pub fn ledger(&self) -> &coord_consensus::DurableLedger {
+    pub fn ledger(&self) -> Option<&coord_consensus::DurableLedger> {
         match self {
-            Machine::Leader(m) => m.ledger(),
-            Machine::Follower(m) => m.ledger(),
+            Machine::Leader(m) => Some(m.ledger()),
+            Machine::Follower(m) => Some(m.ledger()),
+            Machine::Frame(_) => None,
         }
     }
 
     /// The table's size and its oldest unexecuted record's wait, and the
     /// pulled commands a follower's catch-up window holds (task-d25).
-    pub fn table_waits(&self) -> (coord_consensus::TableWaits, usize) {
+    pub fn table_waits(&self) -> Option<(coord_consensus::TableWaits, usize)> {
         match self {
-            Machine::Leader(m) => (m.table_waits(), 0),
-            Machine::Follower(m) => m.table_waits(),
+            Machine::Leader(m) => Some((m.table_waits(), 0)),
+            Machine::Follower(m) => Some(m.table_waits()),
+            Machine::Frame(_) => None,
         }
     }
 
@@ -425,6 +470,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.history_maps(),
             Machine::Follower(m) => m.history_maps(),
+            Machine::Frame(_) => coord_consensus::HistoryMaps::default(),
         }
     }
 
@@ -435,6 +481,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.table().pending_in_logs(),
             Machine::Follower(_) => 0,
+            Machine::Frame(_) => 0,
         }
     }
 
@@ -449,6 +496,10 @@ impl Machine {
                 effects
             }
             Machine::Follower(_) => Vec::new(),
+            Machine::Frame(m) => {
+                m.tick();
+                Vec::new()
+            }
         }
     }
 
@@ -458,6 +509,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => Vec::new(),
             Machine::Follower(m) => m.request_payloads(from),
+            Machine::Frame(_) => Vec::new(),
         }
     }
 
@@ -467,6 +519,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => Vec::new(),
             Machine::Follower(m) => m.request_report_pages(),
+            Machine::Frame(_) => Vec::new(),
         }
     }
 
@@ -477,6 +530,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => None,
             Machine::Follower(m) => m.report_wait(),
+            Machine::Frame(_) => None,
         }
     }
 
@@ -485,14 +539,16 @@ impl Machine {
         match self {
             Machine::Leader(_) => Vec::new(),
             Machine::Follower(m) => m.end_report_wait(),
+            Machine::Frame(_) => Vec::new(),
         }
     }
 
     /// What this replica executed through.
-    pub const fn executed_through(&self) -> coord_types::ids::ExecutionPosition {
+    pub fn executed_through(&self) -> coord_types::ids::ExecutionPosition {
         match self {
             Machine::Leader(m) => m.executed_through(),
             Machine::Follower(m) => m.executed_through(),
+            Machine::Frame(m) => m.executed_through(),
         }
     }
 
@@ -503,6 +559,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => None,
             Machine::Follower(m) => m.halted(),
+            Machine::Frame(_) => None,
         }
     }
 
@@ -514,6 +571,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.recovery_cycle(),
             Machine::Follower(m) => m.recovery_cycle(),
+            Machine::Frame(_) => None,
         }
     }
 
@@ -523,6 +581,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => None,
             Machine::Follower(m) => m.catch_up_divergence(),
+            Machine::Frame(_) => None,
         }
     }
 
@@ -531,6 +590,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => false,
             Machine::Follower(m) => m.holds_unexecuted(),
+            Machine::Frame(m) => m.decided_unexecuted() > 0,
         }
     }
 
@@ -540,6 +600,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => 0,
             Machine::Follower(m) => m.unexecuted_held(),
+            Machine::Frame(m) => m.unexecuted(),
         }
     }
 
@@ -549,6 +610,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => 0,
             Machine::Follower(m) => m.decided_unexecuted_held(),
+            Machine::Frame(m) => m.decided_unexecuted(),
         }
     }
 
@@ -557,6 +619,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => false,
             Machine::Follower(m) => m.catching_up(),
+            Machine::Frame(_) => false,
         }
     }
 
@@ -566,6 +629,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => false,
             Machine::Follower(m) => m.can_ask_catch_up(),
+            Machine::Frame(_) => false,
         }
     }
 
@@ -575,6 +639,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => false,
             Machine::Follower(m) => m.catch_up_chain_open(),
+            Machine::Frame(_) => false,
         }
     }
 
@@ -582,7 +647,7 @@ impl Machine {
     /// leader takes none.
     pub const fn relay_taken(&self) -> coord_consensus::RelayTaken {
         match self {
-            Machine::Leader(_) => coord_consensus::RelayTaken {
+            Machine::Leader(_) | Machine::Frame(_) => coord_consensus::RelayTaken {
                 frames: 0,
                 taken: 0,
                 known: 0,
@@ -601,6 +666,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => (0, 0),
             Machine::Follower(m) => m.catch_up_counts(),
+            Machine::Frame(_) => (0, 0),
         }
     }
 
@@ -610,6 +676,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => coord_consensus::CatchUpPaths::default(),
             Machine::Follower(m) => m.catch_up_paths(),
+            Machine::Frame(_) => coord_consensus::CatchUpPaths::default(),
         }
     }
 
@@ -619,6 +686,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => Vec::new(),
             Machine::Follower(m) => m.request_catch_up(donor),
+            Machine::Frame(_) => Vec::new(),
         }
     }
 
@@ -627,6 +695,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.ballots().identity(),
             Machine::Follower(m) => m.ballots().identity(),
+            Machine::Frame(m) => m.identity(),
         }
     }
 
@@ -650,6 +719,8 @@ impl Machine {
         let selection = match self {
             Machine::Leader(m) => m.selection().filter(|d| d.ballot == m.quorum().ballot()),
             Machine::Follower(m) => m.synced_selection(),
+            // Learned with the turn that installs it (`Node::cut_turn`).
+            Machine::Frame(_) => None,
         }?;
         Some((selection.ballot, &selection.counted))
     }
@@ -669,6 +740,7 @@ impl Machine {
         match self {
             Machine::Leader(_) => Vec::new(),
             Machine::Follower(m) => m.take_durable_counted(),
+            Machine::Frame(_) => Vec::new(),
         }
     }
 
@@ -678,6 +750,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.quorum(),
             Machine::Follower(m) => m.quorum(),
+            Machine::Frame(m) => m.quorum(),
         }
     }
 
@@ -689,6 +762,7 @@ impl Machine {
             Machine::Follower(m) => {
                 m.quorum().ballot() == *ballot && m.ballots().synced() == *ballot
             }
+            Machine::Frame(m) => m.confirms(ballot) && m.quorum().ballot() == *ballot,
         }
     }
 
@@ -716,6 +790,7 @@ impl Machine {
         let own = match self {
             Machine::Leader(m) => m.config_quorum().ballot(),
             Machine::Follower(m) => m.quorum().ballot(),
+            Machine::Frame(m) => m.quorum().ballot(),
         };
         own.epoch == ballot.epoch
     }
@@ -726,6 +801,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.ballots().outranked(),
             Machine::Follower(m) => m.ballots().outranked(),
+            Machine::Frame(_) => None,
         }
     }
 
@@ -741,6 +817,7 @@ impl Machine {
         let ballots = match self {
             Machine::Leader(m) => m.ballots(),
             Machine::Follower(m) => m.ballots(),
+            Machine::Frame(m) => return m.promised(),
         };
         let durable = ballots.promised();
         match ballots.in_flight() {
@@ -761,20 +838,26 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.config_quorum().ballot(),
             Machine::Follower(m) => m.quorum().ballot(),
+            Machine::Frame(m) => m.quorum().ballot(),
         }
     }
 
     /// Whether this replica currently leads.
-    pub const fn leads(&self) -> bool {
-        matches!(self, Machine::Leader(_))
+    pub fn leads(&self) -> bool {
+        match self {
+            Machine::Leader(_) => true,
+            Machine::Follower(_) => false,
+            Machine::Frame(m) => m.leads(),
+        }
     }
 
     /// Whether this replica has a campaign of its own under way: still
     /// collecting promises or reports, or bound and not yet active.
-    pub const fn campaigning(&self) -> bool {
+    pub fn campaigning(&self) -> bool {
         match self {
             Machine::Leader(_) => false,
             Machine::Follower(m) => m.campaign_state().is_some(),
+            Machine::Frame(m) => m.campaigning(),
         }
     }
 
@@ -783,6 +866,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.next_executable(),
             Machine::Follower(m) => m.next_executable(),
+            Machine::Frame(m) => m.next_executable(),
         }
     }
 
@@ -791,6 +875,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.payload(command).is_some(),
             Machine::Follower(m) => m.payload(command).is_some(),
+            Machine::Frame(m) => m.payload(command).is_some(),
         }
     }
 
@@ -799,6 +884,7 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.executes_as_nothing(command),
             Machine::Follower(m) => m.executes_as_nothing(command),
+            Machine::Frame(m) => m.is_nothing(command),
         }
     }
 
@@ -807,7 +893,48 @@ impl Machine {
         match self {
             Machine::Leader(m) => m.payload(command).cloned(),
             Machine::Follower(m) => m.payload(command).cloned(),
+            Machine::Frame(m) => m.payload(command).cloned(),
         }
+    }
+
+    /// Whether this replica knows `command`, so that a submission of it is no
+    /// new work: [`crate::voter::known_to`], or in its log.
+    pub fn knows(&self, command: &CommandId) -> bool {
+        match self {
+            Machine::Frame(m) => m.knows(command),
+            _ => self
+                .table()
+                .is_some_and(|table| crate::voter::known_to(table, command)),
+        }
+    }
+
+    /// Whether everything that a read taken at `index` waits for has executed at
+    /// this leader.
+    pub fn executed_below(&self, index: u64) -> bool {
+        match self {
+            Machine::Leader(m) => m.executed_below(index),
+            Machine::Follower(_) => false,
+            Machine::Frame(m) => m.executed_count(index),
+        }
+    }
+
+    /// Whether this voter confirms a leader's read at `ballot`.
+    pub fn confirms_read(&self, ballot: &Ballot) -> bool {
+        match self {
+            Machine::Leader(_) => false,
+            Machine::Follower(f) => {
+                f.ballots().promised() == *ballot
+                    && f.ballots().in_flight().is_none()
+                    && f.quorum().ballot() == *ballot
+            }
+            Machine::Frame(m) => m.confirms(ballot),
+        }
+    }
+
+    /// Whether the machine wants [`Machine::resend_unvoted`] now and then: a
+    /// leader does, and in frame ballots every voter.
+    pub fn resends(&self) -> bool {
+        self.leads() || matches!(self, Machine::Frame(_))
     }
 
     /// Report what applying `command` produced.
@@ -819,6 +946,10 @@ impl Machine {
         let reported = match self {
             Machine::Leader(m) => m.applied(command, outcome),
             Machine::Follower(m) => m.applied(command, outcome),
+            Machine::Frame(m) => {
+                let applied = m.applied(command, outcome);
+                return applied.map_err(|e| DriveError::Submit(format!("{e:?}")));
+            }
         };
         reported.map_err(|e| DriveError::Submit(format!("{e:?}")))
     }
@@ -1180,7 +1311,59 @@ impl<P: Persistence> Node<P> {
         // A group's outcomes are taken before it is journaled, so what
         // the machine may forget waits for the journal (task-d90).
         node.machine_mut().track_execution_durability();
+        if node.by_frame() {
+            // A frame machine's turn is this node's.
+            node.lower_in_groups();
+        }
         node
+    }
+
+    /// Whether the domain decides by frame (TIP-0003).
+    pub fn by_frame(&self) -> bool {
+        matches!(self.machine.as_ref(), Some(Machine::Frame(_)))
+    }
+
+    /// Hands what a voter said to a machine in frame ballots. What it leads to
+    /// comes with the turn's end.
+    pub fn hear_frame(
+        &mut self,
+        from: coord_types::ids::ReplicaId,
+        incarnation: coord_types::ids::ReplicaIncarnation,
+        message: coord_consensus::ProtocolMessage,
+    ) {
+        if let Machine::Frame(m) = self.machine_mut() {
+            m.hear(from, incarnation, message);
+        }
+    }
+
+    /// A machine in frame ballots that has stopped takes no further step: two
+    /// decisions differ, or its journal will not have what it holds.
+    fn check_frame(&self) -> Result<(), DriveError> {
+        match self.machine() {
+            Machine::Frame(m) => match m.stopped() {
+                Some(why) => Err(DriveError::Engine(format!(
+                    "the frame log stopped: {why:?}"
+                ))),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    /// Ends the machine's turn ([`Machine::cut_frames`]). The stores that a frame
+    /// Sync counted go to the store before the batch that installs it: a voter
+    /// at that label then knows them, whatever a crash leaves.
+    fn cut_turn(&mut self, ballot: &Ballot, out: &mut Outbound) -> Result<Vec<Effect>, DriveError> {
+        let effects = self.machine_mut().cut_frames();
+        self.check_frame()?;
+        let counted = match self.machine_mut() {
+            Machine::Frame(m) => m.take_counted(),
+            _ => None,
+        };
+        if let Some((leader, counted)) = counted {
+            out.absorb(self.learn_peer_stores(leader, &counted, ballot)?);
+        }
+        Ok(effects)
     }
 
     /// Whether a command's turn has come and this replica can apply it:
@@ -1304,12 +1487,13 @@ impl<P: Persistence> Node<P> {
         // The turn ends here: a leader's proposals of it leave in one
         // frame to each follower (task-d102), published before the group
         // that makes their batches durable is lowered.
-        let mut next = self.machine_mut().cut_frames();
+        let mut out = Outbound::default();
+        let mut next = self.cut_turn(ballot, &mut out)?;
         self.lower_queued(&mut next)?;
         // A round releases what became durable, even with nothing more
         // to carry out.
         self.unreleased = true;
-        let mut out = self.carry_out(next, ballot)?;
+        out.absorb(self.carry_out(next, ballot)?);
         if self.applier.pipelined() {
             // The projection follows the journal from the materializer's
             // thread: what this flush journaled is handed to it, and what
@@ -1530,6 +1714,10 @@ impl<P: Persistence> Node<P> {
         let effects = match self.machine_mut() {
             Machine::Follower(f) => f.campaign(ballot),
             Machine::Leader(_) => Vec::new(),
+            Machine::Frame(m) => {
+                m.campaign(ballot);
+                Vec::new()
+            }
         };
         self.carry_out(effects, at)
     }
@@ -1547,7 +1735,8 @@ impl<P: Persistence> Node<P> {
     ) -> Result<Outbound, DriveError> {
         let effects = match self.machine_mut() {
             Machine::Follower(f) => f.resume_campaign(decision),
-            Machine::Leader(_) => Vec::new(),
+            // One in frame ballots campaigns again, at a ballot of its own.
+            Machine::Leader(_) | Machine::Frame(_) => Vec::new(),
         };
         self.carry_out(effects, at)
     }
@@ -1567,6 +1756,8 @@ impl<P: Persistence> Node<P> {
         let change = match self.machine() {
             Machine::Follower(f) => f.won().is_some(),
             Machine::Leader(l) => l.deposed(),
+            // It has one machine for every role.
+            Machine::Frame(_) => false,
         };
         if !change {
             return Ok(None);
@@ -1585,7 +1776,7 @@ impl<P: Persistence> Node<P> {
                     .get(&leader)
                     .map(|own| (leader, own.incarnation, own.store))
             }),
-            Machine::Follower(_) => None,
+            Machine::Follower(_) | Machine::Frame(_) => None,
         };
         let refuse_pending = match pending_leader {
             Some((leader, incarnation, store)) => self.refuses_leader_store(
@@ -1632,6 +1823,7 @@ impl<P: Persistence> Node<P> {
                 };
                 (Machine::Follower(Box::new(follower)), effects)
             }
+            Machine::Frame(_) => unreachable!("it changes no role here"),
         };
         self.machine = Some(machine);
         self.machine_mut().observe_learning();
@@ -1943,16 +2135,18 @@ impl<P: Persistence> Node<P> {
 
     /// Whether this node reads `Feature::AnswerOnRelease` active
     /// (task-d100, step A).
-    pub const fn answer_on_release(&self) -> bool {
-        self.answer_on_release
+    ///
+    /// Frame ballots have no votes for a collector to count, so there it is.
+    pub fn answer_on_release(&self) -> bool {
+        self.answer_on_release || self.by_frame()
     }
 
     /// Whether this node reads `Feature::BatchedRound` active (task-d102,
     /// task-d100's step B): a collector here may relay its submissions to
     /// the leader alone. Read only beside `AnswerOnRelease`, which its
-    /// activation requires.
-    pub const fn batched_round(&self) -> bool {
-        self.batched_round
+    /// activation requires, and in frame ballots.
+    pub fn batched_round(&self) -> bool {
+        self.batched_round || self.by_frame()
     }
 
     fn standing(&self, ballot: &Ballot) -> crate::feature::Standing {
@@ -2331,7 +2525,7 @@ impl<P: Persistence> Node<P> {
     pub fn reproposed_commit_dependency_refusals(&self) -> u64 {
         let current = match self.machine() {
             Machine::Follower(f) => f.reproposed_commit_dependency_refusals(),
-            Machine::Leader(_) => 0,
+            Machine::Leader(_) | Machine::Frame(_) => 0,
         };
         self.reproposed_commit_dependency_refusals
             .saturating_add(current)
@@ -2564,6 +2758,7 @@ impl<P: Persistence> Node<P> {
 
     /// Carry out `effects`, and everything they lead to.
     fn carry_out(&mut self, effects: Vec<Effect>, ballot: &Ballot) -> Result<Outbound, DriveError> {
+        self.check_frame()?;
         self.stamp_learned();
         let mut out = Outbound::default();
         let mut queue = effects;
@@ -2665,7 +2860,7 @@ impl<P: Persistence> Node<P> {
                         // hold its links would campaign: the domain would
                         // stall. Ended instead, it restarts as a follower
                         // of its ballot and campaigns.
-                        Err(Refused::Fenced) if self.machine().leads() => {
+                        Err(Refused::Fenced) if self.machine().leads() || self.by_frame() => {
                             return Err(DriveError::Fenced(
                                 "a transition this voter made while leading".into(),
                             ));
@@ -3068,7 +3263,7 @@ impl<P: Persistence> Node<P> {
                     out.absorb(self.carry_out(batches, ballot)?);
                 }
             }
-            if grouping && self.release_at_execution {
+            if grouping && (self.release_at_execution || self.by_frame()) {
                 Self::release_executed(&mut effects, &mut out, self.frontend, &self.release_held)?;
             }
             self.release_held.remove(&command);
