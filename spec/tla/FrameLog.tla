@@ -213,12 +213,22 @@ LeaderDurable(b) ==
     /\ aack' = [aack EXCEPT ![b][l] = acc[l]]
     /\ UNCHANGED <<prom, lab, acc, tail, com, syn, plog, live, camp, rep, fack, told, seen, read, restarts>>
 
+\* Whether ballot 0's leader, whose ballot nobody bound, leads it again when it
+\* finds its store unused, as `coordd` boots it (`fresh`). A bound of its own
+\* turns this on. In the others ballot 0 is a ballot like any other.
+GenesisReboots == FALSE
+\* Such a boot cannot tell that it sent frames before, so none may leave until
+\* a row of that leadership is durable (rule 2).
+MaySend(b) ==
+    \/ ~GenesisReboots \/ b # 0 \/ "genesis-early" \in Broken
+    \/ aack[b][LeaderOf(b)] # Empty
+
 \* A follower takes the leader's log through j (rule 3): what it holds must
 \* be on that log. It acknowledges once durable. "start-digest" compares where
 \* the frame starts and no further: some frame starts where the two still agree.
 Accept(v, b, j) ==
     LET f == Upto(plog[b], j) IN
-    /\ v # LeaderOf(b) /\ syn[b].on /\ Follows(v, b)
+    /\ v # LeaderOf(b) /\ syn[b].on /\ Follows(v, b) /\ MaySend(b)
     /\ j \in (Len(aack[b][v]) + 1)..Len(plog[b])
     /\ "start-digest" \in Broken \/ Comparable(acc[v], f)
     /\ acc' = [acc EXCEPT ![v] = Longer(acc[v], f)]
@@ -390,10 +400,11 @@ Restart(v) ==
         /\ com' = [com EXCEPT ![v] = n]
         /\ acc' = [acc EXCEPT ![v] = Upto(@, Max({n, dlen[v]}))]
         /\ dlen' = [dlen EXCEPT ![v] = Max({n, @})]
-    /\ live' = [b \in Ballots |-> live[b] /\ (LeaderOf(b) # v \/ "resume" \in Broken)]
+    /\ LET fresh == GenesisReboots /\ live[0] /\ LeaderOf(0) = v /\ dlen[v] = 0 /\ com[v] = 0
+           again == fresh \/ ("resume" \in Broken /\ live[lab[v]] /\ LeaderOf(lab[v]) = v) IN
+       /\ live' = [b \in Ballots |-> live[b] /\ (LeaderOf(b) # v \/ again)]
+       /\ plog' = IF again THEN [plog EXCEPT ![lab[v]] = acc'[v]] ELSE plog
     /\ camp' = [b \in Ballots |-> camp[b] /\ LeaderOf(b) # v]
-    /\ plog' = IF "resume" \in Broken /\ live[lab[v]] /\ LeaderOf(lab[v]) = v
-               THEN [plog EXCEPT ![lab[v]] = acc'[v]] ELSE plog
     /\ read' = IF read.st = 1 /\ LeaderOf(read.b) = v THEN NoRead ELSE read
     /\ fack' = Counting(fack, plog', aack, live')
     /\ UNCHANGED <<prom, lab, tail, syn, rep, aack, told, seen>>
@@ -464,12 +475,14 @@ ReadsSeeAnswered == read.st = 2 => IsPrefix(read.need, read.got)
 Safety == OneLog /\ SyncComplete /\ OneOrder /\ ExecutedDecided /\ Once /\ ReadsSeeAnswered
 
 \* No majority is ever stuck: from its voters' reports as they stand, some
-\* selection takes in all that any of them executed. Every byte of it is
-\* held in that majority, so whoever campaigns can fetch it there.
+\* selection takes in all that was decided, whoever knows of it. Every byte of
+\* it is held in that majority, so whoever campaigns can fetch it there.
 AnyMajorityLeads ==
     \A Q \in SUBSET Voters : Cardinality(Q) >= Maj =>
         LET src == Max({lab[v] : v \in Q})
             f == Longest({acc[v] : v \in {w \in Q : lab[w] = src}})
-        IN \A v \in Q : IsPrefix(Committed(v), f)
-                        \/ (FastPath /\ \E w \in Q \cap FastSet(src) : lab[w] = src /\ IsPrefix(f, Full(w)) /\ IsPrefix(Committed(v), Full(w)))
+        IN \A b \in Ballots : \A x \in DecidedAt(b) :
+              \/ IsPrefix(x, f)
+              \/ FastPath /\ \E w \in Q \cap FastSet(src) :
+                                lab[w] = src /\ IsPrefix(f, Full(w)) /\ IsPrefix(x, Full(w))
 =============================================================================

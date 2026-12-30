@@ -42,10 +42,36 @@ any code. Rule numbers are the TIP's.
   it did not show the gap. A follower that caught up from a later ballot can
   agree with an old frame there and hold another command after it
   (`frame-start-digest`: three voters, one restart, 14 steps).
-- **A restart need not hold executions back.** The first rule kept a voter's
-  executions no further than its journal. That is not needed: what it executed
-  is decided, so its log may take it from there. The rule only has to say so, or
-  a restarted voter would report less than it executed.
+- **A restart need not hold executions back, but the store does.** The rules are
+  safe if a voter restarts with executions ahead of its journal, once its log is
+  written up to them. The model and the proof allow that. The store refuses to
+  open in that state (`JournaledStore::attach`), and keeping it so costs nothing
+  here, so rule 11 keeps today's order.
+- **A first leader has nothing that binds its ballot.** Every other ballot's
+  Sync is durable before its leader leads. The first leader starts as the leader
+  again if its store is unused, and cannot tell that it sent frames before
+  (`frame-genesis-early`). Task-d98's fourth condition has to stay.
+- **What stays from today can break a claim made for the new rules.** Task-d10's
+  wait has no end but reaching the voter ahead, so with it a lost voter could
+  block a domain that these rules alone would not. The model has no such wait,
+  so it did not show this.
+
+## What review found in the evidence
+
+A run or mutant that must fail shows something only if it fails for the rule it
+names. Review of the first version found some that did not:
+- **Two model runs.** `frame-read-below-sync` failed with nothing broken too,
+  since followers learned by their own count. `frame-slot-rule` failed on a
+  command that stood twice in a log, not on a lost decision. Both now fail for
+  their rule, and hold with the rule back.
+- **`AnyMajorityLeads` was empty where nobody learns.** It spoke of what voters
+  had executed, and in those bounds none had. It now speaks of what is decided.
+- **Three mutants.** Two guarded states that the model cannot reach, and are
+  gone. One let a restarted leader go on with a log that its crash had lost. It
+  now goes on from its journal.
+- **Three more were rejected because the solver gave up.** The conditions of a
+  read now stand in lemmas of their own, so each fails on a condition. All 20
+  mutants do.
 
 ## What to watch when it is coded
 
@@ -60,26 +86,28 @@ any code. Rule numbers are the TIP's.
 
 CI's weekly run has no room for these, so they are not in `checks.toml`. Each
 is `FrameLogMC.tla` with the constants below, the fast path on unless the row
-says otherwise, and nothing broken, on a four-core runner of the fork (run
-52608704267, 2026-12-29). All hold `Safety`, `LabelTrue` and
-`AnyMajorityLeads` over the whole state graph.
+says otherwise, and nothing broken, on a four-core runner of the fork (runs
+52608704267 and 52627747851, 2026-12-29). All hold `Safety` and `LabelTrue` over
+the whole state graph.
 
 | Voters, commands, ballots, restarts | With | States | Time |
 |---|---|---|---|
 | 3, 3, 0-2, 1 | no learning | 13.77M | 34 min |
 | 3, 2, 0-4, 1 | the slow path, no learning | 30.23M | 104 min |
-| 3, 2, 0-2, 1 | learning by one's own count | 9.89M | 51 min |
+| 3, 2, 0-2, 1 | learning by one's own count | 9.93M | 38 min |
 | 3, 2, 0-2, 0 | a read at the leader's commit, learning from the leader | 17.92M | 56 min |
+| 5, 2, 0-2, 1 | the slow path, no learning | 61.53M | 191 min |
+| 5, 2, 0-2, 0 | no learning | 72.97M | 171 min |
 
-The row with learning by one's own count predates the restart that keeps
-executions ahead of the journal; it is being run again. Three bounds at five
-voters had no outcome yet when this was written.
+They checked `AnyMajorityLeads` as it was first written, which says nothing in
+the four without learning. They are being run again as it is now, with a bound
+at five voters that learn, which had no outcome yet when this was written.
 
 ## Sizes
 
 - **The model:** `spec/tla/FrameLog.tla`. Its bounds, states and times are in
   [the model's README](../spec/tla/README.md).
-- **The proof:** `crates/coord-consensus/src/frame_log`, 49 functions, proved in
+- **The proof:** `crates/coord-consensus/src/frame_log`, 54 functions, proved in
   about two seconds on their own. The whole-system proof of today's protocol
   (`system`) is five times as long. Not all of that is the design: `system` also
   covers memory ahead of the journal and clients' histories, and `link.rs` ties

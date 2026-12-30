@@ -8592,18 +8592,6 @@ new = '''
 fails = ["frame_log::takeover::lemma_fast"]
 
 [[mutant]]
-name = "frame-log-any-tail"
-what = "a candidate goes on with the tail of a voter outside the fast set"
-crate = "coord-consensus"
-alone = "frame_log"
-file = "frame_log/model.rs"
-old = '''
-    &&& (cfg.fast)(from).contains(m)
-'''
-new = ""
-fails = ["frame_log::takeover::lemma_fast"]
-
-[[mutant]]
 name = "frame-log-tail-off-the-log"
 what = "a candidate goes on with a tail that is not on the accepted log"
 crate = "coord-consensus"
@@ -8701,7 +8689,7 @@ fails = ["frame_log::keeps::lemma_propose"]
 
 [[mutant]]
 name = "frame-log-restarted-leader"
-what = "a leader that restarted goes on with its ballot"
+what = "a leader that restarted goes on with its ballot from what its journal kept"
 crate = "coord-consensus"
 alone = "frame_log"
 file = "frame_log/model.rs"
@@ -8709,7 +8697,13 @@ old = '''
     stops_leading(cfg, with_voter(w, v, back), v)
 '''
 new = '''
-    with_voter(w, v, back)
+    let on = with_voter(w, v, back);
+    if (cfg.leader)(s.label) == v && (w.b)(s.label).live {
+        // It goes on from what its journal kept, as a real one would.
+        with_ballot(on, s.label, BallotState { prop: acc, ..(w.b)(s.label) })
+    } else {
+        on
+    }
 '''
 fails = ["frame_log::keeps::lemma_restart"]
 
@@ -8725,18 +8719,6 @@ old = '''
 new = '''
     let next = with_voter(w, v, VoterState { prom: b, ..s });
 '''
-fails = ["frame_log::keeps::lemma_promise"]
-
-[[mutant]]
-name = "frame-log-promise-before-durable"
-what = "a voter promises before its journal has what it reports"
-crate = "coord-consensus"
-alone = "frame_log"
-file = "frame_log/model.rs"
-old = '''
-    &&& (w.v)(v).durable == (w.v)(v).acc.len()
-'''
-new = ""
 fails = ["frame_log::keeps::lemma_promise"]
 
 [[mutant]]
@@ -8804,13 +8786,13 @@ crate = "coord-consensus"
 alone = "frame_log"
 file = "frame_log/reads.rs"
 old = '''
-        cfg.majority(q),
-        forall|m: Voter| #[trigger]
-            q.contains(m) ==> i'''
+    &&& cfg.majority(q)
+    &&& forall|m: Voter| #[trigger]
+        q.contains(m) ==> i'''
 new = '''
-        forall|m: Voter| #[trigger]
-            q.contains(m) ==> i'''
-fails = ["frame_log::reads::theorem_read"]
+    &&& forall|m: Voter| #[trigger]
+        q.contains(m) ==> i'''
+fails = ["frame_log::reads::lemma_not_over"]
 
 [[mutant]]
 name = "frame-log-read-confirmed-before"
@@ -8820,7 +8802,7 @@ alone = "frame_log"
 file = "frame_log/reads.rs"
 old = "q.contains(m) ==> i <= when(m) <= j"
 new = "q.contains(m) ==> 0 <= when(m) <= j"
-fails = ["frame_log::reads::theorem_read"]
+fails = ["frame_log::reads::lemma_confirms"]
 
 [[mutant]]
 name = "frame-log-read-too-low"
@@ -8828,8 +8810,6 @@ what = "a read does not wait for what the leader had proposed"
 crate = "coord-consensus"
 alone = "frame_log"
 file = "frame_log/reads.rs"
-old = '''
-        (h[i].b)(b).prop.len() <= (h[j].v)(v).com.len(),
-'''
-new = ""
-fails = ["frame_log::reads::theorem_read"]
+old = "    (h[i].b)(b).prop.len() <= (h[j].v)(v).com.len()"
+new = "    true"
+fails = ["frame_log::reads::lemma_far"]

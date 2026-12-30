@@ -1082,7 +1082,7 @@ that one command id cannot stand in a log under two admissions is the proof's.
 Sync starts with all that was decided below it; voters execute one order, all of
 it decided, no command twice; a read returns what was answered before it came),
 `LabelTrue` (a voter's log is what its label says, or decided) and `AnyMajorityLeads` (any majority's reports, as they stand,
-give a selection with all that any of them executed).
+give a selection with all that was decided, whoever knows of it).
 
 A run that holds has searched its whole state graph: the constants bound it,
 and there is no bound on depth. Times are on GitHub's four-core runners, but for
@@ -1094,6 +1094,7 @@ the pull-request set, which was run on two cores.
 | `frame-fast` | pr | 3, 2, 0-2, 0 | the fast path | 0.05M | 16 s |
 | `frame-learn` | pr | 3, 2, 0-1, 1 | learning by one's own count | 0.11M | 40 s |
 | `frame-learn-fast` | pr | 3, 2, 0-1, 1 | the fast path, learning from the leader | 0.13M | 33 s |
+| `frame-genesis` | pr | 3, 2, 0-1, 1 | the fast path, learning from the leader, and a first leader that leads again when it finds its store unused | 0.12M | 14 s |
 | `frame-fast-crash` | weekly | 3, 2, 0-2, 1 | the fast path | 0.30M | 1 min |
 | `frame-crashes` | weekly | 3, 2, 0-2, 2 | the fast path | 0.81M | 1 min |
 | `frame-fast-ballots` | weekly | 3, 2, 0-3, 1 | the fast path | 5.91M | 11 min |
@@ -1104,8 +1105,9 @@ the pull-request set, which was run on two cores.
 | `frame-reads-end` | weekly | 3, 1, 0-2, 1 | a read at the log's end, learning by one's own count | 3.12M | 9 min |
 | `frame-reads-collector` | weekly | 3, 1, 0-2, 0 | a read at the log's end, a collector that answers on its own count | 0.42M | 1 min |
 
-These must violate `Safety`, each within seconds. All but the last two leave out
-or replace one rule (`Broken`):
+These must violate `Safety`, each within seconds (`frame-slot-rule` the part of
+it named `SyncComplete`: a Sync lacks what a lower ballot decided). All but the
+last two leave out or replace one rule (`Broken`), and hold with the rule back:
 
 | Run | What is broken |
 | --- | --- |
@@ -1116,6 +1118,7 @@ or replace one rule (`Broken`):
 | `frame-label-before-bytes` | A voter takes a Sync's label before it has the log. |
 | `frame-tail-dropped` | A selection leaves the tails out. |
 | `frame-vote-before-durable` | The leader's vote leaves before its journal has the frame. |
+| `frame-genesis-early` | A domain's first leader sends frames before a row of its own is durable, crashes, finds its store unused and leads again. |
 | `frame-start-digest` | A follower takes a frame that agrees with its log where the frame starts, and compares no further. |
 | `frame-leader-resumes` | A leader goes on with its ballot after a restart. |
 | `frame-vote-after-promise` | A voter votes after it promised a higher ballot. |

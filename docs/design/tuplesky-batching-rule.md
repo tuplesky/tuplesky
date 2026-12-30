@@ -1038,7 +1038,7 @@ The order is by the five-voter sum, each step one PR, with a both-orders pair on
 3. **The fast path is kept.** Recovery is the source rule with frames as its entries (10.3): the variant of 10 to 14 weeks (10.6).
 4. **The store the exit is read on waits for the barrier-on disk reading.** Each step's checkpoint below is read on tmpfs, locally and on the runner. Whether we meet or beat TLS etcd is read on the store the owner picks once testing's run with write barriers on is in.
 
-**Proposed since: [TIP-0003](../tip-0003-perf2.md),** for the owner's review. One log for a domain, with a recovery of its own in place of 10.3's, no boundary inside a ballot, and fewer steps than 10.7's. The first three points above stand in it: the frame decides, voters stay eager and the fast path is kept.
+**Proposed since: [TIP-0003](../tip-0003-perf2.md),** for the owner's review. One log for a domain, with a recovery of its own in place of 10.3's, no boundary inside a ballot, and fewer steps than 10.7's. Points 1 and 2 above stand in it, and of point 3 the fast path: the frame decides, voters stay eager and the fast path is kept.
 
 10.7 is the step plan, and 10.8 says what it does to the named-cost queue. The rest of this section is the case as it was put to the owner, kept as the record.
 
@@ -1315,9 +1315,9 @@ Each step has its own PRs and pair.
   - p50 and p99 at 1, 5 and 30 callers.
 - **The 30-caller floor again.** The pair of build 1 against build 6 at 30 callers ran, but its run directories were deleted for disk before its CPU was read. Only operations a second are left: build 6 at +42% over build 1, each run read against the base runs on either side of it (+28 to +50% by run; 2,766 a second against 3,871 on the means). B2's pair at 30 replaces it.
 - **Where it stands (2026-11-14):** B0 and B1 are measured (#185, [6867636657](https://github.com/tuplesky/tuplesky/pull/185#issuecomment-6867636657)). B1W, B2 and B3 come before steps 4, 5 and 7.
-  - **B2 and B3 are measured (2026-12-29),** on a base with B1 and task-d117's step 4 in it: B2 − B1 is **−0.15 ms an operation** locally at 120 callers mixed (513 → 359 µs), and −0.21 for puts. B3 takes −0.03 to −0.05 more. Neither p50 nor p99 rises at 1 or 5 callers. That is past the go line below, and the start of steps 3 to 5 is the owner's. On milestone 2's runs, B2 passes everywhere but at 120 writers (0.87 to 0.95x TLS etcd) and B3 is at 0.97 to 1.06x there, both without faults. B1W is still to be read. Tables, method and limits: [milestone 2's notes](../tip-0003-m2-notes.md), "The frame as the unit of decision, measured".
-  - **The builds:** one scratch binary with both modes, local, off the carry at `ba947188`.
-  - **The pairs:** at 120, 30, 5 and 1 callers, the base and each bound alternating, four base runs and three of each bound. Each bound's run is read against the base runs on either side of it.
+  - **B2 and B3 are measured (2026-12-29),** on a base with B1 and task-d117's step 4 in it: B2 − B1 is **−0.15 ms an operation** locally at 120 callers mixed (513 → 359 µs), and −0.21 for puts. B3 takes −0.03 to −0.05 more. p99 falls at 1 and 5 callers (read for puts alone; p50 is not tabled). That is past the go line above, and the start of steps 3 to 5 is the owner's. On milestone 2's runs, B2 is at or over TLS etcd's throughput at 30 callers and mixed at 120, and at 0.87 to 0.95x for 120 writers. B3 is at 0.97 to 1.06x there. One caller was not run, and both are without faults. B1W is still to be read. Tables, method and limits: [milestone 2's notes](../tip-0003-m2-notes.md), "The frame as the unit of decision, measured".
+  - **B0's and B1's builds (November):** one scratch binary with both modes, local, off the carry at `ba947188`.
+  - **B0's and B1's pairs:** at 120, 30, 5 and 1 callers, the base and each bound alternating, four base runs and three of each bound. Each bound's run is read against the base runs on either side of it.
 
 | Callers | 120 | 30 | 5 | 1 |
 | --- | ---: | ---: | ---: | ---: |

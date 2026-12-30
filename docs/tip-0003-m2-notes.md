@@ -179,7 +179,8 @@ against etcd's, and the p99 of every operation with etcd's in brackets:
 
 At one caller it does 1.10 to 1.56x etcd's operations, at 0.67 to 0.91 of
 its p50. The target is 1.0x in every cell on two CPU models, so it is
-**not met**: 120 callers miss it on the newer CPUs, and so do 30 writers.
+**not met**: 120 writers miss it on every CPU, and 120 mixed and 30 writers
+miss it on the newer ones.
 
 With a disk for each voter, as separate machines have, each held to 3,000
 writes a second and 125 MB/s (one 4-CPU machine, five voters on three
@@ -253,7 +254,8 @@ in ms. The mix is a third each of reads, puts and contended transactions:
 
 - **B2 − B1 at 120 callers is −0.15 ms an operation mixed, and −0.21 for
   puts.** The rule goes at −0.10 or more. This branch's base has B1 already
-  (task-d102's frame batch). Neither p50 nor p99 rises at 1 or 5 callers.
+  (task-d102's frame batch). p99 falls at 1 and 5 callers
+  (puts alone; p50 was not tabled).
 - **B3 − B2** is −0.03 to −0.05 ms.
 - **Where it comes from:** the audit bounded the loop's part at 0.11 to
   0.13 ms, and the loop gives 0.12 mixed (0.17 for puts). The materializer
@@ -291,7 +293,8 @@ The median runner's throughput against etcd's and the range, then the p99:
   reads.
 
 **On milestone 2's own runs it is closer** (`etcd-parity`, runs 52590413645
-to 52590431330 on the fork): three pairs of 60 s each, on the runner's
+to 52590431330 on the fork, built with `scripts/build/pgo.sh` and with
+`worker_threads = 0`): three pairs of 60 s each, on the runner's
 disk, puts and contended transactions together as the writes, one runner a
 row. One caller was not run. Throughput against etcd's, and the p99 of
 every operation with etcd's in brackets:
@@ -305,7 +308,7 @@ every operation with etcd's in brackets:
 | B3 | EPYC 9V45 | 1.29x, 12 (13) | 1.17x, 12 (12) | 1.13x, 28 (32) | **0.97x**, 31 (32) |
 | B3 | Xeon 8573C | 1.41x, 14 (19) | 1.26x, 17 (17) | 1.22x, 32 (45) | 1.06x, 39 (47) |
 
-- **Mixed and 30 writers pass with either build.** This branch without them
+- **Mixed and 30 writers are at or over etcd's throughput with either build.** This branch without them
   is at 0.61x for 120 writers on the 9V45 and at 0.64 to 0.68x on the
   6975P-C (above).
 - **120 writers need B3, and it leaves no margin there:** 0.97 to 1.06x,

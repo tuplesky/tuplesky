@@ -1977,7 +1977,7 @@ module = "FrameLogMC"
 config = "bounds/frame-slot-rule.cfg"
 parallel = true
 minutes = 5
-expect = "violates:Safety"
+expect = "violates:SyncComplete"
 
 [[check]]
 name = "frame-old-label"
@@ -2025,6 +2025,26 @@ set = "pr"
 tool = "tlc"
 module = "FrameLogMC"
 config = "bounds/frame-vote-before-durable.cfg"
+parallel = true
+minutes = 5
+expect = "violates:Safety"
+
+[[check]]
+name = "frame-genesis"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-genesis.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
+name = "frame-genesis-early"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-genesis-early.cfg"
 parallel = true
 minutes = 5
 expect = "violates:Safety"
