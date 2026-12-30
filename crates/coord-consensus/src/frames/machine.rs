@@ -417,10 +417,9 @@ impl Machine {
         let (label, moved) = (restored.label, restored.moved);
         let mut machine = Self::with(domain, log, restored.entries, rows)?;
         machine.kept = Some(promised);
-        let whole = moved == machine.bytes.len();
-        machine.written = moved;
-        machine.durable_end = moved;
-        machine.staged = (!whole).then_some(moved);
+        machine.written = moved.unwrap_or(machine.bytes.len());
+        machine.durable_end = machine.written;
+        machine.staged = moved;
         if accepted > restored.accepted {
             // Before any row that counts on it.
             machine.write_log_row();
@@ -428,12 +427,14 @@ impl Machine {
         let mut live = Vec::new();
         for (ballot, after) in staged {
             match index(after) {
-                Ok(from) if !whole && ballot == label && from >= moved => live.push(from),
+                Ok(from) if ballot == label && moved.is_some_and(|moved| from >= moved) => {
+                    live.push(from);
+                }
                 // Of a Sync that was never installed.
                 _ => machine.delete(staged_key(&ballot, after)),
             }
         }
-        if !whole {
+        if let Some(moved) = moved {
             let stale = machine.rows.split_off(&moved).into_keys().collect();
             let ends = live.iter().skip(1).copied();
             let ends = ends.chain([machine.bytes.len()]).collect::<Vec<_>>();
@@ -1213,6 +1214,11 @@ impl Machine {
                 self.update(staged_key(&ballot, position), None);
             }
             self.staged = (end < self.bytes.len()).then_some(end);
+            self.write_log_row();
+        }
+        if self.staged.take().is_some() {
+            // Nothing was staged: only rows past the log had to go.
+            self.room(ROW, 1);
             self.write_log_row();
         }
     }

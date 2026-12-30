@@ -101,6 +101,12 @@ From F1's `requires` and F2's notes:
   frames again. In a test at 120 commands a step it missed 24,000 while 33,600 more
   came, and was sent 62,640. Before, it was sent 3.75 million and never got there.
 
+- **A Sync can take the staged way with nothing to stage.** One that only shortens
+  the log, by more rows than a batch deletes, left its mark in the log row for
+  good. The voter went on, and a restart lost what it had taken since. Part 3's
+  simulator found it. The mark now goes with the last deletion, and a voter that
+  finds one finishes that first.
+
 ## What the simulator covers
 
 `tests/frame_machine.rs` runs domains of three and five voters. Links lose and
@@ -114,7 +120,7 @@ domain has small bounds (`Limits`), so that logs come in many parts and most Syn
 are staged; voters crash with only some of those batches durable. CI runs 1,000
 domains (`FRAME_RUNS`).
 
-Thirty-six faults were put into the machine one at a time, and the tests catch 33.
+Thirty-nine faults were put into the machine one at a time, and the tests catch 36.
 Among them: an acknowledgement, a vote ahead, a report or the leader's own vote
 before it is durable; rows left past a cut, or not shortened; each step of a staged
 install left out; each part of the repair left out; and the counted stores lost.
@@ -176,7 +182,10 @@ projection, so the rollback guard, which reads the projection, never sees them.
 `coord-daemon/tests/frames.rs` runs three real nodes over journal-first stores:
 commands, a repeated one, reads, a lost leader and restarts from the store, and
 random schedules of them all (`FRAME_NODE_RUNS`, 60 in CI).
-FAULTS
+Eighteen faults were put into the node, the store and the shell one at a time, and
+the tests catch 17. The other leaves out a look at the machine's ballot that the end
+of the turn repeats. Several got past the first version of the tests, so each has a
+test of its own.
 
 `coordd`'s own tests ran on the measured build too. The multi-host ones pass. Nine
 of the 88 in `tests/cli.rs` do not, and are not meant to: six restore a backup,

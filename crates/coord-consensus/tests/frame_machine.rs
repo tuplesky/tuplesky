@@ -1563,3 +1563,79 @@ fn a_voter_gets_what_came_during_its_sync() {
     }
     assert!(during > 0);
 }
+
+/// A Sync that brings nothing new and ends before what the voter had: with many
+/// rows past its end, their deletion takes several batches. After it, and after a
+/// restart within it, later commands are in rows that the log row counts.
+#[test]
+fn a_shorter_sync_leaves_a_log_that_goes_on() {
+    let (first, next) = (ballot(1, 0), ballot(2, 2));
+    let mine = || Domain {
+        limits: Limits {
+            open: 2_000,
+            ..SMALL
+        },
+        ..domain(1, 3)
+    };
+    let mut voter = Voter {
+        machine: Machine::new(mine(), first, false).unwrap(),
+        batches: VecDeque::new(),
+        disk: Rows::new(),
+        executed: 0,
+        slow: 1,
+    };
+    let finish = |voter: &mut Voter| {
+        while let Some(id) = Sim::finish_one(voter) {
+            voter.machine.durable(id);
+        }
+    };
+    // The leader's next frame.
+    let more = |machine: &mut Machine| {
+        let ballot = machine.label();
+        let frame = FrameMessage::Frame {
+            ballot,
+            after: start().after(machine.entries()).unwrap(),
+            entries: vec![command(70)],
+        };
+        machine.hear(voter_of(ballot.leader), frame);
+    };
+    for c in 101..=1_100 {
+        voter.machine.take_ahead(command(c)).expect("room");
+        voter.batches.extend(voter.machine.turn().batches);
+    }
+    finish(&mut voter);
+    voter.machine.hear(2, sync(next, first, &[101, 102, 103]));
+    voter.batches.extend(voter.machine.turn().batches);
+    assert!(voter.batches.len() > 2);
+    let mut left = voter.batches.len();
+    loop {
+        let mut again = Voter {
+            machine: boot(mine(), &voter.disk, 0),
+            batches: VecDeque::new(),
+            disk: voter.disk.clone(),
+            executed: 0,
+            slow: 1,
+        };
+        let mut had = again.machine.entries().to_vec();
+        if again.machine.label() == next {
+            more(&mut again.machine);
+            had.push(command(70));
+        }
+        again.batches.extend(again.machine.turn().batches);
+        finish(&mut again);
+        let on = held(&again.disk);
+        assert!(on.entries == had);
+        assert_eq!(on.moved, None);
+        let Some(id) = Sim::finish_one(&mut voter) else {
+            break;
+        };
+        voter.machine.durable(id);
+        left -= 1;
+    }
+    assert_eq!((left, voter.machine.label()), (0, next));
+    more(&mut voter.machine);
+    voter.batches.extend(voter.machine.turn().batches);
+    finish(&mut voter);
+    let log = [101, 102, 103, 70].map(command);
+    assert_eq!(held(&voter.disk).entries, log);
+}
