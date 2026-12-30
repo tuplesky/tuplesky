@@ -1028,13 +1028,13 @@ impl Pipes {
     /// One step under a load of so many commands of `bytes`.
     fn step(&mut self, load: usize, bytes: usize) {
         self.now += 1;
-        if self.voters[0].leads().is_some() {
+        if let Some(leader) = self.voters.iter().rposition(|v| v.leads().is_some()) {
             for _ in 0..load {
                 let mut entry = command(self.next);
                 if let LogEntry::Command(payload) = &mut entry {
                     payload.logical = [self.next.to_be_bytes().to_vec(), vec![0; bytes]].concat();
                 }
-                if self.voters[0].propose(entry).is_ok() {
+                if self.voters[leader].propose(entry).is_ok() {
                     self.next += 1;
                 }
             }
@@ -1513,4 +1513,32 @@ fn a_follower_says_where_it_is_at_a_gap() {
         };
         assert!(said.contains(&here), "{said:?}");
     }
+}
+
+/// What a new leader proposes while its Sync is on its way goes to a voter as soon
+/// as that has the Sync, whenever the load stops.
+#[test]
+fn a_voter_gets_what_came_during_its_sync() {
+    let mut during = 0;
+    for load_for in 0..30 {
+        let mut domain = Pipes::new();
+        for _ in 0..30 {
+            domain.step(20, 0);
+        }
+        domain.voters[1].campaign(ballot(2, 1));
+        for _ in 0..load_for {
+            domain.step(20, 0);
+        }
+        let new = domain.voters[1].entries().len();
+        during += usize::from(new > domain.voters[2].entries().len());
+        for _ in 0..60 {
+            domain.step(0, 0);
+        }
+        assert!(domain.voters[1].leads().is_some());
+        for v in [0, 2] {
+            let (has, leads) = (domain.voters[v].entries(), domain.voters[1].entries());
+            assert!(has == leads, "voter {v}, {load_for}");
+        }
+    }
+    assert!(during > 0);
 }
