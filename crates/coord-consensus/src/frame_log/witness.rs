@@ -1,4 +1,5 @@
-//! That the steps can be taken: a run of three voters in which a command is
+//! That every step can be taken. In one run of three voters a follower takes a
+//! frame, executes it and restarts. In another a command is
 //! decided fast, its leader falls silent, and the next leader finds the command
 //! only in a tail and decides it again at the same place. And a run in which two
 //! voters hold one command as two admissions, which decides neither.
@@ -62,6 +63,75 @@ pub proof fn lemma_push(cfg: Config, h: Seq<World>, w: World)
             assert(step(cfg, h[i], h[i + 1]));
         }
     }
+}
+
+/// The steps of a ballot without a takeover: a follower takes a frame, the
+/// command is decided slow, that follower executes it, restarts with nothing
+/// but its journal, and executes it again.
+pub proof fn witness_steps()
+    ensures
+        exists|h: Seq<World>|
+            {
+                &&& #[trigger] run(three(), h)
+                &&& exists|i: int|
+                    {
+                        &&& 0 < i < h.len()
+                        &&& ((#[trigger] h[i - 1]).v)(2).com == seq![7int]
+                        &&& (h[i].v)(2).com.len() == 0
+                        &&& (h[i].v)(2).acc == seq![7int]
+                    }
+                &&& (h.last().v)(2).com == seq![7int]
+            },
+{
+    let cfg = three();
+    lemma_three(cfg.id);
+    let x = seq![7int];
+    let none = Seq::<int>::empty();
+    assert(none.push(7) =~= x);
+    let w0 = init(cfg);
+    let h0 = seq![w0];
+    assert(run(cfg, h0));
+    let w1 = proposed(cfg, w0, 0, 7);
+    assert(propose(cfg, w0, 0, 7, w1));
+    lemma_push(cfg, h0, w1);
+    let h1 = h0.push(w1);
+    // The frame is at voter 2 before the leader's journal has it.
+    assert((w1.b)(0).prop.take(1) =~= x);
+    assert((w1.v)(2).acc =~= none);
+    let w2 = accepted(w1, 2, 0, 1);
+    assert(accept(cfg, w1, 2, 0, 1, w2));
+    lemma_push(cfg, h1, w2);
+    let h2 = h1.push(w2);
+    let w3 = led(cfg, w2, 0);
+    assert(leader_durable(cfg, w2, 0, w3));
+    lemma_push(cfg, h2, w3);
+    let h3 = h2.push(w3);
+    let q = set![0nat, 2nat];
+    assert(q.len() == 2 && q.subset_of(cfg.voters));
+    assert(cfg.majority(q));
+    assert(((w3.b)(0).ack)(0) == x && ((w3.b)(0).ack)(2) == x);
+    assert(decided_slow(cfg, w3, 0, x));
+    assert(decided(cfg, w3, 0, x) && starts(x, x));
+    assert(known(cfg, w3, x));
+    let w4 = learned(cfg, w3, 2, x);
+    assert(learn(cfg, w3, 2, x, w4));
+    lemma_push(cfg, h3, w4);
+    let h4 = h3.push(w4);
+    assert((w4.v)(2).com == x);
+    let w5 = restarted(cfg, w4, 2, 0);
+    assert(restart(cfg, w4, 2, 0, w5));
+    lemma_push(cfg, h4, w5);
+    let h5 = h4.push(w5);
+    assert((w5.v)(2).acc =~= x && (w5.v)(2).com =~= none);
+    assert(decided_slow(cfg, w5, 0, x));
+    assert(decided(cfg, w5, 0, x) && starts(x, x));
+    assert(known(cfg, w5, x));
+    let w6 = learned(cfg, w5, 2, x);
+    assert(learn(cfg, w5, 2, x, w6));
+    lemma_push(cfg, h5, w6);
+    let h6 = h5.push(w6);
+    assert(h6.last() == w6);
+    assert(h6[5] == w5 && h6[5 - 1] == w4);
 }
 
 pub proof fn witness_takeover()

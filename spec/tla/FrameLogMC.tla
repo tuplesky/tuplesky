@@ -15,4 +15,6 @@ CONSTANTS
     c3
 
 Symmetry == Permutations(Cmds)
+\* For a configuration to put in place of what FrameLog defines as FALSE.
+Yes == TRUE
 ===============================================================================
