@@ -39,8 +39,9 @@ pub enum Refusal {
     Known,
     /// Its journal does not have all of its log yet.
     NotDurable,
-    /// It is not what the step is for: a leader has no tail.
-    Tail,
+    /// The step is a leader's and it leads nothing, or a follower's and it
+    /// leads.
+    Leads,
     /// The selection lacks a decision this voter knows of: a majority went on
     /// without the candidate.
     Behind,
@@ -70,11 +71,13 @@ pub struct Report {
 pub struct VoterLog {
     promised: Ballot,
     label: Ballot,
+    /// It leads that ballot. Then it has no tail.
+    leads: bool,
     /// The accepted log and the tail.
     log: FrameLog,
     /// Where the accepted log ends.
     accepted: usize,
-    /// How far that is durable.
+    /// How far that is durable: all of it, unless it leads.
     durable: usize,
     /// How far it is known to be decided.
     decided: usize,
@@ -120,20 +123,22 @@ fn digest_after(before: &Digest32, entries: &[Entry], n: usize) -> Digest32 {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl VoterLog {
-    /// A voter of a new domain, at the ballot whose Sync is empty.
+    /// A voter of a new domain, at the ballot whose Sync is empty, and whether
+    /// it leads that.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures
             r.inv(),
             r.root() == start,
             r@ == (Held {
-                promised: first, label: first, acc: Seq::empty(), durable: 0,
+                promised: first, label: first, leads, acc: Seq::empty(), durable: 0,
                 tail: Seq::empty(), com: Seq::empty(),
             }),
     ))]
-    pub fn new(start: Digest32, first: Ballot) -> Self {
+    pub fn new(start: Digest32, first: Ballot, leads: bool) -> Self {
         let r = VoterLog {
             promised: first,
             label: first,
+            leads,
             log: FrameLog::new(start),
             accepted: 0,
             durable: 0,
@@ -152,6 +157,12 @@ impl VoterLog {
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.follows(*ballot)))]
     pub fn follows(&self, ballot: &Ballot) -> bool {
         self.label == *ballot && self.promised == *ballot
+    }
+
+    /// Whether it leads its label's ballot.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.leads))]
+    pub const fn leads(&self) -> bool {
+        self.leads
     }
 
     /// Where its accepted log ends.
@@ -194,7 +205,7 @@ impl VoterLog {
             match r {
                 Ok(end) => {
                     &&& old(self)@.follows(*ballot)
-                    &&& old(self)@.tail.len() == 0
+                    &&& old(self)@.leads
                     &&& !super::proof::has(old(self)@.acc, entry.command)
                     &&& final(self)@ == old(self)@.proposed(entry)
                     &&& end == final(self)@.acc.len()
@@ -206,8 +217,8 @@ impl VoterLog {
         if !self.follows(ballot) {
             return Err(Refusal::Ballot);
         }
-        if self.log.len() != self.accepted {
-            return Err(Refusal::Tail);
+        if !self.leads {
+            return Err(Refusal::Leads);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -228,18 +239,19 @@ impl VoterLog {
     }
 
     /// Rule 2: the leader's journal has its log through `end`. Its own vote is
-    /// for that much. False if that is less than it had, or more than there is.
+    /// for that much. False if it leads nothing, or that is less than it had, or
+    /// more than there is.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             final(self).root() == old(self).root(),
-            r == (old(self)@.durable <= end <= old(self)@.acc.len()),
+            r == (old(self)@.leads && old(self)@.durable <= end <= old(self)@.acc.len()),
             final(self)@ == if r { old(self)@.journaled(end as nat) } else { old(self)@ },
     ))]
     pub fn journaled(&mut self, end: usize) -> bool {
-        if end < self.durable || end > self.accepted {
+        if !self.leads || end < self.durable || end > self.accepted {
             return false;
         }
         self.durable = end;
@@ -259,6 +271,7 @@ impl VoterLog {
             forall|p: Seq<Entry>| #[trigger] is_frame(old(self).root(), p, from as nat, *before, frame@) ==> match r {
                 Ok(end) => {
                     &&& old(self)@.follows(*ballot)
+                    &&& !old(self)@.leads
                     &&& end == from + frame@.len()
                     &&& (agree(old(self)@.acc, p.take(end as int)) && final(self)@ == old(self)@.accepted(p.take(end as int)))
                         || clash(old(self).root(), old(self)@.acc, p)
@@ -277,8 +290,8 @@ impl VoterLog {
         if !self.follows(ballot) {
             return Err(Refusal::Ballot);
         }
-        if self.durable != self.accepted {
-            return Err(Refusal::NotDurable);
+        if self.leads {
+            return Err(Refusal::Leads);
         }
         if from > self.accepted || frame.len() > usize::MAX - from {
             return Err(Refusal::Gap);
@@ -376,6 +389,7 @@ impl VoterLog {
             match r {
                 Ok((end, digest)) => {
                     &&& old(self)@.follows(*ballot)
+                    &&& !old(self)@.leads
                     &&& !super::proof::has(old(self)@.full(), entry.command)
                     &&& final(self)@ == old(self)@.pre_accepted(entry)
                     &&& end == final(self)@.full().len()
@@ -392,8 +406,8 @@ impl VoterLog {
         if !self.follows(ballot) {
             return Err(Refusal::Ballot);
         }
-        if self.durable != self.accepted {
-            return Err(Refusal::NotDurable);
+        if self.leads {
+            return Err(Refusal::Leads);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -566,6 +580,7 @@ impl VoterLog {
                 if !had {
                     self.accepted = end;
                     self.durable = end;
+                    self.leads = false;
                 }
                 self.decided = end;
             }
@@ -626,6 +641,7 @@ impl VoterLog {
         self.accepted = end;
         self.durable = end;
         self.decided = end;
+        self.leads = false;
         #[cfg(verus_keep_ghost)]
         proof! {
             assert forall|g: Seq<Entry>| #[trigger] is_whole(old(self).root(), g, from as nat, *before, entries@)
@@ -701,7 +717,7 @@ impl VoterLog {
                     &&& above(*ballot, old(self)@.promised)
                     &&& old(self)@.durable == old(self)@.acc.len()
                     &&& reports(old(self).root(), report, old(self)@)
-                    &&& final(self)@ == (Held { promised: *ballot, ..old(self)@ })
+                    &&& final(self)@ == (Held { promised: *ballot, leads: false, ..old(self)@ })
                 },
                 Err(_) => final(self)@ == old(self)@,
             },
@@ -712,6 +728,7 @@ impl VoterLog {
         }
         let report = self.report()?;
         self.promised = *ballot;
+        self.leads = false;
         Ok(report)
     }
 
@@ -728,7 +745,7 @@ impl VoterLog {
             r != Err::<usize, _>(Refusal::Behind),
             r is Err ==> final(self)@ == old(self)@,
             r is Ok ==> old(self)@.promised == *ballot && above(*ballot, old(self)@.label)
-                && r->Ok_0 == from + entries@.len(),
+                && r->Ok_0 == from + entries@.len() && final(self)@.tail.len() == 0,
             forall|p: Seq<Entry>| #[trigger] is_whole(old(self).root(), p, from as nat, *before, entries@) ==> match r {
                 Ok(_) => clash(old(self).root(), old(self)@.full(), p) || {
                     &&& agree(old(self)@.com, p)
@@ -761,6 +778,7 @@ impl VoterLog {
             self.log.append(entries, 0);
         }
         self.label = *ballot;
+        self.leads = false;
         self.accepted = self.log.len();
         self.durable = self.accepted;
         #[cfg(verus_keep_ghost)]
@@ -793,7 +811,7 @@ impl VoterLog {
             forall|p: Seq<Entry>| #[trigger] is_whole(old(self).root(), p, from as nat, *before, entries@) ==> match r {
                 Ok(_) => clash(old(self).root(), old(self)@.full(), p) || {
                     &&& starts(old(self)@.com, p)
-                    &&& final(self)@ == old(self)@.installed(*ballot, p)
+                    &&& final(self)@ == (Held { leads: true, ..old(self)@.installed(*ballot, p) })
                 },
                 Err(Refusal::Behind) => !starts(old(self)@.com, p),
                 Err(Refusal::Decided) => !agree(old(self)@.com, p),
@@ -819,7 +837,9 @@ impl VoterLog {
                 }
             }
         }
-        self.install(ballot, from, before, entries)
+        let end = self.install(ballot, from, before, entries)?;
+        self.leads = true;
+        Ok(end)
     }
 
     /// Rule 11: a restarted voter has what its journal has, and the first
@@ -843,6 +863,7 @@ impl VoterLog {
         }
         self.accepted = self.durable;
         self.decided = executed;
+        self.leads = false;
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(self@.acc =~= old(self)@.acc.take(old(self)@.durable as int));

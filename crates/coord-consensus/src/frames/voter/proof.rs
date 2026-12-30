@@ -49,6 +49,7 @@ pub open spec fn tail_after(full: Seq<Entry>, acc: Seq<Entry>) -> Seq<Entry> {
 pub ghost struct Held {
     pub promised: Ballot,
     pub label: Ballot,
+    pub leads: bool,
     pub acc: Seq<Entry>,
     pub durable: nat,
     pub tail: Seq<Entry>,
@@ -83,19 +84,26 @@ impl Held {
         } else if starts(g, self.acc) {
             Held { com: g, ..self }
         } else {
-            Held { acc: g, durable: g.len(), tail: tail_after(self.full(), g), com: g, ..self }
+            Held {
+                leads: false,
+                acc: g,
+                durable: g.len(),
+                tail: tail_after(self.full(), g),
+                com: g,
+                ..self
+            }
         }
     }
 
     pub open spec fn installed(self, ballot: Ballot, p: Seq<Entry>) -> Held {
         let acc = longer(p, self.com);
-        Held { label: ballot, acc, durable: acc.len(), tail: Seq::empty(), ..self }
+        Held { label: ballot, leads: false, acc, durable: acc.len(), tail: Seq::empty(), ..self }
     }
 
     pub open spec fn restarted(self, n: nat) -> Held {
         let com = self.com.take(n as int);
         let acc = longer(self.acc.take(self.durable as int), com);
-        Held { acc, durable: acc.len(), com, ..self }
+        Held { acc, durable: acc.len(), com, leads: false, ..self }
     }
 
     pub open spec fn pre_accepted(self, entry: Entry) -> Held {
@@ -265,9 +273,9 @@ pub proof fn lemma_within(held: Held, f: Seq<Entry>)
     requires
         agree(held.acc, f),
         f.len() <= held.acc.len(),
-        held.durable == held.acc.len() || held.tail.len() == 0,
+        held.durable == held.acc.len(),
     ensures
-        held.durable == held.acc.len() ==> held.accepted(f) == held,
+        held.accepted(f) == held,
 {
     assert(starts(held.acc, held.full()));
     assert(held.full().skip(held.acc.len() as int) =~= held.tail);
@@ -280,6 +288,7 @@ impl View for VoterLog {
         Held {
             promised: self.promised,
             label: self.label,
+            leads: self.leads,
             acc: self.log@.take(self.accepted as int),
             durable: self.durable as nat,
             tail: self.log@.skip(self.accepted as int),
@@ -298,7 +307,8 @@ impl VoterLog {
         &&& self.accepted <= self.log@.len()
         &&& self.durable <= self.accepted
         &&& self.decided <= self.accepted
-        &&& self.durable < self.accepted ==> self.accepted == self.log@.len()
+        &&& self.durable < self.accepted ==> self.leads
+        &&& self.leads ==> self.accepted == self.log@.len()
     }
 }
 
