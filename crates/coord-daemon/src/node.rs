@@ -2777,7 +2777,7 @@ impl<P: Persistence> Node<P> {
         self.stamp_learned();
         let mut out = Outbound::default();
         let mut queue = effects;
-        self.absorb_foreign(&mut queue);
+        self.absorb_foreign(&mut queue)?;
         // A round releases what became durable, so one runs even with
         // nothing to carry out when the facts arrived outside a round.
         let mut release = core::mem::take(&mut self.unreleased);
@@ -3051,7 +3051,9 @@ impl<P: Persistence> Node<P> {
             protocol.push(event);
         }
         if !protocol.is_empty() {
+            let lost = self.frame_row_lost(&protocol);
             next.extend(self.machine_mut().step_storage(protocol));
+            lost?;
         }
         // Still unknown after a reconcile: an engine failure, so it
         // cannot be mistaken for a clean round.
@@ -3069,16 +3071,41 @@ impl<P: Persistence> Node<P> {
     /// batches with the application's. The facts about those batches are
     /// this node's to deliver, and the sends they release go out with
     /// the next round.
-    fn absorb_foreign(&mut self, next: &mut Vec<Effect>) {
+    fn absorb_foreign(&mut self, next: &mut Vec<Effect>) -> Result<(), DriveError> {
         let foreign = self.applier.take_foreign();
         if foreign.is_empty() {
-            return;
+            return Ok(());
         }
         self.unreleased = true;
         for event in &foreign {
             self.outbox.observe(event);
         }
+        let lost = self.frame_row_lost(&foreign);
         next.extend(self.machine_mut().step_storage(foreign));
+        lost
+    }
+
+    /// In frame ballots a voter stops at the first batch that is definitely not
+    /// in its journal, whoever's it is. Those after it rest on it, and none names
+    /// it: the log row on the rows of the turn's other batches, and a Sync's
+    /// label on the stores it counted. The store drops what is queued behind a
+    /// failed one, so nothing gets there unless this voter goes on.
+    fn frame_row_lost(&self, events: &[StorageEvent]) -> Result<(), DriveError> {
+        let lost = |event: &StorageEvent| {
+            matches!(
+                event,
+                StorageEvent::Failed {
+                    error: StorageError::DefinitelyNotCommitted,
+                    ..
+                }
+            )
+        };
+        if self.by_frame() && events.iter().any(lost) {
+            return Err(DriveError::Engine(
+                "a batch of a voter in frame ballots was definitely not journaled".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Lower what is queued until the store has room for `batch`.

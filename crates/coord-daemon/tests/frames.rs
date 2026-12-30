@@ -29,7 +29,7 @@ use coord_storage::policy::{bootstrap_session, rule_update};
 use coord_storage::protocol::{FrameLogRows, executed_between, read_frame_log, read_promise};
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, JournaledDomain, Persistence};
-use coord_store_testkit::journal::ModelJournal;
+use coord_store_testkit::journal::{AppendScript, ModelJournal};
 use coord_store_testkit::model::ModelEngine;
 use coord_types::identity::Digest32;
 use coord_types::ids::{
@@ -807,43 +807,55 @@ fn campaign_of(w: &Cluster, i: usize, number: u64) -> (PeerProvenance, Ballot, V
     (from, ballot, asks.encode())
 }
 
+/// What voter 0 knows of the store of voter 2.
+fn known(w: &Cluster) -> Option<StoreInstanceId> {
+    let gated = w.voters[0].node().applier().read_view().unwrap();
+    let row = coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(2), inc());
+    row.unwrap().map(|row| row.store)
+}
+
+fn label_of(w: &Cluster, i: usize) -> Ballot {
+    match w.voters[i].node().machine() {
+        Machine::Frame(replica) => replica.machine().label(),
+        _ => unreachable!(),
+    }
+}
+
+/// Voter 0 has just installed the Sync of voter 1's ballot, in the turn it is in.
+/// The Sync counted voter 2, whose store voter 0 did not know.
+fn sync_that_counts() -> (Cluster, Ballot) {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.down = Some(0);
+    w.campaign(1);
+    w.repair();
+    w.down = Some(2);
+    let next = w.voters[1].ballot();
+    // It promised the ballot before: moving to another one ends a turn.
+    let (from, asked, asks) = campaign_of(&w, 1, next.number);
+    assert_eq!(asked, next);
+    let out = w.voters[0].on_peer(from, asks).expect("driven");
+    w.carry(0, out);
+    w.flush(0);
+    w.peers.clear();
+    assert_eq!(known(&w), None);
+    let out = w.voters[1].resend_proposals().expect("resent");
+    w.carry(1, out);
+    w.flush(1);
+    while label_of(&w, 0) != next {
+        assert!(w.deliver(), "no Sync came");
+    }
+    w.peers.clear();
+    (w, next)
+}
+
 /// The same as soon as the Sync is installed: what its owner says next, before
 /// the turn ends or after, does not put another store in that one's place.
 #[test]
 fn a_counted_store_is_known_before_the_turn_ends() {
     for flush_between in [false, true] {
-        let mut w = Cluster::new();
-        w.submit(1, &ALL, false);
-        w.settle();
-        w.down = Some(0);
-        w.campaign(1);
-        w.repair();
-        w.down = Some(2);
-        let next = w.voters[1].ballot();
-        // It promised the ballot before: moving to another one ends a turn.
-        let (from, asked, asks) = campaign_of(&w, 1, next.number);
-        assert_eq!(asked, next);
-        let out = w.voters[0].on_peer(from, asks).expect("driven");
-        w.carry(0, out);
-        w.flush(0);
-        w.peers.clear();
-        let known = |w: &Cluster| {
-            let gated = w.voters[0].node().applier().read_view().unwrap();
-            let row = coord_checkpoint::peer_store::read_peer_store(gated.view(), &r(2), inc());
-            row.unwrap().map(|row| row.store)
-        };
-        assert_eq!(known(&w), None);
-        let out = w.voters[1].resend_proposals().expect("resent");
-        w.carry(1, out);
-        w.flush(1);
-        let label = |w: &Cluster| match w.voters[0].node().machine() {
-            Machine::Frame(replica) => replica.machine().label(),
-            _ => unreachable!(),
-        };
-        while label(&w) != next {
-            assert!(w.deliver(), "no Sync came");
-        }
-        w.peers.clear();
+        let (mut w, next) = sync_that_counts();
         if flush_between {
             w.flush(0);
         }
@@ -873,6 +885,30 @@ fn a_counted_store_is_known_before_the_turn_ends() {
             w.restart(0);
         }
     }
+}
+
+/// Reviewer's case on #496: the row of a store that a Sync counted is lost, by an
+/// append of its own that fails once. The voter does not go on to that Sync's
+/// label: it stops, and is where it was when it comes back.
+#[test]
+fn a_lost_batch_stops_the_voter() {
+    let (mut w, next) = sync_that_counts();
+    let store = w.voters[0].node_mut().applier_mut().store_mut().store_mut();
+    let journal = store.journal_mut().expect("no append out");
+    journal.script_append(AppendScript::DefinitelyNotCommitted);
+    assert!(w.voters[0].flush().is_err());
+    w.restart(0);
+    assert_eq!(label_of(&w, 0), ballot());
+    // The Sync comes again, and teaches the store.
+    while label_of(&w, 0) != next {
+        let out = w.voters[1].resend_proposals().expect("resent");
+        w.carry(1, out);
+        w.flush(1);
+        assert!(w.deliver(), "no Sync came");
+    }
+    w.flush(0);
+    let counted = w.voters[2].node().machine().identity().store;
+    assert_eq!(known(&w), Some(counted));
 }
 
 /// A voter that crashed within a large install starts from the staged rows of its
