@@ -15191,6 +15191,66 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
     }
 }
 
+/// A candidate that takes the only copy left of a command, under other facts
+/// than it voted for, keeps no path of it (review of #487). It never
+/// acknowledged the command under these: with the campaign lost, its next
+/// report would be a fast vote for them.
+#[test]
+fn a_payload_taken_under_other_facts_for_a_selection_is_no_fast_vote() {
+    let mut cluster = Cluster::new(3);
+    cluster.cut = (0..3u8)
+        .flat_map(|a| (0..3u8).map(move |b| (a, b)))
+        .filter(|(a, b)| a != b)
+        .collect();
+    let d = cluster.admit_presented(1, 1, &[2], 9);
+    cluster.admit_presented(1, 1, &[1], 10);
+    let x = cluster.admit_at(3, 3, &[1, 2]);
+    cluster.settle();
+    let facts = facts_of(&cluster.nodes[2], &d).unwrap();
+    let facts_x = facts_of(&cluster.nodes[2], &x).unwrap();
+    let mut held = payload_rows(&cluster.nodes[2].storage).into_iter();
+    let payload = held.find(|(c, _)| *c == d).unwrap().1;
+    cluster.crash(1);
+    let lost = coord_consensus::rows::payload_delete(&d);
+    lose_row(&mut cluster.nodes[1].storage, lost);
+    cluster.revive(1, quorum(ballot(0, 0)));
+    let Some(Role::Follower(mut f)) = cluster.nodes[1].role.take() else {
+        panic!("a follower");
+    };
+    let record = f.table().record(&d).unwrap();
+    assert_eq!(record.phase, Phase::PreAccept);
+    assert_ne!(record.payload, Some(facts));
+    let demoted = coord_consensus::demoted_path();
+    assert_ne!(record.path, demoted);
+
+    // D is only what X is ordered after.
+    let entries = vec![
+        coord_consensus::ReportEntry {
+            admission: Some(facts_x),
+            ..accepted_entry(x, &[d])
+        },
+        coord_consensus::ReportEntry {
+            phase: Phase::PreAccept,
+            admission: Some(facts),
+            path: demoted,
+            ..accepted_entry(d, &[])
+        },
+    ];
+    campaign_with_report(&mut f, ballot(1, 0), ballot(2, 1), entries);
+    let campaign = f.campaign_state().expect("campaigning");
+    let decision = campaign.decision().expect("selected");
+    assert!(decision.reproposed.contains(&d), "{decision:?}");
+    assert_eq!(f.missing_payloads(), [d]);
+    let answer = ProtocolMessage::PayloadResponse {
+        command: d,
+        payload,
+    };
+    let taken = f.step(peer_event(r(2), answer));
+    let row = &rows_written(&taken).0[&d];
+    assert_eq!((row.phase, row.payload), (Phase::PreAccept, Some(facts)));
+    assert_eq!(row.path, demoted);
+}
+
 /// task-d121, C2: a command adopted as nothing from a proposal is not
 /// asked for as a missing payload, and a payload for it arriving late is
 /// not taken: no payload row is written under a nothing.

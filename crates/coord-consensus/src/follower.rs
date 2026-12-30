@@ -7840,6 +7840,12 @@ impl Follower {
         {
             return Vec::new();
         }
+        // It acknowledged the command, if at all, under the facts replaced.
+        // With its path kept, a record bound for this replica's own campaign
+        // would go in its next report as a fast vote for the new ones.
+        if self.table.phase_of(&command) == Some(Phase::PreAccept) && !self.votes_fast() {
+            self.table.demote(&command);
+        }
         self.note_lacking(command);
         if let Some(held) = self.held.get(&command) {
             let mut set = VoteSet::new(self.config.quorum.clone(), command);
