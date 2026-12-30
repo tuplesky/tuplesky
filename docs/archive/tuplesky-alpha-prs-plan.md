@@ -2461,6 +2461,29 @@ The purge threshold stays the engine's default, 1 GiB of append files.
 
 **Review boundary:** The system-level spec and its proof.
 
+<a id="task-d143"></a>
+### task-d143: Retire safety tests property by property
+
+**Prerequisites:** task-d33, task-d132, task-d142.  
+**Design:** None.
+
+**Implement:** From TIP-0002 §6.5 (#382). A table maps each candidate test to the theorem that covers it (S1 to S9), that theorem's premises, the integration checks that remain, and a guard-removal control that fails the proof. A test leaves only through that table, and only after task-d140's and task-d142's proofs have run beside the weekly sweep for one full release.
+- **Never retired:** progress and liveness tests (the capped-`Sync` test, oracles 5 and 6), budgets, `differential.rs`, `model.rs`'s scenarios, and `negative_controls.sh`'s `CASES`, where a check refuses a removal. A `rule × fence` smoke matrix also stays: catch-up, rows 1 to 24 and the `seeds.json` seeds, with counters showing that faults and healing fired.
+
+**Acceptance:** The table, the release's side-by-side record, and a mutation control for each removal. Any claim about CI time is measured on matched runs.
+
+**Review boundary:** Tests and CI. No change to code.
+
+**Part 1: the tests of one module.** The table is [`proofs/retired.toml`](../../proofs/retired.toml), and the proof job checks it. 62 tests are out: of the outbox, the journal's head and frontiers, ballots and seals, floors, handoffs, paths and the command table, the ledger, and a selection. The rows of a proposal, a seal and a Sync, which only candidates decoded, have a round-trip test of their own.
+- **How they were chosen:** each of about 3,500 small changes to the code was run against the 265 candidates of the December estimate and against every other test. A test left if Verus rejects each change that only the candidates noticed, or a test that stays notices it.
+- **Side by side:** v0.1.0-alpha.2 is the release. task-d140's and task-d142's proofs were on main by December 26. The weekly sweep ran beside them on December 27 (run 52101487488) with task-d121's rule off, and passed. The sweep with the rule on had not run beside them yet, so no simulator run is retired in this part.
+- **What stays:** the other 203 candidates. 163 of them drive a whole follower or leader. The proofs cover what those machines call and a model of the system, not that the machines take the model's steps (`proofs/README.md`, "What is proved of the whole system"), so no theorem covers such a test, and these tests are the integration checks that the table's premises rest on. 61 of the 203 are the only test to notice some change that Verus accepts or does not read.
+
+**Part 2: the weekly simulator sweep stays whole.** The sweep with the rule on ran beside the finished proofs on December 30 (run 52748015130, at 45faa25b), and all 142 jobs passed. Both settings have now passed beside the proofs. Whether that is the full release cycle that TIP-0002 §6.5 asks for is left open, since the two runs fall on either side of v0.1.0-alpha.2. The full sweep stays either way:
+- **It still finds bugs that the proofs do not.** All were in the follower's own code, which no theorem covers. [task-d178](../design/tuplesky-prs-plan.md#task-d178)'s seed 949 stopped a campaign (#484). It came from a wrong report of what the voter had accepted, so a wrong decision was possible in principle, though no run is known that made one. A trial sweep with the rule on and answers on release (run 52589961723) failed on two checks that were themselves wrong, one of the simulator and one of the follower's debug checks. The work on the second found older bugs in which a candidate asked for a payload for ever, never proposed a command, or stopped (#487). Those cost an election, a command or a voter, and none changes what is decided.
+- **What a trim would save:** the December 30 run took 25.9 runner hours, 23.7 of them in the jobs of one row each. Runner time is free for a public repository.
+- **When to look again:** once a proof covers the steps of the whole follower and leader, and has run beside the sweep for the full cycle. A trim then goes schedule by schedule, since the Sunday, Wednesday and Friday runs share one matrix. It keeps the `rule × fence` smoke matrix, and row 10 with every acknowledgement lost in the Friday run, which is where seed 949 failed.
+
 <a id="task-d144"></a>
 ### task-d144: Name the backup in a restored successor's genesis, so `init` refuses beside restored voters
 
