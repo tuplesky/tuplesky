@@ -2,7 +2,9 @@
 # it must have: "holds" (no error), or "violates:<Invariant>" for a witness,
 # whose history must still be found. scripts/ci/check_model.py runs them:
 # `--set pr` on every pull request, `--set all` in the weekly full run.
-# `minutes` is the run's limit; README.md records each run's time.
+# `minutes` is the run's limit; README.md records each run's time. `seconds` is
+# its median time on CI's runners, by which check_model.py splits the runs over
+# jobs. A slow runner takes half as long again or more, so a limit leaves room.
 
 [typecheck]
 modules = ["Recovery.tla", "FrameLog.tla"]
@@ -259,6 +261,7 @@ module = "MC"
 config = "bounds/find-d77.cfg"
 parallel = true
 minutes = 5
+seconds = 88
 expect = "violates:NoReproposalOfDecided"
 
 [[check]]
@@ -881,6 +884,7 @@ seeds = ["19/3/507"]
 set = "pr"
 tool = "apalache"
 minutes = 15
+seconds = 450
 module = "Seed507"
 cinit = "CheckOff"
 invariant = "Safety"
@@ -896,6 +900,7 @@ seeds = ["19/3/507"]
 set = "pr"
 tool = "apalache"
 minutes = 15
+seconds = 500
 module = "Seed507"
 cinit = "CheckOn"
 invariant = "SafeAndRefused"
@@ -911,6 +916,7 @@ seeds = ["19/3/2564"]
 set = "pr"
 tool = "apalache"
 minutes = 15
+seconds = 310
 module = "Seed2564"
 cinit = "CheckOff"
 invariant = "Safety"
@@ -926,6 +932,7 @@ seeds = ["19/3/2564"]
 set = "pr"
 tool = "apalache"
 minutes = 15
+seconds = 480
 module = "Seed2564"
 cinit = "CheckOn"
 invariant = "SafeAndRefused"
@@ -943,6 +950,7 @@ module = "MC"
 config = "bounds/find507.cfg"
 parallel = true
 minutes = 5
+seconds = 76
 expect = "violates:Safety"
 
 [[check]]
@@ -953,6 +961,7 @@ module = "MC"
 config = "bounds/short.cfg"
 parallel = true
 minutes = 45
+seconds = 1260
 expect = "holds"
 
 [[check]]
@@ -963,6 +972,7 @@ module = "MC"
 config = "bounds/short-rule.cfg"
 parallel = true
 minutes = 45
+seconds = 1490
 expect = "holds"
 
 [[check]]
@@ -972,7 +982,8 @@ tool = "tlc"
 module = "MC"
 config = "bounds/deep.cfg"
 parallel = true
-minutes = 30
+minutes = 45
+seconds = 1080
 expect = "holds"
 
 [[check]]
@@ -982,7 +993,8 @@ tool = "tlc"
 module = "MC"
 config = "bounds/deep-rule.cfg"
 parallel = true
-minutes = 20
+minutes = 45
+seconds = 840
 expect = "holds"
 
 [[check]]
@@ -992,7 +1004,8 @@ tool = "tlc"
 module = "MC"
 config = "bounds/deep-tails.cfg"
 parallel = true
-minutes = 30
+minutes = 45
+seconds = 1160
 expect = "holds"
 
 # Storage and the early send (Env), task-d125's check on.
@@ -1003,7 +1016,8 @@ tool = "tlc"
 module = "MC"
 config = "bounds/storage.cfg"
 parallel = true
-minutes = 30
+minutes = 45
+seconds = 1080
 expect = "holds"
 
 [[check]]
@@ -1014,6 +1028,7 @@ module = "MC"
 config = "bounds/bag.cfg"
 parallel = true
 minutes = 30
+seconds = 410
 expect = "holds"
 
 [[check]]
@@ -1024,6 +1039,7 @@ module = "MC"
 config = "bounds/bag-storage.cfg"
 parallel = true
 minutes = 90
+seconds = 1850
 expect = "holds"
 
 [[check]]
@@ -1034,6 +1050,7 @@ module = "MC"
 config = "bounds/find-hold.cfg"
 parallel = true
 minutes = 10
+seconds = 3
 expect = "violates:ExecutedDecided"
 
 [[check]]
@@ -1044,6 +1061,7 @@ module = "MC"
 config = "bounds/storage-deep.cfg"
 parallel = true
 minutes = 75
+seconds = 2660
 expect = "holds"
 
 [[check]]
@@ -1054,6 +1072,7 @@ module = "MC"
 config = "bounds/storage-catchup.cfg"
 parallel = true
 minutes = 150
+seconds = 3190
 expect = "holds"
 
 [[check]]
@@ -1063,7 +1082,8 @@ tool = "tlc"
 module = "MC"
 config = "bounds/storage-five.cfg"
 parallel = true
-minutes = 60
+minutes = 90
+seconds = 3100
 expect = "holds"
 
 [[check]]
@@ -1074,6 +1094,7 @@ module = "MC"
 config = "bounds/restarts.cfg"
 parallel = true
 minutes = 120
+seconds = 3360
 expect = "holds"
 
 [[check]]
@@ -1083,7 +1104,8 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three.cfg"
 parallel = true
-minutes = 240
+minutes = 330
+seconds = 8630
 expect = "holds"
 
 [[check]]
@@ -1093,7 +1115,8 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three-rule.cfg"
 parallel = true
-minutes = 240
+minutes = 330
+seconds = 10280
 expect = "holds"
 
 [[check]]
@@ -1103,7 +1126,8 @@ tool = "tlc"
 module = "MC"
 config = "bounds/three-tails.cfg"
 parallel = true
-minutes = 240
+minutes = 330
+seconds = 13680
 expect = "holds"
 
 [[check]]
@@ -1114,6 +1138,7 @@ module = "MC"
 config = "bounds/installer.cfg"
 parallel = true
 minutes = 30
+seconds = 860
 expect = "holds"
 
 # task-d147: the installer-side rule as built, with task-d125's check,
@@ -1128,6 +1153,7 @@ module = "MC"
 config = "bounds/installer-catchup.cfg"
 parallel = true
 minutes = 120
+seconds = 4260
 expect = "holds"
 
 [[check]]
@@ -1137,7 +1163,8 @@ tool = "tlc"
 module = "MC"
 config = "bounds/w.cfg"
 parallel = true
-minutes = 30
+minutes = 45
+seconds = 1140
 expect = "holds"
 
 # task-d134 step 2: the bound reaches the residual's starting shape with the
@@ -1151,6 +1178,7 @@ module = "MC"
 config = "bounds/find-forgotten-anchor.cfg"
 parallel = true
 minutes = 60
+seconds = 1700
 expect = "violates:NoForgottenAnchor"
 
 # Calibration: task-d33's overlay off, `deep`'s bound with catch-up and
@@ -1166,6 +1194,7 @@ module = "MC"
 config = "bounds/find-d33.cfg"
 parallel = true
 minutes = 40
+seconds = 960
 expect = "holds"
 
 [[check]]
@@ -1176,6 +1205,7 @@ module = "MC"
 config = "bounds/fast.cfg"
 parallel = true
 minutes = 20
+seconds = 410
 expect = "holds"
 
 [[check]]
@@ -1186,6 +1216,7 @@ module = "MC"
 config = "bounds/fast-bag.cfg"
 parallel = true
 minutes = 30
+seconds = 340
 expect = "holds"
 
 [[check]]
@@ -1196,6 +1227,7 @@ module = "MC"
 config = "bounds/fast-restarts.cfg"
 parallel = true
 minutes = 45
+seconds = 1470
 expect = "holds"
 
 [[check]]
@@ -1206,6 +1238,7 @@ module = "MC"
 config = "bounds/fast-catchup.cfg"
 parallel = true
 minutes = 30
+seconds = 530
 expect = "holds"
 
 [[check]]
@@ -1216,6 +1249,7 @@ module = "MC"
 config = "bounds/fast-payload.cfg"
 parallel = true
 minutes = 90
+seconds = 3100
 expect = "holds"
 
 # task-d178: with a Sync's marker written and durable in two steps.
@@ -1227,6 +1261,7 @@ module = "MC"
 config = "bounds/fast-marker.cfg"
 parallel = true
 minutes = 60
+seconds = 1450
 expect = "holds"
 
 [[check]]
@@ -1237,6 +1272,7 @@ module = "MC"
 config = "bounds/fast-storage.cfg"
 parallel = true
 minutes = 60
+seconds = 190
 expect = "holds"
 
 [[check]]
@@ -1247,6 +1283,7 @@ module = "MC"
 config = "bounds/fast-deep.cfg"
 parallel = true
 minutes = 60
+seconds = 780
 expect = "holds"
 
 # Calibration's search for task-d71's two exceptions to the order check: `fast`'s bound with them off holds
@@ -1261,6 +1298,7 @@ module = "MC"
 config = "bounds/find-d71.cfg"
 parallel = true
 minutes = 30
+seconds = 360
 expect = "holds"
 
 # Calibration's search for task-d78's stop at a COMMIT entry: `fast`'s bound with it off holds
@@ -1275,6 +1313,7 @@ module = "MC"
 config = "bounds/find-d78.cfg"
 parallel = true
 minutes = 30
+seconds = 560
 expect = "holds"
 
 # Calibration's search for task-d123's walk through an acceptance: `fast`'s bound with it off holds
@@ -1289,6 +1328,7 @@ module = "MC"
 config = "bounds/find-d123.cfg"
 parallel = true
 minutes = 30
+seconds = 310
 expect = "holds"
 
 [[check]]
@@ -1299,6 +1339,7 @@ module = "MC"
 config = "bounds/find-pf.cfg"
 parallel = true
 minutes = 10
+seconds = 2
 expect = "violates:Safety"
 
 [[check]]
@@ -1493,6 +1534,7 @@ module = "MC"
 config = "bounds/find-wipe.cfg"
 parallel = true
 minutes = 10
+seconds = 5
 expect = "violates:Safety"
 
 [[check]]
@@ -1567,6 +1609,7 @@ module = "MC"
 config = "bounds/find-index.cfg"
 parallel = true
 minutes = 10
+seconds = 6
 expect = "violates:Safety"
 
 [[check]]
@@ -1633,6 +1676,7 @@ module = "MC"
 config = "bounds/reads.cfg"
 parallel = true
 minutes = 15
+seconds = 350
 expect = "holds"
 
 [[check]]
@@ -1643,6 +1687,7 @@ module = "MC"
 config = "bounds/reads-deep.cfg"
 parallel = true
 minutes = 90
+seconds = 1390
 expect = "holds"
 
 # task-d34's part 2 on the fast path (step 2, part 8).

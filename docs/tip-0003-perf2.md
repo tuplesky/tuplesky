@@ -131,7 +131,7 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 | 12 | A confirmation from before the read | yes | |
 | 12 | A read waits for the leader's commit alone, while followers count votes themselves; or a collector does and answers ([Section 8](#8-phases)) | | yes |
 
-**The code** of F1 (`crates/coord-consensus/src/frames`) is proved to take the model's steps, or a digest collided. 18 mutants of it must fail in CI too, among them ones for rules 5 and 9 ([notes](tip-0003-f1-notes.md)).
+**The code** of F1 (`crates/coord-consensus/src/frames`) is proved to take the model's steps, or a digest collided. 20 mutants of it must fail in CI too, among them ones for rules 5 and 9 ([notes](tip-0003-f1-notes.md)).
 
 **What neither covers yet:** the first frame ballot ([Section 7](#7-starting-it-in-a-running-domain)), dropping the log's old part, a change of voters, results and retries (so the retry window in rule 5), and a machine that calls the code. The proof takes ballot 0 as a bound one, so rule 2's wait is checked by the model alone. The simulator, the crash matrix and Jepsen cover code once there is some.
 

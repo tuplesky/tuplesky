@@ -171,8 +171,22 @@ fn a_sync_replaces_all_but_what_is_decided() {
     let early = voter.install(&next, 0, &START, &entries(&[1]));
     assert_eq!(early, Err(Refusal::Ballot), "it promised nothing");
     voter.promise(&next).unwrap();
-    let denies = voter.install(&next, 1, &digest(&[1]), &entries(&[9, 3]));
-    assert_eq!(denies, Err(Refusal::Decided));
+    // What denies a decision stops the voter only if it is one itself. A late
+    // candidate's Sync does not, and its selection makes it give up, though
+    // they go as far as the decision or further.
+    for end in [2, 3] {
+        let denies = &entries(&[9, 3])[..end - 1];
+        let mut one = voter.clone();
+        let sync = one.install(&next, 1, &digest(&[1]), denies);
+        assert_eq!(sync, Err(Refusal::Behind));
+        assert!(one.promise(&ballot(3, 2)).is_ok(), "it goes on");
+        let mut one = voter.clone();
+        let bound = one.bind(&next, 1, &digest(&[1]), denies);
+        assert_eq!((bound, one.leads()), (Err(Refusal::Behind), false));
+        let mut one = voter.clone();
+        let learned = one.learn(1, &digest(&[1]), denies);
+        assert_eq!(learned, Err(Refusal::Decided));
+    }
     let far = voter.install(&next, 3, &digest(&[1, 2, 9]), &entries(&[5]));
     assert_eq!(far, Err(Refusal::Differs));
     // The Sync's end is acknowledged, not what the voter knows beyond it.
@@ -213,6 +227,10 @@ fn a_majority_or_the_whole_fast_set_decides() {
     log.append(&entries(&[1, 2, 3, 4]), 0);
     let mut votes = VoteCount::new(0, vec![true, true, true, false, false]).unwrap();
     assert!(VoteCount::new(5, vec![true; 5]).is_none());
+    // The fast set has the leader, and is a majority.
+    assert!(VoteCount::new(0, vec![false; 3]).is_none());
+    assert!(VoteCount::new(0, vec![false, true, true]).is_none());
+    assert!(VoteCount::new(0, vec![true, true, false, false]).is_none());
     votes.accept(1, 3);
     votes.accept(3, 2);
     assert_eq!(votes.frontier(&log, 0), 0);
@@ -247,6 +265,14 @@ fn a_majority_or_the_whole_fast_set_decides() {
     votes.settle(1);
     votes.accept(0, 2);
     assert_eq!(votes.frontier(&log, 1), 2);
+    // A vote that comes late or twice loses none that count.
+    votes.vote(1, 1, digest(&[1]));
+    assert_eq!(votes.frontier(&log, 1), 2);
+    votes.accept(1, 2);
+    votes.vote(1, 3, digest(&[1, 2, 3]));
+    votes.vote(1, 2, digest(&[1, 9]));
+    votes.accept(0, 3);
+    assert_eq!(votes.frontier(&log, 1), 3);
 }
 
 fn said(voter: usize, report: Report) -> Said {
@@ -334,6 +360,8 @@ struct Domain {
     fast: usize,
     slow: usize,
     takeovers: usize,
+    /// Syncs refused, since a majority had gone on without them.
+    late: usize,
 }
 
 impl Domain {
@@ -345,6 +373,7 @@ impl Domain {
             fast: 0,
             slow: 0,
             takeovers: 0,
+            late: 0,
         };
         domain.reign(n, 0, rng);
         let first = domain.reigns[0].ballot;
@@ -467,9 +496,14 @@ impl Domain {
                 let reign = &self.reigns[r];
                 if v != leader
                     && let Some(sync) = &reign.sync
-                    && let Ok(end) = self.voters[v].install(&number, 0, &START, sync)
                 {
-                    self.reigns[r].accept(v, end);
+                    match self.voters[v].install(&number, 0, &START, sync) {
+                        Ok(end) => self.reigns[r].accept(v, end),
+                        Err(Refusal::Ballot) => {}
+                        // No fault, and the voter goes on.
+                        Err(Refusal::Behind) => self.late += 1,
+                        Err(other) => panic!("a Sync was refused as {other:?}"),
+                    }
                 }
             }
             14 | 15 => {
@@ -502,12 +536,17 @@ impl Domain {
         }
         let sync = holder.entries()[..found.end].to_vec();
         let leader = reign.leader;
-        if let Ok(end) = self.voters[leader].bind(&number, 0, &START, &sync) {
-            let reign = &mut self.reigns[r];
-            reign.log.append(&sync, 0);
-            reign.accept(leader, end);
-            reign.sync = Some(sync);
-            self.takeovers += 1;
+        match self.voters[leader].bind(&number, 0, &START, &sync) {
+            Ok(end) => {
+                let reign = &mut self.reigns[r];
+                reign.log.append(&sync, 0);
+                reign.accept(leader, end);
+                reign.sync = Some(sync);
+                self.takeovers += 1;
+            }
+            Err(Refusal::Ballot) => {}
+            Err(Refusal::Behind) => self.late += 1,
+            Err(other) => panic!("a selection was refused as {other:?}"),
         }
     }
 }
@@ -521,7 +560,7 @@ impl Reign {
 
 #[test]
 fn every_run_decides_one_log() {
-    let (mut fast, mut slow, mut takeovers) = (0, 0, 0);
+    let (mut fast, mut slow, mut takeovers, mut late) = (0, 0, 0, 0);
     for seed in 1..=10_000u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let n = if seed % 3 == 0 { 5 } else { 3 };
@@ -543,8 +582,68 @@ fn every_run_decides_one_log() {
         fast += domain.fast;
         slow += domain.slow;
         takeovers += domain.takeovers;
+        late += domain.late;
     }
     // The runs reach what they are for.
-    println!("{fast} fast, {slow} slow, {takeovers} takeovers");
+    println!("{fast} fast, {slow} slow, {takeovers} takeovers, {late} late");
     assert!(fast > 2000 && slow > 20_000 && takeovers > 10_000);
+    // A late Sync that denies a decision is rare here: the next test makes one.
+}
+
+/// Review's case on #493. Five voters, and a first leader whose log only it
+/// has. Its next Sync comes late: a majority without it has decided another
+/// command, which a voter that promised it knows. Nobody has to stop.
+#[test]
+fn a_late_sync_is_refused_and_stops_nobody() {
+    let first = ballot(1, 0);
+    let mut voters: Vec<VoterLog> = (0..5)
+        .map(|v| VoterLog::new(START, first, v == 0))
+        .collect();
+    voters[0].propose(&first, entry(1, 0)).unwrap();
+    voters[0].journaled(1);
+
+    // Voter 0 selects its command from voters 0 to 2, and binds.
+    let late = ballot(2, 0);
+    let fast = [true, true, true, false, false];
+    let heard: Vec<Said> = (0..3)
+        .map(|v| said(v, voters[v].promise(&late).unwrap()))
+        .collect();
+    let best = top(&heard, 5).unwrap();
+    assert_eq!(select(&heard, best, &fast).end, 1);
+    let mut unaware = voters[0].clone();
+    assert_eq!(voters[0].bind(&late, 0, &START, &entries(&[1])), Ok(1));
+
+    // Voter 3 hears of nothing from voters 2 to 4, and decides another.
+    let next = ballot(3, 3);
+    let heard: Vec<Said> = (2..5)
+        .map(|v| said(v, voters[v].promise(&next).unwrap()))
+        .collect();
+    let best = top(&heard, 5).unwrap();
+    assert_eq!(select(&heard, best, &fast).end, 0);
+    voters[3].bind(&next, 0, &START, &[]).unwrap();
+    voters[3].propose(&next, entry(2, 0)).unwrap();
+    voters[3].journaled(1);
+    let mut votes = VoteCount::new(3, vec![false, false, true, true, true]).unwrap();
+    votes.accept(3, 1);
+    for v in [2, 4] {
+        voters[v].install(&next, 0, &START, &[]).unwrap();
+        let end = voters[v].take_frame(&next, 0, &START, &entries(&[2]));
+        votes.accept(v, end.unwrap());
+    }
+    assert_eq!(votes.frontier(voters[3].log(), 0), 1);
+
+    // Voter 1 learns it, and then the late Sync comes.
+    assert_eq!(voters[1].learn(0, &START, &entries(&[2])), Ok(false));
+    let sync = voters[1].install(&late, 0, &START, &entries(&[1]));
+    assert_eq!(sync, Err(Refusal::Behind));
+    // Nor would voter 0 have bound it, had it learned the decision first.
+    unaware.learn(0, &START, &entries(&[2])).unwrap();
+    let bound = unaware.bind(&late, 0, &START, &entries(&[1]));
+    assert_eq!(bound, Err(Refusal::Behind));
+    // Both follow the majority's ballots from then on.
+    let last = ballot(4, 4);
+    for voter in [&mut voters[1], &mut unaware] {
+        voter.promise(&last).unwrap();
+        assert_eq!(voter.install(&last, 0, &START, &entries(&[2])), Ok(1));
+    }
 }

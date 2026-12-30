@@ -8927,6 +8927,34 @@ new = '''
 fails = ["frames::voter::VoterLog::fits"]
 
 [[mutant]]
+name = "frames-late-sync-stops"
+what = "a late candidate's Sync tells a healthy voter to stop"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+            if theirs != known {
+                return Err(Refusal::Behind);
+'''
+new = '''
+            if theirs != known {
+                return Err(Refusal::Decided);
+'''
+fails = ["frames::voter::VoterLog::fits"]
+
+[[mutant]]
+name = "frames-fast-set-of-any-size"
+what = "a fast set that is no majority decides"
+crate = "coord-consensus"
+file = "frames/count.rs"
+old = '''
+        if members <= fast.len() - members {
+            return None;
+        }
+'''
+new = ""
+fails = ["frames::count::VoteCount::new"]
+
+[[mutant]]
 name = "frames-candidate-behind"
 what = "a candidate binds a selection that lacks a decision it knows of"
 crate = "coord-consensus"

@@ -43,19 +43,49 @@ pub struct VoteCount {
     accepted: Vec<usize>,
     /// What each voter took before its frame.
     votes: Vec<Run>,
+    /// How much is decided, so that votes there are not needed.
+    settled: usize,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl VoteCount {
-    /// No votes, at a ballot of this leader and fast set. Nothing if the leader
-    /// is no voter.
+    /// No votes, at a ballot of this leader and fast set. Nothing if the fast
+    /// set lacks the leader or is no majority: a smaller one could decide what
+    /// a later leader never hears of, and an empty one everything.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures
-            r is Some == (leader < fast@.len()),
+            r is Some == (leader < fast@.len() && fast@[leader as int] && is_majority(fast@)),
             r is Some ==> r->0.inv() && r->0@ == no_votes(leader as nat, fast@),
     ))]
     pub fn new(leader: usize, fast: Vec<bool>) -> Option<Self> {
-        if leader >= fast.len() {
+        if leader >= fast.len() || !fast[leader] {
+            return None;
+        }
+        let mut members = 0;
+        let mut m = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_at_least_next(ones(fast@), 1, 0);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                m <= fast@.len(),
+                members <= m,
+                members == at_least(ones(fast@), 1, m as nat).len(),
+            decreases
+                fast@.len() - m,
+        ))]
+        while m < fast.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_at_least_next(ones(fast@), 1, m as nat);
+            }
+            if fast[m] {
+                members += 1;
+            }
+            m += 1;
+        }
+        if members <= fast.len() - members {
             return None;
         }
         let mut accepted: Vec<usize> = Vec::new();
@@ -82,6 +112,7 @@ impl VoteCount {
             fast,
             accepted,
             votes,
+            settled: 0,
         };
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -117,20 +148,26 @@ impl VoteCount {
 
     /// A voter of the fast set took a command before its frame, at `end`, where
     /// its log has this digest. Only its votes at positions in a row are kept.
-    /// To lose one is safe: an acceptance follows it.
+    /// To lose one is safe: an acceptance follows it. One that comes late, at or
+    /// below what the voter accepted or what is decided, changes nothing.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             final(self)@.same_but_votes(old(self)@),
+            final(self)@.settled == old(self)@.settled,
             forall|m: nat, n: nat| (#[trigger] final(self)@.vote(m, n)) is Some ==>
                 final(self)@.vote(m, n) == old(self)@.vote(m, n)
                     || (m == voter && n == end && final(self)@.vote(m, n) == Some(digest)),
-            voter < old(self)@.fast.len() && end > 0 ==> final(self)@.vote(voter as nat, end as nat) == Some(digest),
+            voter < old(self)@.fast.len() ==> if end > old(self)@.settled && end > old(self)@.accepted[voter as int] {
+                final(self)@.vote(voter as nat, end as nat) == Some(digest)
+            } else {
+                final(self)@ == old(self)@
+            },
     ))]
     pub fn vote(&mut self, voter: usize, end: usize, digest: Digest32) {
-        if voter >= self.votes.len() || end == 0 {
+        if voter >= self.votes.len() || end <= self.settled || end <= self.accepted[voter] {
             return;
         }
         let run = &mut self.votes[voter];
@@ -368,11 +405,15 @@ impl VoteCount {
         ensures
             final(self).inv(),
             final(self)@.same_but_votes(old(self)@),
+            final(self)@.settled == if n > old(self)@.settled { n as nat } else { old(self)@.settled },
             forall|m: nat, k: nat| (#[trigger] final(self)@.vote(m, k)) is Some ==>
                 final(self)@.vote(m, k) == old(self)@.vote(m, k),
             forall|m: nat, k: nat| k > n ==> #[trigger] final(self)@.vote(m, k) == old(self)@.vote(m, k),
     ))]
     pub fn settle(&mut self, n: usize) {
+        if n > self.settled {
+            self.settled = n;
+        }
         let mut m = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
@@ -380,6 +421,7 @@ impl VoteCount {
                 m <= self.votes@.len(),
                 self.votes@.len() == old(self).votes@.len(),
                 self@.same_but_votes(old(self)@),
+                self.settled == if n > old(self).settled { n } else { old(self).settled },
                 forall|v: nat, k: nat| (#[trigger] self@.vote(v, k)) is Some ==>
                     self@.vote(v, k) == old(self)@.vote(v, k),
                 forall|v: nat, k: nat| k > n ==> #[trigger] self@.vote(v, k) == old(self)@.vote(v, k),

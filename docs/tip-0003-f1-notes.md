@@ -27,12 +27,14 @@ TIP's. The code is `crates/coord-consensus/src/frames`, and nothing calls it.
   restart, a Sync or a decision that its log lacked clears it.
 - **Where a digest has to be compared again.** A decision or a Sync can come as
   its end alone, or as the entries from some position on. If the digests differ
-  where it starts, the voter asks for it from further back (`Differs`). If they
-  differ at or below what it knows to be decided, two decisions conflict, and it
-  must stop (`Decided`).
-- **A candidate that is behind and one that is wrong are two things.** A
-  selection that ends before a decision the candidate knows of only means that
-  a majority went on without it (`Behind`).
+  where it starts, the voter asks for it from further back (`Differs`).
+- **What a disagreement with a decision means.** If a decision denies what the
+  voter knows to be decided, two decisions conflict, and it must stop
+  (`Decided`, which `learn` alone returns). If a Sync or a candidate's own
+  selection does, or the selection ends before it, a majority went on to a
+  higher ballot. The voter refuses it and goes on (`Behind`). The first version
+  told it to stop there. Review found it on #493. The random runs did not look
+  at why a Sync was refused, and never reach this case, so a test makes it.
 
 ## What is counted
 
@@ -40,6 +42,10 @@ TIP's. The code is `crates/coord-consensus/src/frames`, and nothing calls it.
   keeps every one. To forget one is safe, and the leader's frame brings an
   acceptance after it. A vote can come before the leader has the command, so
   its digest is kept and compared when the frontier is asked for.
+- **A vote that comes late or twice changes nothing,** if it is at or below what its
+  voter accepted or what is decided.
+- **The fast set is checked where the count starts:** it has the leader and is a
+  majority. Without a member, any position would be decided by nobody.
 - **The frontier is exact for the votes kept:** what it returns is decided by
   them, and nothing further is.
 - **The selection takes the longest tail** of those that go on from the longest
@@ -58,6 +64,10 @@ TIP's. The code is `crates/coord-consensus/src/frames`, and nothing calls it.
   sent, of the ballot it names; that a candidate binds a ballot once; and that a
   voter says nothing of a step before its row is durable. The first ballot's
   Sync is taken as bound (rule 2's wait, which only the TLA+ model checks).
+- **A leader that restarts** no longer leads in its `VoterLog`, but still follows
+  its ballot. `take_frame`, `pre_accept` and `install` require that the voter is
+  not the ballot's leader, so F3 has to drop frames and Syncs of a ballot the
+  voter itself led.
 - **Reports** are taken to be shorter than `usize::MAX` entries.
 
 ## Left for later phases
@@ -68,11 +78,11 @@ TIP's. The code is `crates/coord-consensus/src/frames`, and nothing calls it.
 
 ## Sizes
 
-- **The code:** 1,541 lines with their contracts and loop invariants, of which
-  660 are code.
-- **The proofs beside it:** 1,744 lines. All of `frames` is proved in about
+- **The code:** about 1,700 lines with their contracts and loop invariants, of which
+  700 are code.
+- **The proofs beside it:** about 2,000 lines. All of `frames` is proved in about
   eight seconds.
-- **The tests:** ten, one of which runs 10,000 domains in two seconds. Six of
+- **The tests:** eleven, one of which runs 10,000 domains in two seconds. Six of
   eight changes to the code made it fail; one needed an even number of
   voters, which now has a case, and one changed nothing that can be seen, and
   the proof rejects it.

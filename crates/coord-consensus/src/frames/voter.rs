@@ -42,10 +42,11 @@ pub enum Refusal {
     /// The step is a leader's and it leads nothing, or a follower's and it
     /// leads.
     Leads,
-    /// The selection lacks a decision this voter knows of: a majority went on
-    /// without the candidate.
+    /// The Sync or the selection differs from what this voter knows to be
+    /// decided, or a selection ends before it. That is no fault: a majority
+    /// went on to a higher ballot, and this one decides nothing.
     Behind,
-    /// Two decisions differ. The voter must stop.
+    /// Two decisions differ. The voter must stop. Only `learn` says it.
     Decided,
 }
 
@@ -86,9 +87,10 @@ pub struct VoterLog {
 /// Whether the ballot is above the other. Ballots of two epochs are not ordered.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == above(*ballot, *other)))]
 pub fn is_above(ballot: &Ballot, other: &Ballot) -> bool {
-    ballot.epoch == other.epoch
-        && (ballot.number > other.number
-            || (ballot.number == other.number && ballot.leader > other.leader))
+    matches!(
+        ballot.compare_same_epoch(other),
+        Some(core::cmp::Ordering::Greater)
+    )
 }
 
 /// The digest after the first `n` of a log's `entries`, from the one `before`
@@ -443,12 +445,12 @@ impl VoterLog {
         requires
             self.inv(),
         ensures
-            r != Err::<(), _>(Refusal::Behind),
+            r != Err::<(), _>(Refusal::Decided),
             r is Ok ==> from <= self@.full().len() && from + entries@.len() <= usize::MAX,
             forall|p: Seq<Entry>| #[trigger] is_whole(self.root(), p, from as nat, *before, entries@) ==> match r {
                 Ok(()) => (agree(self@.com, p) && self@.full().take(from as int) == p.take(from as int))
                     || clash(self.root(), self@.full(), p),
-                Err(Refusal::Decided) => !agree(self@.com, p),
+                Err(Refusal::Behind) => !agree(self@.com, p),
                 Err(_) => true,
             },
     ))]
@@ -479,7 +481,7 @@ impl VoterLog {
                 }
             }
             return Err(if from <= self.decided {
-                Refusal::Decided
+                Refusal::Behind
             } else {
                 Refusal::Differs
             });
@@ -517,7 +519,7 @@ impl VoterLog {
                 }
             }
             if theirs != known {
-                return Err(Refusal::Decided);
+                return Err(Refusal::Behind);
             }
         } else {
             #[cfg(verus_keep_ghost)]
@@ -543,6 +545,7 @@ impl VoterLog {
         ensures
             final(self).inv(),
             final(self).root() == old(self).root(),
+            r != Err::<bool, _>(Refusal::Behind),
             r is Err ==> final(self)@ == old(self)@,
             forall|g: Seq<Entry>| #[trigger] is_whole(old(self).root(), g, from as nat, *before, entries@) ==> match r {
                 Ok(had) => clash(old(self).root(), old(self)@.full(), g) || {
@@ -609,7 +612,13 @@ impl VoterLog {
             }
             return Ok(had);
         }
-        self.fits(from, before, entries)?;
+        if let Err(refusal) = self.fits(from, before, entries) {
+            // This log is decided too, so the two decisions differ.
+            return Err(match refusal {
+                Refusal::Behind => Refusal::Decided,
+                other => other,
+            });
+        }
         // Without a decision it fits, but holds less than is decided: only a
         // collision can make that.
         if end < self.decided {
@@ -710,14 +719,15 @@ impl VoterLog {
     /// Rule 10: installs the Sync of the ballot it promised last, which has the
     /// digest `before` after `from` entries and ends after `entries`. What it
     /// knows to be decided stays. Returns the end it acknowledges, the Sync's.
-    /// `Differs` asks for the Sync from further back.
+    /// `Differs` asks for the Sync from further back. `Behind` refuses a late
+    /// candidate's: the voter goes on as it was.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             final(self).root() == old(self).root(),
-            r != Err::<usize, _>(Refusal::Behind),
+            r != Err::<usize, _>(Refusal::Decided),
             r is Err ==> final(self)@ == old(self)@,
             r is Ok ==> old(self)@.promised == *ballot && above(*ballot, old(self)@.label)
                 && r->Ok_0 == from + entries@.len() && final(self)@.tail.len() == 0,
@@ -726,7 +736,7 @@ impl VoterLog {
                     &&& agree(old(self)@.com, p)
                     &&& final(self)@ == old(self)@.installed(*ballot, p)
                 },
-                Err(Refusal::Decided) => !agree(old(self)@.com, p),
+                Err(Refusal::Behind) => !agree(old(self)@.com, p),
                 Err(_) => true,
             },
     ))]
@@ -780,6 +790,7 @@ impl VoterLog {
         ensures
             final(self).inv(),
             final(self).root() == old(self).root(),
+            r != Err::<usize, _>(Refusal::Decided),
             r is Err ==> final(self)@ == old(self)@,
             r is Ok ==> old(self)@.promised == *ballot && above(*ballot, old(self)@.label)
                 && r->Ok_0 == from + entries@.len(),
@@ -789,7 +800,6 @@ impl VoterLog {
                     &&& final(self)@ == (Held { leads: true, ..old(self)@.installed(*ballot, p) })
                 },
                 Err(Refusal::Behind) => !starts(old(self)@.com, p),
-                Err(Refusal::Decided) => !agree(old(self)@.com, p),
                 Err(_) => true,
             },
     ))]
