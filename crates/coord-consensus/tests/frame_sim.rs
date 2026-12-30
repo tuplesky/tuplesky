@@ -449,7 +449,7 @@ struct Stats {
     candidate_crashes: usize,
     campaigns: usize,
     held: usize,
-    /// Messages of a ballot below the one that their receiver promised.
+    /// Held messages that came to a voter which had promised a higher ballot.
     late: usize,
     collector_restarts: usize,
     releases_lost: usize,
@@ -949,7 +949,10 @@ impl Sim {
         }
         let again = !self.healing && self.rng.chance(self.knobs.dup);
         let Msg {
-            from, to, message, ..
+            from,
+            to,
+            message,
+            until,
         } = self.net.swap_remove(at);
         if again {
             self.net.push(Msg {
@@ -961,7 +964,8 @@ impl Sim {
         }
         if let Some(replica) = self.nodes[to].replica.as_mut() {
             let of = ballot_of(&message).map(|b| b.number);
-            self.stats.late += usize::from(of.is_some_and(|b| b < replica.promised().number));
+            let old = of.is_some_and(|b| b < replica.promised().number);
+            self.stats.late += usize::from(until != 0 && old);
             replica.hear(r(from), inc(), message);
             self.check(to);
             self.observe(to, "message");
@@ -1321,6 +1325,14 @@ fn ballot_of(message: &ProtocolMessage) -> Option<Ballot> {
     }
 }
 
+/// The log that ends at this place: it has the digest, and as many commands as the
+/// position says.
+fn ending<'a>(logs: &'a Logs, place: &Place) -> Option<&'a [CommandId]> {
+    let log = logs.get(&place.digest)?;
+    let end = first_position().get() + log.len() as u64;
+    (place.position.get() == end).then_some(log)
+}
+
 /// The logs that these digests name, if each is one command longer than the one
 /// before it, and the first is one longer than `after`.
 fn steps(logs: &Logs, after: &[CommandId], digests: &[Digest32]) -> Option<Vec<Vec<CommandId>>> {
@@ -1431,8 +1443,11 @@ impl ModelTrace {
             .collect()
     }
 
-    fn at(&mut self, digest: &Digest32) -> Vec<usize> {
-        let log = self.logs.get(digest).expect("a log nobody held").clone();
+    /// The log that ends at this place.
+    fn at(&mut self, place: &Place) -> Vec<usize> {
+        let log = ending(&self.logs, place)
+            .expect("no log ends there")
+            .to_vec();
         self.ids(&log)
     }
 
@@ -1450,12 +1465,12 @@ impl ModelTrace {
                     entries,
                 } => {
                     let end: Place = after.after(entries).unwrap();
-                    json!({"k": "frame", "b": self.ballot(ballot), "l": self.at(&end.digest)})
+                    json!({"k": "frame", "b": self.ballot(ballot), "l": self.at(&end)})
                 }
                 FrameMessage::Accepted {
                     ballot, through, ..
                 } => {
-                    json!({"k": "accepted", "b": self.ballot(ballot), "l": self.at(&through.digest)})
+                    json!({"k": "accepted", "b": self.ballot(ballot), "l": self.at(through)})
                 }
                 FrameMessage::Ahead {
                     ballot,
@@ -1472,16 +1487,15 @@ impl ModelTrace {
                     json!({"k": "ahead", "b": self.ballot(ballot), "l": [], "m": logs})
                 }
                 FrameMessage::Decided { ballot, through } => {
-                    json!({"k": "decided", "b": self.ballot(ballot), "l": self.at(&through.digest)})
+                    json!({"k": "decided", "b": self.ballot(ballot), "l": self.at(through)})
                 }
                 FrameMessage::Report {
                     ballot, label, log, ..
                 } => {
                     let log = log.as_ref().unwrap();
-                    let accepted = self.at(&log.accepted.digest);
-                    let after = self.logs[&log.accepted.digest].clone();
-                    let end = first_position().get() + after.len() as u64;
-                    assert_eq!(log.accepted.position.get(), end);
+                    let accepted = self.at(&log.accepted);
+                    let after = ending(&self.logs, &log.accepted);
+                    let after = after.expect("no log ends there").to_vec();
                     let tail = steps(&self.logs, &after, &log.tail).expect("a tail in order");
                     let full = self.ids(tail.last().unwrap_or(&after));
                     json!({"k": "report", "b": self.ballot(ballot), "l": accepted,
@@ -1490,7 +1504,7 @@ impl ModelTrace {
                 FrameMessage::Sync {
                     ballot, through, ..
                 } => {
-                    json!({"k": "sync", "b": self.ballot(ballot), "l": self.at(&through.digest)})
+                    json!({"k": "sync", "b": self.ballot(ballot), "l": self.at(through)})
                 }
                 // They say nothing of a step, but that the log exists.
                 FrameMessage::PartRequest { .. } | FrameMessage::Part { .. } => return None,
@@ -1602,6 +1616,17 @@ fn a_digest_left_out_or_moved_is_seen() {
     assert_eq!(steps(1, &[1, 2]), None);
     assert_eq!(steps(0, &[1, 3]), None);
     assert_eq!(steps(0, &[1, 9]), None);
+
+    let ends = |position, n| {
+        let position = ExecutionPosition::new(position).unwrap();
+        let place = Place {
+            position,
+            digest: digest(n),
+        };
+        ending(&logs, &place).map(<[_]>::len)
+    };
+    assert_eq!((ends(1, 0), ends(2, 1)), (Some(0), Some(1)));
+    assert_eq!((ends(3, 1), ends(1, 1), ends(5, 4)), (None, None, None));
 }
 
 fn seeds() -> u64 {
@@ -1669,7 +1694,7 @@ fn row_9_interrupted_elections() {
 
 #[test]
 fn row_10_messages_of_old_ballots() {
-    row(10, |s| s.held.min(s.late));
+    row(10, |s| s.late);
 }
 
 #[test]

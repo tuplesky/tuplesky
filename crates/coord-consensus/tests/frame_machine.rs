@@ -592,6 +592,18 @@ fn what_was_executed_is_accepted_after_a_restart() {
         panic!("it reports");
     };
     assert_eq!((log.accepted, log.tail.len()), (through, 0));
+
+    // With the promise on its disk it starts again. It has no report for that
+    // ballot then, and one for the next.
+    voter.batches = turn.batches.into();
+    Sim::finish_one(&mut voter).unwrap();
+    let mut again = boot(domain(1, 3), &voter.disk, 1);
+    again.finish();
+    assert_eq!(again.promised(), ballot(2, 2));
+    again.receive(replica(2), incarnation(), Say::Campaign(ballot(2, 2)));
+    assert_eq!(again.finish(), []);
+    again.receive(replica(2), incarnation(), Say::Campaign(ballot(3, 2)));
+    assert!(matches!(&again.finish()[..], [FrameMessage::Report { .. }]));
 }
 
 /// Rules 3, 5 and 7: a vote ahead, an acknowledgement and a report each wait

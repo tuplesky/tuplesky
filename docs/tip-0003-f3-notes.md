@@ -267,7 +267,17 @@ crashes leave staged rows on the disk.
 
 Read on 2026-12-30: the measured build with F3 merged into the performance branch,
 against that branch (the base). Two of [the three conditions](tip-0003-perf2.md#the-f3-gate)
-hold, and the third does not. **So F4 waits for the owner.**
+hold, and the third does not. The owner chose to cut CPU before F4, with no change
+to the protocol.
+
+- **Base:** `a71b7706`, the head of `claude/youthful-hawking-ewpc68`.
+- **Measured build, for the local pair:** `cb08ed65`, the base with F3's node
+  (`66cb0a7f`) merged in, built with `frame-ballots-without-activation`.
+- **For milestone 2's runs:** `af43e96d` in `vicaya/tuplesky-perf`, which is `cb08ed65`
+  with that feature on by default. EPYC 9V74: [first](https://github.com/vicaya/tuplesky-perf/actions/runs/52759353055) and
+  [second](https://github.com/vicaya/tuplesky-perf/actions/runs/52759355756). Xeon [6973P-C](https://github.com/vicaya/tuplesky-perf/actions/runs/52759359467)
+  and [6975P-C](https://github.com/vicaya/tuplesky-perf/actions/runs/52759363177).
+- All of it is from before a voter kept its promise's report (above).
 
 **1. The saving is real: yes.** One pair with the base run twice, five voters on
 three CPUs of a Xeon, state in memory:

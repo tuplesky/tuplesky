@@ -77,7 +77,7 @@ what = "messages of old ballots held back and let go"
 steps = 400
 pr = [2]
 weekly = [2, 3, 4]
-fired = ["held", "late"]
+fired = ["late"]
 
 [[row]]
 row = 12
