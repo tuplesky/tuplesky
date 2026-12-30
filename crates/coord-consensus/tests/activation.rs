@@ -15050,6 +15050,15 @@ enum Older {
     /// The last Sync it installed has D under the facts of the later ballot.
     /// A crash lost the payload of its own record of D, and left its row.
     SameFactsInSync,
+    /// The same, but the Sync has D under the facts of the candidate's record.
+    OwnFactsInSync,
+}
+
+impl Older {
+    /// Whether a crash lost the payload of the candidate's record of D.
+    fn payload_lost(self) -> bool {
+        matches!(self, Older::SameFactsInSync | Older::OwnFactsInSync)
+    }
 }
 
 /// task-d121 (Gemini on #487): a candidate still has D as nothing, or under
@@ -15066,6 +15075,7 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
         Older::FactsInSync,
         Older::FactsInSyncFirst,
         Older::SameFactsInSync,
+        Older::OwnFactsInSync,
     ] {
         for other_facts in [false, true] {
             for reproposed in [false, true] {
@@ -15112,6 +15122,9 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
                         let named = match older {
                             Older::NothingInSync => coord_consensus::NOTHING_ADMISSION,
                             Older::SameFactsInSync => facts,
+                            Older::OwnFactsInSync => {
+                                facts_of(&cluster.nodes[1], &d).unwrap_or(facts)
+                            }
                             _ => Digest32([7; 32]),
                         };
                         let mut entry = sync_entry(d, Phase::Accept, named);
@@ -15120,7 +15133,7 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
                         }
                         let again = BTreeSet::from([e]);
                         install_sync_reproposing(&mut cluster, b1, vec![entry], again);
-                        if older == Older::SameFactsInSync {
+                        if older.payload_lost() {
                             cluster.crash(1);
                             lose_row(
                                 &mut cluster.nodes[1].storage,
@@ -15170,7 +15183,7 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
                     .find(|(c, _)| *c == d)
                     .map(|(_, p)| p.admission_digest());
                 // Only a selection that names no facts keeps the voter's own.
-                let own = reproposed && other_facts && older != Older::SameFactsInSync;
+                let own = reproposed && other_facts && !older.payload_lost();
                 assert_eq!(written == Some(facts), !own, "{case:?}");
                 assert!(written.is_some(), "{case:?}");
             }

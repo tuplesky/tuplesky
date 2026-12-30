@@ -7663,14 +7663,24 @@ impl Follower {
     /// again at every answer, and the campaign never bound (Gemini on #487).
     ///
     /// Where the selection names no facts, any will do for a command with no
-    /// record here. A record whose payload was lost takes one under its own
-    /// facts, or under the last Sync's, which it waits to be rebound to.
+    /// record here, or with one below ACCEPT whose payload was lost: the
+    /// selection found it undecided, and a voter that promised the campaign
+    /// may hold it under those alone (Astra on #487). An acceptance whose
+    /// payload was lost is not written over with facts it was not of: it
+    /// takes its own, or the last Sync's, which it waits to be rebound to.
     fn sought(&self, command: &CommandId, facts: &Digest32) -> Sought {
         let held = self.held.get(command);
         let selected = self.selection_lacks(command);
-        let recorded = self.table.record(command).and_then(|r| r.payload);
-        let rebound = self.named_facts.get(command).copied().filter(|named| {
-            selected && recorded.is_some_and(|own| own != *facts) && !is_nothing(named)
+        let other = self
+            .table
+            .record(command)
+            .filter(|r| selected && r.payload.is_some_and(|own| own != *facts));
+        let rebound = other.and_then(|r| {
+            if r.phase < Phase::Accept {
+                return Some(*facts);
+            }
+            let named = self.named_facts.get(command);
+            named.copied().filter(|named| !is_nothing(named))
         });
         Sought {
             named: self.selected_admission(command).or(rebound),
