@@ -11776,13 +11776,17 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
         /// holds no lane sender's wake-up: a frame it held then would go
         /// only on its next pass, at whatever time its timers or another
         /// event set.
+        ///
+        /// The loop goes first, so it makes a pass even if `until` is ready
+        /// from the start. A hold keeps back wake-ups and not frames: a lane
+        /// sender that has not waited yet, as on a link just made on a busy
+        /// machine, takes what is queued without one.
         async fn serve_until<T>(
             domain: &mut super::super::Domain<Journaled>,
             api: &mut coord_transport::Transport,
             hold: &coord_transport::WakeHold,
             until: impl std::future::Future<Output = T>,
         ) -> (T, u32) {
-            use std::task::Poll;
             let clock = || {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -11792,9 +11796,6 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             let mut until = std::pin::pin!(until);
             let mut waits = 0;
             let done = std::future::poll_fn(|cx| {
-                if let Poll::Ready(done) = until.as_mut().poll(cx) {
-                    return Poll::Ready(done);
-                }
                 assert!(serving.as_mut().poll(cx).is_pending(), "the loop stopped");
                 waits += 1;
                 assert_eq!(
