@@ -391,9 +391,14 @@ def run(check: dict, workers: str) -> bool:
 
 
 def weight(check: dict) -> int:
-    """A run's share of a shard: its time limit for a bound or an Apalache
-    run, one minute for a script."""
-    return int(check.get("minutes", 10)) if check.get("parallel") or check["tool"] == "apalache" else 1
+    """A run's share of a shard, in seconds: its measured time. Without one,
+    a third of its limit for a bound or an Apalache run, about what the
+    measured ones take of theirs, and two seconds for a script."""
+    if "seconds" in check:
+        return int(check["seconds"])
+    if check.get("parallel") or check["tool"] == "apalache":
+        return int(check.get("minutes", 10)) * 20
+    return 2
 
 
 def shards(checks: list[dict], count: int) -> list[list[str]]:

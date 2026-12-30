@@ -149,13 +149,16 @@ tools only, so neither downloads the other's.
 `holds`, or `violates:<invariant>` for a witness, whose history must still
 be found. A pull request runs the `pr` set: Apalache's type check, the
 witnesses (TLC replays each script; Apalache checks seeds 19/3/507 and
-19/3/2564's shapes symbolically) and the short bounds, split over three
-jobs (`model (TLA+) K/3`) the same way: one job of 75 minutes no longer
-held it once the fast path's bound joined it. The weekly full run
-(`full: true`) runs every set, the deeper bounds included, split over four
-jobs (`model (TLA+) K/4`, `check_model.py --shard K/4`): each takes the
-runs `shards()` gives it, balanced by each run's limit in `checks.toml`, and
-the type check runs in the first. One job of 300 minutes no longer held the
+19/3/2564's shapes symbolically) and the short bounds, split over four
+jobs (`model (TLA+) K/4`, `check_model.py --shard K/4`), each with 75 minutes.
+The weekly full run (`full: true`) runs every set, the deeper bounds included,
+split over six the same way. Each job takes the runs `shards()` gives it,
+balanced by `seconds` in `checks.toml`, and the type check runs in the first.
+`seconds` is a run's median time on CI's runners. Give it to a new bound or
+Apalache run once CI has timed it; until then the split counts a third of the
+run's limit. The same run takes up to about 1.7 times its median on a slow
+runner, so `test_check_model.py` keeps each job's sum under two thirds of the
+job's limit. One job of 300 minutes no longer held the
 set once task-d134's storage bounds joined it. The README records each run's states and time.
 
 ### The proof job (task-d137)
