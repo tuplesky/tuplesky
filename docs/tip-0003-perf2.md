@@ -1,6 +1,6 @@
 # TIP-0003: One Log per Domain, Decided by Frame
 
-**Status:** Draft, for the owner's review. No protocol code is written.  
+**Status:** Accepted by the owner on 2026-12-30, as [Section 9](#9-decisions-for-the-owner) recommends. The numbers of [the F3 gate](#the-f3-gate) are still open. Phase F1 is next, and no protocol code is written.  
 **Tracking issue:** [tuplesky/tuplesky#481](https://github.com/tuplesky/tuplesky/issues/481) (milestone 2)  
 **Builds on:** [the batching rule](design/tuplesky-batching-rule.md), Section 10 (the frame as the unit of decision, agreed 2026-11-13), and [TIP-0001](tip-0001-perf.md)  
 **Notes:** what the work finds goes in `docs/tip-0003-<phase>-notes.md`, one file a phase: [milestone 2](tip-0003-m2-notes.md), [phase F0](tip-0003-f0-notes.md)
@@ -104,7 +104,7 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 - a read misses nothing decided before it came, by whoever's count, and nothing executed before it came, though every voter that did has restarted since and forgotten it (`theorem_read`);
 - the steps are possible: in one run a follower takes a frame, executes it, restarts and executes it again (`witness_steps`). Another decides a command fast, loses its leader and decides the command again at the same position (`witness_takeover`). In a third, two voters hold one command as two admissions, and neither is decided until the next leader picks one (`witness_two_admissions`).
 
-**The model** is [`spec/tla/FrameLog.tla`](../spec/tla/FrameLog.tla). A run that holds has searched every state its constants allow, with no bound on depth. It also checks what the proof does not: from any state, the reports of any majority give a selection with everything decided. So under these rules no loss of a minority blocks a domain for good. That rests on the end that Section 6 gives to task-d10's wait. Runs and times are in [its README](../spec/tla/README.md).
+**The model** is [`spec/tla/FrameLog.tla`](../spec/tla/FrameLog.tla). A run that holds has searched every state its constants allow, with no bound on depth. It also checks what the proof does not: from any state, the reports of any majority give a selection with everything decided. So under these rules no loss of a minority blocks a domain for good. That rests on the end of task-d10's wait (task-d179, Section 6). Runs and times are in [its README](../spec/tla/README.md).
 
 **Rules broken one at a time.** 20 mutants of the proof and 15 runs of the model must fail in CI, each for the rule it names. Rules 5, 6 and 9 have none of their own yet:
 
@@ -147,7 +147,7 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 | Deciding a command as nothing when its payload is lost (task-d121) | Only what has its bytes is acknowledged, so nothing decided lacks them at a majority |
 | Path logs: setting aside, early synchronizations (task-d34, d67, d68) | Rule 4 |
 | No fast vote before the whole Sync is installed (task-d150) | Rule 10: until then a voter keeps its old label and does not vote |
-| A voter behind another that it heard of does not campaign (task-d10) | Not needed for safety. Kept as a preference, so that the voter ahead leads, but with an end: a voter waits a set time for the one ahead, then campaigns anyway. Today's wait has no end but reaching that position or a restart, so it could block a domain whose one voter ahead is lost |
+| A voter behind another that it heard of does not campaign (task-d10) | Not needed for safety. Kept as a preference, so that the voter ahead leads, with the end that task-d179 gave it: a voter held back twice with nothing executed in between campaigns the second time. Before that the wait ended only at that position or a restart, so it could block a domain whose one voter ahead was lost |
 | No early send to a follower that could count a fast quorum from it (task-d98) | Sent to every follower. A frame is not the leader's vote, and nobody counts it as one. The other half of task-d98, the first leader's wait, stays (rule 2) |
 
 **Unchanged:** command identity and admission, execution in groups, results kept for the retry window, answers on the leader's release, the relay at load, stores' identities, and stopping a voter that sees a second decision.

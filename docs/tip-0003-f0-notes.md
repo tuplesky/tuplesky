@@ -52,9 +52,9 @@ any code. Rule numbers are the TIP's.
   again if its store is unused, and cannot tell that it sent frames before
   (`frame-genesis-early`). Task-d98's fourth condition has to stay.
 - **What stays from today can break a claim made for the new rules.** Task-d10's
-  wait has no end but reaching the voter ahead, so with it a lost voter could
+  wait had no end but reaching the voter ahead, so with it a lost voter could
   block a domain that these rules alone would not. The model has no such wait,
-  so it did not show this.
+  so it did not show this. Review found it, and task-d179 ended the wait.
 
 ## What review found in the evidence
 
