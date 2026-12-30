@@ -988,7 +988,7 @@ fn a_vote_survives_a_cut_before_it() {
 }
 
 /// Three voters whose links keep every message for `DELAY` steps, and whose
-/// batches are durable at once.
+/// batches are durable at once. No voter ticks: what is missed shows in what comes.
 struct Pipes {
     voters: Vec<Machine>,
     links: BTreeMap<(usize, usize), VecDeque<(u64, Say)>>,
@@ -1036,9 +1036,6 @@ impl Pipes {
                     let (_, say) = link.pop_front().unwrap();
                     self.voters[v].receive(replica(w), incarnation(), say);
                 }
-            }
-            if self.now.is_multiple_of(20) {
-                self.voters[v].tick();
             }
             loop {
                 let turn = self.voters[v].turn();
