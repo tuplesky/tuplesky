@@ -2265,3 +2265,157 @@ config = "bounds/frame-reads-collector.cfg"
 parallel = true
 minutes = 10
 expect = "holds"
+
+# The first frame ballot (TIP-0003 F4), spec/tla/FrameStart.tla. Each run that
+# holds searches its whole state graph. The broken runs leave out one rule of the
+# design's Section 7, and the last three of the pull-request set are witnesses.
+
+[[check]]
+name = "start-crash"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-crash.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
+name = "start-ballots"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-ballots.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
+name = "start-mixed"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-mixed.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
+name = "start-behind"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-behind.cfg"
+parallel = true
+minutes = 5
+expect = "violates:SyncComplete"
+
+[[check]]
+name = "start-again-last"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-again-last.cfg"
+parallel = true
+minutes = 5
+expect = "violates:SyncComplete"
+
+[[check]]
+name = "start-volatile"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-volatile.cfg"
+parallel = true
+minutes = 5
+expect = "violates:StartHeld"
+
+[[check]]
+name = "start-back"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-back.cfg"
+parallel = true
+minutes = 5
+expect = "violates:SyncComplete"
+
+[[check]]
+name = "start-old-frame"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-old-frame.cfg"
+parallel = true
+minutes = 5
+expect = "violates:AlwaysExact"
+
+[[check]]
+name = "start-no-compare"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-no-compare.cfg"
+parallel = true
+minutes = 5
+expect = "violates:StartHeld"
+
+[[check]]
+name = "start-executed"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-executed.cfg"
+parallel = true
+minutes = 5
+expect = "violates:NoExecutedStart"
+
+[[check]]
+name = "start-waiting-entry"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-waiting-entry.cfg"
+parallel = true
+minutes = 5
+expect = "violates:NoWaitingEntry"
+
+[[check]]
+name = "start-command-after"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-command-after.cfg"
+parallel = true
+minutes = 5
+expect = "violates:NoCommandAfterFrame"
+
+[[check]]
+name = "start-late"
+set = "weekly"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-late.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "start-three-commands"
+set = "weekly"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-three-commands.cfg"
+parallel = true
+minutes = 30
+expect = "holds"
+
+[[check]]
+name = "start-two-commands"
+set = "weekly"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-two-commands.cfg"
+parallel = true
+minutes = 60
+expect = "holds"
