@@ -209,8 +209,6 @@ pub struct Machine {
     log: VoterLog,
     /// The log's commands, as many as `log` has.
     bytes: Vec<LogEntry>,
-    /// Where each command stands.
-    places: BTreeMap<CommandId, usize>,
     /// The entries rows: what each follows, how many it has, and at which
     /// ballot it was accepted.
     rows: BTreeMap<usize, (usize, Option<Ballot>)>,
@@ -335,9 +333,7 @@ impl Machine {
             return Err(NotAVoter::State);
         }
         let durable_end = bytes.len();
-        let places = log.log().entries().iter().enumerate();
         Ok(Machine {
-            places: places.map(|(i, e)| (e.command, i)).collect(),
             written: bytes.len(),
             domain,
             voters,
@@ -401,7 +397,7 @@ impl Machine {
 
     /// Where a command stands in [`Machine::entries`].
     pub fn position_of(&self, command: &CommandId) -> Option<usize> {
-        self.places.get(command).copied()
+        self.log.log().find(command)
     }
 
     // Normal operation.
@@ -410,13 +406,8 @@ impl Machine {
     /// leaves with the turn.
     pub fn propose(&mut self, entry: LogEntry) -> Result<usize, Refusal> {
         let ballot = self.leads().ok_or(Refusal::Leads)?;
-        let name = entry.entry();
-        // The table answers for a log of any length.
-        if self.places.contains_key(&name.command) {
-            return Err(Refusal::Known);
-        }
-        let end = self.log.propose(&ballot, name)?;
-        self.push(name.command, entry);
+        let end = self.log.propose(&ballot, entry.entry())?;
+        self.bytes.push(entry);
         Ok(end)
     }
 
@@ -434,12 +425,8 @@ impl Machine {
         if self.bytes.len() - self.log.accepted() >= MAX_TAIL {
             return Err(Refusal::Gap);
         }
-        let name = entry.entry();
-        if self.places.contains_key(&name.command) {
-            return Err(Refusal::Known);
-        }
-        let (end, _) = self.log.pre_accept(&label, name)?;
-        self.push(name.command, entry);
+        let (end, _) = self.log.pre_accept(&label, entry.entry())?;
+        self.bytes.push(entry);
         Ok(end)
     }
 
@@ -1171,11 +1158,6 @@ impl Machine {
 
     // The log and its rows.
 
-    fn push(&mut self, command: CommandId, entry: LogEntry) {
-        self.places.insert(command, self.bytes.len());
-        self.bytes.push(entry);
-    }
-
     /// How many of `entries` the log has where they stand, after `from`.
     fn shared(&self, from: usize, entries: &[Entry]) -> usize {
         let ours = self.log.log().entries().get(from..).unwrap_or_default();
@@ -1203,20 +1185,13 @@ impl Machine {
             self.write_row(after, keep, accepted);
         }
         if keep < self.bytes.len() {
-            for entry in self.bytes.split_off(keep) {
-                let command = entry.entry().command;
-                if self.places.get(&command).is_some_and(|n| *n >= keep) {
-                    self.places.remove(&command);
-                }
-            }
+            self.bytes.truncate(keep);
             self.durable_end = self.durable_end.min(keep);
             for batch in &mut self.waiting {
                 batch.end = batch.end.min(keep);
             }
         }
-        for entry in more {
-            self.push(entry.entry().command, entry);
-        }
+        self.bytes.extend(more);
         self.written = keep;
         while self.written < self.bytes.len() {
             let end = self.written + portion(&self.bytes[self.written..]);

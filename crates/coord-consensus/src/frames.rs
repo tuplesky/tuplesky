@@ -13,6 +13,8 @@ use coord_types::identity::{Digest32, HashDomain};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use crate::index::CommandMap;
+
 pub mod count;
 pub mod machine;
 pub mod rows;
@@ -64,6 +66,8 @@ pub struct FrameLog {
     entries: Vec<Entry>,
     /// The digest after each entry.
     heads: Vec<Digest32>,
+    /// Where each command stands first.
+    places: CommandMap<usize>,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -75,11 +79,12 @@ impl FrameLog {
             r@ == Seq::<Entry>::empty(),
             r.root() == start,
     ))]
-    pub const fn new(start: Digest32) -> Self {
+    pub fn new(start: Digest32) -> Self {
         FrameLog {
             start,
             entries: Vec::new(),
             heads: Vec::new(),
+            places: CommandMap::new(),
         }
     }
 
@@ -143,6 +148,9 @@ impl FrameLog {
             assert(self.entries@.take(self.entries@.len() as int) =~= self.entries@);
         }
         let head = chain(&last, &entry);
+        if !self.places.contains_key(&entry.command) {
+            self.places.insert(entry.command, self.entries.len());
+        }
         self.entries.push(entry);
         self.heads.push(head);
         #[cfg(verus_keep_ghost)]
@@ -209,7 +217,28 @@ impl FrameLog {
             final(self).root() == old(self).root(),
     ))]
     pub fn cut(&mut self, n: usize) {
-        self.entries.truncate(n);
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                n <= self.entries@.len() <= old(self).entries@.len(),
+                self.entries@ == old(self).entries@.take(self.entries@.len() as int),
+                self.heads == old(self).heads,
+                self.start == old(self).start,
+                places_are(self.places@, self.entries@),
+            decreases
+                self.entries@.len(),
+        ))]
+        while self.entries.len() > n {
+            let at = self.entries.len() - 1;
+            let command = self.entries[at].command;
+            self.entries.truncate(at);
+            if self.places.get(&command).copied() == Some(at) {
+                self.places.remove(&command);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self.entries@ =~= old(self).entries@.take(at as int));
+            }
+        }
         self.heads.truncate(n);
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -221,23 +250,26 @@ impl FrameLog {
         }
     }
 
+    /// Where it has the command first, under any admission facts (rule 1).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            r is Some == has(self@, *command),
+            r is Some ==> r->0 < self@.len() && self@[r->0 as int].command == *command,
+    ))]
+    pub fn find(&self, command: &CommandId) -> Option<usize> {
+        self.places.get(command).copied()
+    }
+
     /// Whether it has the command, under any admission facts (rule 1).
-    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == has(self@, *command)))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            r == has(self@, *command),
+    ))]
     pub fn has(&self, command: &CommandId) -> bool {
-        let mut i = 0;
-        #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant
-                i <= self.entries.len(),
-                forall|j: int| 0 <= j < i ==> (#[trigger] self.entries@[j]).command != *command,
-            decreases
-                self.entries.len() - i,
-        ))]
-        while i < self.entries.len() {
-            if self.entries[i].command == *command {
-                return true;
-            }
-            i += 1;
-        }
-        false
+        self.find(command).is_some()
     }
 }

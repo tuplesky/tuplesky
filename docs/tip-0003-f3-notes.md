@@ -33,7 +33,6 @@ From F1's `requires` and F2's notes:
 - A frame Sync's install writes, in one batch, its log row and the peer store
   rows it teaches.
 - A tail has at most `MAX_TAIL` commands.
-- Looking a command up reads a table, not the log.
 - In-memory executions ahead of the leader's own journal have a bound.
 - At three voters the fast-set follower does not decide by its own count if
   reads are to wait for the leader's commit alone.
@@ -49,6 +48,9 @@ From F1's `requires` and F2's notes:
   bytes. A crash can then come before the row that calls it accepted. The first
   version refused to start from such a store. What was executed now counts as
   accepted, as in the model's restart.
+- **The log finds a command by an index of its own.** F1's search read the whole
+  log for each command. The index is proved to say what the search said, so rule 1
+  still rests on nothing that the machine keeps beside it.
 - **A Sync sent before its ballot is bound durably** broke nothing in the
   simulator. A ballot is bound once, whatever happens to its candidate, so the
   wait in rule 9 may not be needed for safety. It stays: the proof has it.

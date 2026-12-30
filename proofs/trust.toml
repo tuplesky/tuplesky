@@ -253,6 +253,8 @@ kind = "precondition"
 why = "each asks for the log's own invariant, that its digest at every position is of the entries through it, which every function that makes or changes one ensures; `append` and `cut` also ask for no more entries than there are"
 
 [trust.requires]
+"FrameLog::find" = "self.inv()"
+"FrameLog::has" = "self.inv()"
 "FrameLog::digest_at" = "self.inv()"
 "FrameLog::push" = "old(self).inv()"
 "FrameLog::append" = "old(self).inv(), skip <= entries@.len()"
