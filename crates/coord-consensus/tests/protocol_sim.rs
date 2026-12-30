@@ -518,6 +518,14 @@ struct Knobs {
     /// and while healing it restarts every live voter [`GONE_BOOTS`]
     /// times more, as an operator's restarts would. `None`: neither.
     holders_gone: Option<bool>,
+    /// Once the faults stop, the voter that executed furthest campaigns,
+    /// the others promise it, and it is lost for good before it hears one
+    /// of them, with as many others as leave a majority (task-d179,
+    /// [`Sim::lose_the_voter_ahead`]). The voters left must lead, settle
+    /// what was admitted and commit new work, with no restart to clear
+    /// what their memory waits for. With task-d121's rule on, since what a
+    /// lost voter alone held can otherwise stop them for good.
+    lose_ahead: bool,
     /// Campaigns give up as `Behind` at once, without waiting for the
     /// reports they haven't read (before task-d120), as
     /// `PROTOCOL_SIM_NO_REPORT_WAIT` sets for every run.
@@ -583,6 +591,7 @@ impl Knobs {
         forget_rows: 0,
         forget_everywhere: false,
         holders_gone: None,
+        lose_ahead: false,
         no_report_wait: false,
         decide_nothing: None,
     };
@@ -1499,6 +1508,9 @@ struct Stats {
     /// Voters a heal left stopped at a record every donor withholds
     /// (`Knobs::forget_everywhere`, `Sim::stopped_at_withheld`).
     withheld_stops: u32,
+    /// Voters that promised the voter [`Knobs::lose_ahead`] lost, and had
+    /// executed less.
+    left_behind_a_lost_voter: u32,
     /// After a run with a mark healed (`Knobs::holders_gone`): the rounds
     /// a command submitted then took to commit at every voter left. The
     /// run fails if it never does.
@@ -5249,6 +5261,9 @@ impl Sim {
             }
             self.restart(i);
         }
+        if self.knobs.lose_ahead {
+            self.lose_the_voter_ahead();
+        }
         let start = self.step + 1;
         self.heal_start = start;
         // The round each voter last executed in (`stopped_at_withheld`).
@@ -5281,7 +5296,7 @@ impl Sim {
                     .keys()
                     .filter(|c| !self.learned.contains(c) && !self.executed_anywhere.contains(c))
                     .count();
-                if self.gone_mark.is_some() {
+                if self.gone_mark.is_some() || self.knobs.lose_ahead {
                     self.probe(start + k + 1);
                 }
                 return;
@@ -5336,6 +5351,51 @@ impl Sim {
             lost.len(),
             shorts(&lost)
         ));
+    }
+
+    /// [`Knobs::lose_ahead`]: lose the voter that executed furthest, and
+    /// after it by the same order as many as leave a majority. It
+    /// campaigns first, and only its `NewLeader`s arrive.
+    fn lose_the_voter_ahead(&mut self) {
+        let mut by_executed: Vec<u8> = (0..self.n).collect();
+        by_executed.sort_by_key(|i| core::cmp::Reverse(self.nodes[usize::from(*i)].executed.len()));
+        let lost: Vec<u8> = by_executed[..usize::from(self.n - 1) / 2].to_vec();
+        let ahead = lost[0];
+        for &i in &lost[1..] {
+            self.crash(i);
+            self.destroyed.insert(i);
+        }
+        self.campaign(ahead);
+        self.complete_all();
+        for msg in core::mem::take(&mut self.net) {
+            if msg.from == ahead
+                && matches!(
+                    ProtocolMessage::decode(&msg.frame),
+                    Ok(ProtocolMessage::NewLeader { .. })
+                )
+            {
+                self.deliver_msg(msg);
+            }
+        }
+        self.complete_all();
+        let promised = self.nodes[usize::from(ahead)].promised();
+        let far = self.nodes[usize::from(ahead)].executed.len();
+        self.stats.left_behind_a_lost_voter = (0..self.n)
+            .map(|i| &self.nodes[usize::from(i)])
+            .filter(|n| n.alive() && n.promised() == promised && n.executed.len() < far)
+            .count() as u32;
+        self.crash(ahead);
+        self.destroyed.insert(ahead);
+        self.note(|| format!("lost for good: {lost:?}"));
+    }
+
+    /// Every journal completes what it was handed.
+    fn complete_all(&mut self) {
+        for i in 0..self.n {
+            while !self.nodes[usize::from(i)].journal.is_empty() {
+                self.complete(i);
+            }
+        }
     }
 
     /// Round `k` of the heal: the collector presents again what has not
@@ -6690,6 +6750,47 @@ fn the_two_campaign_stops_heal_when_another_donor_serves_the_record() {
             "{run}: no donor served an entry with no decided record"
         );
     }
+}
+
+/// The voters left lead after the voter ahead of them all campaigned and
+/// was lost for good, with a minority ([`Knobs::lose_ahead`], task-d179).
+/// Each holds campaigns back for what the lost one alone had executed.
+/// Every other heal restarts every voter, which clears that wait, so no
+/// row found that it had no end. Without the end, 6 of this row's 24
+/// default runs never lead again: 3 at three voters and 3 at five.
+#[test]
+fn row_10_the_voters_left_lead_after_the_one_ahead_is_lost_for_good() {
+    let knobs = Knobs {
+        lose_ahead: true,
+        decide_nothing: Some(true),
+        ..Knobs::row(10)
+    };
+    let mut failures = Vec::new();
+    for n in [3u8, 5] {
+        let mut left_behind = 0;
+        for seed in 0..seeds() {
+            match run_knobs(n, knobs, seed, Some(true)) {
+                Ok(s) => {
+                    assert!(s.healed, "{n} voters, seed {seed}: {s:?}");
+                    // Every voter left, a majority.
+                    left_behind +=
+                        u32::from(s.left_behind_a_lost_voter == u32::from(n).div_ceil(2));
+                }
+                Err(e) => failures.push(e),
+            }
+        }
+        println!("{n} voters: {left_behind} runs left every voter behind the lost one");
+        assert!(
+            left_behind > 0 || !failures.is_empty(),
+            "no run at {n} voters left every voter behind the lost one"
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "{} runs failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 /// Seed 5156's knobs (row 10), which the holders-gone tests share: the
