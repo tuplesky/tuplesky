@@ -7,8 +7,8 @@
 | File | What it holds |
 |---|---|
 | This page | How to use the plan, the release gates, and the index of every task with its prerequisites |
-| [Beta plan](../tuplesky-beta-prs-plan.md) | The 49 open tasks, grouped by when they come up |
-| [Alpha plan, archived](../archive/tuplesky-alpha-prs-plan.md) | The 221 finished tasks, and the record of why tasks were added |
+| [Beta plan](../tuplesky-beta-prs-plan.md) | The 48 open tasks, grouped by when they come up |
+| [Alpha plan, archived](../archive/tuplesky-alpha-prs-plan.md) | The 227 finished tasks, and the record of why tasks were added |
 
 ## How to use this plan
 
@@ -114,7 +114,6 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d117"></a>[task-d117](../tuplesky-beta-prs-plan.md#task-d117) | Keep protocol state in the journal only | task-j05, task-j06, task-d113, task-d115 |
 | <a id="task-d118"></a>[task-d118](../tuplesky-beta-prs-plan.md#task-d118) | Switch a replicated limit at a position in the command order | task-d99 |
 | <a id="task-d131"></a>[task-d131](../tuplesky-beta-prs-plan.md#task-d131) | Drop the execution ordinals of forgotten commands | task-d27 |
-| <a id="task-d143"></a>[task-d143](../tuplesky-beta-prs-plan.md#task-d143) | Retire safety tests property by property | task-d33, task-d132, task-d142 |
 | <a id="task-t01"></a>[task-t01](../tuplesky-beta-prs-plan.md#task-t01) | Specify the multi-domain node contracts and formats | task-02, task-03, task-41, task-42, task-43, task-d121, task-m01 |
 | <a id="task-t02"></a>[task-t02](../tuplesky-beta-prs-plan.md#task-t02) | Route one endpoint's connections and frames by domain | task-t01, task-31, task-32, task-42, task-d03, task-d122, task-d171 |
 | <a id="task-t03"></a>[task-t03](../tuplesky-beta-prs-plan.md#task-t03) | Share one journal and store across a node's domains | task-t01, task-j04, task-j08 |
@@ -327,6 +326,7 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d140"></a>[task-d140](../archive/tuplesky-alpha-prs-plan.md#task-d140) | Verify the runtime, the collector and the storage boundary in Verus | task-d45, task-d139 |
 | <a id="task-d141"></a>[task-d141](../archive/tuplesky-alpha-prs-plan.md#task-d141) | Make the journal's file purge durable before anything calls it | task-j05 |
 | <a id="task-d142"></a>[task-d142](../archive/tuplesky-alpha-prs-plan.md#task-d142) | Prove the composed system's invariant in Verus | task-d45, task-d135, task-d139, task-d140 |
+| <a id="task-d143"></a>[task-d143](../archive/tuplesky-alpha-prs-plan.md#task-d143) | Retire safety tests property by property | task-d33, task-d132, task-d142 |
 | <a id="task-d144"></a>[task-d144](../archive/tuplesky-alpha-prs-plan.md#task-d144) | Name the backup in a restored successor's genesis, so `init` refuses beside restored voters | task-42, task-59, task-d121 |
 | <a id="task-d145"></a>[task-d145](../archive/tuplesky-alpha-prs-plan.md#task-d145) | Answer a retained result or replay watch history only past a cut taken after the request | task-d50, task-d93, task-d122 |
 | <a id="task-d146"></a>[task-d146](../archive/tuplesky-alpha-prs-plan.md#task-d146) | Keep probing for catch-up until a donor answers, and probe again when a link comes back | task-d08, task-d94 |

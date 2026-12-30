@@ -1,10 +1,10 @@
 # TupleSky beta task plan
 
-The 49 open tasks, split out of the [task plan](design/tuplesky-prs-plan.md) on 2026-12-29. That page has the index, the release gates and how to use the plan. Finished tasks are in the [alpha archive](archive/tuplesky-alpha-prs-plan.md).
+The 48 open tasks, split out of the [task plan](design/tuplesky-prs-plan.md) on 2026-12-29. That page has the index, the release gates and how to use the plan. Finished tasks are in the [alpha archive](archive/tuplesky-alpha-prs-plan.md).
 
 | Section | Tasks | Tracked in |
 |---|---|---|
-| [For beta](#for-beta) | The rest of task-d143, and milestone 2 | [#427](https://github.com/tuplesky/tuplesky/issues/427), [#481](https://github.com/tuplesky/tuplesky/issues/481) |
+| [For beta](#for-beta) | Milestone 2 | [#481](https://github.com/tuplesky/tuplesky/issues/481) |
 | [Not scheduled](#not-scheduled) | Seven tasks on the single domain that nobody has placed before or after beta | Here only |
 | [After beta: voter replacement and held items](#after-beta-voter-replacement-and-held-items) | Replacing a voter, trimming history, and the rest of protocol state in the journal | [#480](https://github.com/tuplesky/tuplesky/issues/480) |
 | [After beta: multi-domain nodes](#after-beta-multi-domain-nodes) | One node process that hosts many domains (design Section 3.4) | Here only |
@@ -15,26 +15,6 @@ The 49 open tasks, split out of the [task plan](design/tuplesky-prs-plan.md) on 
 ## For beta
 
 - **Milestone 2** ([#481](https://github.com/tuplesky/tuplesky/issues/481)): match TLS etcd with the clients off the servers' CPUs. Its first step, [task-d174](design/tuplesky-prs-plan.md#task-d174), is finished. Its next specifications go in this section as their pull requests land.
-- **task-d143:** the tests of single modules are out (#475). The weekly simulator sweep is what is left.
-
-<a id="task-d143"></a>
-### task-d143: Retire safety tests property by property
-
-**Prerequisites:** task-d33, task-d132, task-d142.  
-**Design:** None.
-
-**Implement:** From TIP-0002 §6.5 (#382). A table maps each candidate test to the theorem that covers it (S1 to S9), that theorem's premises, the integration checks that remain, and a guard-removal control that fails the proof. A test leaves only through that table, and only after task-d140's and task-d142's proofs have run beside the weekly sweep for one full release.
-- **Never retired:** progress and liveness tests (the capped-`Sync` test, oracles 5 and 6), budgets, `differential.rs`, `model.rs`'s scenarios, and `negative_controls.sh`'s `CASES`, where a check refuses a removal. A `rule × fence` smoke matrix also stays: catch-up, rows 1 to 24 and the `seeds.json` seeds, with counters showing that faults and healing fired.
-
-**Acceptance:** The table, the release's side-by-side record, and a mutation control for each removal. Any claim about CI time is measured on matched runs.
-
-**Review boundary:** Tests and CI. No change to code.
-
-**Part 1: the tests of one module.** The table is [`proofs/retired.toml`](../proofs/retired.toml), and the proof job checks it. 62 tests are out: of the outbox, the journal's head and frontiers, ballots and seals, floors, handoffs, paths and the command table, the ledger, and a selection. The rows of a proposal, a seal and a Sync, which only candidates decoded, have a round-trip test of their own.
-- **How they were chosen:** each of about 3,500 small changes to the code was run against the 265 candidates of the December estimate and against every other test. A test left if Verus rejects each change that only the candidates noticed, or a test that stays notices it.
-- **Side by side:** v0.1.0-alpha.2 is the release. task-d140's and task-d142's proofs were on main by December 26. The weekly sweep ran beside them on December 27 (run 52101487488) with task-d121's rule off, and passed. The sweep with the rule on had not run beside them yet, so no simulator run is retired in this part.
-- **What stays:** the other 203 candidates. 163 of them drive a whole follower or leader. The proofs cover what those machines call and a model of the system, not that the machines take the model's steps (`proofs/README.md`, "What is proved of the whole system"), so no theorem covers such a test, and these tests are the integration checks that the table's premises rest on. 61 of the 203 are the only test to notice some change that Verus accepts or does not read.
-- **Next:** the simulator's weekly sweep, once the sweep with the rule on has run beside the proofs too.
 
 ## Not scheduled
 
