@@ -10900,14 +10900,6 @@ fn a_payload_arrives_for_an_older_nothing(lost: bool) {
         }
     }
     if lost {
-        // Any payload has the voter look at what is still to be installed.
-        let (w, admit_w) = admission(3, 3);
-        let payload = payload_record(admit_w);
-        let message = ProtocolMessage::PayloadResponse {
-            command: w,
-            payload,
-        };
-        drive_durable(&mut f, peer_event(r(0), message));
         assert!(f.table().record(&d).unwrap().is_nothing());
         assert!(f.payload(&d).is_none());
         return;
@@ -10918,65 +10910,91 @@ fn a_payload_arrives_for_an_older_nothing(lost: bool) {
     assert!(f.payload(&d).is_some());
 }
 
-/// The debug check on `missing_payloads` (review of #487): a proposal of D
-/// under facts, held for its payload, outlives a later Sync's marker where a
-/// promise overtook that Sync, which left D as nothing to be installed. The
-/// payload is still asked for, as facts and not under the nothing.
+/// Gemini on #487: a Sync whose marker is durable after a higher promise
+/// overtook it supersedes the proposals held of its commands from an earlier
+/// ballot, and the facts an earlier Sync named, as one that activates does.
+///
+/// b1's leader proposed D, held for its payload. b2's Sync has D as something
+/// else, still to be installed. Where that was a nothing, the payload was
+/// still asked for, and dropped at every answer. Where the proposal was the
+/// nothing, b2's facts were asked for, and their payload was dropped.
 #[test]
-fn a_held_proposals_payload_is_asked_for_beside_an_overtaken_syncs_nothing() {
+fn an_overtaken_sync_supersedes_the_proposals_held_from_an_earlier_ballot() {
     let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 0));
-    let (mut f, d) = follower_with_x_promised(b1);
+    let nothing = coord_consensus::NOTHING_ADMISSION;
     let promise = |ballot| {
-        let executed = ExecutionPosition::ZERO;
-        let store = coord_types::ids::StoreInstanceId([0; 16]);
         let message = ProtocolMessage::NewLeader {
             ballot,
-            executed,
-            store,
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
         };
         peer_event(r(0), message)
     };
-    let sync = |ballot, entries, reproposed| {
+    let sync = |ballot, entries: Vec<coord_consensus::SyncEntry>, again| {
         let decision = SyncDecision {
             ballot,
             source_ballot: self::ballot(0, 0),
-            entries,
-            reproposed,
+            entries: entries.into_iter().map(|e| (e.command, e)).collect(),
+            reproposed: BTreeSet::from([again]),
             counted: Default::default(),
             nothing: Default::default(),
         };
         peer_event(r(0), ProtocolMessage::Sync(decision))
     };
-    drive_durable(&mut f, sync(b1, BTreeMap::new(), BTreeSet::from([d])));
-    let proposal = coord_consensus::FastAck {
-        replica: r(0),
-        ballot: b1,
-        command: d,
-        deps: vec![],
-        paths: Vec::new(),
-        path: coord_consensus::empty_path(),
-        admission: Digest32([7; 32]),
-        seqnum: Some(0),
-    };
-    let proposal = peer_event(r(0), ProtocolMessage::Proposal(proposal));
-    drive_durable(&mut f, proposal);
-    assert_eq!(f.missing_payloads(), [d]);
+    for proposed_nothing in [false, true] {
+        let mut f = standalone(1, 32);
+        let (d, admit_d) = admission(1, 1);
+        let payload = payload_record(admit_d);
+        let facts = payload.admission_digest();
+        // Not here, so what is ordered after it waits.
+        let e = admission(2, 2).0;
+        let (proposed, selected) = if proposed_nothing {
+            (nothing, facts)
+        } else {
+            (facts, nothing)
+        };
+        drive_durable(&mut f, promise(b1));
+        let mut first = sync_entry(d, Phase::Accept, nothing);
+        first.deps = vec![e];
+        let first = if proposed_nothing {
+            vec![first]
+        } else {
+            vec![]
+        };
+        let again = if proposed_nothing { e } else { d };
+        drive_durable(&mut f, sync(b1, first, again));
+        let proposal = coord_consensus::FastAck {
+            replica: r(0),
+            ballot: b1,
+            command: d,
+            deps: vec![e],
+            paths: Vec::new(),
+            path: coord_consensus::empty_path(),
+            admission: proposed,
+            seqnum: Some(1),
+        };
+        let proposal = peer_event(r(0), ProtocolMessage::Proposal(proposal));
+        drive_durable(&mut f, proposal);
+        assert_eq!(f.missing_payloads().contains(&d), !proposed_nothing);
 
-    drive_durable(&mut f, promise(b2));
-    let mut nothing = sync_entry(d, Phase::Accept, coord_consensus::NOTHING_ADMISSION);
-    let z = admission(2, 2).0;
-    nothing.deps = vec![z];
-    let entries = BTreeMap::from([(d, nothing)]);
-    let marker = f.step(sync(b2, entries, BTreeSet::from([z])));
-    drive_durable(&mut f, promise(b3));
-    for e in durable_events(&marker) {
-        drive_durable(&mut f, e);
+        drive_durable(&mut f, promise(b2));
+        let mut entry = sync_entry(d, Phase::Accept, selected);
+        entry.deps = vec![e];
+        let marker = f.step(sync(b2, vec![entry], e));
+        drive_durable(&mut f, promise(b3));
+        for e in durable_events(&marker) {
+            drive_durable(&mut f, e);
+        }
+        assert_eq!(f.take_rejections(), [FollowerRejection::SyncSuperseded(b2)]);
+        assert_eq!(f.missing_payloads().contains(&d), proposed_nothing);
+        let answer = ProtocolMessage::PayloadResponse {
+            command: d,
+            payload,
+        };
+        drive_durable(&mut f, peer_event(r(0), answer));
+        assert_eq!(f.payload(&d).is_some(), proposed_nothing);
+        assert!(!f.missing_payloads().contains(&d));
     }
-    assert!(
-        f.take_rejections()
-            .contains(&FollowerRejection::SyncSuperseded(b2))
-    );
-    assert_eq!(f.missing_payloads(), [d]);
 }
 
 /// task-d178 (found by the protocol simulator, row 10, five voters, seed
@@ -14022,17 +14040,7 @@ fn a_decided_nothing_is_refused_after_a_restart_past_its_dependency_row() {
         .expect("the nothing's row");
     let mut delete = coord_consensus::rows::dependency_update(epoch(), &d, &row).unwrap();
     delete.value = None;
-    let barrier = BarrierId {
-        node_generation: ReplicaIncarnation::new(1).unwrap(),
-        boot_id: BootId([0x6d; 16]),
-        sequence: 1,
-    };
-    cluster.nodes[1].storage.submit(PersistBatch {
-        barrier,
-        base: None,
-        updates: vec![delete],
-    });
-    cluster.nodes[1].storage.complete(barrier).unwrap();
+    lose_row(&mut cluster.nodes[1].storage, delete);
     assert!(
         !dependency_rows(&cluster.nodes[1].storage)
             .iter()
@@ -14673,6 +14681,21 @@ fn a_candidate_binds_a_selection_carrying_a_nothing_without_its_payload() {
     );
 }
 
+/// Apply `delete`, a row's deletion, to a stopped node's durable rows.
+fn lose_row(storage: &mut StorageModel, delete: coord_core::effect::StoreUpdate) {
+    let barrier = BarrierId {
+        node_generation: ReplicaIncarnation::new(1).unwrap(),
+        boot_id: BootId([0x6d; 16]),
+        sequence: 1,
+    };
+    storage.submit(PersistBatch {
+        barrier,
+        base: None,
+        updates: vec![delete],
+    });
+    storage.complete(barrier).unwrap();
+}
+
 /// What a candidate has of D from an earlier ballot that its table does not
 /// hold yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14685,6 +14708,9 @@ enum Older {
     FactsInSync,
     /// The same, with no dependency to wait for but the payload.
     FactsInSyncFirst,
+    /// The last Sync it installed has D under the facts of the later ballot.
+    /// A crash lost the payload of its own record of D, and left its row.
+    SameFactsInSync,
 }
 
 /// task-d121 (Gemini on #487): a candidate still has D as nothing, or under
@@ -14700,6 +14726,7 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
         Older::NothingHeld,
         Older::FactsInSync,
         Older::FactsInSyncFirst,
+        Older::SameFactsInSync,
     ] {
         for other_facts in [false, true] {
             for reproposed in [false, true] {
@@ -14723,18 +14750,6 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
                 // The candidate's last ballot.
                 let b1 = ballot(1, 0);
                 match older {
-                    Older::NothingInSync | Older::FactsInSync | Older::FactsInSyncFirst => {
-                        let nothing = older == Older::NothingInSync;
-                        let mut entry = sync_entry(d, Phase::Accept, Digest32([7; 32]));
-                        if nothing {
-                            entry.admission = Some(coord_consensus::NOTHING_ADMISSION);
-                        }
-                        if older != Older::FactsInSyncFirst {
-                            entry.deps = vec![e];
-                        }
-                        let again = BTreeSet::from([e]);
-                        install_sync_reproposing(&mut cluster, b1, vec![entry], again);
-                    }
                     Older::NothingHeld => {
                         // Re-proposed, so its record is kept.
                         let again = BTreeSet::from([d]);
@@ -14753,6 +14768,27 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
                             }),
                         ));
                         cluster.handle(1, effects);
+                    }
+                    _ => {
+                        let named = match older {
+                            Older::NothingInSync => coord_consensus::NOTHING_ADMISSION,
+                            Older::SameFactsInSync => facts,
+                            _ => Digest32([7; 32]),
+                        };
+                        let mut entry = sync_entry(d, Phase::Accept, named);
+                        if older != Older::FactsInSyncFirst {
+                            entry.deps = vec![e];
+                        }
+                        let again = BTreeSet::from([e]);
+                        install_sync_reproposing(&mut cluster, b1, vec![entry], again);
+                        if older == Older::SameFactsInSync {
+                            cluster.crash(1);
+                            lose_row(
+                                &mut cluster.nodes[1].storage,
+                                coord_consensus::rows::payload_delete(&d),
+                            );
+                            cluster.revive(1, quorum(b1));
+                        }
                     }
                 }
                 let table = cluster.nodes[1].follower().table();
@@ -14795,7 +14831,7 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
                     .find(|(c, _)| *c == d)
                     .map(|(_, p)| p.admission_digest());
                 // Only a selection that names no facts keeps the voter's own.
-                let own = reproposed && other_facts;
+                let own = reproposed && other_facts && older != Older::SameFactsInSync;
                 assert_eq!(written == Some(facts), !own, "{case:?}");
                 assert!(written.is_some(), "{case:?}");
             }
