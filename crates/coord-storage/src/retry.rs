@@ -22,6 +22,8 @@
 //! view and admission runs again. A stale retirement is rejected the same
 //! way, so the floor never moves backward.
 
+use std::sync::LazyLock;
+
 use coord_core::effect::StoreUpdate;
 use coord_store_api::engine::{EngineError, OrderedRead};
 use coord_store_api::registry::Collection;
@@ -402,7 +404,9 @@ pub fn decided_nothing_response() -> Vec<u8> {
 /// it is the nothing's execution, and a row with any other is not, since
 /// every other refusal's response carries the revision it ran at.
 pub fn decided_nothing_digest() -> Digest32 {
-    result_digest(&decided_nothing_response())
+    static DIGEST: LazyLock<Digest32> =
+        LazyLock::new(|| result_digest(&decided_nothing_response()));
+    *DIGEST
 }
 
 /// The row saying `command` executed, at `position`, with the result

@@ -76,21 +76,35 @@ impl StoreEnvelopeV1 {
 
     /// Decode exactly; trailing bytes and oversized payloads are corruption.
     pub fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
-        let (env, rest): (StoreEnvelopeV1, &[u8]) = postcard::take_from_bytes(bytes)
-            .map_err(|_| EngineError::new(ErrorClass::Corrupt, "envelope decode failed"))?;
+        let (record_kind, schema_version, payload) = Self::open(bytes)?;
+        Ok(StoreEnvelopeV1 {
+            record_kind,
+            schema_version,
+            payload: payload.to_vec(),
+        })
+    }
+
+    /// The record kind, schema version and payload of an envelope, as
+    /// [`Self::decode`] reads them, with the payload left where it is: a
+    /// reader that decodes the payload at once needs no copy of it.
+    pub fn open(bytes: &[u8]) -> Result<(u16, u16, &[u8]), EngineError> {
+        // Postcard's length and bytes, whether of a `Vec<u8>` or a slice.
+        let ((record_kind, schema_version, payload), rest): ((u16, u16, &[u8]), &[u8]) =
+            postcard::take_from_bytes(bytes)
+                .map_err(|_| EngineError::new(ErrorClass::Corrupt, "envelope decode failed"))?;
         if !rest.is_empty() {
             return Err(EngineError::new(
                 ErrorClass::Corrupt,
                 "trailing bytes after envelope",
             ));
         }
-        if env.payload.len() > MAX_ENVELOPE_PAYLOAD {
+        if payload.len() > MAX_ENVELOPE_PAYLOAD {
             return Err(EngineError::new(
                 ErrorClass::Corrupt,
                 "envelope payload exceeds limit",
             ));
         }
-        Ok(env)
+        Ok((record_kind, schema_version, payload))
     }
 }
 

@@ -12,9 +12,9 @@
 //! Reading accepts either shape a format may hand over: bytes (postcard) or
 //! a sequence of `u8` (a format with no bytes type of its own).
 //!
-//! On a `Vec<u8>` field: `#[serde(with = "coord_core::byte_string")]`.
+//! On a `Vec<u8>` field: `#[serde(with = "coord_types::byte_string")]`.
 //! On an `Option<Vec<u8>>` field:
-//! `#[serde(with = "coord_core::byte_string::option")]`.
+//! `#[serde(with = "coord_types::byte_string::option")]`.
 
 use alloc::vec::Vec;
 use core::fmt;

@@ -183,8 +183,6 @@ mod keys {
         hex(b"a87e4d13003077f99b39e4c4d6d01d20799e137c63c2fec675e3e142a7171b5b");
     pub(super) static DECIDED_NOTHING: ContextKey =
         hex(b"b7a094a01c353324fe692458c8a3e25b22797611d9c8cea221a53445c7cf2edd");
-    pub(super) static HISTORY_SEGMENT: ContextKey =
-        hex(b"27110fabea9280fa6163438b4ba0e12e13a8a45b80ae394bbf5db6ff2ca05df7");
     pub(super) static FRAME_LOG: ContextKey =
         hex(b"05752a36024d73685e6f88b26c1c284dc7b3a650762265f2baecda598b41ab03");
 }
@@ -251,7 +249,6 @@ impl HashDomain {
             HashDomain::ConfigurationBallot => &keys::CONFIGURATION_BALLOT,
             HashDomain::ConfigurationCatalog => &keys::CONFIGURATION_CATALOG,
             HashDomain::DecidedNothing => &keys::DECIDED_NOTHING,
-            HashDomain::HistorySegment => &keys::HISTORY_SEGMENT,
             HashDomain::FrameLog => &keys::FRAME_LOG,
         }
     }
@@ -455,7 +452,6 @@ mod tests {
             ConfigurationBallot,
             ConfigurationCatalog,
             DecidedNothing,
-            HistorySegment,
             FrameLog,
         ];
         for domain in all {

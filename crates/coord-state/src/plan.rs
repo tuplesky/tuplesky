@@ -17,6 +17,7 @@ use crate::view::KvEntry;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeItem {
     /// Key.
+    #[serde(with = "coord_types::byte_string")]
     pub key: Vec<u8>,
     /// Entry (value empty when keys-only).
     pub entry: KvEntry,
@@ -259,8 +260,10 @@ pub enum RejectionReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KineKv {
     /// Key.
+    #[serde(with = "coord_types::byte_string")]
     pub key: Vec<u8>,
     /// Value.
+    #[serde(with = "coord_types::byte_string")]
     pub value: Vec<u8>,
     /// Revision at which the key was created.
     pub create_revision: KvRevision,
@@ -328,6 +331,7 @@ pub struct KvEvent {
     /// Kind.
     pub kind: KvEventKind,
     /// Key.
+    #[serde(with = "coord_types::byte_string")]
     pub key: Vec<u8>,
     /// New entry for puts.
     pub entry: Option<KvEntry>,
@@ -341,6 +345,7 @@ pub enum Mutation {
     /// Write the current entry and a history version.
     Write {
         /// Key.
+        #[serde(with = "coord_types::byte_string")]
         key: Vec<u8>,
         /// New entry.
         entry: KvEntry,
@@ -348,6 +353,7 @@ pub enum Mutation {
     /// Remove the current entry and record a tombstone version.
     Delete {
         /// Key.
+        #[serde(with = "coord_types::byte_string")]
         key: Vec<u8>,
         /// Entry removed.
         prev: KvEntry,
@@ -358,6 +364,7 @@ pub enum Mutation {
         /// Lease.
         lease: LeaseId,
         /// Key.
+        #[serde(with = "coord_types::byte_string")]
         key: Vec<u8>,
         /// Lease generation bound.
         generation: LeaseGeneration,
@@ -369,6 +376,7 @@ pub enum Mutation {
         /// Lease.
         lease: LeaseId,
         /// Key.
+        #[serde(with = "coord_types::byte_string")]
         key: Vec<u8>,
     },
     /// Write (create or replace) a lease record.

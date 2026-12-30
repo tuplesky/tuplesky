@@ -27,6 +27,7 @@
 //! learned or established outcome, and the overlay is never written back.
 
 use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -59,11 +60,15 @@ impl CutOverlay {
     /// (the planning view, task-d47). A journal record's updates go through
     /// [`CutOverlay::extend_assigned`].
     pub fn extend(&mut self, updates: &[StoreUpdate]) {
+        self.extend_owned(updates.to_vec());
+    }
+
+    /// [`CutOverlay::extend`], of updates the caller is done with, whose
+    /// bytes move in rather than being copied.
+    pub fn extend_owned(&mut self, updates: Vec<StoreUpdate>) {
         for update in updates {
-            self.rows.insert(
-                (update.collection, update.key.clone()),
-                update.value.clone(),
-            );
+            self.rows
+                .insert((update.collection, update.key), update.value);
         }
     }
 
@@ -87,7 +92,7 @@ impl CutOverlay {
                 .map_err(|_| EngineError::new(ErrorClass::Limit, "a record of too many updates"))?;
             let rows = &self.rows;
             let assigned = assigner.assign(seq, ordinal, update, |collection, key| {
-                match rows.get(&(collection, key.to_vec())) {
+                match rows.get(&(collection, key) as &dyn RowKey) {
                     Some(value) => Ok(value.clone()),
                     None => base.get(collection, key),
                 }
@@ -171,13 +176,59 @@ pub trait Overlay {
     ) -> VecDeque<(Vec<u8>, Option<Vec<u8>>)>;
 }
 
+/// An overlay row's key as its lookups name it, borrowed: a map keyed by
+/// `(CollectionId, Vec<u8>)` is asked for a row without a copy of the key.
+trait RowKey {
+    fn parts(&self) -> (CollectionId, &[u8]);
+}
+
+impl RowKey for (CollectionId, Vec<u8>) {
+    fn parts(&self) -> (CollectionId, &[u8]) {
+        (self.0, &self.1)
+    }
+}
+
+impl RowKey for (CollectionId, &[u8]) {
+    fn parts(&self) -> (CollectionId, &[u8]) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn RowKey + 'a> for (CollectionId, Vec<u8>) {
+    fn borrow(&self) -> &(dyn RowKey + 'a) {
+        self
+    }
+}
+
+// The order of the owned key, whose fields are compared in the same order
+// and whose `Vec<u8>` compares as its slice: what `Borrow` asks for.
+impl Ord for dyn RowKey + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.parts().cmp(&other.parts())
+    }
+}
+
+impl PartialOrd for dyn RowKey + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for dyn RowKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn RowKey + '_ {}
+
 impl Overlay for CutOverlay {
     fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
     fn row(&self, collection: CollectionId, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        self.rows.get(&(collection, key.to_vec())).cloned()
+        self.rows.get(&(collection, key) as &dyn RowKey).cloned()
     }
 
     fn in_scan_order(
@@ -258,11 +309,11 @@ impl Overlay for LayeredOverlay {
     }
 
     fn row(&self, collection: CollectionId, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        let key = (collection, key.to_vec());
+        let key = (collection, key);
         self.layers
             .iter()
             .rev()
-            .find_map(|layer| layer.rows.get(&key).cloned())
+            .find_map(|layer| layer.rows.get(&key as &dyn RowKey).cloned())
     }
 
     fn in_scan_order(

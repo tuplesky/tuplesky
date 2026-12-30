@@ -287,6 +287,62 @@ pub struct Submission {
     pub batch: PersistBatch,
 }
 
+/// A [`Submission`] admitted and queued: what the guards read of it, and
+/// its record's body, built once here. The record sealed from it shares
+/// the body, so a batch's rows are never copied on their way to the
+/// journal.
+struct Transition {
+    barrier: BarrierId,
+    ballot: Ballot,
+    kind: TransitionKind,
+    base: Option<ApplyBase>,
+    /// The batch's `batch_bytes`, as the backpressure budget counts it.
+    bytes: usize,
+    body: Arc<RecordBody>,
+}
+
+impl Transition {
+    /// `submission`, whose batch counts as `bytes`; refused when an
+    /// application carries no base.
+    fn new(submission: Submission, bytes: usize) -> Result<Self, RecordError> {
+        let Submission {
+            ballot,
+            kind,
+            batch,
+            ..
+        } = submission;
+        let context = TransitionContext {
+            boot: batch.barrier.boot_id,
+            configuration: ballot.epoch,
+            ballot,
+        };
+        let updates = batch.updates;
+        let body = match kind {
+            TransitionKind::Protocol => RecordBody::ProtocolTransition { context, updates },
+            TransitionKind::Application {
+                position,
+                revision,
+                result_digest,
+            } => RecordBody::ApplicationOutcome {
+                context,
+                base: batch.base.ok_or(RecordError::PositionNotAfterBase)?,
+                position,
+                revision,
+                result_digest,
+                updates,
+            },
+        };
+        Ok(Transition {
+            barrier: batch.barrier,
+            ballot,
+            kind,
+            base: batch.base,
+            bytes,
+            body: Arc::new(body),
+        })
+    }
+}
+
 /// Why a submission was refused. Nothing was queued or journaled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubmitRefused {
@@ -711,7 +767,7 @@ struct Domain<E: LocalEngine> {
     /// Execution frontier including queued transitions as well.
     queued_frontier: ExecutionFrontier,
     gate: Arc<Frontier>,
-    queue: VecDeque<Submission>,
+    queue: VecDeque<Transition>,
     queued_bytes: usize,
     /// The sealed records of the outstanding batch, kept so an uncertain
     /// outcome can be reconciled without re-sealing anything.
@@ -1029,7 +1085,7 @@ impl<E: LocalEngine> Domain<E> {
         };
         self.queue
             .iter()
-            .position(|s| s.batch.barrier == behind)
+            .position(|s| s.barrier == behind)
             .map_or(0, |i| i + 1)
     }
 
@@ -1055,13 +1111,11 @@ impl<E: LocalEngine> Domain<E> {
     /// group; its bytes stop counting against the backpressure budget.
     fn dequeue(&mut self) {
         if let Some(submission) = self.queue.pop_front() {
-            self.queued_bytes = self
-                .queued_bytes
-                .saturating_sub(batch_bytes(&submission.batch));
+            self.queued_bytes = self.queued_bytes.saturating_sub(submission.bytes);
             // Sealed now: the head has reserved its sequences (each seal
             // reserves before it dequeues), so the ask that named it
             // reaches the group's last.
-            if self.commit_asked == Some(CommitAsk::Queued(submission.batch.barrier)) {
+            if self.commit_asked == Some(CommitAsk::Queued(submission.barrier)) {
                 self.commit_asked = Some(CommitAsk::Through(self.submitted_through()));
             }
         }
@@ -1083,7 +1137,7 @@ impl<E: LocalEngine> Domain<E> {
     fn ask_for_commit(&mut self, cause: AskCause) {
         self.ask_cause = cause;
         self.commit_asked = Some(match self.queue.back() {
-            Some(last) => CommitAsk::Queued(last.batch.barrier),
+            Some(last) => CommitAsk::Queued(last.barrier),
             None => CommitAsk::Through(self.submitted_through()),
         });
     }
@@ -1097,9 +1151,7 @@ impl<E: LocalEngine> Domain<E> {
     fn ask_spent(&self) -> bool {
         match self.commit_asked {
             None => true,
-            Some(CommitAsk::Queued(barrier)) => {
-                !self.queue.iter().any(|s| s.batch.barrier == barrier)
-            }
+            Some(CommitAsk::Queued(barrier)) => !self.queue.iter().any(|s| s.barrier == barrier),
             Some(CommitAsk::Through(seq)) => seq <= self.frontiers.durable(),
         }
     }
@@ -1113,7 +1165,7 @@ impl<E: LocalEngine> Domain<E> {
             .queue
             .iter()
             .map(|s| StorageEvent::Failed {
-                barrier_id: s.batch.barrier,
+                barrier_id: s.barrier,
                 error: StorageError::DefinitelyNotCommitted,
             })
             .collect();
@@ -2323,7 +2375,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         }
         state.checkpoint = Some(Queued {
             pointer: *pointer,
-            behind: state.queue.back().map(|s| s.batch.barrier),
+            behind: state.queue.back().map(|s| s.barrier),
             since: Instant::now(),
             stage: QueuedStage::Waiting,
         });
@@ -2793,9 +2845,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         {
             return Err(SubmitRefused::QueueFull);
         }
+        let transition = Transition::new(submission, bytes).map_err(SubmitRefused::Record)?;
         state.queued_bytes += bytes;
         state.queued_frontier = advanced;
-        state.queue.push_back(submission);
+        state.queue.push_back(transition);
         Ok(())
     }
 
@@ -2859,19 +2912,19 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 frontier_after(frontier, &item.record)
             });
         for submission in state.queue.drain(..) {
-            let extends = match (submission.kind, submission.batch.base) {
+            let extends = match (submission.kind, submission.base) {
                 (TransitionKind::Application { .. }, Some(base)) => base == frontier.as_base(),
                 _ => true,
             };
             if obsolete(&submission.ballot, &promised) || !extends {
                 refused.push(StorageEvent::Failed {
-                    barrier_id: submission.batch.barrier,
+                    barrier_id: submission.barrier,
                     error: StorageError::DefinitelyNotCommitted,
                 });
                 continue;
             }
             if let TransitionKind::Application { position, .. } = submission.kind
-                && let Some(base) = submission.batch.base
+                && let Some(base) = submission.base
             {
                 frontier = ExecutionFrontier {
                     configuration: base.configuration,
@@ -2881,7 +2934,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             kept.push_back(submission);
         }
         state.queue = kept;
-        state.queued_bytes = state.queue.iter().map(|s| batch_bytes(&s.batch)).sum();
+        state.queued_bytes = state.queue.iter().map(|s| s.bytes).sum();
         state.queued_frontier = frontier;
         Ok(refused)
     }
@@ -3051,7 +3104,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 ));
                 continue;
             };
-            let entry_barrier = first.batch.barrier;
+            let entry_barrier = first.barrier;
             // A machine's barrier may share the publication's sequence;
             // the entry waits for the next group rather than the group
             // holding it twice.
@@ -3106,7 +3159,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 seq = record.seq().checked_next().map_err(HeadError::from)?;
                 predecessor = record.digest();
                 records.push(Durable {
-                    barrier: Some(submission.batch.barrier),
+                    barrier: Some(submission.barrier),
                     record,
                 });
                 dequeued += 1;
@@ -5124,40 +5177,16 @@ pub const RECORD_UPDATE_BYTES: usize = MAX_RECORD_BYTES - RECORD_HEADER_ALLOWANC
 /// record before it for the rest.
 fn seal<E: LocalEngine>(
     state: &Domain<E>,
-    submission: &Submission,
+    transition: &Transition,
     seq: LocalJournalSeq,
     predecessor: Digest32,
 ) -> Result<JournalRecordV1, JournaledError> {
-    let context = TransitionContext {
-        boot: submission.batch.barrier.boot_id,
-        configuration: submission.ballot.epoch,
-        ballot: submission.ballot,
-    };
-    let updates = submission.batch.updates.clone();
-    let body = match submission.kind {
-        TransitionKind::Protocol => RecordBody::ProtocolTransition { context, updates },
-        TransitionKind::Application {
-            position,
-            revision,
-            result_digest,
-        } => RecordBody::ApplicationOutcome {
-            context,
-            base: submission
-                .batch
-                .base
-                .ok_or(JournaledError::Record(RecordError::PositionNotAfterBase))?,
-            position,
-            revision,
-            result_digest,
-            updates,
-        },
-    };
-    Ok(JournalRecordV1::seal(RecordDraft {
-        origin: state.origin,
+    Ok(JournalRecordV1::seal_shared(
+        state.origin,
         seq,
         predecessor,
-        body,
-    })?)
+        transition.body.clone(),
+    )?)
 }
 
 #[cfg(test)]

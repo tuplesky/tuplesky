@@ -629,7 +629,11 @@ fn check_body(
 }
 
 fn encode_body(body: &RecordBody) -> Result<Vec<u8>, RecordError> {
-    postcard::to_allocvec(body).map_err(|_| RecordError::TooLarge)
+    // Counted, then encoded into a buffer of that size, rather than one
+    // grown as it fills.
+    let too_large = |_| RecordError::TooLarge;
+    let len = postcard::experimental::serialized_size(body).map_err(too_large)?;
+    postcard::to_extend(body, Vec::with_capacity(len)).map_err(too_large)
 }
 
 impl JournalRecordV1 {
@@ -644,35 +648,49 @@ impl JournalRecordV1 {
     /// reader's fixtures: the records of a format its successor writes,
     /// such as [`JOURNAL_RECORD_FORMAT_GROUPS`].
     pub fn seal_as(format: u16, draft: RecordDraft) -> Result<Self, RecordError> {
+        Self::seal_body(
+            format,
+            draft.origin,
+            draft.seq,
+            draft.predecessor,
+            Arc::new(draft.body),
+        )
+    }
+
+    /// [`Self::seal`] of a body its writer shares: the record holds that
+    /// body, and no copy of it is made.
+    pub fn seal_shared(
+        origin: RecordOrigin,
+        seq: LocalJournalSeq,
+        predecessor: Digest32,
+        body: Arc<RecordBody>,
+    ) -> Result<Self, RecordError> {
+        Self::seal_body(JOURNAL_RECORD_FORMAT_V1, origin, seq, predecessor, body)
+    }
+
+    fn seal_body(
+        format: u16,
+        origin: RecordOrigin,
+        seq: LocalJournalSeq,
+        predecessor: Digest32,
+        body: Arc<RecordBody>,
+    ) -> Result<Self, RecordError> {
         if !readable(format) {
             return Err(RecordError::UnsupportedFormat { found: format });
         }
-        check_body(
-            format,
-            &draft.origin,
-            draft.seq,
-            &draft.predecessor,
-            &draft.body,
-        )?;
-        let body_bytes = encode_body(&draft.body)?;
-        let digest = digest_of(
-            format,
-            &draft.origin,
-            draft.seq,
-            &draft.predecessor,
-            &body_bytes,
-        );
+        check_body(format, &origin, seq, &predecessor, &body)?;
+        let body_bytes = encode_body(&body)?;
+        let digest = digest_of(format, &origin, seq, &predecessor, &body_bytes);
         let mut record = JournalRecordV1 {
             format,
-            origin: draft.origin,
-            seq: draft.seq,
-            predecessor: draft.predecessor,
-            body: Arc::new(draft.body),
+            origin,
+            seq,
+            predecessor,
+            body,
             digest,
             encoded_len: 0,
         };
-        record.encoded_len = postcard::experimental::serialized_size(&record.wire())
-            .map_err(|_| RecordError::TooLarge)?;
+        record.encoded_len = record.head_len()? + body_bytes.len();
         if record.encoded_len > MAX_RECORD_BYTES {
             return Err(RecordError::TooLarge);
         }
@@ -785,6 +803,20 @@ impl JournalRecordV1 {
             &self.predecessor,
             &body_bytes,
         ))
+    }
+
+    /// The encoding's length less the body's: postcard lays a struct out
+    /// as its fields in order, so the parts' lengths add up to the whole's
+    /// ([`Self::encode_into`] asserts it).
+    fn head_len(&self) -> Result<usize, RecordError> {
+        let head = (
+            self.format,
+            &self.origin,
+            self.seq,
+            self.predecessor,
+            self.digest,
+        );
+        postcard::experimental::serialized_size(&head).map_err(|_| RecordError::TooLarge)
     }
 
     fn wire(&self) -> RecordWireRefV1<'_> {

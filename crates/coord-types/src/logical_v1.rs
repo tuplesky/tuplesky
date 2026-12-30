@@ -45,8 +45,10 @@ pub const SCHEMA_VERSION: u16 = crate::formats::Format::Command.current() as u16
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct KeyRange {
     /// Start key (exact key when `range_end` is `None`).
+    #[serde(with = "crate::byte_string")]
     pub key: Vec<u8>,
     /// Exclusive end; `None` selects exactly `key`.
+    #[serde(with = "crate::byte_string::option")]
     pub range_end: Option<Vec<u8>>,
 }
 
@@ -110,8 +112,10 @@ pub struct RangeOp {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PutOp {
     /// Key.
+    #[serde(with = "crate::byte_string")]
     pub key: Vec<u8>,
     /// Value.
+    #[serde(with = "crate::byte_string")]
     pub value: Vec<u8>,
     /// Optional native lease attachment.
     pub lease: Option<LeaseId>,
@@ -126,8 +130,10 @@ pub struct PutOp {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct KineCreateOp {
     /// Key.
+    #[serde(with = "crate::byte_string")]
     pub key: Vec<u8>,
     /// Value.
+    #[serde(with = "crate::byte_string")]
     pub value: Vec<u8>,
     /// Kine-facing TTL in seconds (`0`: none).
     pub ttl_seconds: u32,
@@ -140,8 +146,10 @@ pub struct KineCreateOp {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct KineUpdateOp {
     /// Key.
+    #[serde(with = "crate::byte_string")]
     pub key: Vec<u8>,
     /// Value.
+    #[serde(with = "crate::byte_string")]
     pub value: Vec<u8>,
     /// Expected current modification revision.
     pub expected_mod_revision: KvRevision,
@@ -156,6 +164,7 @@ pub struct KineUpdateOp {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct KineDeleteOp {
     /// Key.
+    #[serde(with = "crate::byte_string")]
     pub key: Vec<u8>,
     /// Expected current modification revision; `None` deletes unconditionally.
     pub expected_mod_revision: Option<KvRevision>,
@@ -204,7 +213,7 @@ pub enum CompareOperand {
     /// Unsigned counter (version or revision).
     Counter(u64),
     /// Value bytes.
-    Bytes(Vec<u8>),
+    Bytes(#[serde(with = "crate::byte_string")] Vec<u8>),
     /// Lease identity (`None` compares against "no lease").
     Lease(Option<LeaseId>),
 }
@@ -215,6 +224,7 @@ pub enum CompareOperand {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Compare {
     /// Key inspected (exact key; range comparisons are not in v1).
+    #[serde(with = "crate::byte_string")]
     pub key: Vec<u8>,
     /// Field inspected.
     pub target: CompareTarget,
