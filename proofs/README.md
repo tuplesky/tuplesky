@@ -827,6 +827,21 @@ The new leader:
   order. What is proposed is always the selected value: a record held under other facts,
   decided or not, is not proposed from.
 
+The candidate for a domain's first frame ballot
+([TIP-0003](../docs/tip-0003-perf2.md), Section 7), whose log starts where it executed to
+(`leader/takeover/layout.rs`; nothing calls it yet):
+
+- **The log is the selection without what the start covers**
+  (`theorem_holds_the_selection`): each other entry and command to be proposed again
+  once, and nothing else. `lay_out` checks that every entry comes after what it was
+  selected with, and that each command has an admission. If one doesn't, it gives no log.
+- **What was decided comes first** (`theorem_decided_comes_first`), before all that
+  wasn't. So a command has in the log the position at which it is executed wherever it was
+  learned. The premises are that the selection has no gap, that its entries are in one
+  order as above, and that what was decided is in it with all that it comes after. The
+  theorem doesn't say which selections meet them. The simulator checks the first two on
+  the selections of its runs, and the last is the system proof's (task-d142).
+
 A follower:
 
 - **What becomes of a Sync that arrives** (`standing`). It is new only if it is of the

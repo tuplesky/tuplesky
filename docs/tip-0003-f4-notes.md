@@ -1,7 +1,7 @@
 # TIP-0003 notes: phase F4
 
 The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Section 7).
-**Being built.** The model is there, and no code yet.
+**Being built.** The model and the layout are there. Nothing calls the layout yet.
 
 ## The parts
 
@@ -38,4 +38,29 @@ The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Secti
   differs from what it executed, and nothing else goes wrong for it.
 - **What the start covers has to be known without its names.** A candidate that was
   restored from a checkpoint can't tell by name that a reported command is before its
-  start. The model has the names, so this is left to the layout's code.
+  start. The model has the names, so this is left to the layout's code (below).
+
+## The layout
+
+`leader/takeover/layout.rs` takes the order from `takeover::plan`, whose proofs already
+say that it has every command once and in one order, and leaves out what the candidate
+executed.
+
+- **What the start covers is known by name.** A store keeps the identity of every
+  command that it executed, also where a trim dropped the command's other rows, and a
+  restart reads them all back. `coordd` installs no peer's checkpoint yet. When F5 lets
+  one, a candidate has to hold as many names as its start covers, or a command that was
+  executed could get a second place.
+- **"No layout" has three reasons:** an entry whose dependency is neither executed nor
+  before it, a command to be proposed again that `plan` leaves out, and a command whose
+  admission nobody here knows. `plan` leaves out one that was committed here since the
+  report was cut. So the candidate executes what its catch-up brought before it lays out.
+- **Not every bad order is refused.** Two entries that nothing orders get places one
+  after the other. The candidate is then a late one, whose ballot can't win, and a voter
+  that executed another order refuses the Sync.
+- **What arrived after the report was cut isn't in the Sync.** Today's takeover proposes
+  it with the rest. Here the leader puts it in its first frames.
+- **In the simulator** (a throwaway change, 2026-12-30): `lay_out`, called in each of the
+  15,923 takeovers of `protocol_sim`'s 52 tests, had a log for every one, 10,069 of them
+  not empty. A campaigning voter takes no catch-up pages there yet, so the late candidate
+  isn't among them.

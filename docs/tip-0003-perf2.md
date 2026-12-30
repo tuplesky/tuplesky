@@ -188,7 +188,7 @@ So a per-command ballot can only follow a frame ballot that no majority installe
 **The order after the start** follows the dependencies, and is not the selected entries first with the re-proposals after them:
 - **Commits that nobody executed** are in it, from any reporter that supplies them. The start covers only what was executed.
 - **An entry that depends on a command proposed again comes after that command** (task-d34, the simulator's row 10, seed 58). The other entries come first, in dependency order, then the commands proposed again, each with the entries that wait for it.
-- **What the start covers is left out,** and every other command stands once.
+- **What the start covers is left out,** and every other command stands once. What reached the candidate after it cut its report isn't in the selection, and goes into its frames.
 - **A late candidate may find no such order.** A voter can take from its peers what a higher ballot decided, and report it beside its older records. An entry's place may then be taken, or two reports ask for opposite orders. That candidate's ballot can't win, since a majority promised a higher one, so it gives up when there is no order. ([The model](../spec/tla/README.md#the-first-frame-ballot-tip-0003) found it.)
 
 **The start's digest** is a hash of the domain and the start's position, and of nothing else. Two candidates that start at one position so give it the same digest, and equal digests after it mean equal logs from there. If they start at different positions, nothing compares the two: digests are compared only within one ballot or one label, and both name one Sync. A Sync names its start, a voter that installs it takes that start with it, and every later frame ballot keeps it.

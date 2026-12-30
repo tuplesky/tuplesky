@@ -855,6 +855,14 @@ executed_here = "table.inv()"
 preaccepted_here = "table.inv()"
 
 [[trust]]
+file = "crates/coord-consensus/src/leader/takeover/layout.rs"
+kind = "precondition"
+why = "those of `plan`, with nothing that arrived since: nothing calls `lay_out` yet but the tests"
+
+[trust.requires]
+lay_out = "selection_inv(*decision), table.inv(), is_order(decision.entries@, order@), won(*decision, table@, key@).apart()"
+
+[[trust]]
 file = "crates/coord-consensus/src/follower/binding.rs"
 kind = "precondition"
 why = "the invariant of the table, and that the ordered collections are ones the standard library made"

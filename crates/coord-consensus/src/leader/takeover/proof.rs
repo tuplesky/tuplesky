@@ -1614,7 +1614,11 @@ proof fn lemma_are_after_more(
     }
 }
 
-pub(in crate::leader) proof fn lemma_kept(listed: Seq<CommandId>, keep: spec_fn(CommandId) -> bool, c: CommandId)
+pub(in crate::leader) proof fn lemma_kept(
+    listed: Seq<CommandId>,
+    keep: spec_fn(CommandId) -> bool,
+    c: CommandId,
+)
     ensures
         listed.filter(keep).contains(c) <==> listed.contains(c) && keep(c),
     decreases listed.len(),
@@ -1629,7 +1633,10 @@ pub(in crate::leader) proof fn lemma_kept(listed: Seq<CommandId>, keep: spec_fn(
     }
 }
 
-pub(in crate::leader) proof fn lemma_kept_once(listed: Seq<CommandId>, keep: spec_fn(CommandId) -> bool)
+pub(in crate::leader) proof fn lemma_kept_once(
+    listed: Seq<CommandId>,
+    keep: spec_fn(CommandId) -> bool,
+)
     requires
         listed.no_duplicates(),
     ensures
@@ -1648,8 +1655,11 @@ pub(in crate::leader) proof fn lemma_kept_once(listed: Seq<CommandId>, keep: spe
 
 /// The one at `k` of those kept comes after what was kept of the listed
 /// before it.
-pub(in crate::leader) proof fn lemma_filtered(listed: Seq<CommandId>, keep: spec_fn(CommandId) -> bool, k: int) -> (m:
-    int)
+pub(in crate::leader) proof fn lemma_filtered(
+    listed: Seq<CommandId>,
+    keep: spec_fn(CommandId) -> bool,
+    k: int,
+) -> (m: int)
     requires
         0 <= k < listed.filter(keep).len(),
     ensures
@@ -2612,7 +2622,12 @@ pub(in crate::leader) proof fn lemma_walks_unexecuted(on: Taking, walk: Seq<Comm
 
 /// Of two entries proposed that are ordered, the later comes after the
 /// earlier.
-pub(in crate::leader) proof fn lemma_entries_in_one_order(on: Taking, made: TakeOver, i: int, j: int)
+pub(in crate::leader) proof fn lemma_entries_in_one_order(
+    on: Taking,
+    made: TakeOver,
+    i: int,
+    j: int,
+)
     requires
         made.takes(on),
         on.whole(),
