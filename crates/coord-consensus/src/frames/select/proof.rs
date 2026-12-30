@@ -96,6 +96,13 @@ proof fn lemma_leaders(a: ReplicaId, b: ReplicaId)
     assert(obeys_cmp::<ReplicaId>());
 }
 
+pub proof fn lemma_not_above_itself(a: Ballot)
+    ensures
+        !above(a, a),
+{
+    lemma_leaders(a.leader, a.leader);
+}
+
 pub proof fn lemma_one_order(a: Ballot, b: Ballot)
     requires
         a.epoch == b.epoch,

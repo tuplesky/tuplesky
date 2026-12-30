@@ -21,6 +21,8 @@ pub mod voter;
 #[cfg(verus_keep_ghost)]
 pub mod proof;
 #[cfg(verus_keep_ghost)]
+pub mod refine;
+#[cfg(verus_keep_ghost)]
 use proof::*;
 
 #[cfg(verus_keep_ghost)]
