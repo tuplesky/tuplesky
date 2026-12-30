@@ -146,10 +146,11 @@ jobs:
     # request's run checks spec/tla/calibration.toml against protocol_sim's
     # kept seeds, types the model with Apalache, replays the witnesses
     # (seeds 19/3/507 and 19/3/2564's shapes, #312's case for the beta
-    # candidates) and runs the short bounds, split over three jobs (one ran
-    # out of its 75 minutes once the fast path's bound joined the set); the
+    # candidates) and runs the short bounds, split over four jobs (one ran
+    # out of its 75 minutes once the fast path's bound joined the set, and
+    # one of three did on a slow runner); the
     # weekly full run adds the deeper bounds, split over seven jobs
-    # (`--shard`, balanced by each run's limit): one job ran out of its 300
+    # (`--shard`, balanced by each run's measured time): one job ran out of its 300
     # minutes once task-d134's storage bounds joined the set, and again
     # once task-d135's restarts took more histories (the three-voter
     # bounds now run two to three and a half hours each, one to a job).
@@ -162,7 +163,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(inputs.full && '[1, 2, 3, 4, 5, 6, 7]' || '[1, 2, 3]') }}
+        shard: ${{ fromJSON(inputs.full && '[1, 2, 3, 4, 5, 6, 7]' || '[1, 2, 3, 4]') }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:

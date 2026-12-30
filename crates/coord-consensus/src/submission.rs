@@ -330,7 +330,7 @@ pub(crate) struct Sought {
     /// The facts that the proposal held for it names.
     pub(crate) proposed: Option<Digest32>,
     /// The proposal held for it, or the Sync being installed, carries it as
-    /// nothing.
+    /// nothing, and no later selection of this replica's needs its payload.
     pub(crate) as_nothing: bool,
     /// The Sync whose marker is being written releases it.
     pub(crate) releasing: bool,
