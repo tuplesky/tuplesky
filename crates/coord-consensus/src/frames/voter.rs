@@ -297,7 +297,11 @@ impl VoterLog {
             return Err(Refusal::Gap);
         }
         let end = from + frame.len();
-        let both = if end < self.accepted { end } else { self.accepted };
+        let both = if end < self.accepted {
+            end
+        } else {
+            self.accepted
+        };
         let theirs = digest_after(before, frame, both - from);
         let Some(ours) = self.log.digest_at(both) else {
             return Err(Refusal::Gap);
@@ -488,7 +492,11 @@ impl VoterLog {
             }
         }
         if from < self.decided {
-            let both = if end < self.decided { end } else { self.decided };
+            let both = if end < self.decided {
+                end
+            } else {
+                self.decided
+            };
             let theirs = digest_after(before, entries, both - from);
             let Some(known) = self.log.digest_at(both) else {
                 return Err(Refusal::Gap);
@@ -556,7 +564,11 @@ impl VoterLog {
             return Err(Refusal::Gap);
         }
         let end = from + entries.len();
-        let both = if end < self.log.len() { end } else { self.log.len() };
+        let both = if end < self.log.len() {
+            end
+        } else {
+            self.log.len()
+        };
         let theirs = digest_after(before, entries, both - from);
         let Some(ours) = self.log.digest_at(both) else {
             return Err(Refusal::Gap);

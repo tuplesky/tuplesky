@@ -1,6 +1,4 @@
 //! What a candidate selects from the reports it holds (TIP-0003, rule 8).
-use alloc::vec::Vec;
-
 use coord_types::identity::Digest32;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -173,7 +171,11 @@ pub fn select(said: &[Said], top: usize, fast: &[bool]) -> Selection {
             && log.accepted - report.accepted < report.tail.len()
         {
             let at = log.accepted - report.accepted;
-            let there = if at == 0 { report.digest } else { report.tail[at - 1] };
+            let there = if at == 0 {
+                report.digest
+            } else {
+                report.tail[at - 1]
+            };
             // How many entries it has past there.
             let more = report.tail.len() - at;
             if there == log.digest

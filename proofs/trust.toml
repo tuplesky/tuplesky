@@ -250,12 +250,52 @@ why = "each asks for what every function that makes one of these ensures: the pa
 [[trust]]
 file = "crates/coord-consensus/src/frames.rs"
 kind = "precondition"
-why = "each asks for the log's own invariant, that its digest at every position is of the entries through it, which every function that makes or changes one ensures; `cut` also asks for no more entries than there are"
+why = "each asks for the log's own invariant, that its digest at every position is of the entries through it, which every function that makes or changes one ensures; `append` and `cut` also ask for no more entries than there are"
 
 [trust.requires]
 "FrameLog::digest_at" = "self.inv()"
 "FrameLog::push" = "old(self).inv()"
+"FrameLog::append" = "old(self).inv(), skip <= entries@.len()"
 "FrameLog::cut" = "old(self).inv(), n <= old(self)@.len()"
+
+[[trust]]
+file = "crates/coord-consensus/src/frames/voter.rs"
+kind = "precondition"
+why = "each asks for the voter's own invariant, that no position it keeps is past the one it should be within, which `new` and every step ensure"
+
+[trust.requires]
+"VoterLog::accepted" = "self.inv()"
+"VoterLog::decided" = "self.inv()"
+"VoterLog::log" = "self.inv()"
+"VoterLog::propose" = "old(self).inv()"
+"VoterLog::journaled" = "old(self).inv()"
+"VoterLog::take_frame" = "old(self).inv()"
+"VoterLog::pre_accept" = "old(self).inv()"
+"VoterLog::learn" = "old(self).inv()"
+"VoterLog::report" = "self.inv()"
+"VoterLog::promise" = "old(self).inv()"
+"VoterLog::install" = "old(self).inv()"
+"VoterLog::bind" = "old(self).inv()"
+"VoterLog::restart" = "old(self).inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/frames/count.rs"
+kind = "precondition"
+why = "each asks for the count's own invariant, that it has a place for every voter, which `new` and every step ensure; `frontier` also asks for the log's, and that what is known to be decided is within the log"
+
+[trust.requires]
+"VoteCount::accept" = "old(self).inv()"
+"VoteCount::vote" = "old(self).inv()"
+"VoteCount::frontier" = "self.inv(), log.inv(), known <= log@.len()"
+"VoteCount::settle" = "old(self).inv()"
+
+[[trust]]
+file = "crates/coord-consensus/src/frames/select.rs"
+kind = "precondition"
+why = "`select` asks for the place of a report, which is what `top` returns; the index would panic otherwise"
+
+[trust.requires]
+"select" = "top < said@.len()"
 
 [[trust]]
 file = "crates/coord-consensus/src/ballot/proof.rs"

@@ -106,7 +106,7 @@ impl VoteCount {
     ))]
     pub fn accept(&mut self, voter: usize, end: usize) {
         if voter < self.accepted.len() && self.accepted[voter] < end {
-            self.accepted.set(voter, end);
+            self.accepted[voter] = end;
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -254,7 +254,11 @@ impl VoteCount {
                     } else {
                         run.digests.len()
                     };
-                    let end = if before > limit - last { limit } else { before + last };
+                    let end = if before > limit - last {
+                        limit
+                    } else {
+                        before + last
+                    };
                     if end > far {
                         far = end;
                     }
@@ -303,7 +307,11 @@ impl VoteCount {
                 self.accepted@.len() - m,
         ))]
         while m < self.accepted.len() {
-            let at = if self.accepted[m] > log.len() { log.len() } else { self.accepted[m] };
+            let at = if self.accepted[m] > log.len() {
+                log.len()
+            } else {
+                self.accepted[m]
+            };
             if at > slow && self.majority_at(at) {
                 slow = at;
             } else {
@@ -404,7 +412,10 @@ impl VoteCount {
                 proof_decl! {
                     let ghost was = *self;
                 }
-                self.votes.set(m, Run { first: next, digests: stays });
+                self.votes[m] = Run {
+                    first: next,
+                    digests: stays,
+                };
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     assert(self@.accepted =~= was@.accepted);

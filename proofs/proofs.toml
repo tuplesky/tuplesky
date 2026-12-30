@@ -121,7 +121,19 @@ measured = [
     { file = "crates/coord-consensus/src/frame_log/takeover.rs" },
     { file = "crates/coord-consensus/src/frame_log/reads.rs" },
     { file = "crates/coord-consensus/src/frame_log/once.rs" },
+    { file = "crates/coord-consensus/src/frame_log/votes.rs" },
     { file = "crates/coord-consensus/src/frame_log/witness.rs" },
+    { file = "crates/coord-consensus/src/frames.rs" },
+    { file = "crates/coord-consensus/src/frames/proof.rs" },
+    { file = "crates/coord-consensus/src/frames/voter.rs" },
+    { file = "crates/coord-consensus/src/frames/voter/proof.rs" },
+    { file = "crates/coord-consensus/src/frames/count.rs" },
+    { file = "crates/coord-consensus/src/frames/count/proof.rs" },
+    { file = "crates/coord-consensus/src/frames/select.rs" },
+    { file = "crates/coord-consensus/src/frames/select/proof.rs" },
+    { file = "crates/coord-consensus/src/frames/refine.rs" },
+    { file = "crates/coord-consensus/src/frames/refine/names.rs" },
+    { file = "crates/coord-consensus/src/frames/refine/decides.rs" },
     { file = "crates/coord-journal-api/src/frontier.rs", unproved = ["CheckpointPointerV1", "select_recovery_pointer", "AppliedFrontier"] },
     { file = "crates/coord-journal-api/src/frontier/proof.rs" },
     { file = "crates/coord-journal-api/src/head.rs", unproved = ["StreamPosition", "WrittenBytes"] },
@@ -8823,3 +8835,200 @@ file = "frame_log/reads.rs"
 old = "    (h[i].b)(b).prop.len() <= (h[j].v)(v).com.len()"
 new = "    true"
 fails = ["frame_log::reads::lemma_far"]
+
+[[mutant]]
+name = "frames-frame-uncompared"
+what = "a follower takes a frame that differs from its log where both end"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+        if theirs != ours {
+            return Err(Refusal::Differs);
+        }
+'''
+new = ""
+fails = ["frames::voter::VoterLog::take_frame"]
+
+[[mutant]]
+name = "frames-tail-kept"
+what = "a tail stays past a disagreement with a frame"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+            self.log.cut(same);
+'''
+new = ""
+fails = ["frames::voter::VoterLog::take_frame"]
+
+[[mutant]]
+name = "frames-restarted-leader-proposes"
+what = "a voter that leads nothing proposes"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+        if !self.leads {
+            return Err(Refusal::Leads);
+        }
+'''
+new = ""
+fails = ["frames::voter::VoterLog::propose"]
+
+[[mutant]]
+name = "frames-deposed-leader-leads"
+what = "a leader that promised another ballot goes on"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+        self.promised = *ballot;
+        self.leads = false;
+'''
+new = '''
+        self.promised = *ballot;
+'''
+fails = ["frames::voter::VoterLog::promise"]
+
+[[mutant]]
+name = "frames-report-before-durable"
+what = "a voter reports what its journal does not have"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+        if self.durable != self.accepted {
+            return Err(Refusal::NotDurable);
+        }
+'''
+new = ""
+fails = ["frames::voter::VoterLog::report"]
+
+[[mutant]]
+name = "frames-sync-over-a-decision"
+what = "a Sync that ends before what the voter knows decided cuts it off"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+        if end < self.decided {
+            self.log.cut(self.decided);'''
+new = '''
+        if false {
+            self.log.cut(self.decided);'''
+fails = ["frames::voter::VoterLog::install"]
+
+[[mutant]]
+name = "frames-sync-denies-a-decision"
+what = "a log replaces decided entries that it lacks"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+        if from < self.decided {
+            let both'''
+new = '''
+        if false {
+            let both'''
+fails = ["frames::voter::VoterLog::fits"]
+
+[[mutant]]
+name = "frames-candidate-behind"
+what = "a candidate binds a selection that lacks a decision it knows of"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = "        if from < self.decided && entries.len() < self.decided - from {"
+new = "        if false {"
+fails = ["frames::voter::VoterLog::bind"]
+
+[[mutant]]
+name = "frames-restart-keeps-the-lost"
+what = "a restarted voter has what its journal had not"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+            self.log.cut(self.durable);
+'''
+new = ""
+fails = ["frames::voter::VoterLog::restart"]
+
+[[mutant]]
+name = "frames-vote-past-the-log"
+what = "a leader's vote is for more than its log"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = "        if !self.leads || end < self.durable || end > self.accepted {"
+new = "        if !self.leads || end < self.durable {"
+fails = ["frames::voter::VoterLog::journaled"]
+
+[[mutant]]
+name = "frames-half-decides"
+what = "half of the voters are a majority"
+crate = "coord-consensus"
+file = "frames/count.rs"
+old = "        have > self.accepted.len() - have"
+new = "        have >= self.accepted.len() - have"
+fails = ["frames::count::VoteCount::majority_at"]
+
+[[mutant]]
+name = "frames-fast-vote-for-another-log"
+what = "a fast vote counts whatever its digest"
+crate = "coord-consensus"
+file = "frames/count.rs"
+old = "                    && run.digests[n - run.first] == digest;"
+new = "                    ;"
+fails = ["frames::count::VoteCount::fast_at"]
+
+[[mutant]]
+name = "frames-fast-without-the-leaders-disk"
+what = "the leader's log counts for a fast decision before it is durable"
+crate = "coord-consensus"
+file = "frames/count.rs"
+old = '''
+                let voted = m != self.leader
+                    && n >= run.first'''
+new = "                let voted = n >= run.first"
+fails = ["frames::count::VoteCount::fast_at"]
+
+[[mutant]]
+name = "frames-longest-whatever-its-label"
+what = "a candidate takes the longest log, whatever its label"
+crate = "coord-consensus"
+file = "frames/select.rs"
+old = "        if newer || (this.label == that.label && this.accepted > that.accepted) {"
+new = "        if this.accepted > that.accepted {"
+fails = ["frames::select::top"]
+
+[[mutant]]
+name = "frames-tail-off-the-log"
+what = "a candidate takes a tail that does not go on from the longest log"
+crate = "coord-consensus"
+file = "frames/select.rs"
+old = '''
+            if there == log.digest
+                && more'''
+new = "            if more"
+fails = ["frames::select::select"]
+
+[[mutant]]
+name = "frames-one-voter-twice"
+what = "one voter's two reports count as two"
+crate = "coord-consensus"
+file = "frames/select.rs"
+old = "            if said[j].voter == said[i].voter {"
+new = "            if false {"
+fails = ["frames::select::is_majority"]
+
+[[mutant]]
+name = "frames-digest-without-admission"
+what = "the log's digest leaves out the admission facts"
+crate = "coord-consensus"
+file = "frames.rs"
+old = "[&previous.0, entry.command.as_bytes(), &entry.admission.0]"
+new = "[&previous.0, entry.command.as_bytes(), &entry.command.0.0]"
+fails = ["frames::chain"]
+
+[[mutant]]
+name = "frames-heads-kept"
+what = "a log that is cut keeps its old digests"
+crate = "coord-consensus"
+file = "frames.rs"
+old = '''
+        self.heads.truncate(n);
+'''
+new = ""
+fails = ["frames::FrameLog::cut"]
