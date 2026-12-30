@@ -1,0 +1,196 @@
+//! The frame log as code (TIP-0003 phase F1, `docs/tip-0003-perf2.md`): what
+//! the rules' steps do to a voter's log, how votes for it are counted, and what
+//! a candidate selects. Pure, and nothing calls it yet.
+//!
+//! A log's digest at a position chains the entries through it, so a vote is a
+//! position and a digest. The proof ties each function to the step of
+//! `frame_log::model` that it takes, where a log is the log itself: two logs
+//! with one digest are the same, or a collision of the digest is in hand
+//! ([`proof::theorem_digest_is_the_log`]).
+use alloc::vec::Vec;
+
+use coord_types::CommandId;
+use coord_types::identity::{Digest32, HashDomain};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+pub mod proof;
+#[cfg(verus_keep_ghost)]
+use proof::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+broadcast use laws;
+
+} // verus!
+/// What stands at a position: a command as it was admitted (rule 1). The same
+/// command under other admission facts is another entry (task-d14).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The command.
+    pub command: CommandId,
+    /// The digest of the facts it was admitted under.
+    pub admission: Digest32,
+}
+
+/// The log's digest after `entry`, from the digest before it.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == link(*previous, *entry)))]
+pub fn chain(previous: &Digest32, entry: &Entry) -> Digest32 {
+    let parts: [&[u8]; 3] = [&previous.0, entry.command.as_bytes(), &entry.admission.0];
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(parts@.map_values(|part: &[u8]| part@) =~= link_parts(*previous, *entry));
+    }
+    HashDomain::FrameLog.digest(&parts)
+}
+
+/// A log from its start, with its digest at every position.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug)]
+pub struct FrameLog {
+    /// The digest of the start: the domain's, and where its frames begin.
+    start: Digest32,
+    entries: Vec<Entry>,
+    /// The digest after each entry.
+    heads: Vec<Digest32>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl FrameLog {
+    /// A log with nothing after its start.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.inv(),
+            r@ == Seq::<Entry>::empty(),
+            r.root() == start,
+    ))]
+    pub const fn new(start: Digest32) -> Self {
+        FrameLog {
+            start,
+            entries: Vec::new(),
+            heads: Vec::new(),
+        }
+    }
+
+    /// How many entries it has.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self@.len()))]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether it has none.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (self@.len() == 0)))]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.len() == 0
+    }
+
+    /// Its entries, in order.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@))]
+    pub fn entries(&self) -> &[Entry] {
+        self.entries.as_slice()
+    }
+
+    /// Its digest after the first `n` entries, if it has as many.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            (r is Some) == (n <= self@.len()),
+            r is Some ==> r->0 == through(self.root(), self@.take(n as int)),
+    ))]
+    pub fn digest_at(&self, n: usize) -> Option<Digest32> {
+        if n == 0 {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self@.take(0).len() == 0);
+            }
+            return Some(self.start);
+        }
+        if n <= self.heads.len() {
+            return Some(self.heads[n - 1]);
+        }
+        None
+    }
+
+    /// Puts an entry at the end.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@.push(entry),
+            final(self).root() == old(self).root(),
+    ))]
+    pub fn push(&mut self, entry: Entry) {
+        let last = match self.heads.last() {
+            Some(head) => *head,
+            None => self.start,
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_push(self.start, self.entries@, entry);
+            assert(self.entries@.take(self.entries@.len() as int) =~= self.entries@);
+        }
+        let head = chain(&last, &entry);
+        self.entries.push(entry);
+        self.heads.push(head);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let whole = self.entries@;
+            assert forall|i: int| 0 <= i < whole.len() implies #[trigger] self.heads@[i]
+                == through(self.start, whole.take(i + 1)) by {
+                if i + 1 < whole.len() {
+                    assert(whole.take(i + 1) =~= old(self).entries@.take(i + 1));
+                } else {
+                    assert(whole.take(i + 1) =~= whole);
+                }
+            }
+        }
+    }
+
+    /// Keeps the first `n` entries.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            old(self).inv(),
+            n <= old(self)@.len(),
+        ensures
+            final(self).inv(),
+            final(self)@ == old(self)@.take(n as int),
+            final(self).root() == old(self).root(),
+    ))]
+    pub fn cut(&mut self, n: usize) {
+        self.entries.truncate(n);
+        self.heads.truncate(n);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self.entries@ =~= old(self).entries@.take(n as int));
+            assert forall|i: int| 0 <= i < n implies #[trigger] self.heads@[i]
+                == through(self.start, self.entries@.take(i + 1)) by {
+                assert(self.entries@.take(i + 1) =~= old(self).entries@.take(i + 1));
+            }
+        }
+    }
+
+    /// Whether it has the command, under any admission facts (rule 1).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == has(self@, *command)))]
+    pub fn has(&self, command: &CommandId) -> bool {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                i <= self.entries.len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] self.entries@[j]).command != *command,
+            decreases
+                self.entries.len() - i,
+        ))]
+        while i < self.entries.len() {
+            if self.entries[i].command == *command {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
