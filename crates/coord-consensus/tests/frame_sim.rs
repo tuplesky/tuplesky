@@ -17,9 +17,11 @@
 //! `scripts/ci/frame_trace.py` checks against `spec/tla/FrameLog.tla`.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use coord_consensus::frames::machine::Limits;
 use coord_consensus::frames::replica::{Replica, ReplicaConfig, Stopped, start_of};
 use coord_consensus::frames::rows::{
-    ENTRIES_TAG, Restored, decode_entries, decode_log, entries_position, log_key, restore,
+    ENTRIES_TAG, EntriesRowV1, LogRowV1, Restored, decode_entries, decode_log, entries_position,
+    log_key, restore, staged_position,
 };
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, Place};
 use coord_consensus::rows::{decode_promise, promise_key};
@@ -51,6 +53,14 @@ const ROWS: [u8; 15] = [1, 2, 3, 4, 5, 9, 10, 12, 14, 18, 19, 21, 22, 23, 24];
 
 /// The runs of the crash matrix: nothing crashes but what it says.
 const MATRIX: u8 = 0;
+
+/// Every other seed has these: two commands to a message or a row, and few to a
+/// batch. Logs then come in many parts, and most Syncs go through staged rows.
+const SMALL: Limits = Limits {
+    frame: 1_500,
+    batch: 5_000,
+    open: 40,
+};
 
 /// Rates are in a million: a step's, a message's or a presentation's.
 #[derive(Clone, Copy, Debug)]
@@ -439,6 +449,7 @@ struct Stats {
     reads: usize,
     votes_ahead: usize,
     parts: usize,
+    staged: usize,
     leaders: usize,
 }
 
@@ -447,6 +458,7 @@ struct Sim {
     row: u8,
     seed: u64,
     knobs: Knobs,
+    limits: Limits,
     rng: Rng,
     nodes: Vec<Node>,
     net: Vec<Msg>,
@@ -485,6 +497,11 @@ impl Sim {
             row,
             seed,
             knobs,
+            limits: if seed.is_multiple_of(2) {
+                SMALL
+            } else {
+                Limits::default()
+            },
             rng: Rng(mixed | 1),
             nodes: Vec::new(),
             net: Vec::new(),
@@ -545,29 +562,24 @@ impl Sim {
         let executed = ExecutionPosition::new(first_position().get() + node.kept as u64).unwrap();
         let identity = identity(v, self.n);
         let used = !node.disk.is_empty();
+        let config = ReplicaConfig {
+            identity,
+            frontend: FRONTEND,
+            capacity: self.knobs.capacity,
+            start: first_position(),
+            limits: self.limits,
+        };
         let mut replica = match node.disk.get(&promise_key(epoch())) {
             Some(promise) => {
                 let promised = decode_promise(promise).unwrap().promised;
                 let row = decode_log(&node.disk[&log_key(epoch())]).unwrap();
                 let at = (promised, executed);
-                Replica::restore(
-                    identity,
-                    FRONTEND,
-                    self.knobs.capacity,
-                    at,
-                    &row,
-                    entries_rows(&node.disk),
-                )
-                .unwrap_or_else(|e| panic!("row {} seed {}: {e:?}", self.row, self.seed))
+                let (entries, staged) = (entries_rows(&node.disk), staged_rows(&node.disk));
+                Replica::restore(config, at, &row, entries, staged)
+                    .unwrap_or_else(|e| panic!("row {} seed {}: {e:?}", self.row, self.seed))
             }
             None => {
                 assert_eq!(node.kept, 0);
-                let config = ReplicaConfig {
-                    identity,
-                    frontend: FRONTEND,
-                    capacity: self.knobs.capacity,
-                    start: first_position(),
-                };
                 Replica::new(config, ballot(1, 0), true).unwrap()
             }
         };
@@ -629,6 +641,8 @@ impl Sim {
         for effect in effects {
             match effect {
                 Effect::Persist(batch) => {
+                    let staged = |u: &StoreUpdate| staged_position(&u.key).is_some();
+                    self.stats.staged += usize::from(batch.updates.iter().any(staged));
                     let work = Work::Batch(batch.barrier, batch.updates);
                     self.nodes[v].queue.push_back(work);
                 }
@@ -1205,12 +1219,24 @@ impl Sim {
     }
 }
 
-fn entries_rows(
-    disk: &Rows,
-) -> Vec<(
-    ExecutionPosition,
-    coord_consensus::frames::rows::EntriesRowV1,
-)> {
+/// Every staged row, with its ballot.
+fn staged_rows(disk: &Rows) -> Vec<(Ballot, ExecutionPosition, EntriesRowV1)> {
+    let staged = disk.iter().filter_map(|(key, value)| {
+        let (ballot, after) = staged_position(key)?;
+        Some((ballot, after, decode_entries(value).unwrap()))
+    });
+    staged.collect()
+}
+
+/// The log as a voter that restarts now would have it.
+fn log_on(disk: &Rows, row: &LogRowV1) -> Restored {
+    let staged = staged_rows(disk).into_iter();
+    let of_label = staged.filter(|(ballot, ..)| *ballot == row.label);
+    let of_label = of_label.map(|(_, after, part)| (after, part));
+    restore(row, entries_rows(disk), of_label).unwrap()
+}
+
+fn entries_rows(disk: &Rows) -> Vec<(ExecutionPosition, EntriesRowV1)> {
     disk.iter()
         .filter(|(key, _)| key[8] == ENTRIES_TAG)
         .map(|(key, value)| {
@@ -1372,7 +1398,7 @@ impl ModelTrace {
         };
         let promise = decode_promise(promise).unwrap();
         let row = decode_log(&node.disk[&log_key(epoch())]).unwrap();
-        let held: Restored = restore(&row, entries_rows(&node.disk)).unwrap();
+        let held: Restored = log_on(&node.disk, &row);
         self.learn_logs(&held.entries);
         let ids = |entries: &[LogEntry]| -> Vec<CommandId> {
             entries.iter().map(|e| e.entry().command).collect()
@@ -1444,7 +1470,7 @@ fn row(row: u8, fired: impl Fn(&Stats) -> usize) {
         let sum = |of: &dyn Fn(&Stats) -> usize| total.iter().map(of).sum::<usize>();
         println!(
             "row {row} voters {n}: {} executed, {} crashes, {} campaigns, {} led, {} reads, {} \
-             votes ahead, {} parts, {} of its own",
+             votes ahead, {} parts, {} staged, {} of its own",
             sum(&|s| s.executed),
             sum(&|s| s.crashes),
             sum(&|s| s.campaigns),
@@ -1452,6 +1478,7 @@ fn row(row: u8, fired: impl Fn(&Stats) -> usize) {
             sum(&|s| s.reads),
             sum(&|s| s.votes_ahead),
             sum(&|s| s.parts),
+            sum(&|s| s.staged),
             sum(&fired),
         );
         assert!(sum(&fired) > 0, "row {row} voters {n}: its fault is not in");

@@ -7,6 +7,7 @@ use coord_collector::wire::{
     ReadV1, SubmitV1, decode_evidence, decode_read_answer, decode_release, read_frame, submit_frame,
 };
 use coord_collector::{KIND_EVIDENCE, KIND_RELEASE, MonotonicMillis, ReadOutcomeV1};
+use coord_consensus::frames::machine::Limits;
 use coord_consensus::frames::replica::{Replica, ReplicaConfig};
 use coord_consensus::frames::wire::{FrameMessage, Place};
 use coord_consensus::{ConfigurationIdentity, ProtocolMessage, ReplicaRole};
@@ -292,6 +293,13 @@ fn voter_over(me: u8, boot: BootId, mut applier: Applier<Journaled>) -> Voter<Jo
     let rows = read_frame_log(gated.view(), epoch(), budget).expect("the log's rows");
     let promise = read_promise(gated.view(), epoch()).expect("the promise's row");
     drop(gated);
+    let config = ReplicaConfig {
+        identity: identity(me),
+        frontend: FRONTEND,
+        capacity: 256,
+        start: executed,
+        limits: Limits::default(),
+    };
     let replica = match (rows, promise) {
         (
             Some(FrameLogRows {
@@ -302,18 +310,9 @@ fn voter_over(me: u8, boot: BootId, mut applier: Applier<Journaled>) -> Voter<Jo
             Some(promise),
         ) => {
             let at = (promise.promised, executed);
-            Replica::restore(identity(me), FRONTEND, 256, at, &log, entries, staged)
-                .expect("its own rows")
+            Replica::restore(config, at, &log, entries, staged).expect("its own rows")
         }
-        (None, None) => {
-            let config = ReplicaConfig {
-                identity: identity(me),
-                frontend: FRONTEND,
-                capacity: 256,
-                start: executed,
-            };
-            Replica::new(config, ballot(), true).expect("a voter")
-        }
+        (None, None) => Replica::new(config, ballot(), true).expect("a voter"),
         other => panic!("half of a log: {other:?}"),
     };
     let promised = replica.promised();
