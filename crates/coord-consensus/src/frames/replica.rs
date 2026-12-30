@@ -278,6 +278,7 @@ impl Replica {
         }
         if let Some(id) = through {
             self.machine.durable(id);
+            self.follow_label();
         }
         self.sends()
     }
@@ -381,6 +382,7 @@ impl Replica {
     pub fn tick(&mut self) {
         if self.boot.is_some() {
             self.machine.tick();
+            self.follow_label();
         }
     }
 
@@ -431,6 +433,10 @@ impl Replica {
             self.admitted = Some(command);
         }
         let leads = self.leads();
+        if relayed && !leads {
+            // Whatever it knows of the command, it answers for none.
+            return self.refuse(command, SubmissionRefusal::NotLeading);
+        }
         if let Some(at) = self.machine.position_of(&command) {
             return if leads && client {
                 self.present_again(at, retry_key, name.admission)
@@ -439,9 +445,6 @@ impl Replica {
             };
         }
         if !leads {
-            if relayed {
-                return self.refuse(command, SubmissionRefusal::NotLeading);
-            }
             // Rule 5. It votes only from the fast set, and only below a bound.
             let _ = self.machine.take_ahead(entry);
             return Vec::new();
@@ -502,7 +505,11 @@ impl Replica {
         self.next().map(|entry| entry.entry().command)
     }
 
+    /// Nothing, once the voter has to stop.
     fn next(&self) -> Option<&LogEntry> {
+        if self.stopped().is_some() {
+            return None;
+        }
         let ready = self.machine.decided().min(self.machine.given());
         self.machine.entries().get(..ready)?.get(self.executed)
     }
@@ -588,7 +595,7 @@ impl Replica {
 
     /// Rule 12: whether it confirms a read at the ballot.
     pub fn confirms(&self, ballot: &Ballot) -> bool {
-        self.machine.promised() == *ballot
+        self.machine.confirms(ballot)
     }
 
     /// The configuration at the ballot whose Sync it installed last.
@@ -649,6 +656,21 @@ impl Replica {
     /// How many commands it proposed for clients.
     pub const fn entered(&self) -> u64 {
         self.entered
+    }
+
+    /// Whether it was booted: it takes nothing before that.
+    pub const fn booted(&self) -> bool {
+        self.boot.is_some()
+    }
+
+    /// The Sync that it is fetching the log of ([`Machine::held_sync`]).
+    pub fn held_sync(&self) -> Option<(Ballot, &BTreeMap<ReplicaId, CountedStore>)> {
+        self.machine.held_sync()
+    }
+
+    /// Gives up that Sync: it names another store than its leader's.
+    pub fn refuse_held_sync(&mut self) {
+        self.machine.refuse_held_sync();
     }
 
     /// The next admitted request came to this voter alone, so it is refused if

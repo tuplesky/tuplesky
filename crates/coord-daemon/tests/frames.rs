@@ -368,6 +368,9 @@ impl Cluster {
             let answer = decode_read_answer(&frame(bytes)).expect("a read answer");
             self.reads.push(answer.outcome);
         }
+        if let Machine::Frame(replica) = self.voters[from].node().machine() {
+            assert_eq!(replica.quorum().ballot(), replica.machine().label());
+        }
         let provenance = self.voters[from].provenance();
         for (to, frame) in out.peer {
             let to = usize::from(to.replica.0[0]);
@@ -528,9 +531,11 @@ fn commands_execute_everywhere_and_are_released_once() {
     let out = w.voters[0].pump_reads(MonotonicMillis::ZERO);
     w.carry(0, out);
     assert_eq!(w.released[&command(7)].1, 2);
-    // A follower that a submission was relayed to says that it does not lead.
+    // A follower that a submission was relayed to says that it does not lead,
+    // whether its log has the command or not.
     w.submit(21, &[2], true);
-    assert_eq!(w.refused, [command(21)]);
+    w.submit(7, &[2], true);
+    assert_eq!(w.refused, [command(21), command(7)]);
 }
 
 /// Rule 12: a read waits for what the log had when it came, and for a majority
@@ -726,6 +731,124 @@ fn a_voter_whose_decisions_differ_stops() {
         .and_then(|_| voter.flush());
     let error = stopped.expect_err("it stops").to_string();
     assert!(error.contains("Decided"), "{error}");
+}
+
+/// A voter that has to stop executes nothing more, though its turn had come.
+#[test]
+fn a_voter_that_stops_executes_nothing() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.submit(2, &ALL, false);
+    let start = w.voters[1].node().machine().executed_through();
+    loop {
+        w.flush(0);
+        w.flush(2);
+        while w.deliver() {}
+        if w.executed(0).len() == 2 {
+            break;
+        }
+        // Voter 1 gives out its rows, and does not execute.
+        let out = w.voters[1].flush().expect("flushed");
+        w.carry(1, out);
+    }
+    while w.voters[1].node().machine().next_executable().is_none() {
+        let out = w.voters[1].flush().expect("flushed");
+        w.carry(1, out);
+        while w.deliver() {}
+    }
+    let voter = &mut w.voters[1];
+    let bad = ProtocolMessage::FrameLog(FrameMessage::Decided {
+        ballot: ballot(),
+        through: Place {
+            position: start,
+            digest: Digest32([9; 32]),
+        },
+    });
+    let from = PeerProvenance::from_local_voter(r(0), inc());
+    assert!(voter.on_peer(from, bad.encode()).is_err());
+    assert_eq!(voter.node().machine().next_executable(), None);
+}
+
+fn campaign_of(w: &Cluster, i: usize, number: u64) -> (PeerProvenance, Ballot, Vec<u8>) {
+    let machine = w.voters[i].node().machine();
+    let ballot = Ballot {
+        epoch: epoch(),
+        number,
+        leader: r(i as u8),
+    };
+    let asks = ProtocolMessage::NewLeader {
+        ballot,
+        executed: machine.executed_through(),
+        store: machine.identity().store,
+    };
+    let from = PeerProvenance::from_local_voter(r(i as u8), inc());
+    (from, ballot, asks.encode())
+}
+
+/// A leader promises a higher ballot once its own log is durable. The voter
+/// follows in that flush, before the promise's row is given out.
+#[test]
+fn a_voter_follows_a_promise_that_waited_for_its_log() {
+    let mut w = Cluster::new();
+    w.submit(1, &[0], false);
+    let (from, asked, asks) = campaign_of(&w, 2, 1);
+    let out = w.voters[0].on_peer(from, asks).expect("driven");
+    w.carry(0, out);
+    assert_eq!(w.voters[0].node().machine().promised(), ballot());
+    assert_eq!(w.voters[0].ballot(), ballot());
+    let out = w.voters[0].flush().expect("flushed");
+    w.carry(0, out);
+    assert_eq!(w.voters[0].node().machine().promised(), asked);
+    assert_eq!(w.voters[0].ballot(), asked);
+}
+
+/// A Sync whose log is still on its way is given up when its leader turns out to
+/// have another store than it counted for itself (task-d121, C4).
+#[test]
+fn a_sync_on_its_way_is_refused_for_another_store() {
+    let mut w = Cluster::new();
+    w.down = Some(0);
+    w.submit(1, &[1, 2], false);
+    w.settle();
+    w.campaign(1);
+    w.settle();
+    w.submit(2, &[1, 2], false);
+    w.settle();
+    w.campaign(2);
+    w.settle();
+    assert!(w.voters[2].leads());
+    w.down = None;
+    // The Sync comes, and what it asks for does not.
+    let held = |w: &Cluster| match w.voters[0].node().machine() {
+        Machine::Frame(replica) => replica.held_sync().map(|(ballot, _)| ballot),
+        _ => unreachable!(),
+    };
+    let out = w.voters[2].resend_proposals().expect("resent");
+    w.carry(2, out);
+    w.flush(2);
+    while held(&w).is_none() {
+        assert!(w.deliver(), "no Sync came");
+    }
+    let ballot = held(&w).unwrap();
+    w.peers.clear();
+    let machine = w.voters[2].node().machine();
+    let report = ProtocolMessage::FrameLog(FrameMessage::Report {
+        ballot: Ballot {
+            number: ballot.number + 1,
+            leader: r(0),
+            ..ballot
+        },
+        replica: r(2),
+        store: StoreInstanceId([0x77; 16]),
+        label: ballot,
+        executed: machine.executed_through(),
+        log: None,
+    });
+    let from = PeerProvenance::from_local_voter(r(2), inc());
+    let out = w.voters[0].on_peer(from, report.encode()).expect("driven");
+    w.carry(0, out);
+    assert_eq!(held(&w), None);
 }
 
 /// Every voter restarts from its store. Nobody leads until one campaigns, and

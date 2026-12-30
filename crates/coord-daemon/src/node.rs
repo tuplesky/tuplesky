@@ -184,7 +184,7 @@ impl Machine {
         match self {
             Machine::Leader(l) => l.takes_admission(),
             Machine::Follower(f) => f.takes_admission(),
-            Machine::Frame(_) => true,
+            Machine::Frame(m) => m.booted(),
         }
     }
 
@@ -762,7 +762,7 @@ impl Machine {
             Machine::Follower(m) => {
                 m.quorum().ballot() == *ballot && m.ballots().synced() == *ballot
             }
-            Machine::Frame(m) => m.confirms(ballot) && m.quorum().ballot() == *ballot,
+            Machine::Frame(m) => m.promised() == *ballot && m.quorum().ballot() == *ballot,
         }
     }
 
@@ -1330,10 +1330,11 @@ impl<P: Persistence> Node<P> {
         from: coord_types::ids::ReplicaId,
         incarnation: coord_types::ids::ReplicaIncarnation,
         message: coord_consensus::ProtocolMessage,
-    ) {
+    ) -> Result<(), DriveError> {
         if let Machine::Frame(m) = self.machine_mut() {
             m.hear(from, incarnation, message);
         }
+        self.check_frame()
     }
 
     /// A machine in frame ballots that has stopped takes no further step: two
@@ -2456,22 +2457,22 @@ impl<P: Persistence> Node<P> {
     /// A leader's saved Sync is checked when it steps down, before the
     /// follower it becomes replays it (`change_role`).
     fn refuse_held_syncs(&mut self) -> Result<(), DriveError> {
-        let Some(Machine::Follower(follower)) = self.machine.as_mut() else {
-            return Ok(());
-        };
         let Some(stores) = self.peer_stores.as_mut() else {
             return Ok(());
         };
-        let held: Vec<_> = follower
-            .held_syncs()
-            .filter_map(|decision| {
-                let leader = decision.ballot.leader;
-                decision
-                    .counted
-                    .get(&leader)
-                    .map(|own| (decision.ballot, leader, own.incarnation, own.store))
-            })
-            .collect();
+        let leader_store = |(ballot, counted): (Ballot, &std::collections::BTreeMap<_, _>)| {
+            let own: &coord_consensus::CountedStore = counted.get(&ballot.leader)?;
+            Some((ballot, ballot.leader, own.incarnation, own.store))
+        };
+        let held: Vec<_> = match self.machine.as_ref() {
+            Some(Machine::Follower(follower)) => follower
+                .held_syncs()
+                .filter_map(|decision| leader_store((decision.ballot, &decision.counted)))
+                .collect(),
+            // One whose log is still on its way.
+            Some(Machine::Frame(m)) => m.held_sync().and_then(leader_store).into_iter().collect(),
+            _ => return Ok(()),
+        };
         let applier = &self.applier;
         for (ballot, leader, incarnation, store) in held {
             let refused = stores
@@ -2484,7 +2485,11 @@ impl<P: Persistence> Node<P> {
                 )
                 .map_err(DriveError::Engine)?;
             if refused.is_some() {
-                follower.refuse_held_sync(ballot);
+                match self.machine.as_mut() {
+                    Some(Machine::Follower(follower)) => follower.refuse_held_sync(ballot),
+                    Some(Machine::Frame(m)) => m.refuse_held_sync(),
+                    _ => {}
+                }
             }
         }
         Ok(())
