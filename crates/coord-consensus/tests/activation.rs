@@ -11098,6 +11098,80 @@ fn a_selection_reproposes_what_an_older_sync_names(held_nothing: bool) {
     assert!(campaign.binding().is_some());
 }
 
+/// A candidate asks for no payload on account of a proposal held from an
+/// earlier ballot, where its own selection has what it needs of the command
+/// (review of #487). It would drop the answer, count it, and ask again at once
+/// until its ballot was active. It asks again once the campaign is lost.
+#[test]
+fn a_candidate_asks_for_no_payload_of_a_held_proposal_its_selection_overrides() {
+    let (b1, b2, b3) = (ballot(1, 0), ballot(2, 0), ballot(3, 1));
+    for selected_nothing in [false, true] {
+        let (mut f, d) = follower_with_x_promised(b1);
+        let facts = f.payload(&d).unwrap().admission_digest();
+        // Not here, so what is ordered after it is held.
+        let e = admission(2, 2).0;
+        let sync = SyncDecision {
+            ballot: b1,
+            source_ballot: ballot(0, 0),
+            entries: BTreeMap::new(),
+            reproposed: BTreeSet::from([d]),
+            counted: Default::default(),
+            nothing: Default::default(),
+        };
+        drive_durable(&mut f, peer_event(r(0), ProtocolMessage::Sync(sync)));
+        let proposal = coord_consensus::FastAck {
+            replica: r(0),
+            ballot: b1,
+            command: d,
+            deps: vec![e],
+            paths: Vec::new(),
+            path: coord_consensus::empty_path(),
+            admission: Digest32([7; 32]),
+            seqnum: Some(1),
+        };
+        drive_durable(
+            &mut f,
+            peer_event(r(0), ProtocolMessage::Proposal(proposal)),
+        );
+        // Its turn has come, so it is asked for first.
+        let committed = ProtocolMessage::Committed {
+            ballot: b1,
+            through: 1,
+        };
+        drive_durable(&mut f, peer_event(r(0), committed));
+        assert_eq!(f.missing_payloads(), [d]);
+
+        let admission = if selected_nothing {
+            coord_consensus::NOTHING_ADMISSION
+        } else {
+            facts
+        };
+        let report = coord_consensus::ReportEntry {
+            admission: Some(admission),
+            ..accepted_entry(d, &[])
+        };
+        campaign_with_report(&mut f, b2, b3, vec![report]);
+        let campaign = f.campaign_state().expect("campaigning");
+        assert!(campaign.binding().is_some());
+        let named = campaign.decision().unwrap().entries[&d].admission;
+        assert_eq!(named, Some(admission));
+        assert!(f.missing_payloads().is_empty());
+        assert_eq!(f.missing_payload_count(1), 0);
+        let asks = f.payload_asks();
+        f.request_payloads(r(0));
+        assert_eq!(f.payload_asks(), asks);
+
+        let promise = ProtocolMessage::NewLeader {
+            ballot: ballot(4, 0),
+            executed: ExecutionPosition::ZERO,
+            store: coord_types::ids::StoreInstanceId([0; 16]),
+        };
+        drive_durable(&mut f, peer_event(r(0), promise));
+        assert!(f.campaign_state().is_none());
+        assert_eq!(f.missing_payloads(), [d]);
+    }
+}
+
 /// Gemini on #487: a Sync whose marker is durable after a higher promise
 /// overtook it supersedes the proposals held of its commands from an earlier
 /// ballot, and the facts an earlier Sync named, as one that activates does.

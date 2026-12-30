@@ -3583,9 +3583,7 @@ impl Follower {
         // command the leader proposed out of its own scheduler has no
         // submission coming at all.
         let mut out: Vec<CommandId> = self
-            .sync_missing()
-            .chain(self.history.adopted_lacking.iter())
-            .chain(self.held_missing())
+            .followed_missing()
             .copied()
             .chain(self.campaign_missing())
             .collect();
@@ -3623,12 +3621,11 @@ impl Follower {
             .sync_pending
             .keys()
             .filter(|c| {
-                !self.history.payloads.contains_key(c)
-                    && !carries_nothing(&self.sync_pending, c)
-                    && !self.selection_has(c)
+                !self.history.payloads.contains_key(c) && !carries_nothing(&self.sync_pending, c)
             })
             .chain(self.history.adopted_lacking.iter())
             .chain(self.held_missing())
+            .filter(|c| !self.selection_has(c))
             .copied()
             .chain(
                 self.sync_pending
@@ -3658,9 +3655,7 @@ impl Follower {
             seen.len() >= limit
         };
         if limit == 0
-            || self.sync_missing().any(&mut note)
-            || self.history.adopted_lacking.iter().any(&mut note)
-            || self.held_missing().any(&mut note)
+            || self.followed_missing().any(&mut note)
             || self.campaign_missing_iter().any(|c| note(&c))
         {
             return limit;
@@ -4855,6 +4850,19 @@ impl Follower {
         history.note_sync_all(&waiting);
     }
 
+    /// The commands whose payload is missing on a ballot's account that this
+    /// replica follows: pending a Sync's installation, adopted or held.
+    ///
+    /// Not one that its own standing selection carries and needs no payload
+    /// of: the selection comes first (`sought`), so an answer would be
+    /// dropped. Each is asked for again if the campaign is lost.
+    fn followed_missing(&self) -> impl Iterator<Item = &CommandId> {
+        self.sync_missing()
+            .chain(self.history.adopted_lacking.iter())
+            .chain(self.held_missing())
+            .filter(|c| !self.selection_has(c))
+    }
+
     /// The commands pending a Sync's installation that this replica lacks
     /// a payload for or holds under other facts than the selection names,
     /// read from the indexes `note_sync` keeps (task-d109), and from the
@@ -4882,15 +4890,11 @@ impl Follower {
             .flat_map(|d| d.entries.iter())
             .filter(|(c, e)| e.admission.is_some() && self.sync_pending.contains_key(c))
             .map(|(c, _)| c);
-        self.history
-            .sync_lacking
-            .iter()
-            .filter(|c| !self.selection_has(c))
-            .chain(
-                selected
-                    .chain(self.history.sync_refacts.iter())
-                    .filter(|c| self.sync_pending.contains_key(c) && self.awaits_selected_facts(c)),
-            )
+        self.history.sync_lacking.iter().chain(
+            selected
+                .chain(self.history.sync_refacts.iter())
+                .filter(|c| self.sync_pending.contains_key(c) && self.awaits_selected_facts(c)),
+        )
     }
 
     /// The held proposals whose payload this replica lacks or must
@@ -5122,6 +5126,7 @@ impl Follower {
         let through = self.leader_committed;
         let mut due: Vec<(u64, CommandId)> = self
             .held_missing()
+            .filter(|c| !self.selection_has(c))
             .filter_map(|c| self.held.get(c).map(|h| (c, h)))
             .filter(|(_, h)| {
                 through.is_some_and(|t| h.proposal.seqnum.is_some_and(|s| s <= t))
@@ -7636,7 +7641,7 @@ impl Follower {
     }
 
     /// Whether the standing selection carries `command` and needs no payload
-    /// of it: none is asked for on the account of an older Sync's entry.
+    /// of it.
     fn selection_has(&self, command: &CommandId) -> bool {
         self.selection_of(command).is_some() && !self.selection_lacks(command)
     }
