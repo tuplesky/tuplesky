@@ -238,9 +238,9 @@ ExecuteFrame(v) ==
 
 \* What today's rules select from Q's reports after the executed order e. An
 \* entry is what the newest label accepted, or a commit of any per-command
-\* label, the candidate's own of this moment included. The other commands that Q holds, and one that an entry only names, are
-\* proposed again.
-Entries(b, Q, e) ==
+\* label, the candidate's own of this moment included. The other commands that Q
+\* holds, and one that an entry only names, are proposed again.
+Reported(b, Q, e) ==
     LET r == rep[b]
         src == Max({r[v].lab : v \in Q})
         cmd == {v \in Q : kind[r[v].lab] = "cmd"}
@@ -248,7 +248,8 @@ Entries(b, Q, e) ==
                  \union (IF "old-frame" \in Broken
                          THEN UNION {{Rec(r[v].log, c) : c \in In(r[v].log)} : v \in Q \ cmd}
                          ELSE {})
-    IN {x \in all \union com[LeaderOf(b)] : x[1] \notin In(e)}
+    IN {x \in all : x[1] \notin In(e)}
+Entries(b, Q, e) == Reported(b, Q, e) \union {x \in com[LeaderOf(b)] : x[1] \notin In(e)}
 Again(b, Q, e, E) ==
     LET r == rep[b] IN
     (UNION {Of(r[v].acc) \union r[v].kno : v \in {v \in Q : kind[r[v].lab] = "cmd"}}
@@ -457,13 +458,14 @@ AlwaysExact ==
             IN Cardinality(Q) >= Maj /\ LeaderOf(b) \in Q /\ kind[src] = "cmd" =>
                 \/ Exact(e, E, Again(b, Q, e, E)) # {}
                 \/ Cardinality({v \in Voters : prom[v] > b}) >= Maj
-\* With an order for each, which a pulled commit denies.
+\* With an order for each, from the reports alone, which a pulled commit in one of
+\* them denies.
 AlwaysAnOrder ==
     \A b \in Ballots : camp[b] =>
         \A Q \in SUBSET {v \in Voters : rep[b][v].on} :
             LET src == Max({rep[b][v].lab : v \in Q})
-                e == Longest({rep[b][v].exe : v \in Q} \union {exe[LeaderOf(b)]})
-                E == Entries(b, Q, e)
+                e == Longest({rep[b][v].exe : v \in Q})
+                E == Reported(b, Q, e)
             IN Cardinality(Q) >= Maj /\ LeaderOf(b) \in Q /\ kind[src] = "cmd" =>
                 Layouts(e, E, Again(b, Q, e, E)) # {}
 
@@ -474,12 +476,12 @@ AlwaysAnOrder ==
 \* command proposed again.
 FrameAt(b) == kind[b] = "frame" /\ DecidedLog(b) = slog[b]
 NoExecutedStart == ~\E b \in Ballots : FrameAt(b) /\ st[b] > 0 /\ Len(slog[b]) > st[b]
-\* The same with an entry that was committed, executed by nobody before, and depends
-\* on a command that is proposed again.
-NoWaitingEntry ==
+\* The same with an entry that was committed and executed by nobody before, right
+\* after the entry that it depends on.
+NoCarriedCommit ==
     ~\E a, b \in Ballots : \E x \in DecidedCmds(a) :
-        /\ a < b /\ FrameAt(b) /\ st[b] > 0 /\ x[1] \in ent[b]
-        /\ x[2] \in In(Past(slog[b], st[b])) \ ent[b]
+        /\ a < b /\ FrameAt(b) /\ st[b] > 0
+        /\ {x[1], x[2]} \subseteq ent[b] \intersect In(Past(slog[b], st[b]))
 \* A per-command ballot decides after a frame ballot that no majority installed.
 NoCommandAfterFrame ==
     ~\E a, b \in Ballots : a < b /\ kind[a] = "frame" /\ kind[b] = "cmd" /\ DecidedCmds(b) # {}
