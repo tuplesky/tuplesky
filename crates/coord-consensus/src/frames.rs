@@ -14,8 +14,10 @@ use coord_types::identity::{Digest32, HashDomain};
 use vstd::prelude::*;
 
 pub mod count;
+pub mod rows;
 pub mod select;
 pub mod voter;
+pub mod wire;
 
 #[cfg(verus_keep_ghost)]
 pub mod proof;

@@ -2,7 +2,7 @@
 
 **Status:** Index of the plan. The task specifications are in two files, one for open work and one for finished work.  
 **Companion:** [TupleSky implementation design](tuplesky-design.md).  
-**Scope:** 272 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
+**Scope:** 273 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
 
 | File | What it holds |
 |---|---|
@@ -353,6 +353,7 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d178"></a>[task-d178](../archive/tuplesky-alpha-prs-plan.md#task-d178) | Write a carried row as the Sync marker in flight leaves it | task-d11, task-d90 |
 | <a id="task-d179"></a>[task-d179](../archive/tuplesky-alpha-prs-plan.md#task-d179) | End a voter's wait for one ahead that is lost | task-d10, task-d33, task-d81 |
 | <a id="task-d180"></a>[task-d180](../archive/tuplesky-alpha-prs-plan.md#task-d180) | TIP-0003 F1: the frame log's rules as proved code, without a caller | None |
+| <a id="task-d181"></a>[task-d181](../archive/tuplesky-alpha-prs-plan.md#task-d181) | TIP-0003 F2: the frame log's messages and rows, read and not written | task-d180 |
 
 ## Gate checklist and deferred work
 

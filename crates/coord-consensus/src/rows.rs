@@ -255,7 +255,7 @@ fn envelope_at<T: Serialize>(
     StoreEnvelopeV1::encode_value(kind, schema_version, value, what)
 }
 
-fn envelope<T: Serialize>(
+pub(crate) fn envelope<T: Serialize>(
     kind: u16,
     value: &T,
     what: &'static str,
@@ -286,7 +286,7 @@ fn decode_exact<T: for<'de> Deserialize<'de>>(
     Ok(value)
 }
 
-fn unwrap<T: for<'de> Deserialize<'de>>(
+pub(crate) fn unwrap<T: for<'de> Deserialize<'de>>(
     kind: u16,
     bytes: &[u8],
     what: &'static str,
@@ -985,6 +985,18 @@ mod tests {
                 ack_through: u64::MAX,
             };
             fitting(payload_update(&command, &record));
+            // Alone in a row of the frame log (TIP-0003).
+            let alone = crate::frames::rows::EntriesRowV1 {
+                before: Digest32([9; 32]),
+                accepted: Some(Ballot {
+                    epoch: ConfigurationEpoch::MAX,
+                    number: u64::MAX,
+                    leader: ReplicaId([7; 16]),
+                }),
+                entries: alloc::vec![crate::frames::wire::LogEntry::Command(record)],
+            };
+            let after = coord_types::ids::ExecutionPosition::ZERO;
+            fitting(crate::frames::rows::entries_update(epoch, after, &alone));
         }
         assert_eq!(beyond, [3_092, 2_582]);
 

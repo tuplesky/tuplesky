@@ -7657,7 +7657,9 @@ impl Follower {
             | ProtocolMessage::FeaturePrepare { .. }
             | ProtocolMessage::FeaturePrepared { .. }
             | ProtocolMessage::FeatureActivated { .. }
-            | ProtocolMessage::FeatureHeld { .. } => Vec::new(),
+            | ProtocolMessage::FeatureHeld { .. }
+            // Phase F3's (TIP-0003): nothing sends one yet.
+            | ProtocolMessage::FrameLog(_) => Vec::new(),
         }
     }
 

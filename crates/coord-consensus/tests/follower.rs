@@ -4,6 +4,8 @@
 //! appear; dependency-phase guards are explicit; equal direct dependencies
 //! are not a learning proof.
 
+mod support;
+
 use std::collections::BTreeSet;
 
 use coord_consensus::{
@@ -4156,4 +4158,20 @@ fn every_command_a_follower_initializes_conflicts_under_the_one_conservative_key
         f.table().record(&c2).unwrap().deps.contains(&c1),
         "requests on two logical keys conflict"
     );
+}
+
+/// A build that decodes a frame ballot's messages and has no machine for them
+/// (TIP-0003 phase F2) does nothing with one: no effect, no complaint, and no
+/// change.
+#[test]
+fn a_frame_ballots_messages_change_nothing() {
+    let mut machine = booted(2);
+    let before = format!("{machine:?}");
+    let messages = support::frame_messages();
+    assert_eq!(messages.len(), 9);
+    for message in messages {
+        let effects = machine.step(peer(1, message.clone()));
+        assert!(effects.is_empty(), "{message:?}: {effects:?}");
+        assert_eq!(format!("{machine:?}"), before, "{message:?}");
+    }
 }

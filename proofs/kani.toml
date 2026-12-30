@@ -388,6 +388,10 @@ fails = [
     "harnesses::a_transition_encodes",
     "harnesses::a_feature_record_encodes",
     "harnesses::a_refusal_encodes",
+    "harnesses::a_place_encodes",
+    "harnesses::a_log_entry_encodes",
+    "harnesses::a_log_report_encodes",
+    "harnesses::a_frame_message_encodes",
     "harnesses::a_message_encodes_1",
     "harnesses::a_message_encodes_2",
     "harnesses::a_message_encodes_3",
@@ -596,6 +600,45 @@ new = """
         #[serde(serialize_with = "crate::refuse")]
 """
 
+[[mutant.edit]]
+file = "crates/coord-consensus/src/frames/wire.rs"
+old = """
+pub struct Place {
+"""
+new = """
+pub struct Place {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/frames/wire.rs"
+old = """
+    Command(PayloadRecordV1),
+"""
+new = """
+    Command(#[serde(serialize_with = "crate::refuse")] PayloadRecordV1),
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/frames/wire.rs"
+old = """
+pub struct LogReport {
+"""
+new = """
+pub struct LogReport {
+    #[serde(serialize_with = "crate::refuse")]
+"""
+
+[[mutant.edit]]
+file = "crates/coord-consensus/src/frames/wire.rs"
+old = """
+    Decided {
+"""
+new = """
+    Decided {
+        #[serde(serialize_with = "crate::refuse")]
+"""
+
 [[mutant]]
 name = "a-digest-of-what-does-not-encode"
 what = "a report's and a page's digest take their entries through a serializer that refuses"
@@ -661,6 +704,9 @@ fails = [
     "harnesses::counted_stores_encode",
     "harnesses::a_command_record_or_none_encodes",
     "harnesses::caught_up_entries_encode",
+    "harnesses::digests_encode",
+    "harnesses::log_entries_encode",
+    "harnesses::a_log_report_or_none_encodes",
 ]
 
 [[mutant.edit]]

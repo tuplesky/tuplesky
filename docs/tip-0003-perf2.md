@@ -1,6 +1,6 @@
 # TIP-0003: One Log per Domain, Decided by Frame
 
-**Status:** Accepted by the owner on 2026-12-30, as [Section 9](#9-decisions-for-the-owner) recommends. The numbers of [the F3 gate](#the-f3-gate) are still open. Phase F1 is built: the rules as pure code with no caller, proved to take the steps below ([notes](tip-0003-f1-notes.md)). F2 is next.  
+**Status:** Accepted by the owner on 2026-12-30, as [Section 9](#9-decisions-for-the-owner) recommends. The numbers of [the F3 gate](#the-f3-gate) are still open. Phase F1 is built: the rules as pure code with no caller, proved to take the steps below ([notes](tip-0003-f1-notes.md)). Phase F2 is built too: the messages and rows, which a build reads and nothing sends or writes ([notes](tip-0003-f2-notes.md)). F3 is next.  
 **Tracking issue:** [tuplesky/tuplesky#481](https://github.com/tuplesky/tuplesky/issues/481) (milestone 2)  
 **Builds on:** [the batching rule](design/tuplesky-batching-rule.md), Section 10 (the frame as the unit of decision, agreed 2026-11-13), and [TIP-0001](tip-0001-perf.md)  
 **Notes:** what the work finds goes in `docs/tip-0003-<phase>-notes.md`, one file a phase: [milestone 2](tip-0003-m2-notes.md), [phase F0](tip-0003-f0-notes.md)
@@ -59,7 +59,7 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
    - **The first leader of a domain waits once.** Nobody bound its ballot (rule 9), and `coordd` starts it as the leader again when it finds its store unused. Such a start cannot tell that it sent frames before it crashed. So it sends no frame before a row of its own leadership is durable, as today (task-d98, [design 4.8](design/tuplesky-design.md#s4-8), condition 4).
 3. **A follower** at the ballot takes a frame if it starts where the follower's log ends or within it, and the two logs agree at the last position that both have. To see that, the follower chains the frame's entries from the digest at the frame's start. If they differ there, it takes nothing of the frame and acknowledges nothing.
    - **Agreeing where the frame starts is not enough.** A follower can catch up with what a later ballot decided while it still follows the old one. A late frame of the old ballot may then start where the two agree, and differ from what the follower executed.
-   - **What it writes:** one row, the frame as received. If the frame ends within the log, the log stays as it is.
+   - **What it writes:** one row, with what its log lacks of the frame: all of it as received, unless the frame starts within the log. If the frame ends within the log, the log stays as it is.
    - **What it acknowledges:** the frame's end, once that is durable. One acknowledgement covers all before it.
 4. **The tail after a frame.** If the frame agrees with the tail, the follower drops from the tail what the frame covers. The row then names the range and carries no payload again. If they disagree, the whole tail goes, and the row carries the frame's payloads and facts.
 5. **The fast path.** A follower in the fast set that gets a command from its collector first puts it at the end of its tail, unless it knows the command already: from its log, its tail, what it executed or the retry window, under any admission facts. It votes for the digest of its whole log through that command once that is durable. A command is decided fast when the leader's durable log and every other fast-set member's vote have the same digest at its position.
@@ -163,7 +163,7 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 
 **What the feature needs,** carried over from the batching rule's Section 10.7:
 - **`FrameLog` requires `BatchedRound`, which requires `AnswerOnRelease` (R8).** A frame ballot sends no per-command votes, so a collector that counts them would never answer.
-- **Every decoder is listed by role (R9),** in F2's change. Task-d99 counts voters, not frontends, so F2 says for each new kind who reads it, and activation waits for each role on that list.
+- **Every decoder is listed by role (R9),** in F2's change. Task-d99 counts voters, not frontends, so F2 says for each new kind who reads it, and activation waits for each role on that list. It is voters alone ([F2's notes](tip-0003-f2-notes.md#who-reads-what)).
 - **A build knows the feature only from the change that completes F5.** Activation is one-way, and until then a domain can neither trim nor change voters. The simulator, the tests and the measured builds turn it on by themselves.
 - **The name:** in Section 10.7 `FrameLog` was the dark step and `FrameDecision` the one that decides. Here there is one feature, and it decides.
 
@@ -211,7 +211,7 @@ Each has its own changes and notes file. No phase starts paid runs.
 |---|---|---|
 | **F0** | This document, the model and the proof | The owner accepts it |
 | **F1** | The log, the vote count and rule 8 as pure code, proved to do what the model's steps do. No caller | The proof covers each function, and its mutants fail |
-| **F2** | Journal and wire kinds, readers only: the frame row, the marker, the report, the frame request. Format version and decoders one release ahead of writers | Old and new builds read each other's stores and streams |
+| **F2** | Journal and wire kinds, readers only: the frame row, the marker, the report, the frame request. Decoders one release ahead of writers | Old and new builds read each other's stores and streams |
 | **F3** | The machine in frame ballots, behind the feature: leader, follower, takeover, catch-up, reads. The simulator starts domains at a frame ballot, and its traces are checked against the model | The simulator's rows and the crash matrix pass at three and five voters |
 | **F3 gate** | One pair of F3's build against today's branch, and milestone 2's runs beside it | [The gate below](#the-f3-gate) |
 | **F4** | The first frame ballot with its model and proof, mixed versions, and a voter that joins across it | The layout's own cases pass: with an executed start, a commit nobody executed, and an entry E that depends on a command D proposed again, the log goes on with the commit, D and E in dependency order, each once. Jepsen, LazyFS and the activation under load pass |

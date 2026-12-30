@@ -2898,6 +2898,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** New code that nothing calls. No change to what runs, to anything durable or to the wire. `HashDomain::FrameLog` is new and unused.
 
+<a id="task-d181"></a>
+### task-d181: TIP-0003 F2: the frame log's messages and rows, read and not written
+
+**Prerequisites:** task-d180.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Sections 3, 7 and 8. What was decided on the way is in [its notes](../tip-0003-f2-notes.md).
+
+**Why.** A build that sends or writes a new kind may only run beside builds that already read it. So the readers come a release before phase F3's machine and F4's activation.
+
+**Implement.** `coord-consensus`'s `frames::wire`: the messages of a frame ballot, in one appended `ProtocolMessage` variant. `frames::rows`: the entries row, the staged row and the log row of `protocol_v1`, and `restore`, which puts a voter's log together from them. The notes list who decodes each, by role.
+
+**Acceptance:** Frozen bytes for every kind; the rows give back the log after each step of random runs; damaged rows are refused; today's machines, recovery and trimming leave the new kinds alone.
+
+**Review boundary:** Nothing sends or writes a new kind. No older encoding changes.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

@@ -5,6 +5,8 @@
 //! acceptance guard's own case is in `leader.rs`'s unit tests);
 //! a higher promise stops proposing; votes are collected, never learned.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -1398,4 +1400,20 @@ fn every_command_conflicts_under_the_one_conservative_key() {
         leader.table().record(&c2).unwrap().deps.contains(&c1),
         "requests on two logical keys conflict"
     );
+}
+
+/// A build that decodes a frame ballot's messages and has no machine for them
+/// (TIP-0003 phase F2) does nothing with one: no effect, no complaint, and no
+/// change.
+#[test]
+fn a_frame_ballots_messages_change_nothing() {
+    let mut machine = booted();
+    let before = format!("{machine:?}");
+    let messages = support::frame_messages();
+    assert_eq!(messages.len(), 9);
+    for message in messages {
+        let effects = machine.step(peer(1, message.clone()));
+        assert!(effects.is_empty(), "{message:?}: {effects:?}");
+        assert_eq!(format!("{machine:?}"), before, "{message:?}");
+    }
 }
