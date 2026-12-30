@@ -2975,7 +2975,7 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Acceptance:** Every row passes at both sizes with its own fault in it, or the notes say why it has no counterpart. The traces are behaviours of the model. With a guard taken out of the machine, the model refuses the trace.
 
-**Review boundary:** Tests, the trace check and CI. The machine does not change.
+**Review boundary:** Tests, the trace check and CI. The machine changes in one thing: a voter asked again for its report sends the one it made for that promise ([F3 notes](../tip-0003-f3-notes.md#the-fault-rows)).
 
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it

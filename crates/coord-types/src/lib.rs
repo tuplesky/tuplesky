@@ -32,6 +32,7 @@
 #![warn(missing_docs)]
 extern crate alloc;
 
+pub mod byte_string;
 pub mod config_v1;
 pub mod error;
 pub mod formats;

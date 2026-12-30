@@ -544,6 +544,12 @@ impl Machine {
         &self.bytes
     }
 
+    /// The names of [`Machine::entries`], which the log keeps. To take one from an
+    /// entry hashes its payload.
+    pub fn names(&self) -> &[Entry] {
+        self.log.log().entries()
+    }
+
     /// How many of [`Machine::entries`] are decided: what it may execute.
     pub fn decided(&self) -> usize {
         self.log.decided()
@@ -621,11 +627,18 @@ impl Machine {
     /// Rules 1 and 2: the leader puts a command at the end of its log. Its frame
     /// leaves with the turn. It is refused as a gap if there is no room.
     pub fn propose(&mut self, entry: LogEntry) -> Result<usize, Refusal> {
+        let name = entry.entry();
+        self.propose_named(name, entry)
+    }
+
+    /// The same, for a caller that has the entry's name.
+    pub(crate) fn propose_named(&mut self, name: Entry, entry: LogEntry) -> Result<usize, Refusal> {
+        debug_assert_eq!(name, entry.entry());
         let ballot = self.leads().ok_or(Refusal::Leads)?;
         if !self.has_room() {
             return Err(Refusal::Gap);
         }
-        let end = self.log.propose(&ballot, entry.entry())?;
+        let end = self.log.propose(&ballot, name)?;
         self.bytes.push(entry);
         Ok(end)
     }
@@ -633,6 +646,17 @@ impl Machine {
     /// Rule 5: a fast-set follower takes a command before its frame. Its vote
     /// leaves once the turn's rows are durable.
     pub fn take_ahead(&mut self, entry: LogEntry) -> Result<usize, Refusal> {
+        let name = entry.entry();
+        self.take_ahead_named(name, entry)
+    }
+
+    /// The same, for a caller that has the entry's name.
+    pub(crate) fn take_ahead_named(
+        &mut self,
+        name: Entry,
+        entry: LogEntry,
+    ) -> Result<usize, Refusal> {
+        debug_assert_eq!(name, entry.entry());
         let label = self.log.label();
         if label.leader == self.domain.me {
             return Err(Refusal::Leads);
@@ -645,7 +669,7 @@ impl Machine {
         if self.bytes.len() - self.log.decided() >= self.domain.limits.open {
             return Err(Refusal::Gap);
         }
-        let (end, _) = self.log.pre_accept(&label, entry.entry())?;
+        let (end, _) = self.log.pre_accept(&label, name)?;
         // A cut earlier in the turn may have left the log shorter than it was.
         let from = self.bytes.len();
         self.ahead = Some(self.ahead.map_or(from, |a| a.min(from)));
@@ -733,6 +757,17 @@ impl Machine {
         }
     }
 
+    /// The names of entries that come at `from`. What the voter has there already,
+    /// byte for byte, has the name that it had.
+    fn names_from(&self, from: usize, entries: &[LogEntry]) -> Vec<Entry> {
+        let name = |(at, entry): (usize, &LogEntry)| {
+            let held = self.bytes.get(at).filter(|held| *held == entry);
+            let name = held.and_then(|_| self.names().get(at));
+            name.copied().unwrap_or_else(|| entry.entry())
+        };
+        (from..).zip(entries).map(name).collect()
+    }
+
     fn on_frame(&mut self, ballot: Ballot, after: Place, frame: Vec<LogEntry>) {
         // A restarted leader still follows its ballot, but takes nothing of it.
         if ballot.leader == self.domain.me || !self.log.follows(&ballot) {
@@ -743,7 +778,7 @@ impl Machine {
         };
         self.flush();
         let had = self.log.accepted();
-        let entries = names(&frame);
+        let entries = self.names_from(from, &frame);
         let same = self.shared(from, &entries);
         match self.log.take_frame(&ballot, from, &after.digest, &entries) {
             Ok(end) => {
@@ -1194,6 +1229,7 @@ impl Machine {
         let ballot = self.log.label();
         self.cut(keep);
         self.bytes.extend(more);
+        debug_assert!(self.named(keep));
         let mut staged = Vec::new();
         let mut at = keep;
         while at < self.bytes.len() {
@@ -1674,7 +1710,13 @@ impl Machine {
             self.write_row(self.written, end, by);
             self.written = end;
         }
-        debug_assert_eq!(self.bytes.len(), self.log.log().len());
+        debug_assert!(self.named(keep));
+    }
+
+    /// Whether the log's names are its entries' own, from `from` on.
+    fn named(&self, from: usize) -> bool {
+        let own = self.bytes[from..].iter().map(LogEntry::entry);
+        self.names().len() == self.bytes.len() && own.eq(self.names()[from..].iter().copied())
     }
 
     /// The entries row of what follows the first `from`, through `end`.

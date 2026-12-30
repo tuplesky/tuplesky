@@ -119,6 +119,7 @@ pub enum ReadOutcomeV1 {
     /// state.
     Served {
         /// The encoded response.
+        #[serde(with = "coord_types::byte_string")]
         response: Vec<u8>,
     },
     /// Not served by the barrier. The collector orders the read instead:

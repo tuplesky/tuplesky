@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KvEntry {
     /// Value.
+    #[serde(with = "coord_types::byte_string")]
     pub value: Vec<u8>,
     /// Creation revision.
     pub create_revision: KvRevision,
@@ -104,6 +105,7 @@ pub struct RangeWindow {
     /// The range, as the request names it.
     pub range: KeyRange,
     /// The first live key of the range the view does not carry.
+    #[serde(with = "coord_types::byte_string")]
     pub rest: Vec<u8>,
     /// Live keys in the whole range, at the view's base or at `revision`.
     pub count: u64,
@@ -224,4 +226,48 @@ pub fn historical_revisions(op: &CanonicalOperation) -> Vec<KvRevision> {
         _ => {}
     }
     out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod encoding {
+    use super::*;
+
+    /// [`KvEntry`] as serde's derive alone encodes it, its value a
+    /// sequence of `u8`: the encoding every row written so far has.
+    #[derive(Serialize, Deserialize)]
+    struct Derived {
+        value: Vec<u8>,
+        create_revision: KvRevision,
+        mod_revision: KvRevision,
+        version: u64,
+        lease: Option<LeaseId>,
+        lease_generation: Option<LeaseGeneration>,
+    }
+
+    #[test]
+    fn an_entry_keeps_its_encoding() {
+        for len in [0usize, 1, 127, 128, 300, 20_000] {
+            let value: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+            let revision = KvRevision::new(9).unwrap();
+            let entry = KvEntry {
+                value: value.clone(),
+                create_revision: revision,
+                mod_revision: revision,
+                version: 300,
+                lease: None,
+                lease_generation: None,
+            };
+            let derived = Derived {
+                value,
+                create_revision: revision,
+                mod_revision: revision,
+                version: 300,
+                lease: None,
+                lease_generation: None,
+            };
+            let bytes = postcard::to_allocvec(&derived).unwrap();
+            assert_eq!(postcard::to_allocvec(&entry).unwrap(), bytes);
+            assert_eq!(postcard::from_bytes::<KvEntry>(&bytes).unwrap(), entry);
+        }
+    }
 }

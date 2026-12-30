@@ -4,8 +4,9 @@ The machine of [TIP-0003](tip-0003-perf2.md)'s frame ballots. **Being built.** T
 core is there with its simulator ([task-d182](archive/tuplesky-alpha-prs-plan.md#task-d182)), and the daemon runs it
 ([task-d183](archive/tuplesky-alpha-prs-plan.md#task-d183)), and whole voters run through
 `protocol_sim`'s faults with their traces checked against the model
-([task-d184](archive/tuplesky-alpha-prs-plan.md#task-d184)). [The gate](#the-gate) was read, and one of its
-three conditions does not hold.
+([task-d184](archive/tuplesky-alpha-prs-plan.md#task-d184)). [The gate](#the-gate) was read twice. One of its
+three conditions did not hold at first, and [all three do](#the-gate-again-with-less-cpu)
+now that a command costs less CPU.
 
 ## The parts
 
@@ -265,8 +266,8 @@ crashes leave staged rows on the disk.
 
 ## The gate
 
-Read on 2026-12-30: the measured build with F3 merged into the performance branch,
-against that branch (the base). Two of [the three conditions](tip-0003-perf2.md#the-f3-gate)
+The first reading, on 2026-12-30: the measured build with F3 merged into the performance
+branch, against that branch (the base). Two of [the three conditions](tip-0003-perf2.md#the-f3-gate)
 hold, and the third does not. The owner chose to cut CPU before F4, with no change
 to the protocol.
 
@@ -316,3 +317,67 @@ pairs:
 p50 at one caller is 0.68 to 0.75 times etcd's in every run. The one cell that
 falls short is puts at 120 callers on the two Xeons. The EPYC runs are of one model
 and spread more. Arm64 was not read.
+
+## The gate again, with less CPU
+
+Read on 2026-12-30, after work was taken out of each command. **All three conditions
+hold**, with one CPU model short of etcd at 120 writers. Nothing in the protocol, the
+messages or the durable bytes changed:
+
+- A frame voter takes a command's name from its log and does not hash the payload again.
+- A hash domain's key is a constant and not derived at each digest.
+- Keys and values are encoded as byte strings, which writes the same bytes faster.
+- A row's envelope is read in place, and a journal record is counted once.
+- A queued transition and its record share one body, so its rows are not copied.
+
+- **Base, for the local pair:** `a71b7706` again.
+- **Measured build, for the local pair:** `9a25323d`, a local commit: the first reading's
+  `cb08ed65` with the rest of F3 and these changes.
+- **For milestone 2's runs:** `e1384594` in `vicaya/tuplesky-perf`, which is `9a25323d`
+  with the feature on by default. The changes on `main` are the same but for what `main`
+  lacks of the performance branch.
+
+Most of the changes would help the base as well, which does not have them. So what the
+table shows is not the frames' saving alone. That was read before the changes, and
+condition 1 held then too (529 to 346 µs, and 776 to 389).
+
+**1. The saving is real: yes.** The same pair as before, and the base run twice:
+
+| Load | ops/s, base → frames | Servers' CPU an operation (µs) | p99 (ms) | Memory a voter (MiB) |
+| --- | --- | --- | --- | --- |
+| Mixed, 120 callers | 5,785 → 9,590 (1.66x) | 495 → 291 (104 less was asked for) | 35.6 → 22.3 | 60 → 64 |
+| Puts, 120 callers | 4,360 → 8,587 (1.97x) | 671 → 330 (131 less was asked for) | 47.6 → 25.3 | 71 → 79 |
+| Mixed, 30 callers | 4,015 → 5,881 (1.46x) | 656 → 456 | 13.8 → 9.3 | |
+| Puts, 30 callers | 3,520 → 5,959 (1.69x) | 752 → 449 | 16.3 → 9.5 | |
+
+**2. Low load is no worse: yes.** p50 and p99 of puts, in ms:
+
+| Load | Base | Frames |
+| --- | --- | --- |
+| Mixed, 5 callers | 2.6 / 5.5 | 2.1 / 4.5 |
+| Puts, 5 callers | 3.1 / 6.6 | 2.3 / 5.0 |
+| Mixed, 1 caller | 0.7 / 1.7 | 0.7 / 1.5 |
+| Puts, 1 caller | 1.2 / 2.6 | 1.0 / 2.2 |
+
+**3. 120 writers at 1.0 times etcd on two CPU models: yes, on five of six.** Milestone 2's
+own runs, three pairs of 60 s each. Throughput over etcd's:
+
+| CPU | Mixed, 1 / 30 / 120 callers | Puts, 1 / 30 callers | Puts, 120 callers | Puts, 120 callers: p99, ours / etcd's (ms) |
+| --- | --- | --- | --- | --- |
+| [Xeon 6975P-C](https://github.com/vicaya/tuplesky-perf/actions/runs/52807509651) | 1.58x / 1.49x / 1.27x | 1.32x / 1.33x | 1.09x (1.08–1.11) | 34.3 / 29.9 |
+| [Xeon 6975P-C again](https://github.com/vicaya/tuplesky-perf/actions/runs/52807565241) | 1.68x / 1.51x / 1.28x | 1.42x / 1.34x | 1.11x (1.09–1.13) | 34.0 / 28.3 |
+| [Xeon Platinum 8573C](https://github.com/vicaya/tuplesky-perf/actions/runs/52807537135) | 1.52x / 1.49x / 1.33x | 1.44x / 1.37x | 1.19x (1.16–1.20) | 36.0 / 39.9 |
+| [Xeon Platinum 8370C](https://github.com/vicaya/tuplesky-perf/actions/runs/52807555528) | 1.43x / 1.53x / 1.35x | 1.44x / 1.45x | 1.20x (1.19–1.21) | 32.1 / 45.2 |
+| [EPYC 7763](https://github.com/vicaya/tuplesky-perf/actions/runs/52807518366) | 1.88x / 1.78x / 1.51x | 1.63x / 1.65x | 1.36x (1.36–1.37) | 35.1 / 53.0 |
+| [EPYC 9V74](https://github.com/vicaya/tuplesky-perf/actions/runs/52807575144) | 1.98x / 1.63x / 1.45x | 1.37x / 1.58x | 1.07x (0.87–1.23) | 224.7 / 230.4 |
+| [EPYC 9V45](https://github.com/vicaya/tuplesky-perf/actions/runs/52807527879) | 1.28x / 1.29x / 1.13x | 1.25x / 1.10x | **0.95x (0.92–0.98)** | 38.0 / 32.0 |
+| [EPYC 9V45 again](https://github.com/vicaya/tuplesky-perf/actions/runs/52807545635) | 1.46x / 1.26x / 1.15x | 1.27x / 1.08x | 1.00x (0.97–1.01) | 35.2 / 33.3 |
+
+- **p50 at one caller** is at most 0.79 times etcd's in every run.
+- **The 9V45 is short** at 120 writers only. Our servers use 84 to 87% of their CPUs there
+  and etcd's 94 to 95%, though an operation costs us less CPU. Five voters flush one
+  disk between them in these runs.
+- **p99 at 120 writers is worse than etcd's** on the 6975P-C and the 9V45, by 6 to 20%.
+- **That 9V74's disk was slow** for both sides, at about half the CPU, and its pairs
+  spread too much to say more.
+- Arm64 was not read.

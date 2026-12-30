@@ -43,12 +43,12 @@ fn decode<T: for<'de> Deserialize<'de>>(
     bytes: &[u8],
     what: &'static str,
 ) -> Result<T, EngineError> {
-    let env = StoreEnvelopeV1::decode(bytes)?;
-    if env.record_kind != kind || env.schema_version != 1 {
+    let (record_kind, schema_version, payload) = StoreEnvelopeV1::open(bytes)?;
+    if record_kind != kind || schema_version != 1 {
         return Err(corrupt(what));
     }
     let (value, rest): (T, &[u8]) =
-        postcard::take_from_bytes(&env.payload).map_err(|_| corrupt(what))?;
+        postcard::take_from_bytes(payload).map_err(|_| corrupt(what))?;
     if !rest.is_empty() {
         return Err(corrupt(what));
     }
@@ -70,6 +70,7 @@ pub struct EventRecordV1 {
     /// Namespace.
     pub namespace: NamespaceId,
     /// Key.
+    #[serde(with = "coord_types::byte_string")]
     pub key: Vec<u8>,
     /// New entry for puts.
     pub entry: Option<KvEntry>,
@@ -305,6 +306,7 @@ pub struct RetryRecordV1 {
     /// KV revision it produced, if any.
     pub revision: Option<KvRevision>,
     /// Exact encoded response.
+    #[serde(with = "coord_types::byte_string")]
     pub response: Vec<u8>,
     /// Digest of the response.
     pub result_digest: Digest32,

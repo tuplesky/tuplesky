@@ -38,7 +38,7 @@ extern crate alloc;
 
 #[cfg(any(kani, test))]
 mod bounded;
-pub mod byte_string;
+pub use coord_types::byte_string;
 pub mod capability;
 pub mod effect;
 pub mod event;
