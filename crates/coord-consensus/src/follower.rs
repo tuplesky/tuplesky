@@ -693,7 +693,7 @@ pub struct Follower {
     behind_voters: Option<ExecutionPosition>,
     /// How far this replica had executed when `behind_voters` last held a
     /// campaign of it back (task-d179). `None` where it has held none back
-    /// since a voter last refused it or named a higher position.
+    /// since a voter ahead last refused it or was promised.
     campaign_held_at: Option<ExecutionPosition>,
     report_due: Option<ReportDue>,
     /// The pages of the last report sent a candidate, which a lost page
@@ -1570,8 +1570,8 @@ impl Follower {
     /// be lost, and what it alone executed with it, so without that end the
     /// voters left behind, a majority, never elected a leader. Ending it is
     /// safe: nothing durable records the wait, so a restart ends it too. It
-    /// saves the domain campaigns that would be refused, and a refusal
-    /// starts it again, so a replica that a voter up still refuses costs at
+    /// saves the domain campaigns that would be refused, and a refusal, or a
+    /// promise to a candidate ahead, starts it again, so a replica that a voter up still refuses costs at
     /// most one campaign in two that are due.
     ///
     /// The position itself stays, since it is still history to fetch.
@@ -7310,8 +7310,14 @@ impl Follower {
                         // joins a ballot late holds none of what the
                         // leader executed and retired before it joined
                         // (task-d33).
-                        if executed > own && self.behind_voters.is_none_or(|p| executed > p) {
-                            self.behind_voters = Some(executed);
+                        //
+                        // The candidate was up to ask, so the wait on it
+                        // starts again, whatever position was waited for
+                        // before (task-d179): this can arrive ahead of its
+                        // refusal of this replica's own campaign.
+                        if executed > own {
+                            self.behind_voters =
+                                Some(self.behind_voters.map_or(executed, |p| p.max(executed)));
                             self.campaign_held_at = None;
                         }
                         self.report_due = Some(ReportDue {

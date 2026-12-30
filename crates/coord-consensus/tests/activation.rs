@@ -2869,6 +2869,52 @@ fn a_refusal_or_progress_starts_the_wait_on_a_voter_ahead_again() {
     assert_eq!(promised(&cluster), ballot(9, 2));
 }
 
+/// So does a promise to a candidate ahead, at a position already waited
+/// for (task-d179, Gemini on #491): the voter that refuses a campaign leads
+/// again above it, and its `NewLeader` can arrive before its refusal, which
+/// then finds no campaign to stop.
+#[test]
+fn a_promise_to_a_voter_ahead_starts_the_wait_again() {
+    let mut cluster = Cluster::new(53);
+    for n in 0..10u64 {
+        cluster.admit(n + 1, 1);
+        cluster.settle();
+    }
+    cluster.cut = vec![(0, 2), (1, 2), (2, 0), (2, 1)];
+    let at = ExecutionPosition::new(15).unwrap();
+    let hear = |cluster: &mut Cluster, message: ProtocolMessage| {
+        let effects = cluster.nodes[2].step(peer_event(r(1), message));
+        cluster.handle(2, effects);
+        cluster.settle();
+    };
+    let asked = |b: Ballot| ProtocolMessage::NewLeader {
+        ballot: b,
+        executed: at,
+        store: coord_types::ids::StoreInstanceId(r(1).0),
+    };
+    let refused = |b: Ballot| ProtocolMessage::PromiseRefused {
+        ballot: b,
+        replica: r(1),
+        executed: at,
+    };
+    let promised = |cluster: &Cluster| cluster.nodes[2].follower().ballots().promised();
+
+    hear(&mut cluster, asked(ballot(1, 1)));
+    cluster.campaign(2, ballot(2, 2));
+    assert_eq!(held_back(&mut cluster, 2), [(10, 15)]);
+    cluster.campaign(2, ballot(3, 2));
+    cluster.settle();
+    assert_eq!(promised(&cluster), ballot(3, 2), "it goes ahead");
+
+    hear(&mut cluster, asked(ballot(4, 1)));
+    hear(&mut cluster, refused(ballot(3, 2)));
+    assert_eq!(promised(&cluster), ballot(4, 1));
+    held_back(&mut cluster, 2);
+    cluster.campaign(2, ballot(5, 2));
+    assert_eq!(held_back(&mut cluster, 2), [(10, 15)]);
+    assert_eq!(promised(&cluster), ballot(4, 1));
+}
+
 /// A leader keeps the highest of the Syncs ahead of it, and only from
 /// their ballots' leaders (task-d05).
 ///
