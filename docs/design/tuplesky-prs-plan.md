@@ -7,7 +7,7 @@
 | File | What it holds |
 |---|---|
 | This page | How to use the plan, the release gates, and the index of every task with its prerequisites |
-| [Beta plan](../tuplesky-beta-prs-plan.md) | The 49 open tasks, grouped by when they come up |
+| [Beta plan](../tuplesky-beta-prs-plan.md) | The 48 open tasks, grouped by when they come up |
 | [Alpha plan, archived](../archive/tuplesky-alpha-prs-plan.md) | The 221 finished tasks, and the record of why tasks were added |
 
 ## How to use this plan
