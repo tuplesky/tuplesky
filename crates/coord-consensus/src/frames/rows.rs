@@ -1,5 +1,5 @@
 //! A voter's frame log on disk (TIP-0003 phase F2, `docs/tip-0003-perf2.md`):
-//! two kinds of row in `protocol_v1`, and reading them back. A build reads
+//! three kinds of row in `protocol_v1`, and reading them back. A build reads
 //! them and writes none: phase F3 is what writes them.
 //!
 //! - **An entries row** holds commands at positions in a row, keyed by the
@@ -11,9 +11,19 @@
 //!   marker of that step. A frame that brings no command the log lacks writes
 //!   it too, since it has no entries row to say what it accepted.
 //!
+//! - **A staged row** is an entries row of a Sync that is not installed yet,
+//!   keyed by the Sync's ballot too. A Sync's commands can be more than one
+//!   journal record takes, and it is installed in one step (rule 10). So they
+//!   go to staged rows first, in as many batches as they need. The step is then
+//!   the log row alone: [`LogRowV1::staged`] says that the log goes on in them.
+//!
 //! What cuts a log (a Sync, or a tail that disagrees with a frame) deletes
 //! the rows past the cut in the same batch, and writes the row again that the
-//! cut goes through.
+//! cut goes through. Where the log goes on in staged rows, the entries rows past
+//! that place are not of the log, and may still be there. The voter then moves
+//! the staged rows to entries rows, some in each batch, and the log row says how
+//! far it is. A staged row that no log row names is left from a Sync that was
+//! never installed.
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
@@ -21,8 +31,9 @@ use alloc::vec::Vec;
 use coord_core::effect::StoreUpdate;
 use coord_store_api::engine::EngineError;
 use coord_store_api::registry::Collection;
+use coord_types::CommandId;
 use coord_types::identity::Digest32;
-use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition};
+use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition, ReplicaId};
 use serde::{Deserialize, Serialize};
 
 use super::FrameLog;
@@ -39,6 +50,8 @@ pub const LOG_KIND: u16 = 0x0007;
 pub const ENTRIES_TAG: u8 = SEAL_TAG + 1;
 /// Key tag of the log row within an epoch.
 pub const LOG_TAG: u8 = SEAL_TAG + 2;
+/// Key tag of staged rows within an epoch.
+pub const STAGED_TAG: u8 = SEAL_TAG + 3;
 
 /// Commands at positions in a row of a voter's log.
 ///
@@ -61,10 +74,14 @@ pub struct EntriesRowV1 {
 pub struct LogRowV1 {
     /// The ballot whose Sync the voter installed last.
     pub label: Ballot,
-    /// Where the log starts: the first frame ballot's start.
+    /// Where this voter's rows of the log begin. That is the first frame
+    /// ballot's start, until trimming moves it (phase F5).
     pub start: Place,
     /// How far the log was accepted at `label` when this was written.
     pub accepted: Place,
+    /// From here on the log is in the rows staged at `label`, and no entries
+    /// row past this place is of the log.
+    pub staged: Option<Place>,
 }
 
 /// `protocol_v1` key of the entries row that follows position `after`.
@@ -84,6 +101,33 @@ pub fn entries_position(key: &[u8]) -> Option<ExecutionPosition> {
     }
     let raw: [u8; 8] = key[9..].try_into().ok()?;
     ExecutionPosition::new(u64::from_be_bytes(raw)).ok()
+}
+
+/// `protocol_v1` key of the row staged at the ballot that follows position
+/// `after`. Its value is an entries row's.
+pub fn staged_key(ballot: &Ballot, after: ExecutionPosition) -> Vec<u8> {
+    let mut out = Vec::with_capacity(41);
+    out.extend_from_slice(&ballot.epoch.to_be_bytes());
+    out.push(STAGED_TAG);
+    out.extend_from_slice(&ballot.number.to_be_bytes());
+    out.extend_from_slice(&ballot.leader.0);
+    out.extend_from_slice(&after.to_be_bytes());
+    out
+}
+
+/// The ballot that a staged row is of and the position that it follows, from its
+/// key. `None` for any other key.
+pub fn staged_position(key: &[u8]) -> Option<(Ballot, ExecutionPosition)> {
+    if key.len() != 41 || key[8] != STAGED_TAG {
+        return None;
+    }
+    let number = |from: usize| Some(u64::from_be_bytes(key[from..from + 8].try_into().ok()?));
+    let ballot = Ballot {
+        epoch: ConfigurationEpoch::new(number(0)?).ok()?,
+        number: number(9)?,
+        leader: ReplicaId(key[17..33].try_into().ok()?),
+    };
+    Some((ballot, ExecutionPosition::new(number(33)?).ok()?))
 }
 
 /// `protocol_v1` key of the epoch's log row.
@@ -107,7 +151,20 @@ pub fn entries_update(
     })
 }
 
-/// Decode an entries row.
+/// The update writing a staged row.
+pub fn staged_update(
+    ballot: &Ballot,
+    after: ExecutionPosition,
+    row: &EntriesRowV1,
+) -> Result<StoreUpdate, EngineError> {
+    Ok(StoreUpdate {
+        collection: Collection::ProtocolV1.id(),
+        key: staged_key(ballot, after),
+        value: Some(envelope(ENTRIES_KIND, row, "entries encode")?),
+    })
+}
+
+/// Decode an entries row, or a staged one.
 pub fn decode_entries(bytes: &[u8]) -> Result<EntriesRowV1, EngineError> {
     unwrap(ENTRIES_KIND, bytes, "entries record")
 }
@@ -161,26 +218,88 @@ pub struct Restored {
     pub log: FrameLog,
     /// How many of its commands were accepted.
     pub accepted: usize,
+    /// How many of its commands are in entries rows. The others are in staged
+    /// rows still.
+    pub moved: usize,
     /// Its commands with their bytes, in order.
     pub entries: Vec<LogEntry>,
 }
 
-/// Put a voter's log together from its rows, given with the position each
-/// follows, in key order.
+/// Put a voter's log together from its rows: the entries rows, and the rows
+/// staged at the log row's label. Both are given with the position each follows,
+/// in key order.
 pub fn restore(
     row: &LogRowV1,
     rows: impl IntoIterator<Item = (ExecutionPosition, EntriesRowV1)>,
+    staged: impl IntoIterator<Item = (ExecutionPosition, EntriesRowV1)>,
 ) -> Result<Restored, NotALog> {
-    let mut log = FrameLog::new(row.start.digest);
-    let mut entries: Vec<LogEntry> = Vec::new();
-    let mut commands = BTreeSet::new();
-    let mut accepted = 0;
+    let mut read = Reading {
+        row,
+        log: FrameLog::new(row.start.digest),
+        entries: Vec::new(),
+        commands: BTreeSet::new(),
+        accepted: 0,
+    };
     for (after, part) in rows {
-        let held = after.get().checked_sub(row.start.position.get());
-        if held.is_none_or(|n| usize::try_from(n) != Ok(log.len())) {
+        // What the log's place in the staged rows leaves behind.
+        if row.staged.is_some_and(|from| after >= from.position) {
+            break;
+        }
+        read.take(after, part)?;
+    }
+    let moved = read.log.len();
+    if let Some(from) = &row.staged {
+        if read.index(from.position) != Some(moved) {
+            return Err(NotALog::Gap(from.position));
+        }
+        if read.log.digest_at(moved) != Some(from.digest) {
+            return Err(NotALog::Differs(from.position));
+        }
+        for (after, part) in staged {
+            read.take(after, part)?;
+        }
+    }
+    let written = read
+        .index(row.accepted.position)
+        .filter(|n| read.log.digest_at(*n) == Some(row.accepted.digest))
+        .ok_or(NotALog::NotAccepted)?;
+    // A later row can say that commands taken ahead were accepted, so this is
+    // known only now.
+    let accepted = read.accepted.max(written);
+    if read.log.len() - accepted > MAX_TAIL {
+        return Err(NotALog::Tail);
+    }
+    Ok(Restored {
+        label: row.label,
+        start: row.start.position,
+        log: read.log,
+        accepted,
+        moved,
+        entries: read.entries,
+    })
+}
+
+/// A log as far as its rows were read.
+struct Reading<'a> {
+    row: &'a LogRowV1,
+    log: FrameLog,
+    entries: Vec<LogEntry>,
+    commands: BTreeSet<CommandId>,
+    accepted: usize,
+}
+
+impl Reading<'_> {
+    /// How many commands of the log a position is after.
+    fn index(&self, position: ExecutionPosition) -> Option<usize> {
+        let held = position.get().checked_sub(self.row.start.position.get())?;
+        usize::try_from(held).ok()
+    }
+
+    fn take(&mut self, after: ExecutionPosition, part: EntriesRowV1) -> Result<(), NotALog> {
+        if self.index(after) != Some(self.log.len()) {
             return Err(NotALog::Gap(after));
         }
-        if log.digest_at(log.len()) != Some(part.before) {
+        if self.log.digest_at(self.log.len()) != Some(part.before) {
             return Err(NotALog::Differs(after));
         }
         if part.entries.is_empty() {
@@ -191,39 +310,19 @@ pub fn restore(
         }
         for e in &part.entries {
             let entry = e.entry();
-            if !commands.insert(entry.command) {
+            if !self.commands.insert(entry.command) {
                 return Err(NotALog::Twice(after));
             }
-            log.push(entry);
+            self.log.push(entry);
         }
-        entries.extend(part.entries);
+        self.entries.extend(part.entries);
         if let Some(ballot) = part.accepted {
-            if ballot == row.label {
-                accepted = log.len();
-            } else if !super::voter::is_above(&row.label, &ballot) {
+            if ballot == self.row.label {
+                self.accepted = self.log.len();
+            } else if !super::voter::is_above(&self.row.label, &ballot) {
                 return Err(NotALog::AboveLabel(after));
             }
         }
+        Ok(())
     }
-    let written = row
-        .accepted
-        .position
-        .get()
-        .checked_sub(row.start.position.get())
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|n| log.digest_at(*n) == Some(row.accepted.digest))
-        .ok_or(NotALog::NotAccepted)?;
-    // A later row can say that commands taken ahead were accepted, so this is
-    // known only now.
-    let accepted = accepted.max(written);
-    if log.len() - accepted > MAX_TAIL {
-        return Err(NotALog::Tail);
-    }
-    Ok(Restored {
-        label: row.label,
-        start: row.start.position,
-        log,
-        accepted,
-        entries,
-    })
 }

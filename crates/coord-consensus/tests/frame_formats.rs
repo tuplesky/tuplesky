@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use coord_consensus::frames::rows::{
-    ENTRIES_TAG, EntriesRowV1, LOG_TAG, LogRowV1, NotALog, Restored, decode_entries, decode_log,
-    entries_key, entries_position, entries_update, log_update, restore,
+    ENTRIES_TAG, EntriesRowV1, LOG_TAG, LogRowV1, NotALog, Restored, STAGED_TAG, decode_entries,
+    decode_log, entries_key, entries_position, entries_update, log_update, restore, staged_key,
+    staged_position, staged_update,
 };
 use coord_consensus::frames::voter::VoterLog;
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, LogReport, MAX_TAIL, Place};
@@ -191,20 +192,40 @@ fn the_bytes_are_frozen() {
             format!("{} {}", hex(&update.key), hex(&value)),
         );
     }
-    let row = LogRowV1 {
-        label: ballot(3, 1),
-        start: start(),
-        accepted: start(),
+    let row = EntriesRowV1 {
+        before: start().digest,
+        accepted: None,
+        entries: vec![command(1)],
     };
-    let update = log_update(epoch(), &row).unwrap();
-    assert_eq!(entries_position(&update.key), None);
+    let update = staged_update(&ballot(3, 1), at(40), &row).unwrap();
+    assert_eq!(staged_position(&update.key), Some((ballot(3, 1), at(40))));
     let value = update.value.unwrap();
-    assert_eq!(decode_log(&value), Ok(row));
-    assert!(decode_entries(&value).is_err());
+    assert_eq!(decode_entries(&value), Ok(row));
     now.insert(
-        "row/log".into(),
+        "row/staged".into(),
         format!("{} {}", hex(&update.key), hex(&value)),
     );
+    // No two of its places are the same, so none can take another's.
+    let first = start().after(&[command(1)]).unwrap();
+    let second = first.after(&[command(2)]).unwrap();
+    for (name, staged) in [("log", None), ("log-staged", Some(first))] {
+        let row = LogRowV1 {
+            label: ballot(3, 1),
+            start: start(),
+            accepted: second,
+            staged,
+        };
+        let update = log_update(epoch(), &row).unwrap();
+        assert_eq!(entries_position(&update.key), None);
+        assert_eq!(staged_position(&update.key), None);
+        let value = update.value.unwrap();
+        assert_eq!(decode_log(&value), Ok(row));
+        assert!(decode_entries(&value).is_err());
+        now.insert(
+            format!("row/{name}"),
+            format!("{} {}", hex(&update.key), hex(&value)),
+        );
+    }
 
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/frame_formats.json");
     if std::env::var_os("COORD_FRAMES_WRITE_FIXTURES").is_some() {
@@ -245,6 +266,10 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
         position: ExecutionPosition::MAX,
         digest: Digest32([1; 32]),
     };
+    let near = Place {
+        position: at(ExecutionPosition::MAX.get() - 1),
+        ..last
+    };
     let digests = |n: usize| vec![Digest32([1; 32]); n];
     let ahead = |first, digests| FrameMessage::Ahead {
         ballot: ballot(3, 1),
@@ -268,12 +293,12 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
         },
         entries: (1..=count).map(command).collect(),
     };
-    let report = |label, accepted: u64, tail: usize| FrameMessage::Report {
+    let ran = |label, executed: u64, accepted: u64, tail: usize| FrameMessage::Report {
         ballot: ballot(4, 2),
         replica: ReplicaId([2; 16]),
         store: StoreInstanceId([6; 16]),
         label,
-        executed: at(0),
+        executed: at(executed),
         log: Some(LogReport {
             start: start(),
             accepted: Place {
@@ -283,6 +308,7 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
             tail: digests(tail),
         }),
     };
+    let report = |label, accepted, tail| ran(label, 40, accepted, tail);
     let sync = |source, through: u64| FrameMessage::Sync {
         ballot: ballot(4, 2),
         source,
@@ -315,6 +341,8 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
         ahead(ExecutionPosition::MAX, digests(1)),
         part(43, 40, 3),
         report(ballot(3, 1), 40, MAX_TAIL),
+        ran(ballot(3, 1), 42, 42, 1),
+        frame(near, vec![command(1)]),
         sync(ballot(3, 1), 40),
         ask(39),
     ] {
@@ -327,11 +355,14 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
         ahead(ExecutionPosition::MAX, digests(2)),
         frame(start(), vec![]),
         frame(last, vec![command(1)]),
+        frame(near, vec![command(1), command(2)]),
         part(43, 40, 0),
         part(43, 40, 4),
         part(43, 43, 1),
         report(ballot(4, 2), 40, 0),
         report(ballot(3, 1), 39, 0),
+        ran(ballot(3, 1), 39, 42, 1),
+        ran(ballot(3, 1), 43, 42, 1),
         report(ballot(3, 1), 40, MAX_TAIL + 1),
         report(ballot(3, 1), ExecutionPosition::MAX.get(), 1),
         sync(ballot(4, 2), 40),
@@ -399,7 +430,14 @@ fn a_row_ends_with_the_frames_bytes() {
 /// before, and in log order.
 #[test]
 fn todays_reads_of_an_epoch_pass_the_rows_by() {
-    const { assert!(ENTRIES_TAG > SEAL_TAG && LOG_TAG > ENTRIES_TAG && SEAL_TAG > SYNC_TAG) };
+    const {
+        assert!(
+            ENTRIES_TAG > SEAL_TAG
+                && STAGED_TAG > LOG_TAG
+                && LOG_TAG > ENTRIES_TAG
+                && SEAL_TAG > SYNC_TAG
+        )
+    };
     assert!(entries_key(epoch(), at(255)) < entries_key(epoch(), at(256)));
     let mut key = entries_key(epoch(), at(1));
     key[8] = SYNC_TAG;
@@ -407,6 +445,14 @@ fn todays_reads_of_an_epoch_pass_the_rows_by() {
     key[8] = ENTRIES_TAG;
     assert_eq!(entries_position(&key), Some(at(1)));
     assert_eq!(entries_position(&key[..16]), None);
+
+    let key = staged_key(&ballot(300, 7), at(300));
+    assert_eq!(staged_position(&key), Some((ballot(300, 7), at(300))));
+    assert_eq!(staged_position(&key[..40]), None);
+    assert_eq!(entries_position(&key), None);
+    assert_eq!(staged_position(&entries_key(epoch(), at(1))), None);
+    // In log order within a ballot.
+    assert!(staged_key(&ballot(3, 1), at(255)) < staged_key(&ballot(3, 1), at(256)));
 }
 
 /// A voter with the rows that its steps write, by the rules in
@@ -416,6 +462,7 @@ struct OnDisk {
     bytes: Vec<LogEntry>,
     log: LogRowV1,
     rows: BTreeMap<ExecutionPosition, EntriesRowV1>,
+    staged: BTreeMap<ExecutionPosition, EntriesRowV1>,
 }
 
 impl OnDisk {
@@ -427,8 +474,10 @@ impl OnDisk {
                 label: first,
                 start: start(),
                 accepted: start(),
+                staged: None,
             },
             rows: BTreeMap::new(),
+            staged: BTreeMap::new(),
         }
     }
 
@@ -503,7 +552,68 @@ impl OnDisk {
             label: ballot,
             start: start(),
             accepted: self.place(log.len()),
+            staged: None,
         };
+    }
+
+    /// The same, through staged rows of `each` commands. Returns after every
+    /// batch, whose rows have to give back the log as it is then.
+    fn install_in_steps(
+        &mut self,
+        ballot: Ballot,
+        log: &[LogEntry],
+        each: usize,
+        check: &mut dyn FnMut(&Self),
+    ) {
+        let (keep, more) = self.split(0, log);
+        let keep_at = at(start().position.get() + keep as u64);
+        let mut from = start().after(&log[..keep]).unwrap();
+        let mut steps = Vec::new();
+        for part in more.chunks(each) {
+            let row = EntriesRowV1 {
+                before: from.digest,
+                accepted: None,
+                entries: part.to_vec(),
+            };
+            self.staged.insert(from.position, row);
+            from = from.after(part).unwrap();
+            steps.push(from);
+            // Nothing is installed yet.
+            check(self);
+        }
+        // The step. It leaves the rows past the cut where they are.
+        let stale: BTreeMap<_, _> = self
+            .rows
+            .range(keep_at..)
+            .map(|(a, r)| (*a, r.clone()))
+            .collect();
+        self.voter.promise(&ballot).unwrap();
+        let entries: Vec<Entry> = log.iter().map(LogEntry::entry).collect();
+        self.voter
+            .install(&ballot, 0, &start().digest, &entries)
+            .unwrap();
+        self.rewrite(keep, &[], None);
+        self.rows.extend(stale);
+        self.bytes.extend_from_slice(more);
+        self.log = LogRowV1 {
+            label: ballot,
+            start: start(),
+            accepted: self.place(log.len()),
+            staged: Some(self.place(keep)),
+        };
+        check(self);
+        // The move.
+        for to in steps {
+            let after = self.log.staged.unwrap().position;
+            let row = self.staged.remove(&after).unwrap();
+            self.rows.retain(|a, _| *a < after || *a >= to.position);
+            self.rows.insert(after, row);
+            self.log.staged = Some(to);
+            check(self);
+        }
+        self.rows
+            .retain(|a, _| a.get() < start().position.get() + log.len() as u64);
+        self.log.staged = None;
     }
 
     /// Through the rows' own bytes, in key order.
@@ -518,7 +628,7 @@ impl OnDisk {
             let row = decode_entries(u.value.as_ref().unwrap()).unwrap();
             (entries_position(&u.key).unwrap(), row)
         });
-        restore(&self.log, rows).unwrap()
+        restore(&self.log, rows, self.staged.clone()).unwrap()
     }
 }
 
@@ -534,7 +644,19 @@ fn the_rows_give_back_the_log_after_every_step() {
         state ^= state << 17;
         state % n
     };
-    let (mut covered, mut dropped, mut cut) = (0, 0, 0);
+    fn check(disk: &OnDisk) {
+        let read = disk.read();
+        assert_eq!(read.label, disk.log.label);
+        assert_eq!(read.start, start().position);
+        assert_eq!(read.log.entries(), disk.voter.log().entries());
+        assert_eq!(read.accepted, disk.voter.accepted());
+        assert_eq!(read.entries, disk.bytes);
+        let moved = disk.log.staged.map_or(read.entries.len(), |from| {
+            (from.position.get() - start().position.get()) as usize
+        });
+        assert_eq!(read.moved, moved);
+    }
+    let (mut covered, mut dropped, mut cut, mut stepped, mut stale) = (0, 0, 0, 0, 0);
     for _ in 0..2_000 {
         let mut leader = ballot(1, 1);
         let mut disk = OnDisk::new(leader);
@@ -578,20 +700,27 @@ fn the_rows_give_back_the_log_after_every_step() {
                         log.push(next());
                     }
                     cut += usize::from(disk.bytes.len() > log.len());
-                    disk.install(leader, &log);
+                    if below(2) == 0 {
+                        disk.install(leader, &log);
+                    } else {
+                        let each = 1 + below(3) as usize;
+                        disk.install_in_steps(leader, &log, each, &mut |disk| {
+                            check(disk);
+                            stepped += 1;
+                            let from = disk.log.staged.map(|from| from.position);
+                            stale += usize::from(
+                                from.is_some_and(|from| disk.rows.range(from..).next().is_some()),
+                            );
+                        });
+                    }
                 }
             }
-            let read = disk.read();
-            assert_eq!(read.label, disk.log.label);
-            assert_eq!(read.start, start().position);
-            assert_eq!(read.log.entries(), disk.voter.log().entries());
-            assert_eq!(read.accepted, disk.voter.accepted());
-            assert_eq!(read.entries, disk.bytes);
+            check(&disk);
         }
     }
     assert!(
-        covered > 500 && dropped > 100 && cut > 500,
-        "{covered} covered, {dropped} dropped, {cut} cut"
+        covered > 500 && dropped > 100 && cut > 500 && stepped > 500 && stale > 100,
+        "{covered} covered, {dropped} dropped, {cut} cut, {stepped} steps, {stale} with rows left"
     );
 }
 
@@ -612,18 +741,19 @@ fn rows_that_are_not_a_log_are_refused() {
         label,
         start: start(),
         accepted: start().after(&entries[..n]).unwrap(),
+        staged: None,
     };
-    let ok = restore(&log(1), [row(0, 2, None), row(2, 4, None)]).unwrap();
+    let ok = restore(&log(1), [row(0, 2, None), row(2, 4, None)], []).unwrap();
     assert_eq!((ok.log.len(), ok.accepted), (4, 1));
     // A row accepted at the label says so for all before it, and one
     // accepted at an older ballot says nothing of the label.
-    let ok = restore(&log(0), [row(0, 2, None), row(2, 4, Some(label))]).unwrap();
+    let ok = restore(&log(0), [row(0, 2, None), row(2, 4, Some(label))], []).unwrap();
     assert_eq!(ok.accepted, 4);
-    let ok = restore(&log(1), [row(0, 4, Some(ballot(2, 9)))]).unwrap();
+    let ok = restore(&log(1), [row(0, 4, Some(ballot(2, 9)))], []).unwrap();
     assert_eq!(ok.accepted, 1);
 
     let refused = |log: &LogRowV1, rows: Vec<(ExecutionPosition, EntriesRowV1)>| {
-        restore(log, rows).map(|r| r.log.len()).unwrap_err()
+        restore(log, rows, []).map(|r| r.log.len()).unwrap_err()
     };
     assert_eq!(
         refused(&log(0), vec![row(0, 2, None), row(3, 4, None)]),
@@ -657,6 +787,58 @@ fn rows_that_are_not_a_log_are_refused() {
     let mut wrong = log(1);
     wrong.accepted.digest = Digest32([1; 32]);
     assert_eq!(refused(&wrong, vec![row(0, 2, None)]), NotALog::NotAccepted);
+
+    // The staged rows go on from the place that the log row names, and the
+    // entries rows end there.
+    let staged = |n: usize, place: Place| LogRowV1 {
+        staged: Some(place),
+        ..log(n)
+    };
+    let at_two = start().after(&entries[..2]).unwrap();
+    let whole = staged(4, at_two);
+    let ok = restore(
+        &whole,
+        [row(0, 2, None), row(2, 3, None)],
+        [row(2, 4, None)],
+    )
+    .unwrap();
+    assert_eq!((ok.log.len(), ok.accepted, ok.moved), (4, 4, 2));
+    let none = restore(&log(0), [row(0, 2, None)], [row(2, 4, None)]).unwrap();
+    assert_eq!((none.log.len(), none.moved), (2, 2), "nothing names them");
+    let refused_staged = |log: &LogRowV1, rows: Vec<_>, staged: Vec<_>| {
+        restore(log, rows, staged).map(|r| r.log.len()).unwrap_err()
+    };
+    assert_eq!(
+        refused_staged(&whole, vec![row(0, 1, None)], vec![row(2, 4, None)]),
+        NotALog::Gap(at(42)),
+        "the entries rows end before it"
+    );
+    assert_eq!(
+        refused_staged(&whole, vec![row(0, 3, None)], vec![row(2, 4, None)]),
+        NotALog::Gap(at(42)),
+        "one goes through it"
+    );
+    assert_eq!(
+        refused_staged(&whole, vec![row(0, 2, None)], vec![row(3, 4, None)]),
+        NotALog::Gap(at(43))
+    );
+    assert_eq!(
+        refused_staged(&whole, vec![row(0, 2, None)], vec![row(2, 3, None)]),
+        NotALog::NotAccepted,
+        "one is missing"
+    );
+    let other = Place {
+        digest: Digest32([1; 32]),
+        ..at_two
+    };
+    assert_eq!(
+        refused_staged(
+            &staged(4, other),
+            vec![row(0, 2, None)],
+            vec![row(2, 4, None)]
+        ),
+        NotALog::Differs(at(42))
+    );
 
     // No command twice: in a row, in two, or as another admission of it.
     let again = |accepted, entry: LogEntry| {
@@ -701,6 +883,7 @@ fn a_log_has_an_end_and_its_tail_a_length() {
         label,
         start,
         accepted: start,
+        staged: None,
     };
 
     let near = Place {
@@ -709,27 +892,27 @@ fn a_log_has_an_end_and_its_tail_a_length() {
     };
     let last = near.after(&[command(1)]).unwrap();
     assert_eq!(
-        restore(&log(near), [row(near, None, 1..=1)])
+        restore(&log(near), [row(near, None, 1..=1)], [])
             .unwrap()
             .log
             .len(),
         1
     );
-    let past = restore(&log(near), [row(near, None, 1..=2)]).unwrap_err();
+    let past = restore(&log(near), [row(near, None, 1..=2)], []).unwrap_err();
     assert_eq!(past, NotALog::TooLong(near.position));
-    let past = restore(&log(last), [row(last, None, 2..=2)]).unwrap_err();
+    let past = restore(&log(last), [row(last, None, 2..=2)], []).unwrap_err();
     assert_eq!(past, NotALog::TooLong(last.position));
 
     let most = u64::try_from(MAX_TAIL).unwrap();
-    let ok = restore(&log(start()), [row(start(), None, 1..=most)]).unwrap();
+    let ok = restore(&log(start()), [row(start(), None, 1..=most)], []).unwrap();
     assert_eq!((ok.log.len(), ok.accepted), (MAX_TAIL, 0));
     let long = row(start(), None, 1..=most + 1);
-    let refused = restore(&log(start()), [long.clone()]).unwrap_err();
+    let refused = restore(&log(start()), [long.clone()], []).unwrap_err();
     assert_eq!(refused, NotALog::Tail);
     // Later rows may accept them all.
     let held: Vec<LogEntry> = (1..=most + 1).map(command).collect();
     let next = start().after(&held).unwrap();
     let more = row(next, Some(label), most + 2..=most + 2);
-    let ok = restore(&log(start()), [long, more]).unwrap();
+    let ok = restore(&log(start()), [long, more], []).unwrap();
     assert_eq!(ok.accepted, MAX_TAIL + 2);
 }
