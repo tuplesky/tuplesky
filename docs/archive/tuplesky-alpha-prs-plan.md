@@ -2884,6 +2884,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** When a follower's campaign is held back. No change to what a voter promises, refuses or selects, to anything durable or to the wire.
 
+<a id="task-d180"></a>
+### task-d180: TIP-0003 F1: the frame log's rules as proved code, without a caller
+
+**Prerequisites:** None. TIP-0003 is accepted (#490).  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Sections 3 and 8. What it found is in [its notes](../tip-0003-f1-notes.md).
+
+**Why.** Frames that decide need the leader's log, its votes and a takeover to follow the rules that `frame_log` proves. The TIP asks for them as pure code first, tied to that proof, so that phase F3 builds a machine on functions that are known to be right.
+
+**Implement.** `coord-consensus`'s `frames`: the log with its digest at every position (`FrameLog`); a voter's steps for rules 1 to 7 and 9 to 11 (`VoterLog`); the vote count, slow and fast (`VoteCount`); and rule 8's selection (`top`, `select`). `frames/refine.rs` proves that each takes a step of `frame_log::model` or none, unless a digest collided. The model's leader may vote for any durable start of its log, as a journal that flushes behind it does.
+
+**Acceptance:** Verus proves it with no new assumption, each of the 18 mutants of the code and the new one of the model is rejected, and `tests/frames.rs` runs whole domains with lost messages, restarts and takeovers that decide one log.
+
+**Review boundary:** New code that nothing calls. No change to what runs, to anything durable or to the wire. `HashDomain::FrameLog` is new and unused.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

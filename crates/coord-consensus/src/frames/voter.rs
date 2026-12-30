@@ -604,45 +604,12 @@ impl VoterLog {
                     &&& had == starts(g, old(self)@.acc)
                     &&& self@ == old(self)@.learned(g)
                 } by {
-                    lemma_learned_agrees(*old(self), g);
-                    assert forall|i: int| from <= i < end implies #[trigger] g[i] == entries@[i - from] by {
-                        assert(g.subrange(from as int, end as int)[i - from] == g[i]);
-                    }
-                    if end > old(self).decided {
-                        assert(self@.com =~= g);
-                        if had {
-                            assert(self@.acc =~= old(self)@.acc);
-                            assert(self@.tail =~= old(self)@.tail);
-                        } else {
-                            assert(self@.acc =~= g);
-                            if starts(g, old(self)@.full()) {
-                                assert(self@.tail =~= old(self)@.full().skip(end as int));
-                            } else {
-                                assert(end > old(self)@.full().len());
-                                assert(self@.tail =~= Seq::empty());
-                            }
-                        }
-                    }
+                    lemma_learned_on(*old(self), *self, g, from as nat, *before, entries@);
                 }
             }
             return Ok(had);
         }
         self.fits(from, before, entries)?;
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            assert forall|g: Seq<Entry>| #[trigger] is_whole(old(self).root(), g, from as nat, *before, entries@)
-                && agree(old(self)@.com, g) implies old(self)@.com.len() < g.len() && !starts(g, old(self)@.acc) by {
-                if starts(g, old(self)@.acc) {
-                    assert(starts(g, old(self)@.full()));
-                }
-                if g.len() <= old(self)@.com.len() {
-                    assert forall|i: int| 0 <= i < g.len() implies #[trigger] g[i] == old(self)@.full()[i] by {
-                        assert(old(self)@.com[i] == g[i]);
-                    }
-                    assert(starts(g, old(self)@.full()));
-                }
-            }
-        }
         // Without a decision it fits, but holds less than is decided: only a
         // collision can make that.
         if end < self.decided {
@@ -658,13 +625,9 @@ impl VoterLog {
         proof! {
             assert forall|g: Seq<Entry>| #[trigger] is_whole(old(self).root(), g, from as nat, *before, entries@)
                 && agree(old(self)@.com, g) && old(self)@.full().take(from as int) == g.take(from as int)
-                implies self@ == old(self)@.learned(g) by {
-                assert(entries@.skip(0) =~= entries@);
-                assert(g =~= g.take(from as int) + entries@);
-                assert(self.log@ =~= g);
-                assert(self@.acc =~= g);
-                assert(self@.com =~= g);
-                assert(self@.tail =~= Seq::empty());
+                && !agree(old(self)@.full(), g) implies !starts(g, old(self)@.acc)
+                && self@ == old(self)@.learned(g) by {
+                lemma_learned_over(*old(self), *self, g, from as nat, *before, entries@);
             }
         }
         Ok(false)

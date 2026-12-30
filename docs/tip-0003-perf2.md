@@ -1,6 +1,6 @@
 # TIP-0003: One Log per Domain, Decided by Frame
 
-**Status:** Accepted by the owner on 2026-12-30, as [Section 9](#9-decisions-for-the-owner) recommends. The numbers of [the F3 gate](#the-f3-gate) are still open. Phase F1 is next, and no protocol code is written.  
+**Status:** Accepted by the owner on 2026-12-30, as [Section 9](#9-decisions-for-the-owner) recommends. The numbers of [the F3 gate](#the-f3-gate) are still open. Phase F1 is built: the rules as pure code with no caller, proved to take the steps below ([notes](tip-0003-f1-notes.md)). F2 is next.  
 **Tracking issue:** [tuplesky/tuplesky#481](https://github.com/tuplesky/tuplesky/issues/481) (milestone 2)  
 **Builds on:** [the batching rule](design/tuplesky-batching-rule.md), Section 10 (the frame as the unit of decision, agreed 2026-11-13), and [TIP-0001](tip-0001-perf.md)  
 **Notes:** what the work finds goes in `docs/tip-0003-<phase>-notes.md`, one file a phase: [milestone 2](tip-0003-m2-notes.md), [phase F0](tip-0003-f0-notes.md)
@@ -19,7 +19,7 @@
 - the fast path stays, and costs recovery one extra clause;
 - a command is decided at one place, so the cases where a later ballot decided a command again under other dependencies cannot arise.
 
-**What is shown already.** The rules below are proved in Verus for any number of voters, ballots, commands and crashes, and checked in TLA+ over complete state graphs at three and five voters. Rules were also broken on purpose, in 25 ways, and the proof or the model catches each ([Section 5](#5-evidence)).
+**What is shown already.** The rules below are proved in Verus for any number of voters, ballots, commands and crashes, and checked in TLA+ over complete state graphs at three and five voters. Rules were also broken on purpose, in 26 ways, and the proof or the model catches each ([Section 5](#5-evidence)).
 
 **What the owner is asked** is in [Section 9](#9-decisions-for-the-owner).
 
@@ -106,12 +106,13 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 
 **The model** is [`spec/tla/FrameLog.tla`](../spec/tla/FrameLog.tla). A run that holds has searched every state its constants allow, with no bound on depth. It also checks what the proof does not: from any state, the reports of any majority give a selection with everything decided. So under these rules no loss of a minority blocks a domain for good. That rests on the end of task-d10's wait (task-d179, Section 6). Runs and times are in [its README](../spec/tla/README.md).
 
-**Rules broken one at a time.** 20 mutants of the proof and 15 runs of the model must fail in CI, each for the rule it names. Rules 5, 6 and 9 have none of their own yet:
+**Rules broken one at a time.** 21 mutants of the proof and 15 runs of the model must fail in CI, each for the rule it names. Rules 5, 6 and 9 have none of their own yet:
 
 | Rule | Broken how | Proof | Model |
 |---|---|---|---|
 | 1 | A leader proposes a command its log has; or has under other admission facts | yes | |
 | 2 | The leader's vote leaves before its journal has the frame | yes | yes |
+| 2 | The leader's vote is for more than its journal has | yes | |
 | 2 | A domain's first leader sends a frame before a row of its own is durable, crashes and leads again | | yes |
 | 3 | A follower takes a frame that does not follow what it holds, though the two agree where the frame starts | yes | yes |
 | 4 | A tail is kept past a disagreement | yes | |
@@ -130,7 +131,9 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 | 12 | A confirmation from before the read | yes | |
 | 12 | A read waits for the leader's commit alone, while followers count votes themselves; or a collector does and answers ([Section 8](#8-phases)) | | yes |
 
-**What neither covers yet:** the first frame ballot ([Section 7](#7-starting-it-in-a-running-domain)), dropping the log's old part, a change of voters, results and retries (so the retry window in rule 5), and the code. The proof takes ballot 0 as a bound one, so rule 2's wait is checked by the model alone. The simulator, the crash matrix and Jepsen cover code once there is some.
+**The code** of F1 (`crates/coord-consensus/src/frames`) is proved to take the model's steps, or a digest collided. 18 mutants of it must fail in CI too, among them ones for rules 5 and 9 ([notes](tip-0003-f1-notes.md)).
+
+**What neither covers yet:** the first frame ballot ([Section 7](#7-starting-it-in-a-running-domain)), dropping the log's old part, a change of voters, results and retries (so the retry window in rule 5), and a machine that calls the code. The proof takes ballot 0 as a bound one, so rule 2's wait is checked by the model alone. The simulator, the crash matrix and Jepsen cover code once there is some.
 
 ## 6. What it replaces
 

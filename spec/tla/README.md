@@ -10,7 +10,7 @@ to screen #312's beta candidates. The plan entry is
 | --- | --- |
 | [`Recovery.tla`](Recovery.tla) | The model: state, actions, invariants. |
 | [`MC.tla`](MC.tla) | TLC's depth bound over `Recovery`. |
-| [`FrameLog.tla`](FrameLog.tla), [`FrameLogMC.tla`](FrameLogMC.tla) | Another model: the frame log of [TIP-0003](../../docs/tip-0003-perf2.md), a design without code yet (see [The frame log](#the-frame-log-tip-0003)). |
+| [`FrameLog.tla`](FrameLog.tla), [`FrameLogMC.tla`](FrameLogMC.tla) | Another model: the frame log of [TIP-0003](../../docs/tip-0003-perf2.md), whose code nothing calls yet (see [The frame log](#the-frame-log-tip-0003)). |
 | [`Scripted.tla`](Scripted.tla) | A history given as a script of `Recovery`'s actions, each of which must be enabled where the script takes it. |
 | [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors), calibration's (`Calibration.tla`: task-d77's shape, seed 9/3/296's pending and held cases, seed 5/3/39's shape), and the environment's (`Storage.tla`: the early send at three and five voters, the leader's crash after the third follower's adoption, task-d98's commit hold, an execution lost ahead of its durability). |
 | [`bounds/`](bounds) | TLC configurations of the bound runs. |
@@ -1056,9 +1056,10 @@ it waits for its index is not answered (`answer-deposed`).
 
 [`FrameLog.tla`](FrameLog.tla) is the protocol that
 [TIP-0003](../../docs/tip-0003-perf2.md) proposes. It shares nothing with
-`Recovery.tla`, and no code implements it yet. The same steps are proved for any
-number of voters, ballots and commands in
-[`frame_log`](../../crates/coord-consensus/src/frame_log.rs). The model is here
+`Recovery.tla`. The same steps are proved for any number of voters, ballots and
+commands in [`frame_log`](../../crates/coord-consensus/src/frame_log.rs), and
+the code in [`frames`](../../crates/coord-consensus/src/frames.rs), which
+nothing calls yet, is proved to take them. The model is here
 for what a proof does not give: a history when a rule is wrong, and that a
 domain can always go on.
 

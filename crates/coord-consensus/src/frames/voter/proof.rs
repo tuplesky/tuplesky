@@ -281,6 +281,125 @@ pub proof fn lemma_within(held: Held, f: Seq<Entry>)
     assert(held.full().skip(held.acc.len() as int) =~= held.tail);
 }
 
+/// `VoterLog::learn`, of a decision that agrees with all it holds.
+pub(in crate::frames::voter) proof fn lemma_learned_on(
+    old: VoterLog,
+    new: VoterLog,
+    g: Seq<Entry>,
+    from: nat,
+    before: Digest32,
+    entries: Seq<Entry>,
+)
+    requires
+        old.inv(),
+        is_whole(old.root(), g, from, before, entries),
+        from <= old.log@.len(),
+        agree(old@.full(), g),
+        new.promised == old.promised,
+        new.label == old.label,
+        ({
+            let end = g.len();
+            let both = if end < old.log@.len() {
+                end
+            } else {
+                old.log@.len()
+            };
+            let had = end <= old.accepted;
+            if end <= old.decided {
+                new == old
+            } else {
+                &&& new.log@ == old.log@ + entries.skip(both - from)
+                &&& new.decided == end
+                &&& if had {
+                    new.accepted == old.accepted && new.durable == old.durable && new.leads
+                        == old.leads
+                } else {
+                    new.accepted == end && new.durable == end && !new.leads
+                }
+            }
+        }),
+    ensures
+        agree(old@.com, g),
+        starts(g, old@.acc) == (g.len() <= old.accepted),
+        new@ == old@.learned(g),
+{
+    lemma_learned_agrees(old, g);
+    let end = g.len();
+    let full = old@.full();
+    assert(full =~= old.log@);
+    if end > old.decided {
+        assert forall|i: int| from <= i < end implies #[trigger] g[i] == entries[i - from] by {
+            assert(g.subrange(from as int, end as int)[i - from] == g[i]);
+        }
+        assert forall|i: int| 0 <= i < end implies #[trigger] new.log@[i] == g[i] by {
+            if i < full.len() {
+                assert(full[i] == g[i]);
+            }
+        }
+        assert(new@.com =~= g);
+        if end <= old.accepted {
+            assert(new@.acc =~= old@.acc);
+            assert(new@.tail =~= old@.tail);
+        } else {
+            assert(new@.acc =~= g);
+            if end <= full.len() {
+                assert(new@.tail =~= full.skip(end as int));
+            } else {
+                assert(new@.tail =~= Seq::empty());
+            }
+        }
+    }
+}
+
+/// `VoterLog::learn`, of a decision that denies some of what it holds, but
+/// nothing decided.
+pub(in crate::frames::voter) proof fn lemma_learned_over(
+    old: VoterLog,
+    new: VoterLog,
+    g: Seq<Entry>,
+    from: nat,
+    before: Digest32,
+    entries: Seq<Entry>,
+)
+    requires
+        old.inv(),
+        is_whole(old.root(), g, from, before, entries),
+        from <= old.log@.len(),
+        old@.full().take(from as int) == g.take(from as int),
+        agree(old@.com, g),
+        !agree(old@.full(), g),
+        new.promised == old.promised,
+        new.label == old.label,
+        new.log@ == old.log@.take(from as int) + entries.skip(0),
+        new.accepted == g.len(),
+        new.durable == g.len(),
+        new.decided == g.len(),
+        !new.leads,
+    ensures
+        !starts(g, old@.acc),
+        new@ == old@.learned(g),
+{
+    let full = old@.full();
+    assert(full =~= old.log@);
+    if starts(g, old@.acc) {
+        assert forall|i: int| 0 <= i < g.len() implies #[trigger] g[i] == full[i] by {
+            assert(g[i] == old@.acc[i]);
+        }
+    }
+    if g.len() <= old@.com.len() {
+        assert forall|i: int| 0 <= i < g.len() implies #[trigger] g[i] == full[i] by {
+            assert(old@.com[i] == g[i]);
+        }
+        assert(starts(g, full));
+    }
+    assert(entries.skip(0) =~= entries);
+    assert(g =~= g.take(from as int) + entries);
+    assert(new.log@ =~= g);
+    assert(new@.acc =~= g);
+    assert(new@.com =~= g);
+    assert(new@.tail =~= Seq::empty());
+}
+
 impl View for VoterLog {
     type V = Held;
 

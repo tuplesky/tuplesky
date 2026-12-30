@@ -3,10 +3,9 @@
 //! a candidate selects. Pure, and nothing calls it yet.
 //!
 //! A log's digest at a position chains the entries through it, so a vote is a
-//! position and a digest. The proof ties each function to the step of
-//! `frame_log::model` that it takes, where a log is the log itself: two logs
-//! with one digest are the same, or a collision of the digest is in hand
-//! ([`proof::theorem_digest_is_the_log`]).
+//! position and a digest. Two logs with one digest are the same, or a collision
+//! of the digest is in hand (`proof::theorem_digest_is_the_log`). `refine` ties
+//! each function to the step of `frame_log::model` that it takes.
 use alloc::vec::Vec;
 
 use coord_types::CommandId;

@@ -3,13 +3,12 @@
 //! steps are named after).
 //!
 //! Only Verus reads this. The code is [`frames`](super::frames), which is proved
-//! to take these steps. [`model`] says
-//! what the steps are, [`invariant`] what holds after each, [`keeps`] and
-//! [`takeover`] that every step keeps it, [`votes`] that a voter's log still has
-//! what it voted for, and [`reads`] and [`once`] what
-//! follows for clients. [`witness`] is a run, so that the steps are known to be
-//! possible. `spec/tla/FrameLog.tla` has the same steps, searched to the end
-//! within bounds.
+//! to take these steps. [`model`] says what the steps are, [`invariant`] what
+//! holds after each, [`keeps`] and [`takeover`] that every step keeps it,
+//! [`votes`] that a voter's log still has what it voted for, and [`reads`] and
+//! [`once`] what follows for clients. [`witness`] is a run, so that the steps
+//! are known to be possible. `spec/tla/FrameLog.tla` has the same steps,
+//! searched to the end within bounds.
 //!
 //! # Why it holds
 //!
