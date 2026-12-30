@@ -15,6 +15,7 @@
 //! the rows past the cut in the same batch, and writes the row again that the
 //! cut goes through.
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use coord_core::effect::StoreUpdate;
@@ -25,7 +26,7 @@ use coord_types::ids::{Ballot, ConfigurationEpoch, ExecutionPosition};
 use serde::{Deserialize, Serialize};
 
 use super::FrameLog;
-use super::wire::{LogEntry, Place};
+use super::wire::{LogEntry, MAX_TAIL, Place, ends};
 use crate::rows::{SEAL_TAG, envelope, unwrap};
 
 /// Record kind of an entries row.
@@ -138,6 +139,13 @@ pub enum NotALog {
     Empty(ExecutionPosition),
     /// The row that follows this position was accepted above the label.
     AboveLabel(ExecutionPosition),
+    /// The row that follows this position goes on past the last there is.
+    TooLong(ExecutionPosition),
+    /// The row that follows this position has a command that the log has
+    /// already, under these admission facts or others (rule 1).
+    Twice(ExecutionPosition),
+    /// More commands follow the accepted ones than a report can name.
+    Tail,
     /// The log row says that a place was accepted which the log doesn't have.
     NotAccepted,
 }
@@ -165,6 +173,7 @@ pub fn restore(
 ) -> Result<Restored, NotALog> {
     let mut log = FrameLog::new(row.start.digest);
     let mut entries: Vec<LogEntry> = Vec::new();
+    let mut commands = BTreeSet::new();
     let mut accepted = 0;
     for (after, part) in rows {
         let held = after.get().checked_sub(row.start.position.get());
@@ -177,8 +186,15 @@ pub fn restore(
         if part.entries.is_empty() {
             return Err(NotALog::Empty(after));
         }
+        if !ends(&after, part.entries.len()) {
+            return Err(NotALog::TooLong(after));
+        }
         for e in &part.entries {
-            log.push(e.entry());
+            let entry = e.entry();
+            if !commands.insert(entry.command) {
+                return Err(NotALog::Twice(after));
+            }
+            log.push(entry);
         }
         entries.extend(part.entries);
         if let Some(ballot) = part.accepted {
@@ -197,11 +213,17 @@ pub fn restore(
         .and_then(|n| usize::try_from(n).ok())
         .filter(|n| log.digest_at(*n) == Some(row.accepted.digest))
         .ok_or(NotALog::NotAccepted)?;
+    // A later row can say that commands taken ahead were accepted, so this is
+    // known only now.
+    let accepted = accepted.max(written);
+    if log.len() - accepted > MAX_TAIL {
+        return Err(NotALog::Tail);
+    }
     Ok(Restored {
         label: row.label,
         start: row.start.position,
         log,
-        accepted: accepted.max(written),
+        accepted,
         entries,
     })
 }

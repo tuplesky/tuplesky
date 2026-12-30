@@ -657,4 +657,79 @@ fn rows_that_are_not_a_log_are_refused() {
     let mut wrong = log(1);
     wrong.accepted.digest = Digest32([1; 32]);
     assert_eq!(refused(&wrong, vec![row(0, 2, None)]), NotALog::NotAccepted);
+
+    // No command twice: in a row, in two, or as another admission of it.
+    let again = |accepted, entry: LogEntry| {
+        let mut again = row(2, 3, accepted);
+        again.1.entries = vec![entry];
+        again
+    };
+    let mut twice = row(0, 1, Some(label));
+    twice.1.entries = vec![command(1), command(1)];
+    assert_eq!(refused(&log(0), vec![twice]), NotALog::Twice(at(40)));
+    let mut readmitted = command(1);
+    if let LogEntry::Command(payload) = &mut readmitted {
+        payload.ack_through = 7;
+    }
+    assert_ne!(readmitted.entry(), command(1).entry());
+    for entry in [
+        command(1),
+        readmitted,
+        LogEntry::Nothing(command(1).entry().command),
+    ] {
+        assert_eq!(
+            refused(&log(0), vec![row(0, 2, Some(label)), again(None, entry)]),
+            NotALog::Twice(at(42))
+        );
+    }
+}
+
+/// A log ends at the last position there is, and its tail is no longer than a
+/// report can say.
+#[test]
+fn a_log_has_an_end_and_its_tail_a_length() {
+    let label = ballot(3, 1);
+    let row = |after: Place, accepted, commands: std::ops::RangeInclusive<u64>| {
+        let row = EntriesRowV1 {
+            before: after.digest,
+            accepted,
+            entries: commands.map(command).collect(),
+        };
+        (after.position, row)
+    };
+    let log = |start: Place| LogRowV1 {
+        label,
+        start,
+        accepted: start,
+    };
+
+    let near = Place {
+        position: ExecutionPosition::new(ExecutionPosition::MAX.get() - 1).unwrap(),
+        ..start()
+    };
+    let last = near.after(&[command(1)]).unwrap();
+    assert_eq!(
+        restore(&log(near), [row(near, None, 1..=1)])
+            .unwrap()
+            .log
+            .len(),
+        1
+    );
+    let past = restore(&log(near), [row(near, None, 1..=2)]).unwrap_err();
+    assert_eq!(past, NotALog::TooLong(near.position));
+    let past = restore(&log(last), [row(last, None, 2..=2)]).unwrap_err();
+    assert_eq!(past, NotALog::TooLong(last.position));
+
+    let most = u64::try_from(MAX_TAIL).unwrap();
+    let ok = restore(&log(start()), [row(start(), None, 1..=most)]).unwrap();
+    assert_eq!((ok.log.len(), ok.accepted), (MAX_TAIL, 0));
+    let long = row(start(), None, 1..=most + 1);
+    let refused = restore(&log(start()), [long.clone()]).unwrap_err();
+    assert_eq!(refused, NotALog::Tail);
+    // Later rows may accept them all.
+    let held: Vec<LogEntry> = (1..=most + 1).map(command).collect();
+    let next = start().after(&held).unwrap();
+    let more = row(next, Some(label), most + 2..=most + 2);
+    let ok = restore(&log(start()), [long, more]).unwrap();
+    assert_eq!(ok.accepted, MAX_TAIL + 2);
 }
