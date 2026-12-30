@@ -74,9 +74,9 @@ TIP's. The code is `crates/coord-consensus/src/frames`, and nothing calls it.
 
 ## Sizes
 
-- **The code:** 1,541 lines with their contracts and loop invariants, of which
-  660 are code.
-- **The proofs beside it:** 1,744 lines. All of `frames` is proved in about
+- **The code:** about 1,700 lines with their contracts and loop invariants, of which
+  700 are code.
+- **The proofs beside it:** about 2,000 lines. All of `frames` is proved in about
   eight seconds.
 - **The tests:** eleven, one of which runs 10,000 domains in two seconds. Six of
   eight changes to the code made it fail; one needed an even number of
