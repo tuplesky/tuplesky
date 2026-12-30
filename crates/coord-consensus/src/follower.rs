@@ -7821,6 +7821,15 @@ impl Follower {
     /// its batch is durable. The vote set is started again from the
     /// proposal, as it may have bound the other facts from this replica's
     /// own acknowledgement or a peer's.
+    ///
+    /// The record keeps its path, so a report before the adoption gives it as
+    /// a fast vote for the new facts, which this replica never sent. That
+    /// decides nothing wrongly: the command was not decided under the facts
+    /// replaced, and a selection must do as well by a voter whose vote was
+    /// lost, whose report is the same. Demoted, the record would no longer
+    /// say what the command follows, and a selection could decide as nothing
+    /// a command that a later fast vote of this replica's waits on (review of
+    /// #487).
     fn rebind(
         &mut self,
         command: CommandId,
@@ -7839,12 +7848,6 @@ impl Follower {
             )
         {
             return Vec::new();
-        }
-        // It acknowledged the command, if at all, under the facts replaced.
-        // With its path kept, a record bound for this replica's own campaign
-        // would go in its next report as a fast vote for the new ones.
-        if self.table.phase_of(&command) == Some(Phase::PreAccept) && !self.votes_fast() {
-            self.table.demote(&command);
         }
         self.note_lacking(command);
         if let Some(held) = self.held.get(&command) {

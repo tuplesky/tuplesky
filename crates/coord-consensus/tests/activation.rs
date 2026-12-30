@@ -15191,12 +15191,18 @@ fn a_candidate_takes_the_payload_its_selection_needs_over_an_older_ballots() {
     }
 }
 
-/// A candidate that takes the only copy left of a command, under other facts
-/// than it voted for, keeps no path of it (review of #487). It never
-/// acknowledged the command under these: with the campaign lost, its next
-/// report would be a fast vote for them.
-#[test]
-fn a_payload_taken_under_other_facts_for_a_selection_is_no_fast_vote() {
+/// Voter 1 of three, which voted for D under facts of its own, and then X. With
+/// it D and X, D's payload as voter 2 took it, and X's facts. A crash can have
+/// lost voter 1's own payload of D.
+fn voter_of_d_under_other_facts(
+    lost: bool,
+) -> (
+    Follower,
+    CommandId,
+    CommandId,
+    coord_consensus::PayloadRecordV1,
+    Digest32,
+) {
     let mut cluster = Cluster::new(3);
     cluster.cut = (0..3u8)
         .flat_map(|a| (0..3u8).map(move |b| (a, b)))
@@ -15206,23 +15212,72 @@ fn a_payload_taken_under_other_facts_for_a_selection_is_no_fast_vote() {
     cluster.admit_presented(1, 1, &[1], 10);
     let x = cluster.admit_at(3, 3, &[1, 2]);
     cluster.settle();
-    let facts = facts_of(&cluster.nodes[2], &d).unwrap();
     let facts_x = facts_of(&cluster.nodes[2], &x).unwrap();
     let mut held = payload_rows(&cluster.nodes[2].storage).into_iter();
     let payload = held.find(|(c, _)| *c == d).unwrap().1;
-    cluster.crash(1);
-    let lost = coord_consensus::rows::payload_delete(&d);
-    lose_row(&mut cluster.nodes[1].storage, lost);
-    cluster.revive(1, quorum(ballot(0, 0)));
-    let Some(Role::Follower(mut f)) = cluster.nodes[1].role.take() else {
+    if lost {
+        cluster.crash(1);
+        let lost = coord_consensus::rows::payload_delete(&d);
+        lose_row(&mut cluster.nodes[1].storage, lost);
+        cluster.revive(1, quorum(ballot(0, 0)));
+    }
+    let Some(Role::Follower(f)) = cluster.nodes[1].role.take() else {
         panic!("a follower");
     };
     let record = f.table().record(&d).unwrap();
     assert_eq!(record.phase, Phase::PreAccept);
-    assert_ne!(record.payload, Some(facts));
-    let demoted = coord_consensus::demoted_path();
-    assert_ne!(record.path, demoted);
+    assert_ne!(record.payload, Some(payload.admission_digest()));
+    assert_ne!(record.path, coord_consensus::demoted_path());
+    (f, d, x, payload, facts_x)
+}
 
+/// A payload of D under other facts than voter 1 voted for replaces its own:
+/// the row written keeps its order and its path. Demoted, it would no longer
+/// say to a selection what D follows (`recovery`,
+/// `a_demoted_record_hides_what_a_fast_vote_waits_on`).
+fn takes_other_facts_in_its_order(
+    f: &mut Follower,
+    d: CommandId,
+    payload: coord_consensus::PayloadRecordV1,
+) {
+    let facts = payload.admission_digest();
+    let path = f.table().record(&d).unwrap().path;
+    let answer = ProtocolMessage::PayloadResponse {
+        command: d,
+        payload,
+    };
+    let taken = f.step(peer_event(r(2), answer));
+    let row = &rows_written(&taken).0[&d];
+    assert_eq!((row.phase, row.payload), (Phase::PreAccept, Some(facts)));
+    assert_eq!(row.path, path);
+}
+
+/// A follower holds the leader's proposal of D under other facts than it voted
+/// for, behind a dependency it lacks, and takes the leader's payload (Gemini
+/// on #487).
+#[test]
+fn a_payload_taken_under_other_facts_for_a_held_proposal_keeps_its_order() {
+    let (mut f, d, _, payload, _) = voter_of_d_under_other_facts(false);
+    let proposal = coord_consensus::FastAck {
+        replica: r(0),
+        ballot: ballot(0, 0),
+        command: d,
+        deps: vec![admission(2, 2).0],
+        paths: Vec::new(),
+        path: coord_consensus::empty_path(),
+        admission: payload.admission_digest(),
+        seqnum: Some(1),
+    };
+    f.step(peer_event(r(0), ProtocolMessage::Proposal(proposal)));
+    assert!(f.missing_payloads().contains(&d));
+    takes_other_facts_in_its_order(&mut f, d, payload);
+}
+
+/// The same for a candidate that takes the only copy left of a command its
+/// selection proposes again (review of #487).
+#[test]
+fn a_payload_taken_under_other_facts_for_a_selection_keeps_its_order() {
+    let (mut f, d, x, payload, facts_x) = voter_of_d_under_other_facts(true);
     // D is only what X is ordered after.
     let entries = vec![
         coord_consensus::ReportEntry {
@@ -15231,8 +15286,8 @@ fn a_payload_taken_under_other_facts_for_a_selection_is_no_fast_vote() {
         },
         coord_consensus::ReportEntry {
             phase: Phase::PreAccept,
-            admission: Some(facts),
-            path: demoted,
+            admission: Some(payload.admission_digest()),
+            path: coord_consensus::demoted_path(),
             ..accepted_entry(d, &[])
         },
     ];
@@ -15241,14 +15296,7 @@ fn a_payload_taken_under_other_facts_for_a_selection_is_no_fast_vote() {
     let decision = campaign.decision().expect("selected");
     assert!(decision.reproposed.contains(&d), "{decision:?}");
     assert_eq!(f.missing_payloads(), [d]);
-    let answer = ProtocolMessage::PayloadResponse {
-        command: d,
-        payload,
-    };
-    let taken = f.step(peer_event(r(2), answer));
-    let row = &rows_written(&taken).0[&d];
-    assert_eq!((row.phase, row.payload), (Phase::PreAccept, Some(facts)));
-    assert_eq!(row.path, demoted);
+    takes_other_facts_in_its_order(&mut f, d, payload);
 }
 
 /// task-d121, C2: a command adopted as nothing from a proposal is not
