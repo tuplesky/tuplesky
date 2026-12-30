@@ -626,6 +626,29 @@ fn nothing_is_said_before_it_is_durable() {
     }
 }
 
+/// Rule 7: a voter reports once for a promise, as rule 8's proof has it. A
+/// candidate that asks again gets the same report, whatever the voter learned
+/// since, and none from a voter that restarted.
+#[test]
+fn a_report_is_the_one_of_the_promise() {
+    let (first, next) = (ballot(1, 0), ballot(2, 2));
+    let mut voter = started(1);
+    voter.take_ahead(command(1)).unwrap();
+    voter.finish();
+    voter.receive(replica(2), incarnation(), Say::Campaign(next));
+    let report = voter.finish();
+    assert!(matches!(&report[..], [FrameMessage::Report { .. }]));
+    let frame = FrameMessage::Decided {
+        ballot: first,
+        through: place(&[1]),
+    };
+    voter.hear(0, frame);
+    voter.finish();
+    assert_eq!(voter.decided(), 1);
+    voter.receive(replica(2), incarnation(), Say::Campaign(next));
+    assert_eq!(voter.finish(), report);
+}
+
 /// A voter whose first batch is durable.
 fn started(voter: usize) -> Machine {
     let mut machine = Machine::new(domain(voter, 3), ballot(1, 0), false).unwrap();

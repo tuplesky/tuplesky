@@ -17,7 +17,9 @@ the run the model accepted.
 
 Then each guard removal (``[[mutant]]``): its ``old`` text, which must occur
 once in its file, becomes ``new`` while protocol_sim runs the mutant's row
-and seed, and the checker must refuse the trace. The file is put back after.
+and seed, and the checker must refuse the trace. The file is put back after. The same run
+without the change is checked first, and must be a behaviour: else its refusal
+would show nothing of the change.
 
 Prints one line per trace and exits non-zero if any fails. Needs ``cargo``
 and ``tlc`` (``install_tools.py --models``) on PATH.
@@ -214,7 +216,8 @@ def check_row(sim: Sim, row: dict, seed: int, voters: int, minutes: int, work: P
     return True
 
 
-def check_mutant(sim: Sim, mutant: dict, minutes: int, work: Path) -> bool:
+def check_mutant(sim: Sim, mutant: dict, minutes: int, work: Path, sound: set[tuple]) -> bool:
+    """``sound`` has the runs that are behaviours without a change."""
     started = time.monotonic()
     path = ROOT / mutant["file"]
     text = path.read_text(encoding="utf-8")
@@ -222,10 +225,20 @@ def check_mutant(sim: Sim, mutant: dict, minutes: int, work: Path) -> bool:
     if count != 1:
         print(f"FAIL: mutant {mutant['name']}: its text occurs {count} times in {mutant['file']}, not once", flush=True)
         return False
+    voters = mutant.get("voters", 3)
+    run = (mutant["row"], voters, mutant["seed"], mutant["steps"])
     out = work / f"mutant-{mutant['name']}.jsonl"
+    if run not in sound:
+        failed = simulate(sim, *run, out)
+        outcome, said = ("the simulator failed", failed) if failed else replay(sim, out, minutes)
+        if outcome != "behaviour":
+            print(f"FAIL: mutant {mutant['name']}: without the change: {outcome}\n{said}", flush=True)
+            return False
+        sound.add(run)
+        out.unlink()
     try:
         path.write_text(text.replace(mutant["old"], mutant["new"]), encoding="utf-8")
-        failed = simulate(sim, mutant["row"], mutant.get("voters", 3), mutant["seed"], mutant["steps"], out)
+        failed = simulate(sim, *run, out)
     finally:
         path.write_text(text, encoding="utf-8")
     took = time.monotonic() - started
@@ -267,8 +280,9 @@ def main() -> int:
         for row, seed, voters in shard_of(units(table, args.set, args.only, sim.voters), args.shard):
             ok &= check_row(sim, row, seed, voters, args.minutes, work)
         if not args.only and not args.no_mutants and k == n:
+            sound: set[tuple] = set()
             for mutant in table.get("mutant", []):
-                ok &= check_mutant(sim, mutant, args.minutes, work)
+                ok &= check_mutant(sim, mutant, args.minutes, work, sound)
     return 0 if ok else 1
 
 

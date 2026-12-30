@@ -1164,9 +1164,10 @@ ballot that its candidate has given up since.
 [`frame-traces.toml`](frame-traces.toml), each at three and at five voters, with
 eight commands. A pull request checks one seed of each and the weekly run three.
 The run must heal, and the row's own faults must have happened in it. The
-weekly set is 90 traces. Then
-six guards are taken out of the machine one at a time, and the traces must be
-refused. In those runs `frame_sim`'s own checks found nothing wrong.
+weekly set is 96 traces. Then
+six guards are taken out of the machine one at a time. Those traces must be
+refused, and be behaviours without the change. In those runs `frame_sim`'s own
+checks found nothing wrong.
 
 **Not covered:** what a trace does not show, which is reads, results, the
 collector and the bytes of a command; and runs of more commands than eight.

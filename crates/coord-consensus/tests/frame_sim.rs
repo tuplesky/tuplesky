@@ -11,7 +11,8 @@
 //! the faults stop, every command that the client still asks for is answered,
 //! and every voter executes everything.
 //!
-//! `FRAME_SIM_ONE=ROW,VOTERS,SEED` runs one, `FRAME_SIM_SCALE=COMMANDS,STEPS`
+//! `FRAME_SIM_ONE=ROW,VOTERS,SEED` runs one (row 0 is the crash matrix, whose
+//! crash `FRAME_SIM_CUT=VOTER,WRITES,HEARD` names, or else the seed does), `FRAME_SIM_SCALE=COMMANDS,STEPS`
 //! shortens it, `FRAME_SIM_SEEDS=N` sets how many seeds a row runs, and
 //! `FRAME_SIM_MODEL_TRACE=FILE` writes the one run's trace, which
 //! `scripts/ci/frame_trace.py` checks against `spec/tla/FrameLog.tla`.
@@ -62,6 +63,12 @@ const SMALL: Limits = Limits {
     open: 40,
 };
 
+/// A shortened run has these instead, or its few commands would not fill a batch.
+const TINY: Limits = Limits {
+    batch: 1_500,
+    ..SMALL
+};
+
 /// Rates are in a million: a step's, a message's or a presentation's.
 #[derive(Clone, Copy, Debug)]
 struct Knobs {
@@ -98,6 +105,8 @@ struct Knobs {
     /// proposals that its own journal has not.
     window_crash: usize,
     window_depose: usize,
+    /// The leader cut off whether it has such proposals or not.
+    depose: usize,
     /// Every voter at once, while a result is out whose execution is not durable.
     total_crash: usize,
     /// A batch that never becomes durable, and all behind it.
@@ -132,6 +141,7 @@ const BASE: Knobs = Knobs {
     execution_lag: 0,
     window_crash: 0,
     window_depose: 0,
+    depose: 0,
     total_crash: 0,
     batch_fail: 0,
     gate_crash: 0,
@@ -220,8 +230,11 @@ fn knobs(row: u8) -> Knobs {
             dup: 40_000,
             ..BASE
         },
-        // Frames sent before the leader's journal has them.
+        // Frames sent before the leader's journal has them. Commands miss some
+        // voters, or an old leader's reads would wait for them for ever.
         18 => Knobs {
+            reach: 350_000,
+            depose: 10_000,
             crash_leader: true,
             crash: 2_000,
             loss: 60_000,
@@ -239,7 +252,7 @@ fn knobs(row: u8) -> Knobs {
         },
         19 => Knobs {
             execution_lag: 980_000,
-            total_crash: 60_000,
+            total_crash: 6_000,
             capacity: 8,
             ..knobs(1)
         },
@@ -390,16 +403,18 @@ struct Node {
     kept: usize,
     executed: usize,
     boots: u8,
-    /// What its journal and state have written, over all its lives.
+    /// What its journal and state have written, over all its lives, and how
+    /// many of its batches it heard to be durable.
     writes: usize,
+    heard: usize,
 }
 
-/// A crash of a voter once it has written so much, before it hears of the last
-/// write or after.
+/// A crash of a voter right after its write of that number, before it hears of
+/// it, or right after it heard of its batch of that number.
 #[derive(Clone, Copy, Debug)]
 struct Cut {
     voter: usize,
-    writes: usize,
+    count: usize,
     heard: bool,
 }
 
@@ -434,6 +449,8 @@ struct Stats {
     candidate_crashes: usize,
     campaigns: usize,
     held: usize,
+    /// Messages of a ballot below the one that their receiver promised.
+    late: usize,
     collector_restarts: usize,
     releases_lost: usize,
     released_again: usize,
@@ -442,6 +459,9 @@ struct Stats {
     backpressure: usize,
     window_crashes: usize,
     window_deposes: usize,
+    deposes: usize,
+    old_reads: usize,
+    /// All crashed, and nobody has an execution whose result was out.
     total_crashes: usize,
     batch_failures: usize,
     gate_crashes: usize,
@@ -450,6 +470,8 @@ struct Stats {
     votes_ahead: usize,
     parts: usize,
     staged: usize,
+    /// Crashes with staged rows on the disk.
+    staged_crashes: usize,
     leaders: usize,
 }
 
@@ -481,15 +503,28 @@ struct Sim {
     trace: Option<ModelTrace>,
     /// The crash matrix's one crash, until it happened.
     cut_at: Option<Cut>,
+    /// The same, for what a failure says.
+    cut: Option<Cut>,
 }
 
 impl Sim {
     fn new(row: u8, n: usize, seed: u64) -> Self {
         let mut knobs = knobs(row);
+        let small = seed.is_multiple_of(2);
+        let mut limits = if small { SMALL } else { Limits::default() };
+        if row == MATRIX && small {
+            // Enough for its Syncs to be staged.
+            (knobs.commands, knobs.burst, knobs.reach) = (40, 4, 600_000);
+            knobs.loss = 150_000;
+            limits = TINY;
+        }
         if let Ok(scale) = std::env::var("FRAME_SIM_SCALE") {
             let (commands, steps) = scale.split_once(',').expect("COMMANDS,STEPS");
             knobs.commands = commands.parse().unwrap();
             knobs.steps = steps.parse().unwrap();
+            if small {
+                limits = TINY;
+            }
             if row == 1 {
                 // Its bursts still go past it.
                 knobs.capacity = knobs.commands as usize / 2;
@@ -501,11 +536,7 @@ impl Sim {
             row,
             seed,
             knobs,
-            limits: if seed.is_multiple_of(2) {
-                SMALL
-            } else {
-                Limits::default()
-            },
+            limits,
             rng: Rng(mixed | 1),
             nodes: Vec::new(),
             net: Vec::new(),
@@ -523,6 +554,7 @@ impl Sim {
             stats: Stats::default(),
             trace: ModelTrace::from_env(row, n, seed),
             cut_at: None,
+            cut: None,
         };
         for v in 0..n {
             sim.nodes.push(Node {
@@ -533,6 +565,7 @@ impl Sim {
                 executed: 0,
                 boots: 0,
                 writes: 0,
+                heard: 0,
             });
             sim.boot(v);
         }
@@ -540,10 +573,18 @@ impl Sim {
     }
 
     fn fail(&self, what: &str) -> ! {
-        panic!(
-            "row {} voters {} seed {} step {}: {what} (FRAME_SIM_ONE={},{},{})",
+        panic!("{}: {what}", self.here());
+    }
+
+    /// Where the run is, and how to run it again.
+    fn here(&self) -> String {
+        let cut = self.cut.map_or(String::new(), |cut| {
+            format!(" FRAME_SIM_CUT={},{},{}", cut.voter, cut.count, cut.heard)
+        });
+        format!(
+            "row {} voters {} seed {} step {} (FRAME_SIM_ONE={},{},{}{cut})",
             self.row, self.n, self.seed, self.step, self.row, self.n, self.seed
-        );
+        )
     }
 
     fn up(&self, v: usize) -> Option<&Replica> {
@@ -560,6 +601,7 @@ impl Sim {
     // Starting and stopping.
 
     fn boot(&mut self, v: usize) {
+        let here = self.here();
         let node = &mut self.nodes[v];
         node.boots += 1;
         node.executed = node.kept;
@@ -580,7 +622,7 @@ impl Sim {
                 let at = (promised, executed);
                 let (entries, staged) = (entries_rows(&node.disk), staged_rows(&node.disk));
                 Replica::restore(config, at, &row, entries, staged)
-                    .unwrap_or_else(|e| panic!("row {} seed {}: {e:?}", self.row, self.seed))
+                    .unwrap_or_else(|e| panic!("{here}: {e:?}"))
             }
             None => {
                 assert_eq!(node.kept, 0);
@@ -615,8 +657,11 @@ impl Sim {
     }
 
     fn stop(&mut self, v: usize) {
-        self.nodes[v].queue.clear();
-        self.nodes[v].replica = None;
+        let node = &mut self.nodes[v];
+        let staged = node.disk.keys().any(|key| staged_position(key).is_some());
+        self.stats.staged_crashes += usize::from(staged);
+        node.queue.clear();
+        node.replica = None;
         if self.read.as_ref().is_some_and(|read| read.leader == v) {
             self.read = None;
         }
@@ -706,7 +751,7 @@ impl Sim {
             _ => {}
         }
         if let Some(trace) = &mut self.trace {
-            trace.said(&message);
+            trace.said(from, &message);
         }
         let off = |v| self.cut_off.is_some_and(|(c, _)| c == v);
         if !self.healing && (off(from) || off(to) || self.rng.chance(self.knobs.loss)) {
@@ -748,6 +793,10 @@ impl Sim {
             self.fail("two logs are decided");
         }
         for (command, ..) in again {
+            // What it was given for again is a result that it has.
+            if !self.order[..self.nodes[v].executed].contains(&command) {
+                self.fail("a result again of what the voter did not execute");
+            }
             self.stats.released_again += 1;
             self.release(command);
         }
@@ -807,6 +856,7 @@ impl Sim {
                 return;
             };
             let effects = replica.on_storage(&[done]);
+            self.nodes[v].heard += 1;
             self.carry(v, effects);
             self.observe(v, "durable");
             if self.cuts(v, true) {
@@ -819,9 +869,9 @@ impl Sim {
     /// The crash matrix's crash, if it is now. What the voter was given and has
     /// not written is lost.
     fn cuts(&mut self, v: usize, heard: bool) -> bool {
-        let now = |cut: &mut Cut| {
-            cut.voter == v && cut.heard == heard && self.nodes[v].writes >= cut.writes
-        };
+        let node = &self.nodes[v];
+        let count = if heard { node.heard } else { node.writes };
+        let now = |cut: &mut Cut| cut.voter == v && cut.heard == heard && cut.count == count;
         if self.cut_at.take_if(now).is_none() {
             return false;
         }
@@ -842,6 +892,7 @@ impl Sim {
         if let Some(replica) = self.nodes[v].replica.as_mut() {
             let effects = replica.on_storage(&[failed]);
             self.carry(v, effects);
+            self.observe(v, "batch failed");
         }
         if self.up(v).is_some() {
             self.fail("a voter goes on without its batch");
@@ -879,6 +930,7 @@ impl Sim {
             self.nodes[v].executed += 1;
             self.carry(v, effects);
         }
+        self.observe(v, "execution");
         let executed = self.nodes[v].executed;
         if executed > before {
             self.nodes[v].queue.push_back(Work::Execution(executed));
@@ -908,6 +960,8 @@ impl Sim {
             });
         }
         if let Some(replica) = self.nodes[to].replica.as_mut() {
+            let of = ballot_of(&message).map(|b| b.number);
+            self.stats.late += usize::from(of.is_some_and(|b| b < replica.promised().number));
             replica.hear(r(from), inc(), message);
             self.check(to);
             self.observe(to, "message");
@@ -987,7 +1041,14 @@ impl Sim {
 
     fn reads(&mut self) {
         let Some(read) = &mut self.read else {
-            let Some(leader) = self.leader() else { return };
+            // Any that thinks it leads: one that is deposed must not answer.
+            let leads = |v: &usize| self.up(*v).is_some_and(Replica::leads);
+            let leaders: Vec<_> = (0..self.n).filter(leads).collect();
+            if leaders.is_empty() {
+                return;
+            }
+            let leader = leaders[self.rng.below(leaders.len())];
+            self.stats.old_reads += usize::from(self.leader() != Some(leader));
             let replica = self.up(leader).unwrap();
             self.read = Some(Read {
                 leader,
@@ -1074,23 +1135,19 @@ impl Sim {
                 self.stats.window_crashes += 1;
                 self.crash(leader);
             } else if window && self.rng.chance(knobs.window_depose) {
-                let up = |v: &usize| *v != leader && self.up(*v).is_some();
-                let followers: Vec<_> = (0..self.n).filter(up).collect();
-                if !followers.is_empty() {
-                    self.stats.window_deposes += 1;
-                    self.cut_off = Some((leader, self.step + 200));
-                    self.net.retain(|m| m.from != leader && m.to != leader);
-                    let who = self.rng.below(followers.len());
-                    self.campaign(followers[who]);
-                }
+                self.stats.window_deposes += usize::from(self.depose(leader));
+            } else if self.rng.chance(knobs.depose) {
+                self.stats.deposes += usize::from(self.depose(leader));
             }
         }
         let kept = self.nodes.iter().filter(|node| node.kept >= self.out);
-        if kept.count() <= self.n / 2 && self.rng.chance(knobs.total_crash) {
-            self.stats.total_crashes += 1;
+        let some = (0..self.n).any(|v| self.up(v).is_some());
+        if some && kept.count() <= self.n / 2 && self.rng.chance(knobs.total_crash) {
             for v in 0..self.n {
                 self.crash(v);
             }
+            let lost = self.nodes.iter().all(|node| node.kept < self.out);
+            self.stats.total_crashes += usize::from(lost);
         }
         let part = |m: &&Msg| {
             matches!(
@@ -1105,6 +1162,20 @@ impl Sim {
             self.stats.donor_crashes += 1;
             self.crash(donor);
         }
+    }
+
+    /// The leader is cut off, and another campaigns that no longer hears it.
+    fn depose(&mut self, leader: usize) -> bool {
+        let up = |v: &usize| *v != leader && self.up(*v).is_some();
+        let followers: Vec<_> = (0..self.n).filter(up).collect();
+        if followers.is_empty() {
+            return false;
+        }
+        self.cut_off = Some((leader, self.step + 200));
+        self.net.retain(|m| m.from != leader && m.to != leader);
+        let who = self.rng.below(followers.len());
+        self.campaign(followers[who]);
+        true
     }
 
     fn run(&mut self) -> Stats {
@@ -1233,6 +1304,39 @@ impl Sim {
     }
 }
 
+/// The ballot that a message is of.
+fn ballot_of(message: &ProtocolMessage) -> Option<Ballot> {
+    match message {
+        ProtocolMessage::NewLeader { ballot, .. } => Some(*ballot),
+        ProtocolMessage::FrameLog(message) => match message {
+            FrameMessage::Frame { ballot, .. }
+            | FrameMessage::Accepted { ballot, .. }
+            | FrameMessage::Ahead { ballot, .. }
+            | FrameMessage::Decided { ballot, .. }
+            | FrameMessage::Report { ballot, .. }
+            | FrameMessage::Sync { ballot, .. } => Some(*ballot),
+            FrameMessage::PartRequest { .. } | FrameMessage::Part { .. } => None,
+        },
+        _ => None,
+    }
+}
+
+/// The logs that these digests name, if each is one command longer than the one
+/// before it, and the first is one longer than `after`.
+fn steps(logs: &Logs, after: &[CommandId], digests: &[Digest32]) -> Option<Vec<Vec<CommandId>>> {
+    let mut last = after;
+    let mut found = Vec::new();
+    for digest in digests {
+        let log = logs.get(digest)?;
+        if log.len() != last.len() + 1 || !log.starts_with(last) {
+            return None;
+        }
+        last = log;
+        found.push(log.clone());
+    }
+    Some(found)
+}
+
 /// Every staged row, with its ballot.
 fn staged_rows(disk: &Rows) -> Vec<(Ballot, ExecutionPosition, EntriesRowV1)> {
     let staged = disk.iter().filter_map(|(key, value)| {
@@ -1260,6 +1364,8 @@ fn entries_rows(disk: &Rows) -> Vec<(ExecutionPosition, EntriesRowV1)> {
         .collect()
 }
 
+type Logs = BTreeMap<Digest32, Vec<CommandId>>;
+
 /// A run's trace for `FrameLog.tla`: what its variables are at a voter, after
 /// each step of that voter that changes them or says something.
 ///
@@ -1270,11 +1376,11 @@ struct ModelTrace {
     out: std::io::BufWriter<std::fs::File>,
     n: usize,
     /// Every log that some voter held, by its digest.
-    logs: BTreeMap<Digest32, Vec<CommandId>>,
+    logs: Logs,
     /// The log that a voter leads, or led since it last started.
     led: Vec<Option<(Ballot, Vec<CommandId>)>>,
     shown: Vec<serde_json::Value>,
-    said: Vec<ProtocolMessage>,
+    said: Vec<(usize, ProtocolMessage)>,
     names: BTreeMap<CommandId, usize>,
 }
 
@@ -1297,8 +1403,8 @@ impl ModelTrace {
         })
     }
 
-    fn said(&mut self, message: &ProtocolMessage) {
-        self.said.push(message.clone());
+    fn said(&mut self, voter: usize, message: &ProtocolMessage) {
+        self.said.push((voter, message.clone()));
     }
 
     /// The model's number of a ballot, whose leader it then says.
@@ -1352,9 +1458,17 @@ impl ModelTrace {
                     json!({"k": "accepted", "b": self.ballot(ballot), "l": self.at(&through.digest)})
                 }
                 FrameMessage::Ahead {
-                    ballot, digests, ..
+                    ballot,
+                    first: position,
+                    digests,
+                    ..
                 } => {
-                    let logs: Vec<_> = digests.iter().map(|d| self.at(d)).collect();
+                    let first = &self.logs[&digests[0]];
+                    let before = first[..first.len() - 1].to_vec();
+                    let at = first_position().get() + first.len() as u64;
+                    assert_eq!(position.get(), at, "a vote at another place");
+                    let logs = steps(&self.logs, &before, digests).expect("votes in order");
+                    let logs: Vec<_> = logs.iter().map(|log| self.ids(log)).collect();
                     json!({"k": "ahead", "b": self.ballot(ballot), "l": [], "m": logs})
                 }
                 FrameMessage::Decided { ballot, through } => {
@@ -1365,8 +1479,11 @@ impl ModelTrace {
                 } => {
                     let log = log.as_ref().unwrap();
                     let accepted = self.at(&log.accepted.digest);
-                    let last = log.tail.last().unwrap_or(&log.accepted.digest);
-                    let full = self.at(last);
+                    let after = self.logs[&log.accepted.digest].clone();
+                    let end = first_position().get() + after.len() as u64;
+                    assert_eq!(log.accepted.position.get(), end);
+                    let tail = steps(&self.logs, &after, &log.tail).expect("a tail in order");
+                    let full = self.ids(tail.last().unwrap_or(&after));
                     json!({"k": "report", "b": self.ballot(ballot), "l": accepted,
                         "y": self.ballot(label), "m": [full]})
                 }
@@ -1394,7 +1511,8 @@ impl ModelTrace {
         let view = self.view(v, node);
         let said = std::mem::take(&mut self.said);
         let mut claims: Vec<serde_json::Value> = Vec::new();
-        for message in &said {
+        for (from, message) in &said {
+            assert_eq!(*from, v, "said by another voter: {message:?}");
             let claim = self.claim(message);
             claims.extend(claim.filter(|c| !claims.contains(c)));
         }
@@ -1467,6 +1585,25 @@ impl ModelTrace {
     }
 }
 
+#[test]
+fn a_digest_left_out_or_moved_is_seen() {
+    let command = |n| request(n, 0).0;
+    let digest = |n: u8| Digest32([n; 32]);
+    let log = |n: u64| (1..=n).map(command).collect::<Vec<_>>();
+    let logs: Logs = (0..4).map(|n| (digest(n), log(u64::from(n)))).collect();
+    let steps = |after, digests: &[u8]| {
+        let digests: Vec<_> = digests.iter().copied().map(digest).collect();
+        steps(&logs, &log(after), &digests).map(|found| found.len())
+    };
+    assert_eq!(steps(0, &[1, 2, 3]), Some(3));
+    assert_eq!(steps(1, &[]), Some(0));
+    assert_eq!(steps(0, &[2]), None);
+    assert_eq!(steps(0, &[2, 1]), None);
+    assert_eq!(steps(1, &[1, 2]), None);
+    assert_eq!(steps(0, &[1, 3]), None);
+    assert_eq!(steps(0, &[1, 9]), None);
+}
+
 fn seeds() -> u64 {
     std::env::var("FRAME_SIM_SEEDS").map_or(40, |n| n.parse().unwrap())
 }
@@ -1532,7 +1669,7 @@ fn row_9_interrupted_elections() {
 
 #[test]
 fn row_10_messages_of_old_ballots() {
-    row(10, |s| s.held);
+    row(10, |s| s.held.min(s.late));
 }
 
 #[test]
@@ -1547,7 +1684,12 @@ fn row_14_the_same_identity_again() {
 
 #[test]
 fn row_18_frames_before_the_leaders_journal() {
-    row(18, |s| s.window_crashes.min(s.window_deposes));
+    row(18, |s| {
+        s.window_crashes
+            .min(s.window_deposes)
+            .min(s.deposes)
+            .min(s.old_reads)
+    });
 }
 
 #[test]
@@ -1584,38 +1726,43 @@ fn a_crash_after_each_write() {
     }
     let sim = |n, seed, cut| {
         let mut sim = Sim::new(MATRIX, n, seed);
-        sim.cut_at = cut;
+        (sim.cut_at, sim.cut) = (cut, cut);
         sim
     };
     for n in [3, 5] {
-        let (mut runs, mut led) = (0, 0);
-        for seed in 1..=3 {
+        let (mut runs, mut led, mut staged) = (0, 0, 0);
+        // The last has small limits, and voters that lack much of a Sync.
+        for seed in [1, 3, 8] {
             for voter in 0..n {
                 for heard in [false, true] {
                     // Until a run ends before the voter has written so much.
-                    for writes in 1.. {
+                    for count in 1.. {
                         let mut sim = sim(
                             n,
                             seed,
                             Some(Cut {
                                 voter,
-                                writes,
+                                count,
                                 heard,
                             }),
                         );
                         let stats = sim.run();
                         if stats.crashes == 0 {
-                            assert!(writes > 10, "voter {voter} writes nothing");
+                            assert!(count > 5, "voter {voter} writes little: {count}");
                             break;
                         }
                         runs += 1;
                         led += usize::from(stats.leaders > 1);
+                        staged += stats.staged_crashes;
                     }
                 }
             }
         }
-        println!("{runs} crashes at {n} voters, {led} with a second leader");
+        println!(
+            "{runs} crashes at {n} voters, {led} with a second leader, {staged} with staged rows"
+        );
         assert!(led * 2 > runs);
+        assert!(staged >= 10, "no crash within a staged install");
     }
 }
 
@@ -1629,6 +1776,31 @@ fn one_seed_from_the_environment() {
         panic!("FRAME_SIM_ONE=ROW,VOTERS,SEED");
     };
     let row = u8::try_from(row).unwrap();
-    assert!(ROWS.contains(&row));
-    println!("{:?}", Sim::new(row, voters as usize, seed).run());
+    assert!(row == MATRIX || ROWS.contains(&row));
+    let mut sim = Sim::new(row, voters as usize, seed);
+    if row == MATRIX {
+        let cut = match std::env::var("FRAME_SIM_CUT") {
+            Ok(cut) => {
+                let parts: Vec<&str> = cut.split(',').collect();
+                let [voter, count, heard] = parts[..] else {
+                    panic!("FRAME_SIM_CUT=VOTER,WRITES,HEARD");
+                };
+                Cut {
+                    voter: voter.parse().unwrap(),
+                    count: count.parse().unwrap(),
+                    heard: heard.parse().unwrap(),
+                }
+            }
+            Err(_) => {
+                let seed = usize::try_from(seed).unwrap();
+                Cut {
+                    voter: seed % sim.n,
+                    count: 1 + seed % 23,
+                    heard: seed.is_multiple_of(3),
+                }
+            }
+        };
+        (sim.cut_at, sim.cut) = (Some(cut), Some(cut));
+    }
+    println!("{:?}", sim.run());
 }
