@@ -760,3 +760,119 @@ fn a_candidate_binds_before_it_speaks() {
         .filter(|m| matches!(m, FrameMessage::Sync { .. }));
     assert_eq!((syncs.count(), candidate.leads()), (2, Some(next)));
 }
+
+/// Rule 9 (review on #495): who holds the selection is lost before it gave the
+/// bytes. The candidate selects again from the majority that is left, and binds
+/// once, whatever comes late.
+#[test]
+fn a_candidate_selects_again_when_the_holder_is_lost() {
+    let (first, next) = (ballot(1, 0), ballot(2, 1));
+    let mut lost = Machine::new(domain(0, 3), first, true).unwrap();
+    lost.finish();
+    lost.propose(command(1)).unwrap();
+    lost.finish();
+    let mut other = started(2);
+    let mut candidate = started(1);
+    candidate.campaign(next);
+    candidate.finish();
+    let mut report = |voter: &mut Machine, from: usize| {
+        voter.receive(replica(1), incarnation(), Say::Campaign(next));
+        for message in voter.finish() {
+            candidate.hear(from, message);
+        }
+        candidate.finish()
+    };
+    let asks = report(&mut lost, 0);
+    let [ask @ FrameMessage::PartRequest { .. }] = &asks[..] else {
+        panic!("it asks for the bytes: {asks:?}");
+    };
+    assert_eq!(report(&mut other, 2), []);
+    lost.hear(1, ask.clone());
+    let [late] = &lost.finish()[..] else {
+        panic!("it has them");
+    };
+
+    // One tick asks again. The next gives the holder up.
+    candidate.tick();
+    assert!(candidate.finish().contains(ask));
+    assert_eq!(candidate.leads(), None);
+    candidate.tick();
+    let said = candidate.finish();
+    assert_eq!(candidate.leads(), Some(next));
+    let Some(FrameMessage::Sync {
+        through, counted, ..
+    }) = said.iter().find(|m| matches!(m, FrameMessage::Sync { .. }))
+    else {
+        panic!("it says its Sync: {said:?}");
+    };
+    assert_eq!(*through, start());
+    let counted: Vec<_> = counted.keys().copied().collect();
+    assert_eq!(counted, [replica(1), replica(2)]);
+    candidate.hear(0, late.clone());
+    assert_eq!(candidate.finish(), []);
+    assert_eq!(candidate.entries(), []);
+}
+
+/// A row that would end past the last position there is stops the voter before
+/// anything of the turn leaves (review on #495).
+#[test]
+fn a_log_ends_at_the_last_position() {
+    let ending = |voter: usize, room: u64| {
+        let mut domain = domain(voter, 3);
+        let last = ExecutionPosition::MAX.get();
+        domain.start.position = ExecutionPosition::new(last - room).unwrap();
+        let mut machine = Machine::new(domain, ballot(1, 0), voter == 0).unwrap();
+        machine.finish();
+        machine
+    };
+    for room in [2, 1] {
+        let mut leader = ending(0, room);
+        leader.propose(command(1)).unwrap();
+        leader.propose(command(2)).unwrap();
+        let mut follower = ending(1, room);
+        follower.take_ahead(command(1)).unwrap();
+        follower.take_ahead(command(2)).unwrap();
+        for mut machine in [leader, follower] {
+            let turn = machine.turn();
+            assert_eq!(turn.batch.is_some(), room == 2);
+            if room == 1 {
+                assert_eq!(turn.sends, []);
+                assert_eq!(
+                    machine.fault(),
+                    Some(&coord_consensus::frames::machine::Fault::Full)
+                );
+            }
+        }
+    }
+}
+
+/// Rule 5 (review on #495): a turn that takes a command ahead, loses its tail to
+/// a frame and takes another votes for that one.
+#[test]
+fn a_vote_survives_a_cut_before_it() {
+    let first = ballot(1, 0);
+    let mut voter = started(1);
+    voter.take_ahead(command(1)).unwrap();
+    voter.take_ahead(command(2)).unwrap();
+    voter.finish();
+    voter.take_ahead(command(3)).unwrap();
+    voter.hear(0, frame(first, &[4]));
+    voter.take_ahead(command(5)).unwrap();
+    let accepted = FrameMessage::Accepted {
+        ballot: first,
+        replica: replica(1),
+        through: place(&[4]),
+    };
+    let ahead = FrameMessage::Ahead {
+        ballot: first,
+        replica: replica(1),
+        first: ExecutionPosition::new(start().position.get() + 2).unwrap(),
+        digests: vec![place(&[4, 5]).digest],
+    };
+    let said = voter.finish();
+    assert!(
+        said.contains(&accepted) && said.contains(&ahead),
+        "{said:?}"
+    );
+    assert_eq!(said.len(), 2);
+}

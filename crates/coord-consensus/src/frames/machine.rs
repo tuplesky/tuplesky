@@ -150,6 +150,8 @@ struct Fetch {
     /// Where `held` ends.
     at: Digest32,
     held: Vec<LogEntry>,
+    /// How much was held at the last tick.
+    ticked: Option<usize>,
 }
 
 /// What a follower's Sync said of itself.
@@ -173,8 +175,9 @@ struct Candidacy {
     ballot: Ballot,
     said: Vec<Said>,
     counted: BTreeMap<ReplicaId, CountedStore>,
-    /// It has selected.
-    selected: bool,
+    /// The stores of the majority that it selected from. Reports still come in
+    /// after that, in case who holds the selection is lost.
+    selected: Option<BTreeMap<ReplicaId, CountedStore>>,
 }
 
 /// What a leader knows of another voter.
@@ -436,7 +439,9 @@ impl Machine {
             return Err(Refusal::Gap);
         }
         let (end, _) = self.log.pre_accept(&label, entry.entry())?;
-        self.ahead.get_or_insert(self.bytes.len());
+        // A cut earlier in the turn may have left the log shorter than it was.
+        let from = self.bytes.len();
+        self.ahead = Some(self.ahead.map_or(from, |a| a.min(from)));
         self.bytes.push(entry);
         Ok(end)
     }
@@ -679,7 +684,7 @@ impl Machine {
                         ballot,
                         said: Vec::new(),
                         counted: BTreeMap::new(),
-                        selected: false,
+                        selected: None,
                     });
                     self.then.push(Then::Heard(ballot, report));
                     for to in self.others() {
@@ -748,7 +753,7 @@ impl Machine {
         let Some(candidacy) = self.candidacy.as_mut().filter(|c| c.ballot == ballot) else {
             return;
         };
-        if candidacy.selected || candidacy.said.iter().any(|s| s.voter == voter) {
+        if candidacy.said.iter().any(|s| s.voter == voter) {
             return;
         }
         candidacy.said.push(Said { voter, report });
@@ -758,7 +763,7 @@ impl Machine {
 
     /// Rule 8, once a majority has reported.
     fn select(&mut self) {
-        let Some(candidacy) = &mut self.candidacy else {
+        let Some(candidacy) = self.candidacy.as_mut().filter(|c| c.selected.is_none()) else {
             return;
         };
         let Some(best) = top(&candidacy.said, self.voters.len()) else {
@@ -775,10 +780,13 @@ impl Machine {
             .collect();
         let found = select(&candidacy.said, best, &fast);
         let holder = self.voters[candidacy.said[found.holder].voter];
-        candidacy.selected = true;
+        candidacy.selected = Some(candidacy.counted.clone());
         if self.log.log().digest_at(found.end) == Some(found.digest) {
             self.bind(label, found.end, &found.digest, Vec::new());
-        } else if let Some(fetch) = self.fetch(holder, found.end, found.digest) {
+        } else if let Some(fetch) = self
+            .fetch(holder, found.end, found.digest)
+            .filter(|_| holder != self.domain.me)
+        {
             self.taking = Some((Purpose::Bind(label), fetch));
             self.ask();
         } else {
@@ -787,12 +795,39 @@ impl Machine {
         }
     }
 
+    /// Rule 9: who holds the selection gave nothing between two ticks. The
+    /// candidate drops its report and selects again from who it still hears.
+    fn reselect(&mut self) {
+        let Some((Purpose::Bind(_), fetch)) = &mut self.taking else {
+            return;
+        };
+        let held = Some(fetch.held.len());
+        if fetch.ticked != held {
+            fetch.ticked = held;
+            return;
+        }
+        let holder = fetch.holder;
+        self.taking = None;
+        self.pass_over(holder);
+    }
+
+    fn pass_over(&mut self, holder: ReplicaId) {
+        let voter = self.number(&holder);
+        if let Some(candidacy) = &mut self.candidacy {
+            candidacy.said.retain(|s| s.voter != voter);
+            candidacy.counted.remove(&holder);
+            candidacy.selected = None;
+        }
+        self.select();
+    }
+
     /// Rule 9, with every byte of the selection in hand.
     fn bind(&mut self, label: Ballot, from: usize, before: &Digest32, entries: Vec<LogEntry>) {
         let Some(candidacy) = self.candidacy.take() else {
             return;
         };
         let ballot = candidacy.ballot;
+        let counted = candidacy.selected.unwrap_or_default();
         self.flush();
         let list = names(&entries);
         let same = self.shared(from, &list);
@@ -801,7 +836,7 @@ impl Machine {
             return;
         };
         self.installed(from, same, entries);
-        self.counted.extend(&candidacy.counted);
+        self.counted.extend(&counted);
         let Some(through) = self.place(end) else {
             return self.stop(Fault::Full);
         };
@@ -810,7 +845,7 @@ impl Machine {
             source: label,
             start: self.domain.start,
             through,
-            counted: candidacy.counted,
+            counted,
         };
         self.reign = self.new_reign(ballot, Some(sync));
         self.then.push(Then::Journaled(ballot, end));
@@ -893,6 +928,7 @@ impl Machine {
             before,
             at: before,
             held: Vec::new(),
+            ticked: None,
         })
     }
 
@@ -960,7 +996,11 @@ impl Machine {
                 }
                 // Another log than was asked for, or one that denies what is
                 // decided.
-                None => {}
+                None => {
+                    if matches!(purpose, Purpose::Bind(_)) {
+                        self.pass_over(from);
+                    }
+                }
             }
         }
         if let Some(mut fetch) = self.learning.take_if(|f| fits(f)) {
@@ -981,9 +1021,8 @@ impl Machine {
     /// Says again what seems lost. Whoever calls this waits longer than a round
     /// trip between two calls.
     pub fn tick(&mut self) {
-        if let Some(candidacy) = &self.candidacy
-            && !candidacy.selected
-        {
+        self.reselect();
+        if let Some(candidacy) = &self.candidacy {
             let ballot = candidacy.ballot;
             let said: Vec<usize> = candidacy.said.iter().map(|s| s.voter).collect();
             for to in self.others() {
@@ -1245,7 +1284,7 @@ impl Machine {
 
     /// The entries row of what follows the first `from`, through `end`.
     fn write_row(&mut self, from: usize, end: usize, accepted: Option<Ballot>) {
-        let Some(after) = self.place(from) else {
+        let (Some(after), Some(_)) = (self.place(from), self.position(end)) else {
             return self.stop(Fault::Full);
         };
         let row = EntriesRowV1 {
