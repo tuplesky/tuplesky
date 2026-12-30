@@ -1165,7 +1165,7 @@ right after its dependency, as long as the ballot can still win).
 | `start-ballots` | pr | 3, 1, 0-2, 1 | 0.09M | 18 s |
 | `start-mixed` | pr | 3, 1, 0-3, 0 | 0.22M | 54 s |
 | `start-late` | weekly | 5, 2, 0-2, 0, steered (`LateCandidate`) | 0.35M | 4 min |
-| `start-three-commands` | weekly | 3, 3, 0-1, 0 | THREE |
+| `start-three-commands` | weekly | 3, 3, 0-1, 0 | 5.52M | 23 min on one core |
 | `start-two-commands` | weekly | 3, 2, 0-2, 0 | 2.15M | 5 min |
 
 Each of these leaves out one rule, and must violate what is named:

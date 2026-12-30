@@ -2407,7 +2407,7 @@ tool = "tlc"
 module = "FrameStartMC"
 config = "bounds/start-three-commands.cfg"
 parallel = true
-minutes = 30
+minutes = 45
 expect = "holds"
 
 [[check]]

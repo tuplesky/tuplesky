@@ -2,13 +2,13 @@
 
 **Status:** Index of the plan. The task specifications are in two files, one for open work and one for finished work.  
 **Companion:** [TupleSky implementation design](tuplesky-design.md).  
-**Scope:** 276 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
+**Scope:** 277 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
 
 | File | What it holds |
 |---|---|
 | This page | How to use the plan, the release gates, and the index of every task with its prerequisites |
 | [Beta plan](../tuplesky-beta-prs-plan.md) | The 48 open tasks, grouped by when they come up |
-| [Alpha plan, archived](../archive/tuplesky-alpha-prs-plan.md) | The 228 finished tasks, and the record of why tasks were added |
+| [Alpha plan, archived](../archive/tuplesky-alpha-prs-plan.md) | The 229 finished tasks, and the record of why tasks were added |
 
 ## How to use this plan
 
@@ -357,6 +357,7 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d182"></a>[task-d182](../archive/tuplesky-alpha-prs-plan.md#task-d182) | TIP-0003 F3: the frame ballots' machine and its simulator | task-d181 |
 | <a id="task-d183"></a>[task-d183](../archive/tuplesky-alpha-prs-plan.md#task-d183) | TIP-0003 F3: the daemon's node in frame ballots | task-d182 |
 | <a id="task-d184"></a>[task-d184](../archive/tuplesky-alpha-prs-plan.md#task-d184) | TIP-0003 F3: the fault rows and the model's check of their traces | task-d182, task-d183, task-d135 |
+| <a id="task-d185"></a>[task-d185](../archive/tuplesky-alpha-prs-plan.md#task-d185) | TIP-0003 F4: a model of the first frame ballot | task-d134, task-d184 |
 
 ## Gate checklist and deferred work
 
