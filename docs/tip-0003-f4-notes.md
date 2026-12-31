@@ -1,8 +1,8 @@
 # TIP-0003 notes: phase F4
 
 The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Section 7).
-**Being built.** The model, the layout and the frame machine's side of the step are
-there. Nothing calls them yet.
+**Being built.** The model, the layout, the frame machine's side of the step and the
+candidate's are there. The daemon joins the two next.
 
 ## The parts
 
@@ -103,3 +103,25 @@ crashes with any part of its batches written. 45,000 seeds held on 2026-12-31, 1
 them run with the tests. Four deliberate mistakes are caught: rows of the old log that
 stay, a past without rows, a promise on the way, and a newer label passed over. The last
 one only by its own test, since voters that executed past the wrong log refuse it.
+
+## The candidate
+
+`follower/first_frame.rs` is a per-command candidate's side. It ends in a `FrameStep`,
+which whoever runs the voter takes: the first frame ballot's log and start, or the reports
+of a frame ballot that is there already. Two switches turn it on, one for what a voter's
+reports say and one for leading by frame. Nothing sets them yet.
+
+- **A voter says how far it executed in a message of its own,** beside its report's pages
+  (F2's `Report` without a log). The candidate can have a voter's pages without that
+  message, or the message without the pages. So it checks that every voter the selection
+  counted has said it, and asks the silent ones again.
+- **It executes first and selects after.** Catch-up commits what it pulls before it
+  executes it, and a selection made in between would not name those commits. The layout
+  refuses such a state (`Waiting`), so the order is not left to luck.
+- **A voter in a frame ballot counts as one that reports nothing,** at its label, and what
+  it executed is pulled. That holds only where a newer per-command ballot is reported too.
+  If its label is the newest, the candidate goes by its log.
+- **It drops no reporter.** If the one furthest ahead is lost, the next campaign has a new
+  ballot, which that voter doesn't answer. So the verified set of answers stays as it was.
+- **A step is for one promise.** A higher ballot can come between the selection and the
+  step, and the step is then for nobody.

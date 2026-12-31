@@ -185,8 +185,8 @@ pub use floor::{
 };
 pub use follower::{
     COMMIT_ROWS_BATCH_BYTES, COMMIT_ROWS_BATCH_UPDATES, FRAME_BATCH_BYTES, FRAME_BATCH_UPDATES,
-    Follower, FollowerConfig, FollowerRejection, HELD_PROPOSAL_SLACK, HeldProposal, LearnPasses,
-    MAX_KEPT_RELAYED_BYTES, RelayTaken, UnreportedDrops, kept_relayed_size,
+    Follower, FollowerConfig, FollowerRejection, FrameStep, HELD_PROPOSAL_SLACK, HeldProposal,
+    LearnPasses, MAX_KEPT_RELAYED_BYTES, RelayTaken, UnreportedDrops, kept_relayed_size,
 };
 pub use graph::{
     Closure, ClosureCursor, ClosureProgress, PathLog, Position, anchored_path, chain,
@@ -199,7 +199,7 @@ pub use handoff::{
 };
 pub use index::{keep_in_map, same_key};
 pub use leader::{
-    CONSERVATIVE_KEY, FenceReason, Leader, LeaderConfig, MAX_PROPOSAL_ATTEMPTS, Proposal,
+    CONSERVATIVE_KEY, FenceReason, Leader, LeaderConfig, MAX_PROPOSAL_ATTEMPTS, NoLayout, Proposal,
     REPROPOSE_BATCH, RESEND_BACKOFF_CAP, RESEND_HANDOFF_CALLS, RESEND_INTERVAL_CAP,
     RESEND_LATENCY_SAMPLES, RESEND_PER_VOTER, Rejection, ResendCounts, SentBytes,
 };

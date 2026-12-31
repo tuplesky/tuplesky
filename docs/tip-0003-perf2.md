@@ -183,7 +183,7 @@ So a per-command ballot can only follow a frame ballot that no majority installe
 **Step 2 is new work.** Today neither a promise nor a report says how far the reporter executed, a voter that campaigns refuses catch-up pages, and a candidate may bind while it is behind a reporter. So:
 - the report says how far its voter executed (F2);
 - a candidate for the first frame ballot takes catch-up pages while it campaigns (F4);
-- if the reporter that is furthest ahead is lost first, the candidate drops its report and selects again from a majority that it can still hear. It waits for no single voter. The lost one compares what it executed when it returns, as below.
+- if the reporter that is furthest ahead is lost first, the candidate campaigns again, and selects from a majority that answers the new ballot. It waits for no single voter beyond one campaign. The lost one compares what it executed when it returns, as below.
 
 **The order after the start** follows the dependencies, and is not the selected entries first with the re-proposals after them:
 - **Commits that nobody executed** are in it, from any reporter that supplies them. The start covers only what was executed.

@@ -3019,6 +3019,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The frame machine and its tests. No per-command voter calls it yet.
 
+<a id="task-d188"></a>
+### task-d188: TIP-0003 F4: a per-command candidate for a frame ballot
+
+**Prerequisites:** task-d186, task-d187.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f4-notes.md#the-candidate).
+
+**Why.** Today a candidate takes no catch-up page, doesn't know how far its reporters executed, and can't read a frame ballot's report.
+
+**Implement.** `follower/first_frame.rs`: reports that say how far a voter executed, catch-up while a campaign runs, the selection laid out as the first frame ballot's log, and the choice between that and a frame log that is there already.
+
+**Acceptance:** A candidate comes to a first frame ballot only after it executed as far as every voter that its selection counts. It goes by a frame log if that has the newest label, whether or not it leads by frame itself. With both switches off nothing changes: no message, and no campaign takes a page. Each of these rules, left out, fails a test.
+
+**Review boundary:** The follower and its tests. The daemon doesn't set the switches or take the step yet.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

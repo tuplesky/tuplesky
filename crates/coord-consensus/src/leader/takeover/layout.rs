@@ -28,7 +28,7 @@ broadcast use {
 /// Why a selection has no layout. The candidate gives its ballot up.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::leader) enum NoLayout {
+pub enum NoLayout {
     /// The entry depends on a command that is neither executed here nor
     /// before it.
     Early(CommandId),
@@ -105,7 +105,7 @@ fn comes_after_all(table: &CommandTable, deps: &[CommandId], placed: &CommandSet
     ensures
         r matches Ok(log) ==> is_layout(won(*decision, table@, key@), log@),
 ))]
-pub(in crate::leader) fn lay_out(
+pub(crate) fn lay_out(
     decision: &SyncDecision,
     order: &[CommandId],
     table: &CommandTable,

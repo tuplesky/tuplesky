@@ -77,6 +77,8 @@ mod release;
 mod takeover;
 mod voting;
 use history::History;
+pub use takeover::layout::NoLayout;
+pub(crate) use takeover::layout::lay_out;
 use takeover::{Reproposal, Takes};
 
 /// The single conservative conflict key: every command in a domain
