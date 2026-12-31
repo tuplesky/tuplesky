@@ -53,6 +53,7 @@ use crate::commands::{CommandRecord, CommandTable, RelayRoom, is_nothing};
 use crate::digest::{self, DigestMap};
 use crate::follower::unheard_campaign;
 use crate::forgetting;
+use crate::frames::wire::FrameMessage;
 use crate::learner::{AppliedOutcome, LearnError, Learner, LearningMode};
 use crate::messages::{
     FramedProposal, MAX_PAYLOAD_TRANSFER, MAX_PROPOSAL_FRAME_BYTES, PathAnchors, ProtocolMessage,
@@ -3589,9 +3590,13 @@ impl Leader {
             | ProtocolMessage::CatchUpRequest { .. }
             | ProtocolMessage::CatchUpPage { .. }
             | ProtocolMessage::PayloadResponse { .. } => Vec::new(),
+            // The promise of a voter that is alone in a frame ballot (TIP-0003,
+            // Section 7). Only this ballot's Sync brings it back.
+            ProtocolMessage::FrameLog(FrameMessage::Report {
+                ballot, replica, ..
+            }) => self.on_late_promise(from.replica, ballot, replica),
             // A frame ballot above this leader's was bound, and its campaign was
-            // lost. The follower that this leader becomes installs it (TIP-0003,
-            // Section 7).
+            // lost. The follower that this leader becomes installs it.
             ProtocolMessage::FrameLog(message) => {
                 match unheard_campaign(from.replica, &message, &self.ballots.promised()) {
                     Some(campaign) => self.on_peer(from, &campaign),

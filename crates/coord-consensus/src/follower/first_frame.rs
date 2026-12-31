@@ -11,7 +11,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use coord_core::effect::{BootId, Effect, PeerId, PersistBatch, StoreUpdate};
+use coord_core::effect::{BarrierId, BootId, Effect, PeerId, PersistBatch, StoreUpdate};
 use coord_core::outbox::{Outbox, PendingSend};
 use coord_store_api::registry::Collection;
 use coord_types::CommandId;
@@ -127,6 +127,8 @@ pub(super) struct FrameStart {
     /// Rows of a frame log that it left before it started, in the order in which
     /// they go.
     left: Vec<Vec<u8>>,
+    /// The last batch that deletes such rows, until it is durable.
+    leaving: Option<BarrierId>,
     /// That was taken: the campaign goes no further here.
     taken: bool,
 }
@@ -258,10 +260,28 @@ impl Follower {
         self.first_frame.parked.is_some()
     }
 
+    /// Whether rows of a frame log that it left may still be in its store. A batch
+    /// that is definitely not in the journal then has to stop it: the deletions rest
+    /// on the new label, and a later log on the deletions.
+    pub fn is_leaving_a_log(&self) -> bool {
+        self.is_parked() || !self.first_frame.left.is_empty() || self.first_frame.leaving.is_some()
+    }
+
+    /// The deletions are durable.
+    pub(super) fn left_the_log(&mut self, barrier: BarrierId) {
+        self.first_frame.leaving.take_if(|last| *last == barrier);
+    }
+
     /// Once it installed another ballot, by command, that log goes: a batch deletes
     /// its rows, after the one that has the new label. Its driver asks after each
     /// step. The step into a frame ballot takes the rows with it.
+    ///
+    /// The new label has to be durable. Until then it can be taken back, and that log
+    /// is what this voter has to report.
     pub fn drop_parked(&mut self) -> Vec<Effect> {
+        if self.sync_barrier.is_some() {
+            return Vec::new();
+        }
         let synced = self.ballots.synced();
         let parked = &mut self.first_frame.parked;
         if let Some(parked) = parked.take_if(|p| p.machine().label() != synced) {
@@ -276,9 +296,12 @@ impl Follower {
             return Vec::new();
         };
         let keys = core::mem::take(&mut self.first_frame.left);
+        let leaving = &mut self.first_frame.leaving;
         let batch = |keys: &[Vec<u8>]| {
+            let barrier = alloc.allocate();
+            *leaving = Some(barrier);
             Effect::Persist(PersistBatch {
-                barrier: alloc.allocate(),
+                barrier,
                 base: None,
                 updates: keys
                     .iter()
@@ -401,20 +424,20 @@ impl Follower {
         let Some(boot) = self.boot.filter(|_| tells) else {
             return;
         };
-        let log = match self.first_frame.parked.as_ref() {
+        let (label, log) = match self.first_frame.parked.as_ref() {
             // Its label is a frame ballot, so without the log it would say that
-            // nothing of that ballot is here.
+            // nothing of that ballot is here. A newer label isn't durable yet.
             Some(parked) => match parked.machine().log_report() {
-                Some(log) => Some(log),
+                Some(log) => (parked.machine().label(), Some(log)),
                 None => return,
             },
-            None => None,
+            None => (self.ballots.synced(), None),
         };
         let report = FrameMessage::Report {
             ballot,
             replica: self.config.identity.replica,
             store: self.ballots.identity().store,
-            label: self.ballots.synced(),
+            label,
             executed: self.learner.executed_through(),
             log,
         };

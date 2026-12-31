@@ -1654,6 +1654,112 @@ fn a_voter_comes_back_from_a_frame_ballot() {
     }
 }
 
+/// It installs the ballot of the others, and one batch of that is definitely not in
+/// its journal: the new label's, or the one that deletes its old log's rows. It has
+/// that log until the label is durable, stops, and comes back from its rows.
+#[test]
+fn a_voter_that_loses_a_batch_as_it_leaves_its_log_stops() {
+    for deletes in [false, true] {
+        let mut w = bound_alone();
+        let left = label_of(&w, 1);
+        w.down = None;
+        let sent = w.voters[2].welcome(r(1));
+        w.carry(2, sent);
+        let synced = |w: &Cluster| match w.voters[1].node().machine() {
+            Machine::Follower(follower) => Some(follower.ballots().synced()),
+            _ => None,
+        };
+        for _ in 0..500 {
+            let to = w.voters[2].ballot();
+            let parked = w.voters[1].node().is_parked();
+            if synced(&w) == Some(to) && parked != deletes {
+                break;
+            }
+            if w.voters[1].owes_flush() {
+                let out = w.voters[1].flush().expect("flushed");
+                w.carry(1, out);
+                let out = w.voters[1].finish().expect("finished");
+                w.carry(1, out);
+            } else {
+                for i in [0, 2] {
+                    w.flush(i);
+                }
+                if !w.deliver() {
+                    w.says_again();
+                }
+            }
+            let out = w.voters[1].follow_machine().expect("followed");
+            w.carry(1, out);
+        }
+        assert_eq!(synced(&w), Some(w.voters[2].ballot()));
+        assert_eq!(w.voters[1].node().is_parked(), !deletes);
+        assert!(w.voters[1].owes_flush());
+        let store = w.voters[1].node_mut().applier_mut().store_mut().store_mut();
+        let journal = store.journal_mut().expect("no append out");
+        journal.script_append(AppendScript::DefinitelyNotCommitted);
+        assert!(w.voters[1].flush().is_err());
+        w.restart(1);
+        assert_eq!(w.voters[1].node().by_frame(), !deletes);
+        if !deletes {
+            assert_eq!(label_of(&w, 1), left);
+        }
+        w.repair();
+        assert!(!w.voters[1].node().by_frame() && !w.voters[1].node().is_parked());
+        assert!(frame_log(w.voters[1].node().applier()).is_none());
+        catch_up(&mut w, 1, 2);
+        assert_eq!(w.executed(1), w.executed(2));
+    }
+}
+
+/// It promised the ballot of the others, and the one Sync to it was lost. Its leader
+/// asks again, and sends the Sync again for the report.
+#[test]
+fn a_voter_alone_in_a_frame_ballot_gets_a_lost_sync_again() {
+    for restarts in [false, true] {
+        let mut w = bound_alone();
+        w.down = None;
+        let (from, _, asks) = campaign_of(&w, 2, w.voters[2].ballot().number);
+        let out = w.voters[1].on_peer(from, asks).expect("driven");
+        w.carry(1, out);
+        w.flush(1);
+        w.peers.clear();
+        assert_eq!(w.voters[1].ballot(), w.voters[2].ballot());
+        assert!(w.voters[1].node().by_frame());
+        if restarts {
+            w.restart(1);
+            assert_eq!(w.voters[1].ballot(), w.voters[2].ballot());
+        }
+        w.repair();
+        assert!(!w.voters[1].node().by_frame());
+        catch_up(&mut w, 1, 2);
+        assert_eq!(w.executed(1), w.executed(2));
+    }
+}
+
+/// Its store says that a command was executed as decided nothing, and its log has the
+/// command. They don't agree there.
+#[test]
+fn a_restart_compares_admissions() {
+    let mut w = Cluster::new();
+    w.submit(1, &ALL, false);
+    w.submit(2, &ALL, false);
+    w.settle();
+    let applier = w.voters[1].node().applier();
+    let recovered = applier.store().recovered(epoch(), ViewBudget::default());
+    let mut recovered = recovered.expect("rows");
+    let promised = recovered.promise.as_ref().expect("a promise").promised;
+    let executed = applier.store().application_base().execution_position;
+    for agrees in [true, false] {
+        if !agrees {
+            recovered.nothing_history.push(command(2));
+        }
+        let rows = frame_log(applier).expect("its log");
+        let config = replica_config(1, executed);
+        let voter = frame_voter::restore(config, (promised, executed), rows, &recovered);
+        assert_eq!(voter.is_ok(), agrees);
+    }
+}
+
 /// The Sync that it leaves its log for waits until its promise is durable. Meanwhile
 /// that leader turns out to have another store than it counted for itself: the voter
 /// stays where it is (task-d121, C4).
