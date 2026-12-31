@@ -133,6 +133,7 @@ measured = [
     { file = "crates/coord-consensus/src/frames/count/proof.rs" },
     { file = "crates/coord-consensus/src/frames/select.rs" },
     { file = "crates/coord-consensus/src/frames/select/proof.rs" },
+    { file = "crates/coord-consensus/src/frames/tail.rs" },
     { file = "crates/coord-consensus/src/frames/refine.rs" },
     { file = "crates/coord-consensus/src/frames/refine/names.rs" },
     { file = "crates/coord-consensus/src/frames/refine/decides.rs" },
@@ -9036,8 +9037,8 @@ name = "frames-resumed-past-the-log"
 what = "a voter starts from a store that executed more than it accepted"
 crate = "coord-consensus"
 file = "frames/voter.rs"
-old = "        if executed > accepted || accepted > log.len() {"
-new = "        if accepted > log.len() {"
+old = "        if executed < log.gone() || executed > accepted || accepted > log.len() {"
+new = "        if executed < log.gone() || accepted > log.len() {"
 fails = ["frames::voter::VoterLog::resume"]
 
 [[mutant]]
@@ -9046,7 +9047,7 @@ what = "a cut log still says that it has the commands it lost"
 crate = "coord-consensus"
 file = "frames.rs"
 old = '''
-            if self.places.get(&command).copied() == Some(at) {
+            if self.places.get(&command).copied() == Some(self.gone + at) {
                 self.places.remove(&command);
             }
 '''
@@ -9135,7 +9136,100 @@ what = "a log that is cut keeps its old digests"
 crate = "coord-consensus"
 file = "frames.rs"
 old = '''
-        self.heads.truncate(n);
+        self.heads.cut(keep);
 '''
 new = ""
 fails = ["frames::FrameLog::cut"]
+
+[[mutant]]
+name = "frames-dropped-row-digest"
+what = "a log that dropped its start has the digest before the last entry that it dropped"
+crate = "coord-consensus"
+file = "frames.rs"
+old = "            self.heads.at(less - 1)"
+new = "            self.heads.at(less.saturating_sub(2))"
+fails = ["frames::FrameLog::drop_first"]
+
+[[mutant]]
+name = "frames-dropped-positions-shift"
+what = "a log that dropped its start counts its positions from there"
+crate = "coord-consensus"
+file = "frames.rs"
+old = "                self.places.insert(command, self.gone + at);"
+new = "                self.places.insert(command, at);"
+fails = ["frames::FrameLog::find_places"]
+
+[[mutant]]
+name = "frames-dropped-still-found"
+what = "a log that dropped its start still finds the commands that it dropped"
+crate = "coord-consensus"
+file = "frames.rs"
+old = '''
+            self.places.remove(&command);
+            #[cfg(verus_keep_ghost)]
+'''
+new = '''
+            #[cfg(verus_keep_ghost)]
+'''
+fails = ["frames::FrameLog::drop_places"]
+
+[[mutant]]
+name = "frames-twice-unnoticed"
+what = "a log that gets a command twice believes that it has each once, and a drop loses the second"
+crate = "coord-consensus"
+file = "frames.rs"
+old = '''
+            self.once = false;
+        } else {
+            self.places
+'''
+new = '''
+        } else {
+            self.places
+'''
+fails = ["frames::FrameLog::push"]
+
+[[mutant]]
+name = "frames-dropped-item-back"
+what = "a second drop from a vector brings back what the first one dropped"
+crate = "coord-consensus"
+file = "frames/tail.rs"
+old = "        self.idle += n;"
+new = "        self.idle = n;"
+fails = ["frames::tail::Tail::<T>::drop_first"]
+
+[[mutant]]
+name = "frames-dropped-digest-answered"
+what = "a log says that its first digest is the one of a position that it dropped"
+crate = "coord-consensus"
+file = "frames.rs"
+old = "        if n == self.gone {"
+new = "        if n <= self.gone {"
+fails = ["frames::FrameLog::digest_at"]
+
+[[mutant]]
+name = "frames-undecided-dropped"
+what = "a voter drops commands that it doesn't know to be decided"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = "        if n < self.log.gone() || n > self.decided || n > self.durable {"
+new = "        if n < self.log.gone() || n > self.durable {"
+fails = ["frames::voter::VoterLog::drop_first"]
+
+[[mutant]]
+name = "frames-undurable-dropped"
+what = "a voter drops commands that its journal may not have"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = "        if n < self.log.gone() || n > self.decided || n > self.durable {"
+new = "        if n < self.log.gone() || n > self.decided {"
+fails = ["frames::voter::VoterLog::drop_first"]
+
+[[mutant]]
+name = "frames-resumed-before-its-log"
+what = "a voter starts from a store that executed less than its log dropped"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = "        if executed < log.gone() || executed > accepted || accepted > log.len() {"
+new = "        if executed > accepted || accepted > log.len() {"
+fails = ["frames::voter::VoterLog::resume"]

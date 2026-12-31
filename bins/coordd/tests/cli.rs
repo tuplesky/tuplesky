@@ -4119,6 +4119,7 @@ fn a_store_with_a_frame_log_is_neither_served_nor_backed_up() {
         let log = LogRowV1 {
             label,
             start,
+            from: start,
             accepted: start,
             staged: None,
         };

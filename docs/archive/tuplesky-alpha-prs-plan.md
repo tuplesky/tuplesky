@@ -3105,6 +3105,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The measured build, its test and the workflow. No other build changes.
 
+<a id="task-d194"></a>
+### task-d194: TIP-0003 F5: what a frame ballot executed leaves memory
+
+**Prerequisites:** task-d193.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 8. What building it found is in [its notes](../tip-0003-f5-notes.md#the-logs-start-leaves-memory).
+
+**Why.** A voter in a frame ballot keeps its whole log in memory, twice: in the machine and in the store's recovery map. Every local checkpoint has a copy of it, and a restart reads all of it.
+
+**Implement.** A voter drops commands that are decided, durable and executed from memory, and keeps the last 4,096 or 16 MiB of them for the voters behind it. The log row has a new field, `from`: the place where the rows that a restart reads begin. When it goes forward, the store moves the entries rows before it from `protocol_v1` to `decided_v1`, in the same step. A voter that lacks what others dropped gets it from a store. A client that asks again for a dropped command is answered from its own node's record. The proofs keep the dropped commands as ghost state, so a log is still all of it.
+
+**Acceptance:** Verus proves the changed log, voter and count, and rejects the mutants: a dropped digest that is wrong, a position that shifts, a command dropped before it is decided or durable. The simulators of the machine, the whole voter and the switch pass with voters that keep few commands, and each reaches the path from a store. The store's tests move the rows in one step, and a donor serves what a frame ballot decided. Memory stops growing with the payloads of the log, and throughput and p99 don't get worse.
+
+**Review boundary:** The log's memory, its rows and who serves the old ones. Not in it: restores and reinstalls, `coordd`'s trimming and a change of voters.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

@@ -3059,6 +3059,7 @@ fn a_frame_logs_rows_come_back_and_todays_recovery_passes_them_by() {
     let log = LogRowV1 {
         label: ballot(7),
         start,
+        from: start,
         accepted: start,
         staged: Some(start),
     };

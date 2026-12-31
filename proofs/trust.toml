@@ -249,16 +249,52 @@ why = "each asks for what every function that makes one of these ensures: the pa
 
 [[trust]]
 file = "crates/coord-consensus/src/frames.rs"
+kind = "differs"
+why = "both fill in the ghost field, which has the entries that a log dropped"
+
+[trust.sha256]
+"FrameLog::new" = "5db9ce0c737135a54041e06bf35ad26bba997be09d4d56e6219e9873e4006f29"
+"FrameLog::after" = "295bf021b5cd6ef1feaad5d19c4fad733e853cd84db0d2f8d2c7a015d3ec2b27"
+
+[[trust]]
+file = "crates/coord-consensus/src/frames.rs"
 kind = "precondition"
-why = "each asks for the log's own invariant, that its digest at every position is of the entries through it, which every function that makes or changes one ensures; `append` and `cut` also ask for no more entries than there are"
+why = "each asks for the log's own invariant, that its digest at every position is of the entries through it, which every function that makes or changes one ensures; `after` asks that `base` is the digest after some log of `gone` entries, which only `rows::restore` can't see for itself: it takes both from the log row, where the voter wrote the place that its own log had there; `append`, `cut` and `drop_first` also ask for no more entries than there are, and the last two for no fewer than were dropped; `push` and `append` ask that the log's length stays a `usize`, which it does as each of its positions is one"
 
 [trust.requires]
+"FrameLog::after" = "exists|log: Seq<Entry>| log.len() == gone && #[trigger] through(start, log) == base"
+"FrameLog::len" = "self.inv()"
+"FrameLog::is_empty" = "self.inv()"
+"FrameLog::gone" = "self.inv()"
+"FrameLog::entries" = "self.inv()"
 "FrameLog::find" = "self.inv()"
 "FrameLog::has" = "self.inv()"
 "FrameLog::digest_at" = "self.inv()"
-"FrameLog::push" = "old(self).inv()"
-"FrameLog::append" = "old(self).inv(), skip <= entries@.len()"
-"FrameLog::cut" = "old(self).inv(), n <= old(self)@.len()"
+"FrameLog::push" = "old(self).inv(), old(self)@.len() < usize::MAX"
+"FrameLog::append" = "old(self).inv(), skip <= entries@.len(), old(self)@.len() + entries@.len() - skip <= usize::MAX"
+"FrameLog::cut" = "old(self).inv(), old(self).dropped() <= n <= old(self)@.len()"
+"FrameLog::drop_first" = "old(self).inv(), old(self).dropped() <= n <= old(self)@.len()"
+
+[[trust]]
+file = "crates/coord-consensus/src/frames/proof.rs"
+kind = "precondition"
+why = "`some_log` names the log that `FrameLog::after` asks for, which `FrameLog::new` has at no entries; it returns a ghost value and does nothing"
+
+[trust.requires]
+some_log = "exists|log: Seq<Entry>| log.len() == gone && #[trigger] through(start, log) == base"
+
+[[trust]]
+file = "crates/coord-consensus/src/frames/tail.rs"
+kind = "precondition"
+why = "only `frames.rs`, which is proved, can call them: each asks that the dropped items are among those that the vector has, which every function that makes or changes one ensures, and for an index or a count that it has"
+
+[trust.requires]
+"Tail<T>::len" = "self.inv()"
+"Tail<T>::as_slice" = "self.inv()"
+"Tail<T>::at" = "self.inv(), i < self@.len()"
+"Tail<T>::push" = "old(self).inv()"
+"Tail<T>::cut" = "old(self).inv(), n <= old(self)@.len()"
+"Tail<T>::drop_first" = "old(self).inv(), n <= old(self)@.len()"
 
 [[trust]]
 file = "crates/coord-consensus/src/frames/voter.rs"
@@ -267,6 +303,7 @@ why = "each asks for the voter's own invariant, that no position it keeps is pas
 
 [trust.requires]
 "VoterLog::resume" = "log.inv()"
+"VoterLog::drop_first" = "old(self).inv()"
 "VoterLog::accepted" = "self.inv()"
 "VoterLog::decided" = "self.inv()"
 "VoterLog::log" = "self.inv()"
@@ -284,12 +321,12 @@ why = "each asks for the voter's own invariant, that no position it keeps is pas
 [[trust]]
 file = "crates/coord-consensus/src/frames/count.rs"
 kind = "precondition"
-why = "each asks for the count's own invariant, that it has a place for every voter, which `new` and every step ensure; `frontier` also asks for the log's, and that what is known to be decided is within the log"
+why = "each asks for the count's own invariant, that it has a place for every voter, which `new` and every step ensure; `frontier` also asks for the log's, and that what is known to be decided is within the log and not before what it dropped, as `VoterLog`'s invariant has it"
 
 [trust.requires]
 "VoteCount::accept" = "old(self).inv()"
 "VoteCount::vote" = "old(self).inv()"
-"VoteCount::frontier" = "self.inv(), log.inv(), known <= log@.len()"
+"VoteCount::frontier" = "self.inv(), log.inv(), log.dropped() <= known <= log@.len()"
 "VoteCount::settle" = "old(self).inv()"
 
 [[trust]]

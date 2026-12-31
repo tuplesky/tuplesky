@@ -56,6 +56,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use coord_consensus::CommandRecord;
+use coord_consensus::frames::rows::is_entries;
 use coord_consensus::rows::decode_dependency;
 use coord_core::effect::StoreUpdate;
 use coord_store_api::engine::{Direction, EngineError, ErrorClass, OrderedRead, ScanRequest};
@@ -481,6 +482,10 @@ impl Fold {
                 },
             )?;
             for row in &page.rows {
+                // A frame log's row (TIP-0003), whose commands are no key's tail.
+                if is_entries(split_decided(&row.value)?.1) {
+                    continue;
+                }
                 let position = position_of(&row.key)?;
                 let executed = view
                     .get(Collection::ExecutionV1.id(), &row.key)?

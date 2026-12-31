@@ -1850,6 +1850,28 @@ impl<P: Persistence> Node<P> {
         follower.executed_rows(rows)
     }
 
+    /// What other voters lack of a frame ballot's log, where this voter has it in its
+    /// store alone.
+    fn read_older_rows(&mut self) -> Vec<Effect> {
+        let Machine::Frame(replica) = self.machine() else {
+            return Vec::new();
+        };
+        if !replica.owes_older() {
+            return Vec::new();
+        }
+        let epoch = replica.identity().epoch;
+        let gated = self.applier.store().reader().snapshot().ok();
+        let Machine::Frame(replica) = self.machine_mut() else {
+            return Vec::new();
+        };
+        // A row that can't be read is as one that isn't there: they ask again.
+        replica.serve_older(|position| {
+            let view = gated.as_ref()?.view();
+            coord_storage::protocol::frame_log_row(view, epoch, position).ok()?
+        });
+        replica.sends()
+    }
+
     /// Hand the floor what became of its batches, so it reclaims the
     /// images superseded by one that is durable, and only then.
     /// The batch to journal when this voter's own promise, now durable,
@@ -3068,6 +3090,9 @@ impl<P: Persistence> Node<P> {
                 }
                 if queue.is_empty() {
                     queue = self.read_executed_rows();
+                }
+                if queue.is_empty() {
+                    queue = self.read_older_rows();
                 }
                 if queue.is_empty() {
                     return Ok(out);

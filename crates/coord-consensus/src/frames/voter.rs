@@ -157,12 +157,14 @@ impl VoterLog {
 
     /// Rule 11: a voter from what its journal has: the ballots, the log with its
     /// tail, how much of it was accepted, and how far it had executed. It leads
-    /// nothing. Nothing if those cannot be one voter's.
+    /// nothing. Nothing if those cannot be one voter's, or it had not executed what the
+    /// log dropped.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             log.inv(),
         ensures
-            r is Some == (executed <= accepted <= log@.len() && (promised == label || above(promised, label))),
+            r is Some == (log.dropped() <= executed <= accepted <= log@.len()
+                && (promised == label || above(promised, label))),
             r is Some ==> r->0.inv() && r->0.root() == log.root() && r->0@ == (Held {
                 promised, label, leads: false, acc: log@.take(accepted as int),
                 durable: accepted as nat, tail: log@.skip(accepted as int),
@@ -176,7 +178,7 @@ impl VoterLog {
         accepted: usize,
         executed: usize,
     ) -> Option<Self> {
-        if executed > accepted || accepted > log.len() {
+        if executed < log.gone() || executed > accepted || accepted > log.len() {
             return None;
         }
         if promised != label && !is_above(&promised, &label) {
@@ -191,6 +193,26 @@ impl VoterLog {
             durable: accepted,
             decided: executed,
         })
+    }
+
+    /// Drops the first `n` commands of its log, if they are decided and durable. It is
+    /// the voter that it was, but it can't compare those with anything again.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).root() == old(self).root(),
+            final(self)@ == old(self)@,
+            r == (old(self).dropped() <= n <= old(self)@.com.len() && n <= old(self)@.durable),
+            final(self).dropped() == if r { n as nat } else { old(self).dropped() },
+    ))]
+    pub fn drop_first(&mut self, n: usize) -> bool {
+        if n < self.log.gone() || n > self.decided || n > self.durable {
+            return false;
+        }
+        self.log.drop_first(n);
+        true
     }
 
     /// The ballot it promised last.
@@ -254,7 +276,8 @@ impl VoterLog {
     }
 
     /// Rules 1 and 2: the leader of `ballot` puts a command at the end of its
-    /// log. Returns where it stands.
+    /// log. Returns where it stands. The caller has to know that the log didn't drop
+    /// the command.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
@@ -265,7 +288,7 @@ impl VoterLog {
                 Ok(end) => {
                     &&& old(self)@.follows(*ballot)
                     &&& old(self)@.leads
-                    &&& !super::proof::has(old(self)@.acc, entry.command)
+                    &&& !super::proof::has(old(self).known(), entry.command)
                     &&& final(self)@ == old(self)@.proposed(entry)
                     &&& end == final(self)@.acc.len()
                 },
@@ -285,6 +308,9 @@ impl VoterLog {
         }
         if self.log.has(&entry.command) {
             return Err(Refusal::Known);
+        }
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
         }
         self.log.push(entry);
         self.accepted = self.log.len();
@@ -393,6 +419,8 @@ impl VoterLog {
         let mut same = self.accepted;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
+                self.log.inv(),
+                self.log.dropped() <= self.accepted,
                 from <= self.accepted <= same <= end,
                 same <= self.log@.len(),
                 end == from + frame@.len(),
@@ -404,7 +432,11 @@ impl VoterLog {
                 end - same,
         ))]
         while same < end && same < self.log.len() {
-            if self.log.entries()[same] != frame[same - from] {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self.log.kept()[same - self.log.dropped()] == self.log@[same as int]);
+            }
+            if self.log.entries()[same - self.log.gone()] != frame[same - from] {
                 break;
             }
             same += 1;
@@ -442,7 +474,8 @@ impl VoterLog {
     }
 
     /// Rule 5: a fast-set follower of `ballot` takes a command before its
-    /// frame. Returns its vote: where the command stands, and the digest there.
+    /// frame. The caller has to know that the log didn't drop the command. Returns its
+    /// vote: where the command stands, and the digest there.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
@@ -453,7 +486,7 @@ impl VoterLog {
                 Ok((end, digest)) => {
                     &&& old(self)@.follows(*ballot)
                     &&& !old(self)@.leads
-                    &&& !super::proof::has(old(self)@.full(), entry.command)
+                    &&& !super::proof::has(old(self).known(), entry.command)
                     &&& final(self)@ == old(self)@.pre_accepted(entry)
                     &&& end == final(self)@.full().len()
                     &&& digest == super::proof::through(old(self).root(), old(self)@.full().push(entry))
@@ -479,6 +512,9 @@ impl VoterLog {
         if self.log.has(&entry.command) {
             return Err(Refusal::Known);
         }
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
         self.log.push(entry);
         let end = self.log.len();
         let Some(digest) = self.log.digest_at(end) else {
@@ -503,7 +539,8 @@ impl VoterLog {
             self.inv(),
         ensures
             r != Err::<(), _>(Refusal::Decided),
-            r is Ok ==> from <= self@.full().len() && from + entries@.len() <= usize::MAX,
+            r is Ok ==> self.dropped() <= from <= self@.full().len()
+                && from + entries@.len() <= usize::MAX,
             forall|p: Seq<Entry>| #[trigger] is_whole(self.root(), p, from as nat, *before, entries@) ==> match r {
                 Ok(()) => (agree(self@.com, p) && self@.full().take(from as int) == p.take(from as int))
                     || clash(self.root(), self@.full(), p),
@@ -886,18 +923,19 @@ impl VoterLog {
 
     /// Rule 11: a restarted voter has what its journal has, and the first
     /// `executed` of what it knew to be decided. False if those are more than
-    /// its journal has, or than it knew. It leads nothing.
+    /// its journal has, or than it knew, or fewer than it dropped. It leads nothing.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             final(self).root() == old(self).root(),
-            r == (executed <= old(self)@.com.len() && executed <= old(self)@.durable),
+            r == (old(self).dropped() <= executed <= old(self)@.com.len()
+                && executed <= old(self)@.durable),
             final(self)@ == if r { old(self)@.restarted(executed as nat) } else { old(self)@ },
     ))]
     pub fn restart(&mut self, executed: usize) -> bool {
-        if executed > self.decided || executed > self.durable {
+        if executed < self.log.gone() || executed > self.decided || executed > self.durable {
             return false;
         }
         if self.durable < self.accepted {

@@ -8417,13 +8417,10 @@ fn requested<V: coord_store_api::OrderedRead>(
     if retry.command_id != command {
         return None;
     }
-    let bytes = view
-        .get(
-            coord_store_api::Collection::PayloadV1.id(),
-            &coord_storage::codecs::position_key(retry.position),
-        )
-        .ok()??;
-    let payload = coord_consensus::rows::decode_payload(&bytes).ok()?;
+    let entry = coord_storage::protocol::executed_entry(view, retry.position).ok()??;
+    let coord_consensus::frames::wire::LogEntry::Command(payload) = entry else {
+        return None;
+    };
     if payload.retry_key != key {
         return None;
     }

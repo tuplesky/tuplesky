@@ -11,10 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use coord_consensus::CountedStore;
 use coord_consensus::frames::machine::{Batch, Domain, Fault, Limits, Machine, Say, Send, Turn};
 use coord_consensus::frames::replica::start_of;
-use coord_consensus::frames::rows::{
-    ENTRIES_TAG, LogRowV1, Restored, decode_entries, decode_log, entries_position, log_key,
-    restore, staged_position,
-};
+use coord_consensus::frames::rows::{LogRowV1, Restored, decode_log, log_key, staged_position};
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, Place};
 use coord_consensus::rows::{
     PayloadRecordV1, PromiseRecordV1, decode_promise, promise_key, promise_update,
@@ -26,7 +23,8 @@ use coord_types::ids::{
     ReplicaId, ReplicaIncarnation, RequestSequence, SessionId, StoreInstanceId,
 };
 
-type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+mod frame_disk;
+use frame_disk::{Disk, Rows};
 
 struct Rng(u64);
 
@@ -106,6 +104,8 @@ const SMALL: Limits = Limits {
     frame: 3_000,
     batch: 7_500,
     open: 14,
+    keep: 3,
+    keep_bytes: 1_000_000,
 };
 
 #[derive(Clone, Debug)]
@@ -127,7 +127,7 @@ enum Said {
 
 struct Voter {
     /// Its rows of frame ballots, and its promise row.
-    disk: Rows,
+    disk: Disk,
     /// What it accepted at its last per-command ballot. All of its per-command side
     /// is durable at once.
     accepted: Vec<LogEntry>,
@@ -159,10 +159,7 @@ impl Voter {
     fn land(&mut self) -> Option<u64> {
         let batch = self.batches.pop_front()?;
         for update in batch.updates {
-            match update.value {
-                Some(value) => self.disk.insert(update.key, value),
-                None => self.disk.remove(&update.key),
-            };
+            self.disk.write(update);
         }
         self.voted.extend(accepted(&self.disk));
         Some(batch.id)
@@ -193,6 +190,9 @@ struct Counts {
     restarted: usize,
     /// Decided on disk before a machine knew.
     unheard: usize,
+    /// Commands dropped from memory, and messages of what only a store had.
+    dropped: usize,
+    older: usize,
 }
 
 struct Sim {
@@ -237,7 +237,7 @@ impl Sim {
                 };
                 votes[v] = accepted;
                 let mut voter = Voter {
-                    disk: Rows::new(),
+                    disk: Disk::new(),
                     accepted: log[..accepted].to_vec(),
                     executed: log[..rng.below(accepted.min(decided) + 1)].to_vec(),
                     machine: None,
@@ -343,16 +343,30 @@ impl Sim {
     }
 
     fn end_turn(&mut self, v: usize) {
-        let Some(machine) = &mut self.voters[v].machine else {
+        let voter = &mut self.voters[v];
+        let Some(machine) = &mut voter.machine else {
             return;
         };
-        let Turn { batches, sends } = machine.turn();
+        if !machine.is_crossing() {
+            let start = usize::try_from(machine.start().position.get()).unwrap();
+            let done = voter.executed.len().saturating_sub(start);
+            self.counts.dropped += machine.drop_executed(done).len();
+        }
+        let Turn { batches, mut sends } = machine.turn();
+        if machine.owes_older() {
+            let disk = &voter.disk;
+            machine.serve_older(|position| disk.log_row(position));
+            let older = machine.take_sends();
+            self.counts.older += older.len();
+            sends.extend(older);
+        }
         assert_eq!(machine.fault(), None, "seed {}", self.seed);
         if !machine.is_crossing() {
             let start = usize::try_from(machine.start().position.get()).unwrap();
-            let known = &machine.entries()[..machine.decided()];
-            // What is before the start is one order: a frame ballot's candidate
-            // executed it.
+            let start = start + machine.gone();
+            let known = &machine.entries()[..machine.decided() - machine.gone()];
+            // What is before the start, or was dropped, is one order: a frame ballot's
+            // candidate executed it.
             assert!(self.decided.len() >= start, "seed {}", self.seed);
             let mut log = self.decided[..start].to_vec();
             log.extend_from_slice(known);
@@ -380,6 +394,7 @@ impl Sim {
                 let through = start + ready;
                 if through > voter.executed.len() {
                     let from = voter.executed.len() - start;
+                    let (from, ready) = (from - machine.gone(), ready - machine.gone());
                     voter
                         .executed
                         .extend_from_slice(&machine.entries()[from..ready]);
@@ -871,40 +886,28 @@ impl Sim {
 }
 
 /// What its entries rows are: where each starts, how many it has, and their ballot.
-fn names(disk: &Rows) -> Vec<(ExecutionPosition, usize, Option<Ballot>)> {
-    let rows = disk.iter().filter(|(key, _)| key[8] == ENTRIES_TAG);
-    rows.map(|(key, value)| {
-        let row = decode_entries(value).unwrap();
-        let after = entries_position(key).unwrap();
-        (after, row.entries.len(), row.accepted)
-    })
-    .collect()
+fn names(disk: &Disk) -> Vec<(ExecutionPosition, usize, Option<Ballot>)> {
+    let rows = disk.entries_rows();
+    rows.map(|(after, row)| (after, row.entries.len(), row.accepted))
+        .collect()
 }
 
 /// The frame ballot that a store is in, where its log starts, and what it accepted
 /// there.
-fn accepted(disk: &Rows) -> Option<(Ballot, usize, Vec<LogEntry>)> {
+fn accepted(disk: &Disk) -> Option<(Ballot, usize, Vec<LogEntry>)> {
     let synced = decode_promise(&disk[&promise_key(epoch())]).unwrap().synced;
     let (row, restored) = log_of(disk).filter(|(row, _)| row.label == synced)?;
-    let mut log = restored.entries;
+    let mut log = disk.first(restored.log.gone());
+    log.extend(restored.entries);
     log.truncate(restored.accepted);
     let start = usize::try_from(row.start.position.get()).unwrap();
     Some((row.label, start, log))
 }
 
 /// Its log row, and the log.
-fn log_of(disk: &Rows) -> Option<(LogRowV1, Restored)> {
+fn log_of(disk: &Disk) -> Option<(LogRowV1, Restored)> {
     let row = decode_log(disk.get(&log_key(epoch()))?).unwrap();
-    let rows = disk.iter().filter(|(key, _)| key[8] == ENTRIES_TAG);
-    let rows = rows.map(|(key, value)| {
-        let after = entries_position(key).unwrap();
-        (after, decode_entries(value).unwrap())
-    });
-    let parts = disk.iter().filter_map(|(key, value)| {
-        let (ballot, after) = staged_position(key)?;
-        (ballot == row.label).then(|| (after, decode_entries(value).unwrap()))
-    });
-    let restored = restore(&row, rows, parts).unwrap();
+    let restored = disk.restored(&row);
     Some((row, restored))
 }
 
@@ -912,12 +915,12 @@ fn staged(disk: &Rows) -> Vec<(Ballot, ExecutionPosition)> {
     disk.keys().filter_map(|key| staged_position(key)).collect()
 }
 
-fn boot(v: usize, n: usize, disk: &Rows, executed: &[LogEntry], limits: Limits) -> Option<Machine> {
+fn boot(v: usize, n: usize, disk: &Disk, executed: &[LogEntry], limits: Limits) -> Option<Machine> {
     let promise = decode_promise(&disk[&promise_key(epoch())]).unwrap();
     let (row, restored) = log_of(disk).filter(|(row, _)| row.label == promise.synced)?;
     let domain = domain(v, n, row.start, limits);
     // On its way to another log it may have executed what this one doesn't have.
-    let start = usize::try_from(row.start.position.get()).unwrap();
+    let start = usize::try_from(row.from.position.get()).unwrap();
     let both = executed[start..].iter().zip(&restored.entries);
     let agreed = start + both.take_while(|(a, b)| a == b).count();
     assert!(agreed == executed.len() || above(promise.promised, row.label));
@@ -964,9 +967,11 @@ fn a_running_domain_goes_over_to_frames() {
         all.refused += of.refused;
         all.restarted += of.restarted;
         all.unheard += of.unheard;
+        all.dropped += of.dropped;
+        all.older += of.older;
     }
     println!("{all:?}");
-    assert!(all.unheard > 0);
+    assert!(all.unheard > 0 && all.dropped > 0 && all.older > 0);
     assert!(all.past_the_start > 0 && all.stood > 0 && all.back > 0 && all.interrupted > 0);
 }
 

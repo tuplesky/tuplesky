@@ -321,7 +321,7 @@ impl VoteCount {
         requires
             self.inv(),
             log.inv(),
-            known <= log@.len(),
+            log.dropped() <= known <= log@.len(),
         ensures
             known <= r <= log@.len(),
             r > known ==> self@.decides(log.root(), log@, r as nat),
@@ -334,6 +334,7 @@ impl VoteCount {
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 self.inv(),
+                log.inv(),
                 m <= self.accepted@.len(),
                 known <= slow <= log@.len(),
                 slow > known ==> self@.slow(slow as nat),
@@ -375,6 +376,7 @@ impl VoteCount {
             invariant
                 self.inv(),
                 log.inv(),
+                log.dropped() <= known,
                 n <= log@.len(),
                 known <= slow <= log@.len(),
                 slow > known ==> self@.slow(slow as nat),

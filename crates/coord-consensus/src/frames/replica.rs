@@ -125,8 +125,9 @@ pub struct Replica {
     /// The next admitted request came to this voter alone.
     relayed: bool,
     release_again: Vec<(CommandId, RetryKey, Digest32)>,
-    /// What was executed before the log's first command. A client may ask for it
-    /// again, and it has its place already.
+    /// What was executed and is not in the machine's log: from before the log's first
+    /// command, or dropped from memory. A client may ask for it again, and it has its
+    /// place already.
     before: DigestSet<CommandId>,
     /// The Sync of a ballot that this machine can't install.
     elsewhere: Option<(PeerId, ProtocolMessage)>,
@@ -165,7 +166,7 @@ impl Replica {
         let of_label = of_label.map(|(_, after, part)| (after, part));
         let restored = restore(row, rows, of_label).map_err(NotRestored::Log)?;
         let config = ReplicaConfig {
-            start: restored.start,
+            start: restored.start.position,
             ..config
         };
         let start = config.start.get();
@@ -257,6 +258,7 @@ impl Replica {
 
     /// Ends the turn: its batches, in their order, and what may be said at once.
     pub fn cut(&mut self) -> Vec<Effect> {
+        self.forget_executed();
         let Some((_, alloc)) = self.boot.as_mut() else {
             return Vec::new();
         };
@@ -274,6 +276,32 @@ impl Replica {
         self.follow_label();
         self.send(turn.sends, &mut effects);
         effects
+    }
+
+    /// Commands that were executed go from memory, but for the last ones and for all
+    /// their names ([`Machine::drop_executed`]). Whoever asks for the payload of one is
+    /// served from the store, or answered from the node's records.
+    fn forget_executed(&mut self) {
+        for name in self.machine.drop_executed(self.executed) {
+            self.before.insert(name.command);
+            if name.admission == NOTHING_ADMISSION {
+                self.admissions.insert(name.command, name.admission);
+            }
+        }
+    }
+
+    /// Whether other voters lack what this one has in its store alone.
+    pub const fn owes_older(&self) -> bool {
+        self.boot.is_some() && self.machine.owes_older()
+    }
+
+    /// Answers them from the store ([`Machine::serve_older`]). It goes with the next
+    /// [`Replica::cut`] or [`Replica::sends`].
+    pub fn serve_older(
+        &mut self,
+        read: impl FnMut(ExecutionPosition) -> Option<(ExecutionPosition, EntriesRowV1)>,
+    ) {
+        self.machine.serve_older(read);
     }
 
     /// Whether a turn is owed.
@@ -510,7 +538,7 @@ impl Replica {
     /// The admission that a command of its log, or from before it, has.
     pub(crate) fn admission(&self, command: &CommandId) -> Option<Digest32> {
         let at = self.machine.position_of(command);
-        let name = at.and_then(|at| self.machine.names().get(at));
+        let name = at.and_then(|at| self.machine.name(at));
         name.map(|name| name.admission)
             .or_else(|| self.admissions.get(command).copied())
     }
@@ -604,8 +632,8 @@ impl Replica {
     /// The log has the command. A client that asks again may have missed its
     /// answer.
     fn present_again(&mut self, at: usize, key: RetryKey, admission: Digest32) -> Vec<Effect> {
-        let held = self.machine.entries().get(at);
-        let Some((held, name)) = held.zip(self.machine.names().get(at).copied()) else {
+        let held = self.machine.entry(at);
+        let Some((held, name)) = held.zip(self.machine.name(at).copied()) else {
             return Vec::new();
         };
         if matches!(held, LogEntry::Nothing(_)) {
@@ -621,7 +649,7 @@ impl Replica {
         Vec::new()
     }
 
-    /// The command was executed before the log's first one.
+    /// The command was executed, and is not in the machine's log.
     fn present_older(
         &mut self,
         command: CommandId,
@@ -677,11 +705,8 @@ impl Replica {
             return None;
         }
         let ready = self.machine.decided().min(self.machine.given());
-        self.machine
-            .names()
-            .get(..ready)?
-            .get(self.executed)
-            .copied()
+        let next = (self.executed < ready).then_some(self.executed)?;
+        self.machine.name(next).copied()
     }
 
     /// The payload of a command of the log.
@@ -698,9 +723,7 @@ impl Replica {
     }
 
     fn entry(&self, command: &CommandId) -> Option<&LogEntry> {
-        self.machine
-            .entries()
-            .get(self.machine.position_of(command)?)
+        self.machine.entry(self.machine.position_of(command)?)
     }
 
     /// The next command was executed. A leader releases its result.
@@ -718,7 +741,7 @@ impl Replica {
             .filter(|p| *p == outcome.position)
             .ok_or(NotNext::Position(outcome.position))?;
         let before = self.executed.checked_sub(1);
-        let before = before.and_then(|n| self.machine.names().get(n));
+        let before = before.and_then(|n| self.machine.name(n));
         let result = EstablishedResult::establish(EstablishmentEvidence {
             command,
             epoch: self.quorum.epoch(),
@@ -779,7 +802,7 @@ impl Replica {
 
     /// How many commands its log has: what a read that comes now waits for.
     pub fn log_end(&self) -> u64 {
-        self.machine.entries().len() as u64
+        self.machine.end() as u64
     }
 
     /// Whether it executed so many of its log's commands.
@@ -804,7 +827,7 @@ impl Replica {
 
     /// Commands of its log that it has not executed.
     pub fn unexecuted(&self) -> usize {
-        self.machine.entries().len() - self.executed
+        self.machine.end() - self.executed
     }
 
     /// Those of them that it knows to be decided.

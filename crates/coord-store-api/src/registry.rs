@@ -54,7 +54,9 @@ pub enum Collection {
     /// An executed command's decided record, by execution position, with
     /// the configuration epoch it was decided in: node-private, moved from
     /// its dependency row in [`Collection::ProtocolV1`] when the command
-    /// executes (task-d113, step 2, the index's bound).
+    /// executes (task-d113, step 2, the index's bound). In a frame ballot, an entries
+    /// row of the log with all its commands, by the position of the first, moved here
+    /// once the voter dropped them from memory (task-d194).
     DecidedV1,
 }
 

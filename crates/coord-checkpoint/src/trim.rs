@@ -57,6 +57,9 @@
 //!   and the trimmed dependency's outcome stays in the common collections;
 //!   pinning its record as well keeps the required closure whole rather
 //!   than relying on that argument.
+//! * a **frame log's row** (TIP-0003), which has the payloads of the commands that a
+//!   frame ballot decided. Payloads are common state, and every other command's is in
+//!   `payload_v1`.
 //! * any row this build does not recognize, and any row of any other
 //!   collection.
 //!
@@ -78,11 +81,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound;
 
+use coord_consensus::frames::rows::is_entries;
 use coord_consensus::rows::{
     DEPENDENCY_TAG, PROPOSAL_TAG, SYNC_TAG, decode_dependency, decode_proposal,
 };
 use coord_core::effect::StoreUpdate;
 use coord_storage::intake;
+use coord_storage::protocol::{first_frame_log, last_by_command};
 use coord_store_api::engine::{
     Direction, EngineError, ErrorClass, OrderedRead, ScanRequest, WriteTxn,
 };
@@ -612,7 +617,9 @@ impl TrimBackpressure {
 /// Count the retained protocol rows against the bound.
 ///
 /// The count stops at the bound, so the accounting itself stays bounded
-/// however far behind the missing voter is.
+/// however far behind the missing voter is. The rows of a frame log (TIP-0003) that
+/// moved to the executed history are not in it: they have its commands' payloads and
+/// stay, whoever acknowledges what.
 pub fn trim_backpressure<V: OrderedRead>(
     view: &V,
     missing: &[ReplicaId],
@@ -623,14 +630,22 @@ pub fn trim_backpressure<V: OrderedRead>(
     // An executed command's decided record, moved at its execution to
     // `decided_v1` (task-d113, step 2), is the row its dependency row was:
     // what a missing voter's acknowledgement keeps from being trimmed.
-    for collection in [Collection::ProtocolV1, Collection::DecidedV1] {
+    let decided = match first_frame_log(view)? {
+        Some(epoch) => last_by_command(view, epoch)?,
+        None => Bound::Unbounded,
+    };
+    let within = [
+        (Collection::ProtocolV1, Bound::Unbounded),
+        (Collection::DecidedV1, decided),
+    ];
+    for (collection, upper) in within {
         let mut resume: Option<Vec<u8>> = None;
         while rows < limits.max_protocol_rows {
             let page = view.scan_page(
                 collection.id(),
                 &ScanRequest {
                     lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
+                    upper: upper.clone(),
                     direction: Direction::Forward,
                     resume_after: resume.clone(),
                     max_rows: limits.page_rows(),
@@ -775,14 +790,16 @@ pub fn plan_trim<V: OrderedRead>(
     // rows were: at or below the boundary, eligible under the same pins;
     // above it, retained, and pinning what they depend on, so a command
     // executed after the boundary keeps reaching its dependencies below it.
+    // Past the start of the epoch's frame log are the log's rows, which stay.
     let floor_epoch = floor.configuration.to_be_bytes();
+    let by_command = last_by_command(view, floor.configuration)?;
     let mut resume: Option<Vec<u8>> = None;
     loop {
         let page = view.scan_page(
             Collection::DecidedV1.id(),
             &ScanRequest {
                 lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
+                upper: by_command.clone(),
                 direction: Direction::Forward,
                 resume_after: resume.clone(),
                 max_rows: limits.page_rows(),
@@ -792,6 +809,10 @@ pub fn plan_trim<V: OrderedRead>(
         for row in &page.rows {
             let position = coord_storage::codecs::position_of(&row.key)?;
             let (epoch, record) = coord_storage::codecs::split_decided(&row.value)?;
+            if is_entries(record) {
+                retained += 1;
+                continue;
+            }
             if epoch > floor_epoch {
                 // Outside the acknowledged history, as a later epoch's
                 // rows are outside the survey above.

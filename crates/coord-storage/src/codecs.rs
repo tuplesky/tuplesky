@@ -452,6 +452,10 @@ pub fn position_of(key: &[u8]) -> Result<ExecutionPosition, EngineError> {
 /// A `decided_v1` value (task-d113, step 2): the configuration epoch the
 /// record was decided in, big-endian, then the dependency row's bytes as
 /// `protocol_v1` held them. Its key is the command's execution position.
+///
+/// What a voter executed in a frame ballot (TIP-0003) has an entries row of its log
+/// instead, as `protocol_v1` held it, for all the row's commands. Its key is the
+/// position of the first of them.
 pub fn decided_value(epoch: [u8; 8], record: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + record.len());
     out.extend_from_slice(&epoch);

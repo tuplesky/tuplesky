@@ -22,7 +22,8 @@ use coord_consensus::frames::crossing::Crossing;
 use coord_consensus::frames::machine::Limits;
 use coord_consensus::frames::replica::{Replica, ReplicaConfig};
 use coord_consensus::frames::rows::{
-    ENTRIES_TAG, decode_entries, decode_log, entries_position, log_key, staged_position,
+    ENTRIES_TAG, EntriesRowV1, decode_entries, decode_log, entries_key, entries_position,
+    executed_rows, log_key, staged_position,
 };
 use coord_consensus::frames::wire::{FrameMessage, LogEntry};
 use coord_consensus::rows::{
@@ -72,6 +73,8 @@ const SMALL: Limits = Limits {
     frame: 1_500,
     batch: 5_000,
     open: 40,
+    keep: 5,
+    keep_bytes: 1_000_000,
 };
 
 /// Rates are in a million: a step's, a message's or a presentation's.
@@ -444,6 +447,8 @@ struct Node {
     disk: Rows,
     /// What its store executed.
     past: Vec<Past>,
+    /// The rows of a frame log that the store moved there, by what each follows.
+    history: BTreeMap<ExecutionPosition, EntriesRowV1>,
     /// What its state has executed, durable or not.
     executed: Vec<CommandId>,
     boots: u8,
@@ -457,6 +462,18 @@ struct Node {
     down_until: u32,
     /// The highest promise that its disk had.
     promised: Option<Ballot>,
+}
+
+/// The row of a frame log that has the command after `position`, wherever the store
+/// keeps it.
+fn log_row(node: &Node, position: ExecutionPosition) -> Option<(ExecutionPosition, EntriesRowV1)> {
+    let old = node.history.range(..=position).next_back();
+    let old = old.map(|(after, row)| (*after, row.clone()));
+    let live = Sim::protocol_rows(&node.disk, ENTRIES_TAG)
+        .map(|(key, row)| (entries_position(key).unwrap(), decode_entries(row).unwrap()));
+    old.into_iter().chain(live).find(|(after, row)| {
+        *after <= position && count(position) - count(*after) < row.entries.len()
+    })
 }
 
 struct Msg {
@@ -490,6 +507,10 @@ struct Stats {
     first: usize,
     follow: usize,
     install: usize,
+    /// Commands that a frame voter dropped from memory, and its messages of what only
+    /// its store had.
+    forgotten: usize,
+    older: usize,
     /// Crossings that were dropped, and that went over.
     dropped: usize,
     over: usize,
@@ -578,6 +599,7 @@ impl Sim {
                 queue: VecDeque::new(),
                 disk: Rows::new(),
                 past: Vec::new(),
+                history: BTreeMap::new(),
                 executed: Vec::new(),
                 boots: 0,
                 waits: 0,
@@ -744,12 +766,20 @@ impl Sim {
         let mut page = Vec::new();
         for (i, p) in past.skip(count(after)).take(16) {
             let nothing = p.decided.as_ref().is_some_and(CommandRecord::is_nothing);
-            if p.payload.is_none() && !nothing {
+            let by_frame = || {
+                let (after, row) = log_row(&self.nodes[v], at(i))?;
+                match &row.entries[i - count(after)] {
+                    LogEntry::Command(payload) => Some(payload.clone()),
+                    LogEntry::Nothing(_) => None,
+                }
+            };
+            let payload = p.payload.clone().or_else(by_frame);
+            if payload.is_none() && !nothing {
                 break;
             }
             page.push(CatchUpEntry {
                 command: p.command,
-                payload: p.payload.clone(),
+                payload,
                 decided: p.decided.clone(),
                 position: at(i + 1),
                 revision: None,
@@ -779,6 +809,18 @@ impl Sim {
                     past.decided = value.map(|row| decode_dependency(&row).unwrap());
                 }
                 return;
+            }
+        }
+        if protocol
+            && key == log_key(epoch())
+            && let (Some(now), Some(before)) = (&value, node.disk.get(&(collection.0, key.clone())))
+        {
+            let (before, now) = (decode_log(before).unwrap(), decode_log(now).unwrap());
+            let read = |key: &[u8]| Ok(node.disk.get(&(collection.0, key.to_vec())).cloned());
+            for (after, row) in executed_rows(&before, &now, read).unwrap() {
+                node.disk
+                    .remove(&(collection.0, entries_key(epoch(), after)));
+                node.history.insert(after, decode_entries(&row).unwrap());
             }
         }
         match value {
@@ -1161,9 +1203,12 @@ impl Sim {
         let Some(Voter::Frame(replica)) = self.nodes[v].voter.as_mut() else {
             return;
         };
+        let gone = replica.machine().gone();
         let effects = replica.cut();
+        self.stats.forgotten += replica.machine().gone() - gone;
         let _ = replica.take_counted();
         self.carry(v, effects);
+        self.answer_older(v);
         while self.change(v) {}
         self.check(v);
     }
@@ -1186,6 +1231,22 @@ impl Sim {
             let effects = f.executed_rows(wanted.into_iter().map(row));
             self.carry(v, effects);
         }
+    }
+
+    /// What others lack of its log and only its store has.
+    fn answer_older(&mut self, v: usize) {
+        let mut voter = self.nodes[v].voter.take();
+        if let Some(Voter::Frame(replica)) = voter.as_mut()
+            && replica.owes_older()
+        {
+            replica.serve_older(|position| log_row(&self.nodes[v], position));
+            let effects = replica.sends();
+            self.nodes[v].voter = voter;
+            self.stats.older += effects.len();
+            self.carry(v, effects);
+            return;
+        }
+        self.nodes[v].voter = voter;
     }
 
     fn carry(&mut self, v: usize, effects: Vec<Effect>) {
@@ -1491,8 +1552,9 @@ impl Sim {
                 }
                 // What it knows to be decided is the order.
                 let machine = f.machine();
-                let start = count(machine.start().position);
-                let known = machine.names()[..machine.decided()].iter();
+                let gone = machine.gone();
+                let start = count(machine.start().position) + gone;
+                let known = machine.names()[..machine.decided() - gone].iter();
                 let known = known.map(|name| (name.command, is_nothing(&name.admission)));
                 let order = self.order.iter().skip(start);
                 if known.zip(order).any(|(name, executed)| name != *executed) {
@@ -2215,7 +2277,8 @@ fn row(row: u8, fired: impl Fn(&Stats) -> Vec<usize>) {
              {} crashed, {} to command {} to frame, {} behind the store, {} left rows; {} once \
              more, {} by command after a frame, {} carried, {} nothing {} by frame \
              after {} holders crashed, {} again; {} decided unheard, {} votes lost; {} all \
-             crashed, {} far behind, {} syncs {} pages lost, {} idle",
+             crashed, {} far behind, {} syncs {} pages lost, {} idle; {} forgotten, {} from a \
+             store",
             sum(&|s| s.executed),
             sum(&|s| s.crashes),
             sum(&|s| s.campaigns),
@@ -2246,6 +2309,8 @@ fn row(row: u8, fired: impl Fn(&Stats) -> Vec<usize>) {
             sum(&|s| s.syncs_lost),
             sum(&|s| s.pages_lost),
             sum(&|s| s.idle),
+            sum(&|s| s.forgotten),
+            sum(&|s| s.older),
         );
         for at in 0..fired(&Stats::default()).len() {
             let times: usize = runs.iter().map(|s| fired(s)[at]).sum();

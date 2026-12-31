@@ -18,11 +18,10 @@
 //! `scripts/ci/frame_trace.py` checks against `spec/tla/FrameLog.tla`.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use coord_consensus::frames::machine::Limits;
+use coord_consensus::frames::machine::{Limits, Machine};
 use coord_consensus::frames::replica::{Replica, ReplicaConfig, Stopped, start_of};
 use coord_consensus::frames::rows::{
-    ENTRIES_TAG, EntriesRowV1, LogRowV1, Restored, decode_entries, decode_log, entries_position,
-    log_key, restore, staged_position,
+    EntriesRowV1, LogRowV1, Restored, decode_entries, decode_log, log_key, staged_position,
 };
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, Place};
 use coord_consensus::rows::{decode_promise, promise_key};
@@ -40,7 +39,8 @@ use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
 use coord_types::wire_v1::{MessageV1, RequestV1};
 use coord_types::{CommandId, RetryKey};
 
-type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+mod frame_disk;
+use frame_disk::{Disk, Rows};
 
 const MILLION: usize = 1_000_000;
 const FRONTEND: PeerId = PeerId {
@@ -61,6 +61,8 @@ const SMALL: Limits = Limits {
     frame: 1_500,
     batch: 5_000,
     open: 40,
+    keep: 5,
+    keep_bytes: 1_000_000,
 };
 
 /// A shortened run has these instead, or its few commands would not fill a batch.
@@ -398,7 +400,7 @@ struct Node {
     replica: Option<Replica>,
     /// Given to its journal, in order.
     queue: VecDeque<Work>,
-    disk: Rows,
+    disk: Disk,
     /// How many commands its state has durably.
     kept: usize,
     executed: usize,
@@ -454,6 +456,7 @@ struct Stats {
     collector_restarts: usize,
     releases_lost: usize,
     released_again: usize,
+    from_record: usize,
     retries: usize,
     new_payloads: usize,
     backpressure: usize,
@@ -473,6 +476,9 @@ struct Stats {
     /// Crashes with staged rows on the disk.
     staged_crashes: usize,
     leaders: usize,
+    /// Commands dropped from memory, and messages of what only a store had.
+    dropped: usize,
+    older: usize,
 }
 
 struct Sim {
@@ -560,7 +566,7 @@ impl Sim {
             sim.nodes.push(Node {
                 replica: None,
                 queue: VecDeque::new(),
-                disk: Rows::new(),
+                disk: Disk::new(),
                 kept: 0,
                 executed: 0,
                 boots: 0,
@@ -620,9 +626,13 @@ impl Sim {
                 let promised = decode_promise(promise).unwrap().promised;
                 let row = decode_log(&node.disk[&log_key(epoch())]).unwrap();
                 let at = (promised, executed);
-                let (entries, staged) = (entries_rows(&node.disk), staged_rows(&node.disk));
-                Replica::restore(config, at, &row, entries, staged)
-                    .unwrap_or_else(|e| panic!("{here}: {e:?}"))
+                let entries = node.disk.entries_rows().collect();
+                let staged = staged_rows(&node.disk);
+                let mut replica = Replica::restore(config, at, &row, entries, staged)
+                    .unwrap_or_else(|e| panic!("{here}: {e:?}"));
+                let known = self.order[..node.kept].iter().map(|c| (*c, None));
+                replica.remember(known);
+                replica
             }
             None => {
                 assert_eq!(node.kept, 0);
@@ -680,10 +690,25 @@ impl Sim {
         let Some(replica) = self.nodes[v].replica.as_mut() else {
             return;
         };
+        let gone = replica.machine().gone();
         let effects = replica.cut();
+        self.stats.dropped += replica.machine().gone() - gone;
         let _ = replica.take_counted();
         self.carry(v, effects);
+        self.serve_older(v);
         self.observe(v, "turn");
+    }
+
+    /// What others lack of its log and only its store has.
+    fn serve_older(&mut self, v: usize) {
+        let Node { replica, disk, .. } = &mut self.nodes[v];
+        let Some(replica) = replica.as_mut().filter(|r| r.owes_older()) else {
+            return;
+        };
+        replica.serve_older(|position| disk.log_row(position));
+        let effects = replica.sends();
+        self.stats.older += effects.len();
+        self.carry(v, effects);
     }
 
     fn carry(&mut self, v: usize, effects: Vec<Effect>) {
@@ -786,10 +811,10 @@ impl Sim {
             self.led.insert(replica.promised().number);
         }
         let machine = replica.machine();
-        let known = &machine.entries()[..machine.decided()];
-        let both = known.len().min(self.order.len());
+        let gone = machine.gone();
+        let known = &machine.entries()[..machine.decided() - gone];
         let same = |(entry, command): (&LogEntry, &CommandId)| entry.entry().command == *command;
-        if !known[..both].iter().zip(&self.order).all(same) {
+        if !known.iter().zip(self.order.iter().skip(gone)).all(same) {
             self.fail("two logs are decided");
         }
         for (command, ..) in again {
@@ -815,10 +840,7 @@ impl Sim {
             }
             Work::Batch(barrier, updates) => {
                 for update in updates {
-                    match update.value {
-                        Some(value) => node.disk.insert(update.key, value),
-                        None => node.disk.remove(&update.key),
-                    };
+                    node.disk.write(update);
                 }
                 Some(barrier)
             }
@@ -988,6 +1010,7 @@ impl Sim {
 
     fn offer(&mut self, sequence: u64, variant: u8) {
         let (command, _) = request(sequence, variant);
+        self.answer_from_record(command);
         self.offers.entry(command).or_insert(Offer {
             sequence,
             variant,
@@ -1002,6 +1025,20 @@ impl Sim {
             let after = if later { 60 } else { 0 } + self.rng.below(12);
             let when = self.step + u32::try_from(after).unwrap();
             self.due.push((when, v, command));
+        }
+    }
+
+    /// A collector that is asked again for a command which its own node executed
+    /// answers from the node's record, as `coordd`'s does (`settle_from_record`). The
+    /// leader says nothing of one that is no longer in its log.
+    fn answer_from_record(&mut self, command: CommandId) {
+        let Some(offer) = self.offers.get(&command).filter(|o| !o.answered) else {
+            return;
+        };
+        let node = &self.nodes[usize::try_from(offer.sequence).unwrap() % self.n];
+        if node.replica.is_some() && self.order[..node.executed].contains(&command) {
+            self.stats.from_record += 1;
+            self.release(command);
         }
     }
 
@@ -1271,6 +1308,7 @@ impl Sim {
                 |(command, offer): (&CommandId, &Offer)| (!offer.answered).then_some(*command);
             let open: Vec<CommandId> = self.offers.iter().filter_map(open).take(4).collect();
             for command in open {
+                self.answer_from_record(command);
                 for v in 0..self.n {
                     self.present(v, command);
                 }
@@ -1359,21 +1397,20 @@ fn staged_rows(disk: &Rows) -> Vec<(Ballot, ExecutionPosition, EntriesRowV1)> {
 }
 
 /// The log as a voter that restarts now would have it.
-fn log_on(disk: &Rows, row: &LogRowV1) -> Restored {
-    let staged = staged_rows(disk).into_iter();
-    let of_label = staged.filter(|(ballot, ..)| *ballot == row.label);
-    let of_label = of_label.map(|(_, after, part)| (after, part));
-    restore(row, entries_rows(disk), of_label).unwrap()
+fn log_on(disk: &Disk, row: &LogRowV1) -> Restored {
+    let mut held = disk.restored(row);
+    // With what the voter dropped: the model has no such thing.
+    let mut entries = disk.first(held.log.gone());
+    entries.append(&mut held.entries);
+    held.entries = entries;
+    held
 }
 
-fn entries_rows(disk: &Rows) -> Vec<(ExecutionPosition, EntriesRowV1)> {
-    disk.iter()
-        .filter(|(key, _)| key[8] == ENTRIES_TAG)
-        .map(|(key, value)| {
-            let after = entries_position(key).unwrap();
-            (after, decode_entries(value).unwrap())
-        })
-        .collect()
+/// A voter's log, with what it dropped.
+fn with_dropped(machine: &Machine, disk: &Disk) -> Vec<LogEntry> {
+    let mut log = disk.first(machine.gone());
+    log.extend_from_slice(machine.entries());
+    log
 }
 
 type Logs = BTreeMap<Digest32, Vec<CommandId>>;
@@ -1522,7 +1559,7 @@ impl ModelTrace {
         }
         let machine = node.replica.as_ref().map(Replica::machine);
         if let Some(machine) = machine {
-            self.learn_logs(machine.entries());
+            self.learn_logs(&with_dropped(machine, &node.disk));
         }
         let view = self.view(v, node);
         let said = std::mem::take(&mut self.said);
@@ -1555,7 +1592,7 @@ impl ModelTrace {
         let machine = node.replica.as_ref().map(Replica::machine);
         // The log in the memory of a leader.
         if let Some(machine) = machine {
-            let now = ids(machine.entries());
+            let now = ids(&with_dropped(machine, &node.disk));
             let label = machine.label();
             match &mut self.led[v] {
                 Some((of, log)) if *of == label && now.starts_with(log) => *log = now,
@@ -1575,7 +1612,7 @@ impl ModelTrace {
         };
         let decided = match machine {
             Some(machine) => {
-                let decided = ids(&machine.entries()[..machine.decided()]);
+                let decided = ids(&with_dropped(machine, &node.disk)[..machine.decided()]);
                 let same = |(a, b): &(&CommandId, &CommandId)| a == b;
                 decided.iter().zip(&accepted).take_while(same).count()
             }
@@ -1648,7 +1685,7 @@ fn row(row: u8, fired: impl Fn(&Stats) -> usize) {
         let sum = |of: &dyn Fn(&Stats) -> usize| total.iter().map(of).sum::<usize>();
         println!(
             "row {row} voters {n}: {} executed, {} crashes, {} campaigns, {} led, {} reads, {} \
-             votes ahead, {} parts, {} staged, {} of its own",
+             votes ahead, {} parts, {} staged, {} dropped, {} from a store, {} of its own",
             sum(&|s| s.executed),
             sum(&|s| s.crashes),
             sum(&|s| s.campaigns),
@@ -1657,6 +1694,8 @@ fn row(row: u8, fired: impl Fn(&Stats) -> usize) {
             sum(&|s| s.votes_ahead),
             sum(&|s| s.parts),
             sum(&|s| s.staged),
+            sum(&|s| s.dropped),
+            sum(&|s| s.older),
             sum(&fired),
         );
         assert!(sum(&fired) > 0, "row {row} voters {n}: its fault is not in");

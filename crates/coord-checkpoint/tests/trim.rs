@@ -1201,6 +1201,77 @@ fn a_command_executed_above_the_boundary_pins_its_dependencies_below_it() {
     assert!(protocol_keys(&engine).contains(&dependency_key(e, &command(8))));
 }
 
+/// The row of a frame log (TIP-0003) in the executed history has its commands'
+/// payloads, which are common state: it stays, whatever the boundary, as `payload_v1`
+/// does. The records of the commands before the log go as ever.
+#[test]
+fn a_frame_logs_row_stays() {
+    use coord_consensus::frames::rows::{
+        EntriesRowV1, LogRowV1, entries_update, log_key, log_update,
+    };
+    use coord_consensus::frames::wire::{LogEntry, Place};
+    let e = epoch(EPOCH);
+    let keys = |engine: &ModelEngine| {
+        let of = |collection| rows_of(engine, collection).into_iter().map(|(k, _)| k);
+        let protocol: Vec<_> = of(Collection::ProtocolV1).collect();
+        (protocol, of(Collection::DecidedV1).collect::<Vec<_>>())
+    };
+    let mut plain = trimmable_store();
+    trim_to_completion(&mut plain, &TrimLimits::default());
+    let trimmed = keys(&plain);
+    assert_ne!(trimmed, keys(&trimmable_store()));
+    // The row's commands are those at positions 5 and 6, and the boundary is 6.
+    for (of, log) in [(e, false), (e, true), (epoch(EPOCH + 1), false)] {
+        let mut engine = trimmable_store();
+        let row = EntriesRowV1 {
+            before: Digest32([1; 32]),
+            accepted: None,
+            entries: (30..32).map(|n| LogEntry::Command(payload_of(n))).collect(),
+        };
+        let row = entries_update(of, pos(4), &row).unwrap().value.unwrap();
+        let key = codecs::position_key(pos(5)).to_vec();
+        let moved = StoreUpdate {
+            collection: Collection::DecidedV1.id(),
+            key: key.clone(),
+            value: Some(codecs::decided_value(of.to_be_bytes(), &row)),
+        };
+        if log {
+            let place = |n| Place {
+                position: pos(n),
+                digest: Digest32([1; 32]),
+            };
+            let row = LogRowV1 {
+                label: ballot(1),
+                start: place(4),
+                from: place(6),
+                accepted: place(6),
+                staged: None,
+            };
+            apply(&mut engine, &[log_update(e, &row).unwrap()]);
+        }
+        let counted = |engine: &ModelEngine| {
+            let view = engine.reader().snapshot().unwrap();
+            let pressure = trim_backpressure(&view, &[], &TrimLimits::default()).unwrap();
+            pressure.protocol_rows
+        };
+        let before = counted(&engine);
+        apply(&mut engine, &[moved]);
+        if log {
+            // No trim takes the row, so it doesn't hold up new work.
+            assert_eq!(counted(&engine), before);
+        }
+        trim_to_completion(&mut engine, &TrimLimits::default());
+        let (mut protocol, mut decided) = keys(&engine);
+        assert!(
+            decided.contains(&key),
+            "epoch {of:?}, with its log row: {log}"
+        );
+        decided.retain(|k| *k != key);
+        protocol.retain(|k| *k != log_key(e));
+        assert_eq!((protocol, decided), trimmed, "epoch {of:?}");
+    }
+}
+
 /// An executed command's record of a later epoch replaces its earlier one
 /// in `decided_v1` (task-d113, step 2): below the boundary, but of an epoch
 /// above the floor's, it is outside the acknowledged history and stays, as

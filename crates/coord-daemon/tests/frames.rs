@@ -23,6 +23,7 @@ use coord_daemon::mailbox::{Ingress, IngressBudget};
 use coord_daemon::node::{FrameRules, Machine, Node, Outbound};
 use coord_daemon::peer_store::PeerStores;
 use coord_daemon::reads::ROUND_SPACING_MILLIS;
+use coord_daemon::settle::RecordReads;
 use coord_daemon::voter::{Origin, Voter};
 use coord_journal_api::stream::ShardId;
 use coord_membership::genesis::{GenesisManifest, VoterSeed};
@@ -302,7 +303,11 @@ fn replica_config(me: u8, start: coord_types::ids::ExecutionPosition) -> Replica
         frontend: FRONTEND,
         capacity: 256,
         start,
-        limits: Limits::default(),
+        // So that what most tests execute leaves memory.
+        limits: Limits {
+            keep: 4,
+            ..Limits::default()
+        },
     }
 }
 
@@ -612,6 +617,27 @@ impl Cluster {
         rows.map(|(_, row)| row.command).collect()
     }
 
+    /// A collector that heard nothing of `sequence` settles it from the record of
+    /// voter `i`, its own node, as `coordd`'s does once it asked twice.
+    fn settle_from_record(&mut self, i: usize, sequence: u64) {
+        let asked = [(command(sequence), retry_key(sequence))];
+        let applier = self.voters[i].node().applier();
+        for (command, record) in RecordReads::default().read(applier, asked).records {
+            let position = record.position.get();
+            let entry = self.released.entry(command).or_insert((position, 0));
+            assert_eq!(entry.0, position, "one position for a command");
+            entry.1 += 1;
+        }
+    }
+
+    /// How many commands voter `i` dropped from memory.
+    fn dropped(&self, i: usize) -> usize {
+        match self.voters[i].node().machine() {
+            Machine::Frame(replica) => replica.machine().gone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// A client's read comes to voter 0.
     fn read_at_leader(&mut self, sequence: u64) {
         let read = read(sequence, ballot());
@@ -657,11 +683,17 @@ fn commands_execute_everywhere_and_are_released_once() {
     assert!(w.released.values().all(|(_, times)| *times == 1));
     assert!(w.refused.is_empty());
 
-    // Asked again, the leader answers from its record.
+    // Asked again, the leader answers from its record, if its log has the command.
+    // Of one that it dropped it says nothing, and the collector's own node answers.
+    assert!(ALL.iter().all(|i| (7..20).contains(&w.dropped(*i))));
+    w.submit(20, &[0], true);
     w.submit(7, &[0], true);
     w.settle();
     let out = w.voters[0].pump_reads(MonotonicMillis::ZERO);
     w.carry(0, out);
+    assert_eq!(w.released[&command(20)].1, 2);
+    assert_eq!(w.released[&command(7)].1, 1);
+    w.settle_from_record(1, 7);
     assert_eq!(w.released[&command(7)].1, 2);
     // A follower that a submission was relayed to says that it does not lead,
     // whether its log has the command or not.
@@ -1055,6 +1087,7 @@ fn a_voter_starts_from_staged_rows() {
     let log = LogRowV1 {
         label: ballot(),
         start: first,
+        from: first,
         accepted: place,
         staged: Some(parts[1].0),
     };
@@ -1148,6 +1181,8 @@ fn a_voter_comes_back_from_a_long_absence() {
             }
         }
         w.settle();
+        // Only the stores have most of what it lacks.
+        assert!(w.dropped(0) > 100 && w.dropped(2) > 100);
         if another_ballot {
             w.campaign(2);
             w.settle();
@@ -1279,7 +1314,7 @@ fn a_domain_goes_on_after_every_voter_restarts() {
 #[test]
 fn random_schedules_execute_one_order() {
     let seeds = std::env::var("FRAME_NODE_RUNS").map_or(60, |n| n.parse().expect("a number"));
-    let mut restarts = 0;
+    let (mut restarts, mut dropped, mut from_record) = (0, 0, 0);
     for seed in 1..=seeds {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed) | 1;
         let mut below = |n: usize| {
@@ -1353,13 +1388,22 @@ fn random_schedules_execute_one_order() {
         let orders = ALL.map(|i| w.executed(i));
         assert!(orders.iter().all(|o| *o == orders[0]), "seed {seed}");
         for sequence in 1..=sent {
+            if !w.released.contains_key(&command(sequence)) {
+                from_record += 1;
+                assert!(ALL.iter().any(|i| w.dropped(*i) > 0), "seed {seed}");
+                w.settle_from_record(sequence as usize % 3, sequence);
+            }
             assert!(
                 w.released.contains_key(&command(sequence)),
                 "seed {seed}, {sequence}"
             );
         }
+        dropped += ALL.iter().map(|i| w.dropped(*i)).sum::<usize>();
     }
-    println!("{seeds} schedules, {restarts} restarts");
+    assert!(dropped > 0);
+    println!(
+        "{seeds} schedules, {restarts} restarts, {dropped} dropped, {from_record} from a record"
+    );
 }
 
 /// Whether a voter's store still has per-command rows of commands that it didn't

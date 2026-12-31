@@ -14,7 +14,7 @@ R9 asks for every decoder of each new kind, by role.
 | Voter | All of them. The only role they are sent to | Its own alone. No voter reads another's rows |
 | Collector, at a voter or a frontend | None. It decodes `ProtocolMessage`s, but gets only those about a command it submitted (`ProtocolMessage::command`), and these name none. Under `AnswerOnRelease` it answers on the leader's release | None |
 | Observer | None. It follows the log's decided part by its own stream, and a voter takes no peer message from it | None |
-| Trimming | None | Keeps them, as it keeps every row whose tag it does not know. It counts them toward `max_protocol_rows`, so until F5 trims them they add to its back pressure |
+| Trimming | None | Keeps them, as it keeps every row whose tag it does not know. It counts them toward `max_protocol_rows`, but not the executed ones that [F5](tip-0003-f5-notes.md) moved to the history |
 | Local checkpoint | None | Copies them unread |
 
 So **activation waits for the configured voters alone,** which task-d99 counts.
@@ -50,9 +50,9 @@ So **activation waits for the configured voters alone,** which task-d99 counts.
   **For F3:** stage what does not fit one batch, execute only what was moved, and
   delete the staged rows that no log row names when the voter starts. A decided
   log needs none of this: a voter learns it in parts.
-- **The log row's `start` is where this voter's rows begin.** That is the first
-  frame ballot's start, until **F5** trims the log and moves it. `Report.start` and
-  `Sync.start` stay the first frame ballot's.
+- **The log row's `start` is the first frame ballot's,** as `Report.start` and
+  `Sync.start` are. This voter's rows began there too, until [F5](tip-0003-f5-notes.md)
+  gave the row a field of its own for that.
 - **For F4: a second first frame ballot.** TIP Section 7 allows a frame ballot that
   only a minority installed, then a per-command ballot, and then another first
   frame ballot with a later start. Its install has to delete every row of the

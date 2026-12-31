@@ -34,6 +34,7 @@ use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ExecutionPosition, ReplicaId, ReplicaIncarnation, StoreInstanceId};
 
 use super::count::VoteCount;
+use super::kept::{Kept, size};
 use super::rows::{
     EntriesRowV1, LogRowV1, Restored, entries_key, entries_update, log_update, staged_key,
     staged_update,
@@ -80,6 +81,12 @@ pub struct Limits {
     pub batch: usize,
     /// [`MAX_OPEN`].
     pub open: usize,
+    /// How many of the commands that it executed a voter keeps in memory, one at
+    /// least, for the voters behind it: [`KEEP`]. It drops older ones once it has a
+    /// sixteenth more. The store has them.
+    pub keep: usize,
+    /// About how many bytes of them it keeps: [`KEEP_BYTES`].
+    pub keep_bytes: usize,
 }
 
 impl Default for Limits {
@@ -88,12 +95,24 @@ impl Default for Limits {
             frame: MAX_FRAME_BYTES,
             batch: BATCH_BYTES,
             open: MAX_OPEN,
+            keep: KEEP,
+            keep_bytes: KEEP_BYTES,
         }
     }
 }
 
+/// [`Limits::keep`] of a domain. A voter that is behind by less is served from memory.
+pub const KEEP: usize = 4_096;
+
+/// [`Limits::keep_bytes`] of a domain.
+pub const KEEP_BYTES: usize = 16 * 1024 * 1024;
+
 /// How many frames go at once to a voter that is behind.
 const REPAIR_FRAMES: usize = 4;
+
+/// The most rows that are read from the store for one voter at once. The voter that
+/// reads them does nothing else meanwhile.
+const OLDER_ROWS: usize = 512;
 
 /// What a key, or a row without its commands, takes at most.
 const ROW: usize = 256;
@@ -117,6 +136,23 @@ pub struct Send {
     pub to: ReplicaId,
     /// What it says.
     pub say: Say,
+}
+
+/// What another voter lacks of the log that this one has in its store alone.
+#[derive(Clone, Copy, Debug)]
+struct Older {
+    to: ReplicaId,
+    /// It lacks what follows the first so many.
+    after: usize,
+    what: Lacks,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lacks {
+    /// So many frames of the ballot that this voter leads.
+    Frames(Ballot, usize),
+    /// A part of the log that ends there.
+    Part(Place),
 }
 
 /// What a voter reported with a promise.
@@ -304,10 +340,11 @@ pub struct Machine {
     /// The voters in order: a place among them is a voter's number in F1.
     voters: Vec<ReplicaId>,
     log: VoterLog,
-    /// The log's commands, as many as `log` has.
-    bytes: Vec<LogEntry>,
+    /// The log's commands, as many as `log` has. Both dropped the same ones at its
+    /// start ([`Machine::drop_executed`]).
+    kept_log: Kept,
     /// The entries rows: what each follows, how many it has, and at which
-    /// ballot it was accepted.
+    /// ballot it was accepted. Those of dropped commands are not here.
     rows: BTreeMap<usize, (usize, Option<Ballot>)>,
     /// How far the rows go. Past it are this turn's proposals, or commands
     /// taken ahead.
@@ -331,6 +368,15 @@ pub struct Machine {
     further: Option<(ReplicaId, usize, Digest32)>,
     /// From here on the log is in staged rows, while they are moved.
     staged: Option<usize>,
+    /// Where the Sync of its label ends, or past that, if it can't tell any more.
+    sync_end: usize,
+    /// A ballot of this log decided something that was not in its Sync. So a majority
+    /// installed that ballot, and the domain goes by this log from there on.
+    in_use: bool,
+    /// The bytes at which it drops commands next, if it has not that many commands.
+    drop_at: usize,
+    /// What others lack that only the store has.
+    older: Vec<Older>,
     /// The stores that an installed Sync counted.
     counted: BTreeMap<ReplicaId, CountedStore>,
     /// It is on its way to its ballot ([`Machine::cross`]), and no row is of its log
@@ -358,12 +404,11 @@ pub struct Machine {
     fault: Option<Fault>,
 }
 
-/// About how many bytes the entry takes in a message.
-fn size(entry: &LogEntry) -> usize {
-    match entry {
-        LogEntry::Command(payload) => 512 + payload.logical.len(),
-        LogEntry::Nothing(_) => 40,
-    }
+/// So many, and a sixteenth more. A voter drops the sixteenth in one turn, and its store
+/// moves their rows in one batch, so a command that comes then waits for that.
+const fn and_more(n: usize) -> usize {
+    let more = n / 16;
+    n.saturating_add(if more == 0 { 1 } else { more })
 }
 
 /// How many of the entries go in one frame of so many bytes: at least one.
@@ -430,9 +475,7 @@ impl Machine {
         rows: impl IntoIterator<Item = (ExecutionPosition, usize, Option<Ballot>)>,
         staged: impl IntoIterator<Item = (Ballot, ExecutionPosition)>,
     ) -> Result<Self, NotAVoter> {
-        if restored.start != domain.start.position
-            || restored.log.digest_at(0) != Some(domain.start.digest)
-        {
+        if restored.start != domain.start {
             return Err(NotAVoter::State);
         }
         let start = domain.start.position;
@@ -460,7 +503,7 @@ impl Machine {
         let (label, moved) = (restored.label, restored.moved);
         let mut machine = Self::with(domain, log, restored.entries, rows)?;
         machine.kept = Some(promised);
-        machine.written = moved.unwrap_or(machine.bytes.len());
+        machine.written = moved.unwrap_or(machine.kept_log.end());
         machine.durable_end = machine.written;
         machine.staged = moved;
         if accepted > restored.accepted {
@@ -480,7 +523,7 @@ impl Machine {
         if let Some(moved) = moved {
             let stale = machine.rows.split_off(&moved).into_keys().collect();
             let ends = live.iter().skip(1).copied();
-            let ends = ends.chain([machine.bytes.len()]).collect::<Vec<_>>();
+            let ends = ends.chain([machine.kept_log.end()]).collect::<Vec<_>>();
             machine.move_staged(stale, live.into_iter().zip(ends).collect());
         }
         machine.forget(before.into_iter().map(|(after, ..)| after).collect());
@@ -553,7 +596,7 @@ impl Machine {
         counted: BTreeMap<ReplicaId, CountedStore>,
     ) -> bool {
         let ballot = self.log.promised();
-        if self.crossing.is_none() || ballot.leader != self.domain.me || !self.bytes.is_empty() {
+        if self.crossing.is_none() || ballot.leader != self.domain.me || self.kept_log.end() > 0 {
             return false;
         }
         let before = self.domain.start.digest;
@@ -614,16 +657,22 @@ impl Machine {
         if !voters.contains(&domain.me) {
             return Err(NotAVoter::Voters);
         }
-        if bytes.len() != log.log().len() {
+        let kept_log = Kept::after(log.log().gone(), bytes);
+        let end = kept_log.end();
+        if end != log.log().len() {
             return Err(NotAVoter::State);
         }
-        let durable_end = bytes.len();
         Ok(Machine {
-            written: bytes.len(),
+            written: end,
+            drop_at: and_more(domain.limits.keep_bytes),
             domain,
             voters,
+            sync_end: end,
+            // Only a log in use drops anything.
+            in_use: log.log().gone() > 0,
+            older: Vec::new(),
             log,
-            bytes,
+            kept_log,
             rows,
             reign: None,
             candidacy: None,
@@ -646,7 +695,7 @@ impl Machine {
             last: 0,
             done: 0,
             waiting: VecDeque::new(),
-            durable_end,
+            durable_end: end,
             fault: None,
         })
     }
@@ -693,9 +742,19 @@ impl Machine {
         self.log.label()
     }
 
-    /// The log, the tail with it, after the domain's start.
+    /// How many commands the log has after the domain's start, the tail with them.
+    pub const fn end(&self) -> usize {
+        self.kept_log.end()
+    }
+
+    /// How many of them it dropped from memory: its first ones, which it executed.
+    pub const fn gone(&self) -> usize {
+        self.log.log().gone()
+    }
+
+    /// The log without those.
     pub fn entries(&self) -> &[LogEntry] {
-        &self.bytes
+        self.kept_log.all()
     }
 
     /// The names of [`Machine::entries`], which the log keeps. To take one from an
@@ -704,23 +763,33 @@ impl Machine {
         self.log.log().entries()
     }
 
-    /// How many of [`Machine::entries`] are decided: what it may execute.
+    /// The command that follows the first `at` of the log, if it is in memory.
+    pub fn entry(&self, at: usize) -> Option<&LogEntry> {
+        self.kept_log.get(at)
+    }
+
+    /// Its name.
+    pub fn name(&self, at: usize) -> Option<&Entry> {
+        self.names().get(at.checked_sub(self.gone())?)
+    }
+
+    /// How many of the log's commands are decided: what it may execute.
     pub fn decided(&self) -> usize {
         self.log.decided()
     }
 
-    /// How many of [`Machine::entries`] its journal has. The projection takes no
+    /// How many of the log's commands its journal has. The projection takes no
     /// more (rule 11).
     pub fn journaled(&self) -> usize {
         self.durable_end
     }
 
-    /// Where a command stands in [`Machine::entries`].
+    /// Where a command stands in the log, if it is in memory.
     pub fn position_of(&self, command: &CommandId) -> Option<usize> {
         self.log.log().find(command)
     }
 
-    /// How many of [`Machine::entries`] are in batches given out. The voter
+    /// How many of the log's commands are in batches given out. The voter
     /// executes no more: its journal then has the rows before the executions,
     /// whatever a crash leaves of it (rule 11).
     pub fn given(&self) -> usize {
@@ -729,7 +798,7 @@ impl Machine {
 
     /// Whether [`Machine::turn`] has something to give.
     pub fn has_turn(&self) -> bool {
-        self.written < self.bytes.len()
+        self.written < self.kept_log.end()
             || !self.sealed.is_empty()
             || !self.updates.is_empty()
             || !self.then.is_empty()
@@ -775,7 +844,7 @@ impl Machine {
     /// Whether a leader proposes more ([`MAX_OPEN`]).
     pub fn has_room(&self) -> bool {
         let known = self.log.decided().min(self.durable_end);
-        self.bytes.len() - known < self.domain.limits.open
+        self.kept_log.end() - known < self.domain.limits.open
     }
 
     /// Rules 1 and 2: the leader puts a command at the end of its log. Its frame
@@ -793,7 +862,7 @@ impl Machine {
             return Err(Refusal::Gap);
         }
         let end = self.log.propose(&ballot, name)?;
-        self.bytes.push(entry);
+        self.kept_log.push(entry);
         Ok(end)
     }
 
@@ -820,14 +889,14 @@ impl Machine {
             return Err(Refusal::Ballot);
         }
         // What is decided was accepted, so this bounds the tail as well.
-        if self.bytes.len() - self.log.decided() >= self.domain.limits.open {
+        if self.kept_log.end() - self.log.decided() >= self.domain.limits.open {
             return Err(Refusal::Gap);
         }
         let (end, _) = self.log.pre_accept(&label, name)?;
         // A cut earlier in the turn may have left the log shorter than it was.
-        let from = self.bytes.len();
+        let from = self.kept_log.end();
         self.ahead = Some(self.ahead.map_or(from, |a| a.min(from)));
-        self.bytes.push(entry);
+        self.kept_log.push(entry);
         Ok(end)
     }
 
@@ -943,8 +1012,8 @@ impl Machine {
     /// byte for byte, has the name that it had.
     fn names_from(&self, from: usize, entries: &[LogEntry]) -> Vec<Entry> {
         let name = |(at, entry): (usize, &LogEntry)| {
-            let held = self.bytes.get(at).filter(|held| *held == entry);
-            let name = held.and_then(|_| self.names().get(at));
+            let held = self.entry(at).filter(|held| *held == entry);
+            let name = held.and_then(|_| self.name(at));
             name.copied().unwrap_or_else(|| entry.entry())
         };
         (from..).zip(entries).map(name).collect()
@@ -984,7 +1053,10 @@ impl Machine {
         let Some(end) = self.index(through.position) else {
             return;
         };
-        if self.log.log().digest_at(end) != Some(through.digest) {
+        // What this leader dropped is decided, so a vote for it is not needed. It says
+        // where the voter is, all the same.
+        let votes = end >= self.gone();
+        if votes && self.log.log().digest_at(end) != Some(through.digest) {
             return;
         }
         let voter = self.number(&from);
@@ -1002,7 +1074,9 @@ impl Machine {
             || before == Some(end) && peer.again.is_none_or(|sent| end > sent)
             // It has what it was sent again, and that was not all.
             || peer.repaired.is_some_and(|sent| sent <= end);
-        reign.votes.accept(voter, end);
+        if votes {
+            reign.votes.accept(voter, end);
+        }
         if lacks {
             self.send_again(from, end, REPAIR_FRAMES);
         }
@@ -1039,14 +1113,17 @@ impl Machine {
             && let Some(digest) = self.log.log().digest_at(end)
         {
             reign.votes.settle(end);
+            self.in_use = true;
             self.learn(end, &digest, Vec::new());
         }
     }
 
     fn on_decided(&mut self, ballot: Ballot, through: Place) {
-        let Some(end) = self.index(through.position) else {
+        let Some(end) = self.index(through.position).filter(|n| *n >= self.gone()) else {
             return;
         };
+        // Only votes of the ballot decide what came after its Sync.
+        self.in_use |= self.log.follows(&ballot) && end > self.sync_end;
         let ours = self.log.log().digest_at(end);
         if ours == Some(through.digest) {
             self.learn(end, &through.digest, Vec::new());
@@ -1375,6 +1452,7 @@ impl Machine {
         let Ok(end) = self.log.bind(&ballot, from, before, &list) else {
             return;
         };
+        self.sync_end = end;
         self.installed(from, same, entries);
         self.counted.extend(&counted);
         let Some(through) = self.place(end) else {
@@ -1406,6 +1484,9 @@ impl Machine {
             // else this voter knows: the leader may know no more.
             if has && end <= self.log.accepted() {
                 self.acknowledge(ballot, end);
+            } else if end < self.gone() {
+                // A ballot has one Sync, and this voter installed it.
+                self.acknowledge_at(ballot, end, through);
             }
             return;
         }
@@ -1434,6 +1515,7 @@ impl Machine {
         let same = self.shared(from, &list);
         // A late candidate's Sync is no fault.
         if let Ok(end) = self.log.install(&sync.ballot, from, before, &list) {
+            self.sync_end = end;
             self.installed(from, same, entries);
             self.counted.extend(&sync.counted);
             self.acknowledge(sync.ballot, end);
@@ -1458,9 +1540,9 @@ impl Machine {
         let before = self.crossing.take();
         if before.is_some() {
             // None of the log is in a row yet.
-            self.bytes.truncate(keep);
-            self.bytes.append(&mut more);
-            more = core::mem::take(&mut self.bytes);
+            self.kept_log.cut(keep);
+            self.kept_log.extend(more);
+            more = self.kept_log.take();
             keep = 0;
         }
         let (bytes, updates) = self.cost(keep, &more);
@@ -1474,13 +1556,13 @@ impl Machine {
         }
         let ballot = self.log.label();
         self.cut(keep);
-        self.bytes.extend(more);
+        self.kept_log.extend(more);
         debug_assert!(self.named(keep));
         let mut staged = Vec::new();
         let mut at = keep;
-        while at < self.bytes.len() {
-            let end = at + portion(&self.bytes[at..], self.domain.limits.frame);
-            self.room(weight(&self.bytes[at..end]), 1);
+        while at < self.kept_log.end() {
+            let end = at + portion(self.kept_log.since(at), self.domain.limits.frame);
+            self.room(weight(self.kept_log.between(at, end)), 1);
             let Some((after, row)) = self.row(at, end, None) else {
                 return;
             };
@@ -1519,13 +1601,13 @@ impl Machine {
             }
         }
         for (from, end) in staged {
-            self.room(weight(&self.bytes[from..end]) + 2 * ROW, 3);
+            self.room(weight(self.kept_log.between(from, end)) + 2 * ROW, 3);
             self.write_row(from, end, None);
             self.written = end;
             if let Some(position) = self.position(from) {
                 self.update(staged_key(&ballot, position), None);
             }
-            self.staged = (end < self.bytes.len()).then_some(end);
+            self.staged = (end < self.kept_log.end()).then_some(end);
             self.write_log_row();
         }
         if self.staged.take().is_some() {
@@ -1574,23 +1656,213 @@ impl Machine {
     fn on_part_request(&mut self, from: ReplicaId, after: ExecutionPosition, log: Place) {
         if let Some(part) = self.part(after, log) {
             self.say(from, part);
+        } else if let (Some(after), Some(end)) = (self.index(after), self.index(log.position))
+            && after < end.min(self.gone())
+            && (end < self.gone() || self.log.log().digest_at(end) == Some(log.digest))
+        {
+            self.want_older(from, after, Lacks::Part(log));
         }
     }
 
-    /// The next part of the log that ends at `log`, if this one has it.
+    /// The next part of the log that ends at `log`, if this one has it in memory.
     pub(crate) fn part(&self, after: ExecutionPosition, log: Place) -> Option<FrameMessage> {
         let (after, end) = (self.index(after)?, self.index(log.position)?);
         if self.log.log().digest_at(end) != Some(log.digest) {
             return None;
         }
-        let place = self.place(after)?;
-        let rest = self.bytes.get(after..end)?;
+        let place = self.place(after).filter(|_| after <= end)?;
+        let rest = self.kept_log.between(after, end);
         let entries = rest[..portion(rest, self.domain.limits.frame)].to_vec();
         Some(FrameMessage::Part {
             log,
             after: place,
             entries,
         })
+    }
+
+    // What is in the store alone.
+
+    /// Drops from memory what the voter executed, but for the last of it
+    /// ([`Limits::keep`]), and returns the names of what went. `executed` is how many
+    /// of the log's commands it executed. The store has their rows: it serves who still
+    /// lacks them ([`Machine::serve_older`]).
+    ///
+    /// Not before the log is in use. Until then the voter may have to leave it for one
+    /// that starts elsewhere, which takes every row's place, and may answer for its
+    /// commands to a candidate by command ([`Machine::report_by_command`]). Nor while rows
+    /// are on their way to where the log row says that they are.
+    pub fn drop_executed(&mut self, executed: usize) -> Vec<Entry> {
+        let Limits {
+            keep, keep_bytes, ..
+        } = self.domain.limits;
+        let keep = keep.max(1);
+        let gone = self.gone();
+        let most = executed.min(self.durable_end);
+        if most.saturating_sub(gone) < and_more(keep) && self.kept_log.bytes() < self.drop_at
+            || !self.in_use
+            || self.staged.is_some()
+            || self.is_crossing()
+        {
+            return Vec::new();
+        }
+        let mut bytes = 0;
+        let last = self.kept_log.between(gone, most).iter().rev();
+        let last = last.take(keep).take_while(|entry| {
+            bytes += size(entry);
+            bytes <= keep_bytes
+        });
+        // Never the last one that it executed: its successor names it.
+        let mut first = most.saturating_sub(last.count().max(1));
+        // What is being fetched goes on from there.
+        let taking = self.taking.iter().map(|(_, fetch)| fetch);
+        for fetch in taking.chain(&self.learning) {
+            first = first.min(fetch.from);
+        }
+        // A cut writes again the row that it goes through, so rows stay whole.
+        let row = self.rows.range(..=first).next_back();
+        let first = row.map_or(gone, |(from, _)| *from);
+        let mut names = Vec::new();
+        if first > gone {
+            // The log row says how much was accepted, so the rows go before it.
+            self.flush();
+            names.extend_from_slice(&self.names()[..first - gone]);
+            if !self.log.drop_first(first) {
+                return Vec::new();
+            }
+            self.kept_log.drop_first(first);
+            self.rows = self.rows.split_off(&first);
+            // The store moves their rows when it has this one.
+            self.room(ROW, 1);
+            self.write_log_row();
+        }
+        self.drop_at = and_more(keep_bytes.max(self.kept_log.bytes()));
+        names
+    }
+
+    fn want_older(&mut self, to: ReplicaId, after: usize, what: Lacks) {
+        // A voter asks again for what it was not given.
+        let alike = |a: &Lacks, b: &Lacks| core::mem::discriminant(a) == core::mem::discriminant(b);
+        self.older.retain(|o| o.to != to || !alike(&o.what, &what));
+        self.older.push(Older { to, after, what });
+    }
+
+    /// Whether others lack what only the store has.
+    pub const fn owes_older(&self) -> bool {
+        !self.older.is_empty()
+    }
+
+    /// Says to them what `read` finds: the entries row that has the command after a
+    /// position, with the position that the row follows. What it doesn't find they ask
+    /// for again, as they do for the rest once they have this.
+    pub fn serve_older(
+        &mut self,
+        mut read: impl FnMut(ExecutionPosition) -> Option<(ExecutionPosition, EntriesRowV1)>,
+    ) {
+        for Older { to, after, what } in core::mem::take(&mut self.older) {
+            let mut rows = OLDER_ROWS;
+            match what {
+                Lacks::Frames(ballot, frames) if self.leads() == Some(ballot) => {
+                    let mut at = after;
+                    for _ in 0..frames {
+                        let end = self.gone();
+                        let Some((after, entries)) = self.older(at, end, &mut rows, &mut read)
+                        else {
+                            break;
+                        };
+                        at += entries.len();
+                        let frame = FrameMessage::Frame {
+                            ballot,
+                            after,
+                            entries,
+                        };
+                        self.say(to, frame);
+                    }
+                    self.sent_again(to, after, at);
+                }
+                Lacks::Frames(..) => {}
+                Lacks::Part(log) => {
+                    let Some(end) = self.index(log.position) else {
+                        continue;
+                    };
+                    if end < self.gone() && self.older_place(end, &mut read) != Some(log) {
+                        continue;
+                    }
+                    let end = end.min(self.gone());
+                    let part = self.older(after, end, &mut rows, &mut read);
+                    if let Some((after, entries)) = part {
+                        let part = FrameMessage::Part {
+                            log,
+                            after,
+                            entries,
+                        };
+                        self.say(to, part);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The commands after the first `from`, as many as a frame takes and none past the
+    /// first `end`, and the place that they follow. It reads `rows` rows at most, and
+    /// takes them off.
+    fn older(
+        &self,
+        from: usize,
+        end: usize,
+        rows: &mut usize,
+        read: &mut impl FnMut(ExecutionPosition) -> Option<(ExecutionPosition, EntriesRowV1)>,
+    ) -> Option<(Place, Vec<LogEntry>)> {
+        let most = self.domain.limits.frame;
+        let (mut place, mut entries, mut bytes) = (None, Vec::new(), 0);
+        while from + entries.len() < end && bytes <= most && *rows > 0 {
+            *rows -= 1;
+            let at = from + entries.len();
+            let Some((before, mut rest)) = self.rest_of_row(at, read) else {
+                break;
+            };
+            rest.truncate(end - at);
+            place.get_or_insert(before);
+            bytes += rest.iter().map(size).sum::<usize>();
+            entries.append(&mut rest);
+        }
+        entries.truncate(portion(&entries, most));
+        Some((place?, entries))
+    }
+
+    /// The place after the first `at` commands, which are in the store.
+    fn older_place(
+        &self,
+        at: usize,
+        read: &mut impl FnMut(ExecutionPosition) -> Option<(ExecutionPosition, EntriesRowV1)>,
+    ) -> Option<Place> {
+        match at.checked_sub(1) {
+            Some(before) => {
+                let (before, rest) = self.rest_of_row(before, read)?;
+                before.after(rest.get(..1)?)
+            }
+            None => Some(self.domain.start),
+        }
+    }
+
+    /// The row in the store that has the command after the first `at`, from there on, and
+    /// the place there.
+    fn rest_of_row(
+        &self,
+        at: usize,
+        read: &mut impl FnMut(ExecutionPosition) -> Option<(ExecutionPosition, EntriesRowV1)>,
+    ) -> Option<(Place, Vec<LogEntry>)> {
+        let position = self.position(at)?;
+        let (follows, mut row) = read(position)?;
+        let skip = usize::try_from(position.get().checked_sub(follows.get())?).ok()?;
+        if skip >= row.entries.len() {
+            return None;
+        }
+        let rest = row.entries.split_off(skip);
+        let start = Place {
+            position: follows,
+            digest: row.before,
+        };
+        Some((start.after(&row.entries)?, rest))
     }
 
     /// What a report says of its log, once all of that is durable.
@@ -1608,16 +1880,18 @@ impl Machine {
         self.kept == Some(self.log.promised())
             && self.wanted.is_none()
             && self.staged.is_none()
-            && self.written == self.bytes.len()
+            && self.written == self.kept_log.end()
             && self.waiting.is_empty()
             && !self.has_turn()
     }
 
     /// Its entries rows: what each follows, how many commands it has, and the ballot
-    /// that it was accepted at.
+    /// that it was accepted at. A voter that leaves the log deletes them, so it did not
+    /// drop any: the log was never in use.
     pub(crate) fn entries_rows(
         &self,
     ) -> impl Iterator<Item = (ExecutionPosition, usize, Option<Ballot>)> + '_ {
+        debug_assert_eq!(self.gone(), 0);
         let rows = self.rows.iter();
         rows.filter_map(|(from, (count, ballot))| Some((self.position(*from)?, *count, *ballot)))
     }
@@ -1632,8 +1906,11 @@ impl Machine {
         ballot: Ballot,
         executed: ExecutionPosition,
     ) -> RecoveryReport {
-        let from = self.index(executed).unwrap_or(0);
-        let entries = self.bytes.iter().zip(self.names()).skip(from);
+        let from = self
+            .index(executed)
+            .unwrap_or(0)
+            .saturating_sub(self.gone());
+        let entries = self.entries().iter().zip(self.names()).skip(from);
         let entry = |(entry, name): (&LogEntry, &Entry)| {
             matches!(entry, LogEntry::Command(_)).then(|| ReportEntry {
                 command: name.command,
@@ -1657,8 +1934,11 @@ impl Machine {
 
     /// The payloads of its log after `executed`.
     pub(crate) fn payloads_after(&self, executed: ExecutionPosition) -> Vec<PayloadRecordV1> {
-        let from = self.index(executed).unwrap_or(0);
-        let entries = self.bytes.iter().skip(from);
+        let from = self
+            .index(executed)
+            .unwrap_or(0)
+            .saturating_sub(self.gone());
+        let entries = self.entries().iter().skip(from);
         let payload = |entry: &LogEntry| match entry {
             LogEntry::Command(payload) => Some(payload.clone()),
             LogEntry::Nothing(_) => None,
@@ -1668,7 +1948,7 @@ impl Machine {
 
     /// The payload of a command in its log.
     pub(crate) fn payload(&self, command: &CommandId) -> Option<&PayloadRecordV1> {
-        match self.bytes.get(self.position_of(command)?)? {
+        match self.entry(self.position_of(command)?)? {
             LogEntry::Command(payload) => Some(payload),
             LogEntry::Nothing(_) => None,
         }
@@ -1965,12 +2245,12 @@ impl Machine {
 
     /// Writes what the turn added to the log. A leader's frames leave at once.
     fn flush(&mut self) {
-        while self.written < self.bytes.len() {
+        while self.written < self.kept_log.end() {
             let from = self.written;
             let label = self.log.label();
             let leads = self.log.leads();
-            let end = from + portion(&self.bytes[from..], self.domain.limits.frame);
-            self.room(weight(&self.bytes[from..end]), 1);
+            let end = from + portion(self.kept_log.since(from), self.domain.limits.frame);
+            self.room(weight(self.kept_log.between(from, end)), 1);
             self.write_row(from, end, leads.then_some(label));
             self.written = end;
             if leads {
@@ -1991,11 +2271,11 @@ impl Machine {
         };
         let label = self.log.label();
         let from = from.max(self.log.accepted());
-        if from >= self.bytes.len() || !self.log.follows(&label) {
+        if from >= self.kept_log.end() || !self.log.follows(&label) {
             return;
         }
         let log = self.log.log();
-        let ends = from + 1..=self.bytes.len();
+        let ends = from + 1..=self.kept_log.end();
         let digests = ends.filter_map(|n| log.digest_at(n)).collect();
         let Some(first) = self.position(from + 1) else {
             return self.stop(Fault::Full);
@@ -2011,10 +2291,15 @@ impl Machine {
 
     // The log and its rows.
 
-    /// How many of `entries` the log has where they stand, after `from`.
+    /// How many of `entries` the log has where they stand, after `from`. It can't tell of
+    /// those that it dropped. They are decided, so a step that takes `entries` agrees with
+    /// them, and no other uses this.
     fn shared(&self, from: usize, entries: &[Entry]) -> usize {
-        let ours = self.log.log().entries().get(from..).unwrap_or_default();
-        ours.iter().zip(entries).take_while(|(a, b)| a == b).count()
+        let dropped = self.gone().saturating_sub(from).min(entries.len());
+        let from = (from + dropped).checked_sub(self.gone());
+        let ours = from.and_then(|from| self.names().get(from..));
+        let ours = ours.unwrap_or_default().iter().zip(&entries[dropped..]);
+        dropped + ours.take_while(|(a, b)| a == b).count()
     }
 
     /// The step just taken left of the log what `entries` agree with, `same` of
@@ -2044,10 +2329,8 @@ impl Machine {
 
     /// What writing that row again takes at most.
     fn crossing(&self, keep: usize) -> usize {
-        let row = self
-            .over(keep)
-            .and_then(|(after, _)| self.bytes.get(after..keep));
-        row.map_or(0, weight)
+        let row = self.over(keep);
+        row.map_or(0, |(after, _)| weight(self.kept_log.between(after, keep)))
     }
 
     /// Writes that row again, as far as it is kept.
@@ -2059,8 +2342,8 @@ impl Machine {
 
     /// The log's bytes are its first `keep` commands.
     fn cut(&mut self, keep: usize) {
-        if keep < self.bytes.len() {
-            self.bytes.truncate(keep);
+        if keep < self.kept_log.end() {
+            self.kept_log.cut(keep);
             // It no longer has what this turn would have acknowledged.
             if self.ack.is_some_and(|(_, end, _)| end > keep) {
                 self.ack = None;
@@ -2086,9 +2369,9 @@ impl Machine {
         }
         self.shorten(keep);
         self.cut(keep);
-        self.bytes.extend(more);
-        while self.written < self.bytes.len() {
-            let rest = &self.bytes[self.written..];
+        self.kept_log.extend(more);
+        while self.written < self.kept_log.end() {
+            let rest = self.kept_log.since(self.written);
             let end = self.written + portion(rest, self.domain.limits.frame);
             self.write_row(self.written, end, by);
             self.written = end;
@@ -2098,8 +2381,9 @@ impl Machine {
 
     /// Whether the log's names are its entries' own, from `from` on.
     fn named(&self, from: usize) -> bool {
-        let own = self.bytes[from..].iter().map(LogEntry::entry);
-        self.names().len() == self.bytes.len() && own.eq(self.names()[from..].iter().copied())
+        let own = self.kept_log.since(from).iter().map(LogEntry::entry);
+        let names = &self.names()[from - self.gone()..];
+        self.names().len() == self.entries().len() && own.eq(names.iter().copied())
     }
 
     /// The entries row of what follows the first `from`, through `end`.
@@ -2124,20 +2408,21 @@ impl Machine {
         let row = EntriesRowV1 {
             before: after.digest,
             accepted,
-            entries: self.bytes[from..end].to_vec(),
+            entries: self.kept_log.between(from, end).to_vec(),
         };
         Some((after.position, row))
     }
 
     fn write_log_row(&mut self) {
         let staged = self.staged.map(|from| self.place(from));
-        let (Some(accepted), None | Some(Some(_))) = (self.place(self.log.accepted()), staged)
-        else {
+        let places = (self.place(self.gone()), self.place(self.log.accepted()));
+        let ((Some(from), Some(accepted)), None | Some(Some(_))) = (places, staged) else {
             return self.stop(Fault::Full);
         };
         let row = LogRowV1 {
             label: self.log.label(),
             start: self.domain.start,
+            from,
             accepted,
             staged: staged.flatten(),
         };
@@ -2211,9 +2496,13 @@ impl Machine {
 
     /// The end of a frame that this follower accepted at the ballot.
     fn acknowledge(&mut self, ballot: Ballot, end: usize) {
-        let Some(place) = self.place(end) else {
-            return self.stop(Fault::Full);
-        };
+        match self.place(end) {
+            Some(place) => self.acknowledge_at(ballot, end, place),
+            None => self.stop(Fault::Full),
+        }
+    }
+
+    fn acknowledge_at(&mut self, ballot: Ballot, end: usize, place: Place) {
         match &self.ack {
             Some((of, before, _)) if *of == ballot && *before >= end => {}
             _ => self.ack = Some((ballot, end, place)),
@@ -2224,15 +2513,24 @@ impl Machine {
     /// that is all there is, what is proposed next follows it. If not, the rest
     /// goes once the voter has these.
     fn send_again(&mut self, to: ReplicaId, from: usize, frames: usize) {
+        if from < self.gone() {
+            let ballot = self.log.label();
+            return self.want_older(to, from, Lacks::Frames(ballot, frames));
+        }
         let mut at = from;
         for _ in 0..frames {
             if at < self.written {
-                let rest = &self.bytes[at..self.written];
+                let rest = self.kept_log.between(at, self.written);
                 let end = at + portion(rest, self.domain.limits.frame);
                 self.send_frame(to, at, end);
                 at = end;
             }
         }
+        self.sent_again(to, from, at);
+    }
+
+    /// The voter was sent again what follows the first `from`, through `at`.
+    fn sent_again(&mut self, to: ReplicaId, from: usize, at: usize) {
         let all = at >= self.written;
         let peer = self.reign.as_mut().and_then(|r| r.peers.get_mut(&to));
         if let Some(peer) = peer {
@@ -2247,7 +2545,7 @@ impl Machine {
         let (Some(after), ballot) = (self.place(from), self.log.label()) else {
             return self.stop(Fault::Full);
         };
-        let entries = self.bytes[from..end].to_vec();
+        let entries = self.kept_log.between(from, end).to_vec();
         self.say(
             to,
             FrameMessage::Frame {
