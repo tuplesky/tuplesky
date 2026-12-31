@@ -12,6 +12,7 @@ use coord_consensus::frames::replica::{NotRestored, Replica, ReplicaConfig};
 use coord_consensus::frames::rows::{entries_key, log_key, staged_key};
 use coord_consensus::frames::wire::LogEntry;
 use coord_storage::protocol::{FrameLogRows, RecoveredProtocol};
+use coord_types::CommandId;
 use coord_types::ids::{Ballot, ExecutionPosition};
 
 /// The voter that a store with a frame log is of.
@@ -73,7 +74,8 @@ fn agreed(
     let mut log = std::collections::BTreeMap::new();
     let mut lay = |after: ExecutionPosition, entries: &[LogEntry]| {
         for (at, entry) in (after.get() + 1..).zip(entries) {
-            log.insert(at, entry.entry().command);
+            let entry = entry.entry();
+            log.insert(at, (entry.command, entry.admission));
         }
     };
     let of_log = |after: &ExecutionPosition| staged.is_none_or(|staged| *after < staged);
@@ -87,10 +89,19 @@ fn agreed(
     {
         lay(*after, &row.entries);
     }
+    // Decided nothing and decided with its payload are two entries. Not every
+    // executed command's admission is still known.
+    let admissions: std::collections::BTreeMap<_, _> =
+        recovered.executed_commands().into_iter().collect();
+    let agrees = |command: &CommandId, at: &ExecutionPosition| {
+        let admission = admissions.get(command).copied().flatten();
+        log.get(&at.get())
+            .is_some_and(|(c, a)| c == command && admission.is_none_or(|admission| admission == *a))
+    };
     let past = recovered.identities.iter();
     let past = past.filter(|(_, at)| *at > start && *at <= executed);
     let differs = past
-        .filter(|(command, at)| log.get(&at.get()) != Some(command))
+        .filter(|(command, at)| !agrees(command, at))
         .map(|(_, at)| at.get())
         .min();
     differs
