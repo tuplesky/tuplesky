@@ -44,7 +44,10 @@ impl Crossing {
         let count = past.len();
         let reached = step.start().get().checked_add(count as u64);
         let ballots = follower.ballots();
-        if reached != Some(executed.get()) || follower.promising() != step.ballot() {
+        if reached != Some(executed.get())
+            || follower.promising() != step.ballot()
+            || follower.catching_up()
+        {
             return Err(NotAVoter::State);
         }
         let config = follower.as_replica(step.start(), limits);
@@ -90,9 +93,12 @@ impl Crossing {
     }
 
     /// Whether the voter is still the one that it began with. If not it is dropped.
+    /// A voter whose campaign ended takes pages again, and the step would lose what
+    /// they are to be compared with.
     pub fn stands(&self, follower: &Follower) -> bool {
         self.replica.promised() == follower.promising()
             && self.executed == follower.executed_through()
+            && !follower.catching_up()
             && self.replica.stopped().is_none()
     }
 
