@@ -478,6 +478,11 @@ impl Replica {
         self.elsewhere.clone()
     }
 
+    /// Gives that Sync up: it names another store than its leader's.
+    pub fn refuse_to_step_aside(&mut self) {
+        self.elsewhere = None;
+    }
+
     /// The configuration of a voter by command in its place.
     pub fn follower_config(&self) -> FollowerConfig {
         FollowerConfig {

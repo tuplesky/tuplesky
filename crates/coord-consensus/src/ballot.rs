@@ -663,6 +663,20 @@ impl BallotState {
         self.in_flight.last()
     }
 
+    /// The highest ballot promised, durably or not yet.
+    pub fn promising(&self) -> Ballot {
+        let promised = self.promised();
+        match self.in_flight() {
+            Some(pending)
+                if pending.ballot.compare_same_epoch(&promised)
+                    == Some(core::cmp::Ordering::Greater) =>
+            {
+                pending.ballot
+            }
+            _ => promised,
+        }
+    }
+
     /// Every promise in flight, in ascending ballot order.
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self@.in_flight))]
     pub fn promises_in_flight(&self) -> &[PromiseInFlight] {

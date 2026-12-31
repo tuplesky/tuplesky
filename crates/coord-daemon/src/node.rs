@@ -821,16 +821,7 @@ impl Machine {
             Machine::Follower(m) => m.ballots(),
             Machine::Frame(m) => return m.promised(),
         };
-        let durable = ballots.promised();
-        match ballots.in_flight() {
-            Some(pending)
-                if pending.ballot.compare_same_epoch(&durable)
-                    == Some(core::cmp::Ordering::Greater) =>
-            {
-                pending.ballot
-            }
-            _ => durable,
-        }
+        ballots.promising()
     }
 
     /// The ballot this replica votes and counts in: the one whose Sync it
@@ -1223,6 +1214,25 @@ pub struct Node<P: Persistence> {
     unordered_since: std::collections::BTreeMap<CommandId, std::time::Instant>,
 }
 
+/// The leader of a Sync, and the store that it counted for itself.
+fn own_store(
+    sync: &coord_consensus::ProtocolMessage,
+) -> Option<(
+    coord_types::ids::ReplicaId,
+    coord_consensus::recovery::CountedStore,
+)> {
+    use coord_consensus::ProtocolMessage;
+    use coord_consensus::frames::wire::FrameMessage;
+    let (ballot, counted) = match sync {
+        ProtocolMessage::Sync(decision) => (&decision.ballot, &decision.counted),
+        ProtocolMessage::FrameLog(FrameMessage::Sync {
+            ballot, counted, ..
+        }) => (ballot, counted),
+        _ => return None,
+    };
+    Some((ballot.leader, *counted.get(&ballot.leader)?))
+}
+
 /// What a voter that isn't in a frame ballot does about them (TIP-0003,
 /// Section 7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1366,6 +1376,11 @@ impl<P: Persistence> Node<P> {
         self.crossing.is_some()
     }
 
+    /// Whether a message is for the machine on its way there, and not for the voter.
+    pub fn crossing_takes(&self, message: &coord_consensus::ProtocolMessage) -> bool {
+        self.crossing.as_ref().is_some_and(|c| c.takes(message))
+    }
+
     /// Whether the voter wants [`Node::resend_proposals`] now and then.
     pub fn resends(&self) -> bool {
         self.is_crossing() || self.machine().resends()
@@ -1407,6 +1422,24 @@ impl<P: Persistence> Node<P> {
         };
         let Some((from, sync)) = replica.steps_aside() else {
             return Ok(None);
+        };
+        // The Sync was checked as it arrived, and may have waited since. A row
+        // recorded meanwhile can name another store for its leader (task-d121, C4).
+        if let Some((leader, counted)) = own_store(&sync)
+            && self.refuses_leader_store(
+                leader,
+                counted.incarnation,
+                counted.store,
+                crate::peer_store::Named::SyncLeader,
+            )?
+        {
+            if let Machine::Frame(replica) = self.machine_mut() {
+                replica.refuse_to_step_aside();
+            }
+            return Ok(None);
+        }
+        let Some(Machine::Frame(replica)) = self.machine.as_mut() else {
+            unreachable!("checked above");
         };
         let epoch = replica.identity().epoch;
         let label = replica.machine().label();
@@ -1520,7 +1553,9 @@ impl<P: Persistence> Node<P> {
             // A frame machine's turn is this node's.
             self.lower_in_groups();
         }
-        Ok(Some(Outbound::default()))
+        // The stores that the Sync counted, before the voter hears of another store
+        // from their owner.
+        self.learn_counted(at).map(Some)
     }
 
     /// Hands what a voter said to a machine in frame ballots. What it leads to

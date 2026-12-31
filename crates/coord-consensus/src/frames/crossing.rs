@@ -107,9 +107,14 @@ impl Crossing {
         self.replica.held_sync()
     }
 
-    /// Whether a message is for it and not for the voter: what is said of the log.
-    pub const fn takes(message: &ProtocolMessage) -> bool {
-        matches!(message, ProtocolMessage::FrameLog(_))
+    /// Whether a message is for it and not for the voter: what brings it to its ballot.
+    /// The Sync of a newer one is the voter's, which may have heard of no campaign,
+    /// and so is who asks for the log that the voter left.
+    pub fn takes(&self, message: &ProtocolMessage) -> bool {
+        match message {
+            ProtocolMessage::FrameLog(said) => self.replica.machine().is_of_the_crossing(said),
+            _ => false,
+        }
     }
 
     /// What another voter says.

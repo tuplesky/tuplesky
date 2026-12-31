@@ -162,6 +162,13 @@ the per-command one until the step, and then takes its place.
 - **A Sync can come to a voter that never heard the campaign,** a deposed leader among
   them. It takes the Sync as the campaign first, by the code that answers one, and
   installs the Sync when it comes again.
+- **It takes only what is of its ballot.** The first version gave every frame message to the
+  crossing, which passes over the Sync of a newer ballot. A voter that missed that ballot's
+  campaign and had lost its leader would have waited for good. The voter by command takes
+  such a Sync now, and drops the crossing for it.
+- **It pulls at its active ballot,** also where a newer one is synchronized and not active
+  yet (#422). The first version pulled only at the synchronized one, so a voter in that
+  state never reached the log's start.
 - **The old rows go after the step, not in it.** The journal keeps the order, so a crash can
   leave the step without the deletions but not the other way around. A voter that restarts
   in a frame ballot has to delete them again (`Replica::drop_unexecuted`). The first version
@@ -186,7 +193,10 @@ follower outranked does.
 - **What a voter executed after the start is read from its store.** A pipelined store may not
   show it yet, so the step waits a turn and is tried again.
 - **A held Sync is checked again when a peer's store is recorded,** as today's are. It can be
-  with the follower, with the node or with the crossing.
+  with the follower, with the node or with the crossing. The Sync that a voter leaves its
+  log for is checked once more as it leaves, since it can have waited for the disk.
+- **What the Sync counted is learned at the step.** A store learned a turn later could come
+  after its owner's next message, which may name another one.
 - **The label moves before the turn ends.** A candidate leads as soon as it binds, and its
   batches are cut later. The first version said its old ballot's configuration in between.
 - **On restart the promise row says which voter it is.** If its synchronized ballot is the

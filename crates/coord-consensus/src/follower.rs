@@ -4374,9 +4374,15 @@ impl Follower {
     /// donor is at (`serves_catch_up_at`), and this one ballot, unchanged
     /// until a Sync is activated, is only what an ask and its page are
     /// matched by. Voting stays fenced by the ballots as it was.
+    ///
+    /// The same holds for a voter on its way to a frame ballot (TIP-0003), which
+    /// pulls as far as its log's start.
     fn catch_up_ballot(&self) -> Option<Ballot> {
         let at = self.config.quorum.ballot();
-        (self.ballots.synced() == at || self.sync_behind_execution.is_some()).then_some(at)
+        (self.ballots.synced() == at
+            || self.sync_behind_execution.is_some()
+            || self.pulls_for_first_frame())
+        .then_some(at)
     }
 
     /// Whether a catch-up page is in hand (task-d08).
