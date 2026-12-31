@@ -165,7 +165,7 @@ Two things were wrong, and each is mended:
   voter executed was decided, so any majority has it. If none of theirs does, stores were
   lost or were never the domain's. Voters say how far they executed in their reports and in
   a frame ballot's Sync. The switch simulator fails if a sound domain ever comes to this:
-  it didn't in 26,000 runs.
+  it didn't in 36,000 runs.
 
 **What is left:** a voter remembers that in memory only. If every empty voter restarts while
 the restored one is down, they serve an empty state. By command they do so too, without a
@@ -186,9 +186,6 @@ log's end was known to be right. An hour at 10,000 commands a second, of 300 byt
   voter says is decided. And the next part's digest comes from the sender's own rows, so a
   part that was damaged on the way is not learned.
 - **What it learned is durable.** A restart goes on from there, not from the beginning.
-- **A voter that has reported drops commands too.** It kept all of them until it installed
-  the ballot, in case a candidate by command asked for them. None does once the log is in
-  use, so the rule was not needed.
 - **The message has a new field,** and its version is the same. No released build takes part
   in frame ballots.
 

@@ -1314,6 +1314,8 @@ enum Learned {
     /// Every command, by command. The voter still has a log that no majority installed,
     /// with other commands at those positions.
     WithAnotherLog,
+    /// As before, but that log has the same commands, all with their payloads.
+    WithItsPayloads,
     /// By frame, and the log goes on in staged rows from the third row on. What follows
     /// that place in the entries rows is of another log.
     Staged,
@@ -1321,8 +1323,14 @@ enum Learned {
 
 /// Command `n` as its log entry. The sixth was decided as nothing.
 fn logged(n: u64) -> coord_consensus::frames::wire::LogEntry {
-    use coord_consensus::frames::wire::LogEntry;
-    let payload = coord_consensus::PayloadRecordV1 {
+    match with_its_payload(n) {
+        entry if n == 6 => coord_consensus::frames::wire::LogEntry::Nothing(entry.command()),
+        entry => entry,
+    }
+}
+
+fn with_its_payload(n: u64) -> coord_consensus::frames::wire::LogEntry {
+    coord_consensus::frames::wire::LogEntry::Command(coord_consensus::PayloadRecordV1 {
         retry_key: RetryKey {
             cluster_id: CLUSTER,
             domain_id: DOMAIN,
@@ -1333,11 +1341,7 @@ fn logged(n: u64) -> coord_consensus::frames::wire::LogEntry {
         logical: format!("logical-{n}").into_bytes(),
         admission: None,
         ack_through: 0,
-    };
-    match n {
-        6 => LogEntry::Nothing(LogEntry::Command(payload).command()),
-        _ => LogEntry::Command(payload),
-    }
+    })
 }
 
 /// The rows of a voter that executed nine commands. Its log starts at 2, and its rows
@@ -1348,7 +1352,7 @@ fn executed_nine(learned: Learned) -> Vec<Row> {
     use coord_consensus::frames::wire::{LogEntry, Place};
     let mut rows = Vec::new();
     let (moved, by_command) = match learned {
-        Learned::ByCommand | Learned::WithAnotherLog => (0, 9),
+        Learned::ByCommand | Learned::WithAnotherLog | Learned::WithItsPayloads => (0, 9),
         Learned::ByFrame { moved, by_command } => (moved, by_command),
         Learned::Staged => (1, 2),
     };
@@ -1359,7 +1363,10 @@ fn executed_nine(learned: Learned) -> Vec<Row> {
             executed: ExecutedRecordV1 {
                 position: pos(n),
                 revision: None,
-                result_digest: Digest32([n as u8; 32]),
+                result_digest: match n {
+                    6 => coord_storage::retry::decided_nothing_digest(),
+                    n => Digest32([n as u8; 32]),
+                },
             },
         };
         let executed = codecs::encode_execution(&executed).unwrap();
@@ -1384,6 +1391,7 @@ fn executed_nine(learned: Learned) -> Vec<Row> {
     // Ten was not executed.
     let entries: Vec<_> = match learned {
         Learned::WithAnotherLog => (23..=30).map(logged).collect(),
+        Learned::WithItsPayloads => (3..=10).map(with_its_payload).collect(),
         _ => (3..=10).map(logged).collect(),
     };
     let place = |n: usize| start.after(&entries[..n]).unwrap();
@@ -1474,7 +1482,11 @@ fn an_artifact_does_not_tell_how_a_command_was_decided() {
             }
         }
         assert_eq!(payloads, [1, 2, 3, 4, 5, 7, 8, 9]);
-        let mut others = vec![Learned::Staged, Learned::WithAnotherLog];
+        let mut others = vec![
+            Learned::Staged,
+            Learned::WithAnotherLog,
+            Learned::WithItsPayloads,
+        ];
         for moved in 0..=2 {
             // The voter that executed all of them by command, a nothing with them.
             others.extend((2..=9).map(|by_command| Learned::ByFrame { moved, by_command }));

@@ -299,8 +299,9 @@ impl FrameLogs {
 
     /// What the store executed after `after` and through `through`, as far as one row of a
     /// log goes: each position with what the log has there. That is `None` if the log has
-    /// another command there, or none. A voter that executed by command past the start of
-    /// a log, before it had the log, has a record or a payload of its own there.
+    /// none there, or not what was executed. A voter that executed by command past the
+    /// start of a log, before it had the log or since it was left alone with it, has a
+    /// record or a payload of its own there.
     ///
     /// Nothing at all if the store executed nothing after `after`.
     pub fn executed<V: OrderedRead>(
@@ -318,7 +319,12 @@ impl FrameLogs {
             if position.get() != expected {
                 return Err(corrupt("a position with no executed row"));
             }
-            let entry = entries.next().filter(|e| e.command() == row.command);
+            // The digest says whether it was decided as nothing.
+            let nothing = row.executed.result_digest == crate::retry::decided_nothing_digest();
+            let executed = |e: &LogEntry| {
+                e.command() == row.command && matches!(e, LogEntry::Nothing(_)) == nothing
+            };
+            let entry = entries.next().filter(executed);
             out.push((position, entry));
         }
         Ok(out)
