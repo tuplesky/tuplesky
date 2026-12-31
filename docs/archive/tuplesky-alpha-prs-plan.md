@@ -2484,6 +2484,8 @@ The purge threshold stays the engine's default, 1 GiB of append files.
 - **What a trim would save:** the December 30 run took 25.9 runner hours, 23.7 of them in the jobs of one row each. Runner time is free for a public repository.
 - **When to look again:** once a proof covers the steps of the whole follower and leader, and has run beside the sweep for the full cycle. A trim then goes schedule by schedule, since the Sunday, Wednesday and Friday runs share one matrix. It keeps the `rule × fence` smoke matrix, and row 10 with every acknowledgement lost in the Friday run, which is where seed 949 failed.
 
+**Part 3: the pull request's model runs** (owner's decision, Dec 31: shorten them, as long as a nightly run has enough coverage). 14 of the 217 runs, the wide searches and Apalache's, took about 8,000 of the set's 8,500 seconds, and the longest of the four jobs 43 to 51 minutes. They run every night on `main` instead, and on a pull request only when it changes something that they read ([CI, "The model job"](../build/ci.md#the-model-job-task-d134)). No run is dropped, and none is retired by a proof: the other 203, the weekly full run and the trace checks stay as they were.
+
 <a id="task-d144"></a>
 ### task-d144: Name the backup in a restored successor's genesis, so `init` refuses beside restored voters
 
