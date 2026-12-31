@@ -93,6 +93,8 @@ measured = [
     { file = "crates/coord-consensus/src/nothing/proof.rs" },
     { file = "crates/coord-consensus/src/leader/takeover.rs" },
     { file = "crates/coord-consensus/src/leader/takeover/proof.rs" },
+    { file = "crates/coord-consensus/src/leader/takeover/layout.rs" },
+    { file = "crates/coord-consensus/src/leader/takeover/layout/proof.rs" },
     { file = "crates/coord-consensus/src/follower/binding.rs" },
     { file = "crates/coord-consensus/src/follower/binding/proof.rs" },
     { file = "crates/coord-consensus/src/reporting.rs" },
@@ -2449,6 +2451,61 @@ old = """
         match"""
 new = "        match"
 fails = ["leader::takeover::Selected::of"]
+
+[[mutant]]
+name = "layout-repeats-the-start"
+what = "the first frame ballot lays out what its candidate executed"
+crate = "coord-consensus"
+file = "leader/takeover/layout.rs"
+old = """
+        if !executed_here(table, &one.command) {"""
+new = """
+        if true {"""
+fails = ["leader::takeover::layout::lay_out"]
+
+[[mutant]]
+name = "layout-ahead-of-a-dependency"
+what = "the first frame ballot lays out an entry with nothing to come after"
+crate = "coord-consensus"
+file = "leader/takeover/layout.rs"
+old = """
+                if !comes_after_all(table, &entry.deps, &placed) {"""
+new = """
+                if false {"""
+fails = ["leader::takeover::layout::lay_out"]
+
+[[mutant]]
+name = "layout-leaves-one-out"
+what = "the first frame ballot is bound without a command that was to be proposed again"
+crate = "coord-consensus"
+file = "leader/takeover/layout.rs"
+old = """
+        if !executed_here(table, command) && !placed.contains(command) {"""
+new = """
+        if false {"""
+fails = ["leader::takeover::layout::lay_out"]
+
+[[mutant]]
+name = "layout-leaves-a-commit-out"
+what = "the first frame ballot is bound without a command that its candidate holds as committed"
+crate = "coord-consensus"
+file = "leader/takeover/layout.rs"
+old = """
+        if !executed_here(table, &committed[i]) && !placed.contains(&committed[i]) {"""
+new = """
+        if false {"""
+fails = ["leader::takeover::layout::lay_out"]
+
+[[mutant]]
+name = "layout-of-other-facts"
+what = "the first frame ballot has a command under the facts held here, not those selected"
+crate = "coord-consensus"
+file = "leader/takeover/layout.rs"
+old = """
+        Selected::Facts(facts) => Some(facts),"""
+new = """
+        Selected::Facts(_) => None,"""
+fails = ["leader::takeover::layout::admission"]
 
 [[mutant]]
 name = "entry-ahead-of-the-reproposed"

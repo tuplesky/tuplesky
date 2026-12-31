@@ -2993,6 +2993,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The model, its runs and two sentences of the design. No code.
 
+<a id="task-d186"></a>
+### task-d186: TIP-0003 F4: the first frame ballot's log, proved
+
+**Prerequisites:** task-d139, task-d182, task-d185.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f4-notes.md#the-layout).
+
+**Why.** The first frame ballot of a running domain has to turn today's selection, which is a set of commands with dependencies, into one log.
+
+**Implement.** `leader/takeover/layout.rs`: the order of `takeover::plan` without what the candidate executed, with each command's admission, or the reason why there is none.
+
+**Acceptance:** Verus proves that the log has each command of the selection that isn't executed once, each entry after what it was selected with, and what was decided, with all that it goes after, before the rest. The proofs reject a layout that repeats what was executed, one that doesn't check an entry's dependencies, one that leaves a command out and one that ignores the selected facts.
+
+**Review boundary:** One function, its proofs and its tests. Nothing calls it yet.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

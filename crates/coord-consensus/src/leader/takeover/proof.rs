@@ -1614,7 +1614,11 @@ proof fn lemma_are_after_more(
     }
 }
 
-proof fn lemma_kept(listed: Seq<CommandId>, keep: spec_fn(CommandId) -> bool, c: CommandId)
+pub(in crate::leader) proof fn lemma_kept(
+    listed: Seq<CommandId>,
+    keep: spec_fn(CommandId) -> bool,
+    c: CommandId,
+)
     ensures
         listed.filter(keep).contains(c) <==> listed.contains(c) && keep(c),
     decreases listed.len(),
@@ -1629,7 +1633,10 @@ proof fn lemma_kept(listed: Seq<CommandId>, keep: spec_fn(CommandId) -> bool, c:
     }
 }
 
-proof fn lemma_kept_once(listed: Seq<CommandId>, keep: spec_fn(CommandId) -> bool)
+pub(in crate::leader) proof fn lemma_kept_once(
+    listed: Seq<CommandId>,
+    keep: spec_fn(CommandId) -> bool,
+)
     requires
         listed.no_duplicates(),
     ensures
@@ -1648,8 +1655,11 @@ proof fn lemma_kept_once(listed: Seq<CommandId>, keep: spec_fn(CommandId) -> boo
 
 /// The one at `k` of those kept comes after what was kept of the listed
 /// before it.
-proof fn lemma_filtered(listed: Seq<CommandId>, keep: spec_fn(CommandId) -> bool, k: int) -> (m:
-    int)
+pub(in crate::leader) proof fn lemma_filtered(
+    listed: Seq<CommandId>,
+    keep: spec_fn(CommandId) -> bool,
+    k: int,
+) -> (m: int)
     requires
         0 <= k < listed.filter(keep).len(),
     ensures
@@ -2592,7 +2602,7 @@ proof fn lemma_comes_after_those_it_reaches(
 }
 
 /// What is executed here depends on nothing that is not.
-proof fn lemma_walks_unexecuted(on: Taking, walk: Seq<CommandId>, k: int)
+pub(in crate::leader) proof fn lemma_walks_unexecuted(on: Taking, walk: Seq<CommandId>, k: int)
     requires
         on.whole(),
         forall|i: int| 0 < i < walk.len() ==> #[trigger] follows(graph(on.entries()), walk, i),
@@ -2612,7 +2622,12 @@ proof fn lemma_walks_unexecuted(on: Taking, walk: Seq<CommandId>, k: int)
 
 /// Of two entries proposed that are ordered, the later comes after the
 /// earlier.
-proof fn lemma_entries_in_one_order(on: Taking, made: TakeOver, i: int, j: int)
+pub(in crate::leader) proof fn lemma_entries_in_one_order(
+    on: Taking,
+    made: TakeOver,
+    i: int,
+    j: int,
+)
     requires
         made.takes(on),
         on.whole(),
