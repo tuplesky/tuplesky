@@ -52,6 +52,7 @@
 
 use std::time::{Duration, Instant};
 
+use coord_consensus::frames::wire::LogEntry;
 use coord_consensus::{CatchUpEntry, CommandRecord, MAX_CATCH_UP_BYTES, MAX_CATCH_UP_COMMANDS};
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, Persistence};
@@ -174,6 +175,28 @@ pub fn page<P: Persistence>(
         return Err(NoPage::FirstRow);
     }
     Ok(entries)
+}
+
+/// What this voter executed after `after` through `through`, as entries of a frame
+/// log. `None` if its store doesn't show all of it.
+pub fn executed_log<P: Persistence>(
+    applier: &Applier<P>,
+    epoch: ConfigurationEpoch,
+    after: ExecutionPosition,
+    through: ExecutionPosition,
+) -> Option<Vec<LogEntry>> {
+    let mut log = Vec::new();
+    let mut at = after;
+    while at < through {
+        for entry in page(applier, epoch, at, through).ok()? {
+            at = entry.position;
+            log.push(match entry.payload {
+                Some(payload) => LogEntry::Command(payload),
+                None => LogEntry::Nothing(entry.command),
+            });
+        }
+    }
+    Some(log)
 }
 
 /// Why a donor had no page for an ask (task-d106 step 0).

@@ -356,7 +356,7 @@ impl Replica {
         }
     }
 
-    fn follow_label(&mut self) {
+    pub(super) fn follow_label(&mut self) {
         let label = self.machine.label();
         if label != self.quorum.ballot()
             && let Some(quorum) = configuration(&self.config, label)

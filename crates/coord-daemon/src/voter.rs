@@ -38,6 +38,7 @@ use coord_collector::{
     FreshnessAnswerV1, IngressError, MonotonicMillis, ReadAnswerV1, ReadOutcomeV1, ReadRefusal,
     admitted_from_submit, decode_freshness, decode_read, freshness_answer_frame, read_answer_frame,
 };
+use coord_consensus::frames::crossing::Crossing;
 use coord_consensus::frames::wire::FrameMessage;
 use coord_core::effect::{BootId, PeerId};
 use coord_core::event::{AuthenticatedPeerMessage, Event, PeerProvenance};
@@ -1029,6 +1030,11 @@ impl<P: Persistence> Voter<P> {
                 let ballot = self.ballot;
                 out.absorb(self.node.hear_frame(from, incarnation, message, &ballot)?);
             }
+        } else if self.node.is_crossing()
+            && let Some(message) = message.as_ref().filter(|m| Crossing::takes(m))
+        {
+            let (from, incarnation) = (provenance.from(), provenance.incarnation());
+            self.node.hear_crossing(from, incarnation, message.clone());
         } else {
             out.absorb(self.node.on_event(
                 Event::Peer(AuthenticatedPeerMessage::new(provenance, frame)),

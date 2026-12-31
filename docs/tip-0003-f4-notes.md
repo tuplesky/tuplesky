@@ -146,3 +146,19 @@ the per-command one until the step, and then takes its place.
   in a frame ballot has to delete them again (`Replica::drop_unexecuted`).
 - **The boot goes on, so its barriers do.** The frame machine takes the allocator over at
   the step. With a new one, a barrier of the old voter's could complete a batch of the new.
+
+## The daemon
+
+`Node::change_role` takes the step where it changes roles today, so every path that steps
+a voter ends there. `FrameRules` has the two switches. Only the measured build of
+`coordd` sets them, which now also starts from a used store: such a voter begins by
+command and goes on by frame from the next election.
+
+- **What a voter executed after the start is read from its store.** A pipelined store may not
+  show it yet, so the step waits a turn and is tried again.
+- **A held Sync is checked again when a peer's store is recorded,** as today's are. It can be
+  with the follower, with the node or with the crossing.
+- **The label moves before the turn ends.** A candidate leads as soon as it binds, and its
+  batches are cut later. The first version said its old ballot's configuration in between.
+- **On restart the promise row says which voter it is.** If its synchronized ballot is the
+  log row's label, it is in that frame ballot.

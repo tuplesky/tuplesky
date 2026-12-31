@@ -211,6 +211,21 @@ impl Default for RecoveredProtocol {
 }
 
 impl RecoveredProtocol {
+    /// The commands with a dependency or payload row here that this store didn't
+    /// execute. A voter in a frame ballot drops them (TIP-0003, Section 7).
+    pub fn unexecuted(&self) -> std::collections::BTreeSet<CommandId> {
+        let mut rows: std::collections::BTreeSet<CommandId> = self
+            .records
+            .iter()
+            .map(|(c, _)| *c)
+            .chain(self.payloads.iter().map(|(c, _)| *c))
+            .collect();
+        for (command, _) in &self.identities {
+            rows.remove(command);
+        }
+        rows
+    }
+
     /// The highest executed position among the executed identities.
     /// The highest executed position among the executed identities that
     /// still have protocol rows.

@@ -11,12 +11,15 @@ use coord_consensus::frames::machine::Limits;
 use coord_consensus::frames::replica::{Replica, ReplicaConfig, start_of};
 use coord_consensus::frames::rows::{EntriesRowV1, LogRowV1};
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, Place};
-use coord_consensus::{ConfigurationIdentity, ProtocolMessage, ReplicaRole};
+use coord_consensus::{
+    BallotConfiguration, ConfigurationIdentity, FollowerConfig, Leader, LeaderConfig, LearningMode,
+    ProtocolMessage, ReplicaRole,
+};
 use coord_core::effect::{BootId, PeerId};
 use coord_core::event::PeerProvenance;
 use coord_core::outbox::BarrierAllocator;
 use coord_daemon::mailbox::{Ingress, IngressBudget};
-use coord_daemon::node::{Machine, Node, Outbound};
+use coord_daemon::node::{FrameRules, Machine, Node, Outbound};
 use coord_daemon::peer_store::PeerStores;
 use coord_daemon::reads::ROUND_SPACING_MILLIS;
 use coord_daemon::voter::{Origin, Voter};
@@ -26,7 +29,9 @@ use coord_membership::membership::Membership;
 use coord_state::policy::{Action as PolicyAction, KeyInterval, PolicyRule};
 use coord_storage::journaled::{JournalLimits, JournaledStore, Submission, TransitionKind};
 use coord_storage::policy::{bootstrap_session, rule_update};
-use coord_storage::protocol::{FrameLogRows, executed_between, read_frame_log, read_promise};
+use coord_storage::protocol::{
+    FrameLogRows, executed_between, read_frame_log, read_promise, recover_follower,
+};
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, JournaledDomain, Persistence};
 use coord_store_testkit::journal::{AppendScript, ModelJournal};
@@ -287,7 +292,7 @@ fn read(sequence: u64, ballot: Ballot) -> Frame {
 }
 
 /// Voter `me` over what its store has: a new one's, or a crashed one's.
-fn voter_over(me: u8, boot: BootId, mut applier: Applier<Journaled>) -> Voter<Journaled> {
+fn voter_over(me: u8, boot: BootId, applier: Applier<Journaled>) -> Voter<Journaled> {
     let executed = applier.store().application_base().execution_position;
     let gated = applier.store().reader().snapshot().expect("a snapshot");
     let budget = ViewBudget::default();
@@ -310,16 +315,85 @@ fn voter_over(me: u8, boot: BootId, mut applier: Applier<Journaled>) -> Voter<Jo
             }),
             Some(promise),
         ) => {
+            assert_eq!(promise.synced, log.label, "it is in a frame ballot");
             let at = (promise.promised, executed);
-            Replica::restore(config, at, &log, entries, staged).expect("its own rows")
+            let mut replica =
+                Replica::restore(config, at, &log, entries, staged).expect("its own rows");
+            let recovered = applier.store().recovered(epoch(), budget).expect("rows");
+            replica.drop_unexecuted(recovered.unexecuted());
+            replica
         }
         (None, None) => Replica::new(config, ballot(), true).expect("a voter"),
         other => panic!("half of a log: {other:?}"),
     };
     let promised = replica.promised();
+    let machine = Machine::Frame(Box::new(replica));
+    voter_with(me, boot, applier, machine, promised)
+}
+
+/// The same in a domain that began by command: in its per-command ballot, or in the
+/// frame ballot that its rows say. `leads` says whether it leads by frame.
+fn voter_by_command(
+    me: u8,
+    boot: BootId,
+    applier: Applier<Journaled>,
+    leads: bool,
+) -> Voter<Journaled> {
+    let budget = ViewBudget::default();
+    let gated = applier.store().reader().snapshot().expect("a snapshot");
+    let log = read_frame_log(gated.view(), epoch(), budget).expect("the log's rows");
+    drop(gated);
+    if log.is_some() {
+        return voter_over(me, boot, applier);
+    }
+    let recovered = applier.store().recovered(epoch(), budget).expect("rows");
+    let executed = applier.store().application_base().execution_position;
+    let promise = recovered.promise.clone();
+    let at = |b: Ballot| BallotConfiguration::c2_default(epoch(), b, (0..3).map(r).collect());
+    let machine = if me == 0 && promise.is_none() && recovered.records.is_empty() {
+        let config = LeaderConfig {
+            identity: identity(me),
+            quorum: at(ballot()).unwrap(),
+            genesis: ballot(),
+            frontend: FRONTEND,
+            capacity: 256,
+        };
+        let mut leader = Leader::new(config, None, executed);
+        leader.set_learning(LearningMode::Full);
+        Machine::Leader(Box::new(leader))
+    } else {
+        let config = FollowerConfig {
+            identity: identity(me),
+            quorum: at(promise.as_ref().map_or(ballot(), |p| p.synced)).unwrap(),
+            genesis: ballot(),
+            frontend: FRONTEND,
+            capacity: 256,
+        };
+        let mut follower = recover_follower(config, recovered, executed);
+        follower.set_learning(LearningMode::Full);
+        Machine::Follower(Box::new(follower))
+    };
+    let promised = promise.map_or(ballot(), |p| p.promised);
+    let mut voter = voter_with(me, boot, applier, machine, promised);
+    let rules = FrameRules {
+        reports: true,
+        leads,
+    };
+    voter.node_mut().set_frame_rules(rules);
+    voter.node_mut().lower_in_groups();
+    voter
+}
+
+fn voter_with(
+    me: u8,
+    boot: BootId,
+    mut applier: Applier<Journaled>,
+    machine: Machine,
+    promised: Ballot,
+) -> Voter<Journaled> {
     let stores = PeerStores::new(inc(), boot);
     applier.store_mut().follow_ballot(promised);
-    let mut node = Node::new(Machine::Frame(Box::new(replica)), applier, FRONTEND);
+    let mut node = Node::new(machine, applier, FRONTEND);
     node.keep_peer_stores(stores);
     let ingress = Ingress::new(
         &membership(),
@@ -343,13 +417,28 @@ struct Cluster {
     reads: Vec<ReadOutcomeV1>,
     /// A voter that nothing reaches.
     down: Option<usize>,
+    /// The domain began by command, and whether its candidates lead by frame.
+    by_command: Option<bool>,
 }
 
 impl Cluster {
     fn new() -> Self {
+        Self::of(None)
+    }
+
+    /// Voters in the first ballot, by command, that go on by frame.
+    fn new_by_command() -> Self {
+        Self::of(Some(true))
+    }
+
+    fn of(by_command: Option<bool>) -> Self {
         let voters = (0..3u8).map(|me| {
             let boot = BootId([me + 1; 16]);
-            voter_over(me, boot, journaled_applier(boot, r(me)))
+            let applier = journaled_applier(boot, r(me));
+            match by_command {
+                Some(leads) => voter_by_command(me, boot, applier, leads),
+                None => voter_over(me, boot, applier),
+            }
         });
         let mut cluster = Cluster {
             voters: voters.collect(),
@@ -359,6 +448,7 @@ impl Cluster {
             refused: Vec::new(),
             reads: Vec::new(),
             down: None,
+            by_command,
         };
         cluster.settle();
         cluster
@@ -380,6 +470,7 @@ impl Cluster {
                 }
                 KIND_EVIDENCE => match decode_evidence(&frame).unwrap() {
                     ProtocolMessage::Refused { command, .. } => self.refused.push(command),
+                    _ if self.by_command.is_some() => {}
                     other => panic!("a vote for the collector: {other:?}"),
                 },
                 other => panic!("{other}"),
@@ -451,6 +542,12 @@ impl Cluster {
             for i in 0..3 {
                 let out = self.voters[i].resend_proposals().expect("resent");
                 self.carry(i, out);
+                if self.by_command.is_some() {
+                    let out = self.voters[i].request_report_pages().expect("asked");
+                    self.carry(i, out);
+                    let out = self.voters[i].follow_machine().expect("followed");
+                    self.carry(i, out);
+                }
             }
             self.settle();
         }
@@ -467,11 +564,15 @@ impl Cluster {
         self.boots += 1;
         let boot = BootId([self.boots; 16]);
         let me = i as u8;
-        let next = Cluster::new_voter_after(self.voters.remove(i), me, boot);
+        let applier = Cluster::store_after(self.voters.remove(i), me, boot);
+        let next = match self.by_command {
+            Some(leads) => voter_by_command(me, boot, applier, leads),
+            None => voter_over(me, boot, applier),
+        };
         self.voters.insert(i, next);
     }
 
-    fn new_voter_after(voter: Voter<Journaled>, me: u8, boot: BootId) -> Voter<Journaled> {
+    fn store_after(voter: Voter<Journaled>, me: u8, boot: BootId) -> Applier<Journaled> {
         let store = voter.into_node().into_applier().into_store().into_store();
         let (journal, mut engines) = store.into_parts();
         let (_, engine) = engines.pop().expect("one domain");
@@ -481,8 +582,7 @@ impl Cluster {
             .attach(DOMAIN, ShardId::new(0).unwrap(), engine)
             .unwrap();
         let domain = JournaledDomain::new(store, DOMAIN, ballot()).expect("attached");
-        let applier = Applier::new(domain, BarrierAllocator::new(inc(), boot)).unwrap();
-        voter_over(me, boot, applier)
+        Applier::new(domain, BarrierAllocator::new(inc(), boot)).unwrap()
     }
 
     /// The commands that the voter's store has as executed, in order.
@@ -1238,4 +1338,100 @@ fn random_schedules_execute_one_order() {
         }
     }
     println!("{seeds} schedules, {restarts} restarts");
+}
+
+/// Whether a voter's store still has per-command rows of commands that it didn't
+/// execute.
+fn has_unexecuted_rows(w: &Cluster, i: usize) -> bool {
+    let store = w.voters[i].node().applier().store();
+    let recovered = store.recovered(epoch(), ViewBudget::default());
+    !recovered.expect("rows").unexecuted().is_empty()
+}
+
+/// Every voter is in the frame ballot of voter `leader`.
+#[track_caller]
+fn all_by_frame(w: &Cluster, leader: usize) {
+    assert!(w.voters[leader].leads());
+    for i in ALL {
+        assert!(w.voters[i].node().by_frame(), "voter {i}");
+        assert_eq!(label_of(w, i), label_of(w, leader), "voter {i}");
+        assert!(!has_unexecuted_rows(w, i), "voter {i}");
+    }
+}
+
+/// TIP-0003, Section 7: a domain that ran by command goes on by frame from its next
+/// election. Every voter executed the same commands in one order, across the step
+/// and across restarts after it.
+#[test]
+fn a_running_domain_goes_on_by_frame() {
+    let mut w = Cluster::new_by_command();
+    assert_eq!(w.leader(), Some(0));
+    for sequence in 1..=6 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+    }
+    // The leader has these, and nobody executed them.
+    w.submit(7, &ALL, false);
+    w.submit(8, &ALL, false);
+    w.down = Some(0);
+    w.settle();
+    w.campaign(1);
+    w.repair();
+    assert!(w.voters[1].leads() && w.voters[1].node().by_frame());
+    for sequence in 7..=10 {
+        w.submit(sequence, &[1, 2], false);
+    }
+    w.settle();
+    // The one that led by command comes back as it was.
+    w.down = None;
+    assert!(w.voters[0].leads());
+    w.repair();
+    all_by_frame(&w, 1);
+    for i in ALL {
+        w.restart(i);
+        w.repair();
+        w.submit(11 + i as u64, &ALL, false);
+        if w.leader().is_none() {
+            w.campaign((i + 1) % 3);
+        }
+        w.repair();
+        w.submit(11 + i as u64, &ALL, false);
+        w.repair();
+    }
+    let commands = w.executed(0);
+    assert_eq!(commands.len(), 13);
+    assert_eq!(commands[..6], (1..=6).map(command).collect::<Vec<_>>());
+    for i in ALL {
+        assert_eq!(w.executed(i), commands, "voter {i}");
+    }
+    all_by_frame(&w, w.leader().expect("a leader"));
+    assert!(w.refused.is_empty(), "{:?}", w.refused);
+}
+
+/// A voter that was away while the others went on by frame is behind the log's
+/// start. It pulls what it lacks and joins, with what it had.
+#[test]
+fn a_voter_that_was_away_joins_the_log() {
+    let mut w = Cluster::new_by_command();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.down = Some(2);
+    for sequence in 2..=5 {
+        w.submit(sequence, &ALL, false);
+    }
+    w.settle();
+    w.repair();
+    w.campaign(1);
+    w.repair();
+    for sequence in 6..=8 {
+        w.submit(sequence, &[0, 1], false);
+    }
+    w.settle();
+    assert_eq!(w.executed(2), [command(1)]);
+    w.restart(2);
+    w.down = None;
+    w.repair();
+    all_by_frame(&w, 1);
+    assert_eq!(w.executed(2), w.executed(1));
+    assert_eq!(w.executed(2).len(), 8);
 }

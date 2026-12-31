@@ -10,17 +10,19 @@
 //! promises another ballot, or executes more, the crossing is dropped and nothing
 //! happened.
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use coord_core::effect::Effect;
 use coord_core::outbox::BarrierAllocator;
-use coord_types::ids::{ExecutionPosition, ReplicaId, ReplicaIncarnation};
+use coord_types::ids::{Ballot, ExecutionPosition, ReplicaId, ReplicaIncarnation};
 
 use super::machine::{Limits, Machine, NotAVoter};
 use super::replica::{Replica, domain};
 use super::wire::LogEntry;
 use crate::follower::{Follower, FrameStep};
 use crate::messages::ProtocolMessage;
+use crate::recovery::CountedStore;
 
 /// The frame machine of a voter that hasn't taken the step yet.
 #[derive(Debug)]
@@ -82,6 +84,7 @@ impl Crossing {
                 ballot, from, sync, ..
             } => replica.hear(ballot.leader, from, ProtocolMessage::FrameLog(sync)),
         }
+        replica.follow_label();
         Ok(Crossing { replica, executed })
     }
 
@@ -90,6 +93,11 @@ impl Crossing {
         self.replica.promised() == follower.ballots().promised()
             && self.executed == follower.executed_through()
             && self.replica.stopped().is_none()
+    }
+
+    /// The Sync that it is fetching the log of ([`Replica::held_sync`]).
+    pub fn held_sync(&self) -> Option<(Ballot, &BTreeMap<ReplicaId, CountedStore>)> {
+        self.replica.held_sync()
     }
 
     /// Whether a message is for it and not for the voter: what is said of the log.

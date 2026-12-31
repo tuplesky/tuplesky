@@ -32,6 +32,8 @@
 mod owed;
 
 use coord_collector::frontend_frame;
+use coord_consensus::FrameStep;
+use coord_consensus::frames::crossing::Crossing;
 use coord_consensus::{AppliedOutcome, Follower, Leader, PayloadRecordV1, SyncDecision};
 use coord_core::effect::{Effect, PeerId, PersistBatch, TimerId};
 use coord_core::event::{Event, StorageError, StorageEvent};
@@ -1201,6 +1203,13 @@ pub struct Node<P: Persistence> {
     /// payload rows and forgetting only what its journal holds, and an
     /// older build in the domain does neither.
     release_at_execution: bool,
+    /// What this voter's followers do about frame ballots (TIP-0003, Section 7).
+    frames: FrameRules,
+    /// A step to a frame ballot that waits for what this voter executed to be
+    /// readable from its store.
+    frame_step: Option<FrameStep>,
+    /// The frame machine that will take the follower's place.
+    crossing: Option<Box<Crossing>>,
     /// Whether the domain has `DecidedNothing` active (task-d121): with
     /// `release_at_execution`, it turns on the selection rule that decides
     /// as nothing a command whose payload no report holds.
@@ -1212,6 +1221,17 @@ pub struct Node<P: Persistence> {
     /// When each pre-acceptance the leader ordered a later command past
     /// was first seen (task-d62).
     unordered_since: std::collections::BTreeMap<CommandId, std::time::Instant>,
+}
+
+/// What a voter that isn't in a frame ballot does about them (TIP-0003,
+/// Section 7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameRules {
+    /// Every configured voter reads a frame ballot's messages, so its reports say
+    /// how far it executed.
+    pub reports: bool,
+    /// Its campaigns lead by frame.
+    pub leads: bool,
 }
 
 /// The pre-acceptances a replica holds that the leader has not ordered
@@ -1303,6 +1323,9 @@ impl<P: Persistence> Node<P> {
             relay_before: coord_consensus::RelayTaken::default(),
             release: crate::learned::ReleaseTiming::default(),
             release_at_execution: false,
+            frames: FrameRules::default(),
+            frame_step: None,
+            crossing: None,
             decided_nothing: false,
             release_held: std::collections::BTreeSet::new(),
             unordered_since: std::collections::BTreeMap::new(),
@@ -1321,6 +1344,102 @@ impl<P: Persistence> Node<P> {
     /// Whether the domain decides by frame (TIP-0003).
     pub fn by_frame(&self) -> bool {
         matches!(self.machine.as_ref(), Some(Machine::Frame(_)))
+    }
+
+    /// Sets what this voter does about frame ballots while it is in none.
+    pub fn set_frame_rules(&mut self, rules: FrameRules) {
+        self.frames = rules;
+        if let Machine::Follower(f) = self.machine_mut() {
+            f.set_frame_reports(rules.reports);
+            f.set_leads_by_frame(rules.leads);
+        }
+    }
+
+    /// Whether this voter is on its way to a frame ballot.
+    pub const fn is_crossing(&self) -> bool {
+        self.crossing.is_some()
+    }
+
+    /// Whether the voter wants [`Node::resend_proposals`] now and then.
+    pub fn resends(&self) -> bool {
+        self.is_crossing() || self.machine().resends()
+    }
+
+    /// Hands what a voter said of a frame log to the machine that is on its way
+    /// there. [`Node::change_role`] sees what it came to.
+    pub fn hear_crossing(
+        &mut self,
+        from: coord_types::ids::ReplicaId,
+        incarnation: coord_types::ids::ReplicaIncarnation,
+        message: coord_consensus::ProtocolMessage,
+    ) {
+        if let Some(crossing) = self.crossing.as_mut() {
+            crossing.hear(from, incarnation, message);
+        }
+    }
+
+    /// Takes a follower toward the frame ballot that it can step into, and over to
+    /// the frame machine once that has taken the step. The turn's end has the
+    /// step's batch.
+    fn go_on_by_frame(&mut self, at: &Ballot) -> Result<Option<Outbound>, DriveError> {
+        let Some(Machine::Follower(follower)) = self.machine.as_mut() else {
+            (self.frame_step, self.crossing) = (None, None);
+            return Ok(None);
+        };
+        if self.crossing.as_ref().is_some_and(|c| !c.stands(follower)) {
+            self.crossing = None;
+        }
+        if let Some(step) = follower.take_frame_step() {
+            (self.frame_step, self.crossing) = (Some(step), None);
+        }
+        if let Some(step) = self.frame_step.take()
+            && step.ballot() == follower.ballots().promised()
+        {
+            let epoch = follower.ballots().identity().epoch;
+            let (from, to) = (step.start(), follower.executed_through());
+            let Some(past) = crate::catch_up::executed_log(&self.applier, epoch, from, to) else {
+                // A pipelined store may not show it yet.
+                self.frame_step = Some(step);
+                return Ok(None);
+            };
+            let limits = coord_consensus::frames::machine::Limits::default();
+            match Crossing::new(follower, limits, step, past) {
+                Ok(crossing) => self.crossing = Some(Box::new(crossing)),
+                Err(why) => eprintln!("this voter takes no step to a frame ballot: {why:?}"),
+            }
+        }
+        let Some(mut crossing) = self.crossing.take() else {
+            return Ok(None);
+        };
+        if !crossing.arrived() {
+            let asks = crossing.sends();
+            self.crossing = Some(crossing);
+            return if asks.is_empty() {
+                Ok(None)
+            } else {
+                self.carry_out(asks, at).map(Some)
+            };
+        }
+        self.leave_role();
+        let Some(Machine::Follower(follower)) = self.machine.take() else {
+            unreachable!("checked above");
+        };
+        let refusals = follower.reproposed_commit_dependency_refusals();
+        self.machine = Some(match crossing.over(follower) {
+            Ok(replica) => {
+                self.reproposed_commit_dependency_refusals = self
+                    .reproposed_commit_dependency_refusals
+                    .saturating_add(refusals);
+                self.won = None;
+                Machine::Frame(replica)
+            }
+            Err(follower) => Machine::Follower(follower),
+        });
+        if self.by_frame() {
+            // A frame machine's turn is this node's.
+            self.lower_in_groups();
+        }
+        Ok(Some(Outbound::default()))
     }
 
     /// Hands what a voter said to a machine in frame ballots. What it leads to
@@ -1764,6 +1883,9 @@ impl<P: Persistence> Node<P> {
     /// that already holds the new leader's Sync replays it into the
     /// follower it becomes, so the selection is adopted rather than lost.
     pub fn change_role(&mut self, at: &Ballot) -> Result<Option<Outbound>, DriveError> {
+        if let Some(out) = self.go_on_by_frame(at)? {
+            return Ok(Some(out));
+        }
         let change = match self.machine() {
             Machine::Follower(f) => f.won().is_some(),
             Machine::Leader(l) => l.deposed(),
@@ -1827,6 +1949,8 @@ impl<P: Persistence> Node<P> {
                 let pending = l.pending_sync().cloned().filter(|_| !refuse_pending);
                 let mut follower = Follower::from_recovered(l.into_recovered(), quorum);
                 follower.set_selection_rules(self.selection_rules());
+                follower.set_frame_reports(self.frames.reports);
+                follower.set_leads_by_frame(self.frames.leads);
                 self.won = None;
                 let effects = match pending {
                     Some((from, decision)) => follower.on_sync(from, decision),
@@ -2475,10 +2599,21 @@ impl<P: Persistence> Node<P> {
             Some((ballot, ballot.leader, own.incarnation, own.store))
         };
         let held: Vec<_> = match self.machine.as_ref() {
-            Some(Machine::Follower(follower)) => follower
-                .held_syncs()
-                .filter_map(|decision| leader_store((decision.ballot, &decision.counted)))
-                .collect(),
+            Some(Machine::Follower(follower)) => {
+                // A frame ballot's is the follower's, or this node's, or is with the
+                // machine that is on its way there.
+                let steps = follower.held_frame_sync().into_iter();
+                let steps = steps.chain(self.frame_step.as_ref());
+                let steps = steps.filter_map(|s| Some((s.ballot(), s.sync_counted()?)));
+                let crossing = self.crossing.as_ref().and_then(|c| c.held_sync());
+                follower
+                    .held_syncs()
+                    .map(|decision| (decision.ballot, &decision.counted))
+                    .chain(steps)
+                    .chain(crossing)
+                    .filter_map(leader_store)
+                    .collect()
+            }
             // One whose log is still on its way.
             Some(Machine::Frame(m)) => m.held_sync().and_then(leader_store).into_iter().collect(),
             _ => return Ok(()),
@@ -2496,7 +2631,13 @@ impl<P: Persistence> Node<P> {
                 .map_err(DriveError::Engine)?;
             if refused.is_some() {
                 match self.machine.as_mut() {
-                    Some(Machine::Follower(follower)) => follower.refuse_held_sync(ballot),
+                    Some(Machine::Follower(follower)) => {
+                        follower.refuse_held_sync(ballot);
+                        if follower.ballots().promised() == ballot {
+                            follower.refuse_frame_sync();
+                            (self.frame_step, self.crossing) = (None, None);
+                        }
+                    }
                     Some(Machine::Frame(m)) => m.refuse_held_sync(),
                     _ => {}
                 }
@@ -2590,6 +2731,9 @@ impl<P: Persistence> Node<P> {
     /// Send the voters, again, the proposals they have not voted on
     /// (task-d07), and the commit frontier (task-d09).
     pub fn resend_proposals(&mut self, ballot: &Ballot) -> Result<Outbound, DriveError> {
+        if let Some(crossing) = self.crossing.as_mut() {
+            crossing.tick();
+        }
         let effects = self
             .machine_mut()
             .resend_unvoted(coord_consensus::RESEND_PER_VOTER);

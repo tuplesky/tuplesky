@@ -81,6 +81,17 @@ impl FrameStep {
         }
     }
 
+    /// The stores that the Sync to install counted.
+    pub const fn sync_counted(&self) -> Option<&BTreeMap<ReplicaId, CountedStore>> {
+        match self {
+            FrameStep::Install {
+                sync: FrameMessage::Sync { counted, .. },
+                ..
+            } => Some(counted),
+            _ => None,
+        }
+    }
+
     /// The position before the log's first command.
     pub const fn start(&self) -> ExecutionPosition {
         match self {
@@ -177,6 +188,16 @@ impl Follower {
             return None;
         }
         self.first_frame.sync.take()
+    }
+
+    /// The Sync of a frame ballot that it holds until it has executed enough.
+    pub const fn held_frame_sync(&self) -> Option<&FrameStep> {
+        self.first_frame.sync.as_ref()
+    }
+
+    /// Gives that Sync up: it names another store than its leader's.
+    pub fn refuse_frame_sync(&mut self) {
+        self.first_frame.sync = None;
     }
 
     /// What a frame machine in this replica's place is made with.

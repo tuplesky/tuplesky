@@ -4297,7 +4297,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // leader, paced, until the voter has voted on it (task-d07). A voter
         // of a frame ballot says again what it is owed an answer to, whatever
         // its role (TIP-0003).
-        if voter.node().machine().resends() {
+        if voter.node().resends() {
             let now = std::time::Instant::now();
             if self
                 .resent

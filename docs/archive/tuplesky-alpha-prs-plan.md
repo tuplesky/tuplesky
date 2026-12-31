@@ -3047,6 +3047,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The consensus crate. The daemon doesn't drive it yet.
 
+<a id="task-d190"></a>
+### task-d190: TIP-0003 F4: the daemon takes a running voter to a frame ballot
+
+**Prerequisites:** task-d189.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f4-notes.md#the-daemon).
+
+**Why.** The two machines can hand a voter over, and the runtime has to do it: with the voter's store, its links and its restarts.
+
+**Implement.** `Node::change_role` takes the step, `FrameRules` says whether a voter reports for frame ballots and leads by them, and `coordd`'s measured build sets both and starts from a used store. No other build changes.
+
+**Acceptance:** Over journal-first stores, a domain that served by command goes on by frame at its next election. Every voter has executed the same commands in one order, across the step, across a restart of each voter, and where one was away and is behind the log's start.
+
+**Review boundary:** The daemon and `coordd`'s start. The way back and activation are not in it.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

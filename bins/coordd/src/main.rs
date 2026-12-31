@@ -1771,9 +1771,11 @@ fn early_proposal(active: &std::collections::BTreeSet<coord_types::formats::Feat
 }
 
 /// The voter of a frame ballot that TIP-0003's measured build starts
-/// (`frame-ballots-without-activation`), from its rows or new. `None` in every
-/// other build, which refuses a store that has a frame log: its rules would
-/// count the domain's decisions another way.
+/// (`frame-ballots-without-activation`), from its rows or new. `None` over a used
+/// store without a frame log: that voter starts by command and goes on by frame
+/// from the domain's next election (Section 7). `None` in every other build, which
+/// refuses a store that has a frame log: its rules would count the domain's
+/// decisions another way.
 fn frame_replica(
     applier: &coord_storage::Applier<store::Persistence>,
     identity: coord_consensus::ConfigurationIdentity,
@@ -1784,6 +1786,7 @@ fn frame_replica(
         coord_types::ids::ExecutionPosition,
     ),
     (first, fresh): (coord_types::ids::Ballot, bool),
+    recovered: &coord_storage::protocol::RecoveredProtocol,
 ) -> Result<Option<coord_consensus::frames::replica::Replica>, String> {
     use coord_consensus::frames::replica::{Replica, ReplicaConfig};
     use coord_storage::Persistence;
@@ -1817,12 +1820,22 @@ fn frame_replica(
         Some(rows) => {
             let at = (promised, executed);
             let (entries, staged) = (rows.entries, rows.staged);
-            Replica::restore(config, at, &rows.log, entries, staged)
-                .map_err(|e| format!("the frame log is not this voter's: {e:?}"))?
+            let synced = recovered.promise.as_ref().map(|p| p.synced);
+            if synced != Some(rows.log.label) {
+                return Err(format!(
+                    "the frame log is of ballot {}, and this voter's promise row says {synced:?}",
+                    rows.log.label.number
+                ));
+            }
+            let mut replica = Replica::restore(config, at, &rows.log, entries, staged)
+                .map_err(|e| format!("the frame log is not this voter's: {e:?}"))?;
+            // A crash can have come between the step to this log and these.
+            replica.drop_unexecuted(recovered.unexecuted());
+            replica
         }
         None if fresh => Replica::new(config, first, true)
             .map_err(|e| format!("this voter cannot start in a frame ballot: {e:?}"))?,
-        None => return Err("a frame ballot needs a new store until TIP-0003's phase F4".into()),
+        None => return Ok(None),
     };
     Ok(Some(replica))
 }
@@ -2000,6 +2013,7 @@ fn voter(
         capacity,
         (promised, executed_through),
         (ballot, fresh),
+        &recovered,
     )? {
         coord_daemon::Machine::Frame(Box::new(replica))
     } else if placed.replica == ballot.leader && promised == ballot && fresh {
@@ -2058,6 +2072,14 @@ fn voter(
     // feature driver, which turns it on once its own activation row is
     // durable and keeps the followers known to hold it (task-d99).
     voter.node_mut().set_early_proposal(early_proposal);
+    if cfg!(feature = "frame-ballots-without-activation") {
+        voter
+            .node_mut()
+            .set_frame_rules(coord_daemon::node::FrameRules {
+                reports: true,
+                leads: true,
+            });
+    }
     let features = {
         use coord_storage::Persistence;
         let voters = coord_consensus::quorum::EpochVoters::new(
