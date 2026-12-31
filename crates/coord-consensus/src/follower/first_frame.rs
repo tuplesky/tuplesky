@@ -159,9 +159,16 @@ impl Follower {
     }
 
     /// Whether a campaign takes catch-up pages: one that may come to a frame
-    /// ballot has to execute as far as the voters that it counts.
+    /// ballot has to execute as far as the voters that it counts. It takes none once it
+    /// came to its step or binds its Sync: the role changes next, and what a page is
+    /// still to be compared with would be lost.
     pub(super) fn campaigns_without_pages(&self) -> bool {
-        self.campaign.is_some() && !self.may_come_to_frames()
+        self.campaign.as_ref().is_some_and(|c| {
+            !self.may_come_to_frames()
+                || self.has_frame_step()
+                || c.binding().is_some()
+                || c.is_durable()
+        })
     }
 
     fn may_come_to_frames(&self) -> bool {
@@ -254,7 +261,7 @@ impl Follower {
     /// Asks the voter furthest ahead for what it executed. Said again on an
     /// interval: a page can be lost.
     pub(super) fn pull_for_first_frame(&mut self) -> Vec<Effect> {
-        if self.campaign.is_none() || !self.may_come_to_frames() {
+        if self.campaign.is_none() || self.campaigns_without_pages() {
             return Vec::new();
         }
         match self.furthest() {
@@ -283,7 +290,7 @@ impl Follower {
         let Some(campaign) = self.campaign.as_ref() else {
             return Way::Clear;
         };
-        let majority = self.config.identity.voters.len() / 2 + 1;
+        let majority = campaign.config().slow_size();
         if campaign.own().is_none() || self.first_frame.reports.len() + 1 < majority {
             return Way::Wait;
         }
@@ -311,6 +318,11 @@ impl Follower {
         let Some(campaign) = self.campaign.as_ref() else {
             return Way::Clear;
         };
+        if !self.catch_up.running.is_empty()
+            || self.learner.executed_through().get() < start.position.get()
+        {
+            return Way::Wait;
+        }
         let of = |report: &FrameMessage| said(report).map(|(_, label, _)| label);
         let mut reports: Vec<(ReplicaId, ReplicaIncarnation, FrameMessage)> = self
             .first_frame
@@ -322,11 +334,7 @@ impl Follower {
         // The frame machine selects as soon as a majority has reported, itself one of
         // them. So who has the newest label comes first.
         reports.sort_by_key(|(_, _, report)| of(report) != Some(label));
-        let majority = self.config.identity.voters.len() / 2 + 1;
-        if reports.len() + 1 < majority
-            || !self.catch_up.running.is_empty()
-            || self.learner.executed_through().get() < start.position.get()
-        {
+        if reports.len() + 1 < campaign.config().slow_size() {
             return Way::Wait;
         }
         self.first_frame.step = Some(FrameStep::Follow {

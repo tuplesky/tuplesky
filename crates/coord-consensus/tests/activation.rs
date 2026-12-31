@@ -17756,6 +17756,54 @@ fn a_step_is_current_and_given_once() {
     assert!(domain.voter(1).won().is_none() && domain.syncs == 0);
 }
 
+/// The candidate has its step, or its Sync by command, and then hears of a voter that is
+/// ahead. It asks for nothing more, and takes no page that was on its way: the step
+/// would drop what the pages are to be compared with.
+#[test]
+fn a_candidate_with_its_step_takes_no_more_pages() {
+    let to = ballot(2, 1);
+    for leads in [true, false] {
+        for taken in [false, true] {
+            let mut domain = Chained::new([(20, 12), (20, 12), (20, 20)]);
+            domain.held = vec![0, 1, 2];
+            domain.voter(1).set_leads_by_frame(leads);
+            if !leads {
+                // It heard of an older log, so it may take pages while it selects.
+                domain.voters[2] = None;
+            }
+            domain.campaign(1, to);
+            domain.sent.retain(|(_, to, _)| *to == 0);
+            if !leads {
+                domain.hears(1, 2, of_a_log(to, 2, ballot(0, 2), 12, 12));
+            }
+            domain.run();
+            let step = taken.then(|| domain.voter(1).take_frame_step()).flatten();
+            assert_eq!(step.is_some(), leads && taken);
+            assert_eq!(domain.voter(1).won().is_some(), !leads);
+            assert_eq!(domain.pages, 0);
+            if domain.voter(1).campaign_state().is_none() {
+                continue;
+            }
+            if leads {
+                domain.hears(1, 2, of_commands(to, 2, ballot(1, 0), 20));
+                domain.tick(1);
+                assert_eq!(domain.pages, 0);
+            }
+            let after = ExecutionPosition::new(12).unwrap();
+            let late = Chained::new([(20, 20); 3]).page(2, to, after).unwrap();
+            domain.hears(1, 2, late);
+            assert!(!domain.voter(1).catching_up());
+            if leads && !taken {
+                let step = domain.voter(1).take_frame_step();
+                assert!(
+                    matches!(&step, Some(FrameStep::First { start, .. }) if start.get() == 12),
+                    "{step:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A Sync by command that was bound before a crash goes out again, whatever this
 /// voter's later campaigns lead by.
 #[test]

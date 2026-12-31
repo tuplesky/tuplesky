@@ -138,6 +138,9 @@ reports say and one for leading by frame. Nothing sets them yet.
   out the voters with newer labels.
 - **It can execute more after the log is laid out.** The log is then laid out again when the
   step is taken. A campaign gives one step.
+- **It takes no page once it has its step.** What a page brings is compared with what the
+  donor executed, and a change of role would drop that. So a voter heard of later, or a page
+  that was on its way, opens nothing any more.
 - **It drops no reporter.** If the one furthest ahead is lost, the next campaign has a new
   ballot, which that voter doesn't answer. So the verified set of answers stays as it was.
 - **A step is for one promise.** A higher ballot can come between the selection and the
