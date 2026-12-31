@@ -10,6 +10,7 @@ local authoring utilities excluded from the design package.
 |---|---|---|
 | `ci.yml` | `pull_request`, `push` to `main`, `merge_group: checks_requested`, `workflow_dispatch`, weekly `schedule` | Entry point: classify, documentation checks, conditional heavy jobs, stable `CI` gate |
 | `docs.yml` | `workflow_call` | Markdown links, task identifiers/anchors, plan graph consistency, Mermaid rendering with the pinned mermaid-cli |
+| `model.yml` | `workflow_call` with `set`, nightly `schedule`, `workflow_dispatch` | The TLA+ models' runs (below): `build-test.yml` calls it, and the schedule makes the longer runs on `main` |
 | `build-test.yml` | `workflow_call` with `full` | Rust (x86_64 and aarch64): format, clippy, dependency policy, tests; MSRV check; Go vet/test with race detector; the TLA+ model of recovery, the Verus proofs and the Kani harnesses (below) |
 | `kubernetes-certification.yml` | `workflow_dispatch`, weekly `schedule` | Storage-profile qualification through Kine; not part of `CI` |
 | `jepsen.yml` | `workflow_dispatch`, weekly `schedule`, `pull_request` touching the Jepsen harness | Jepsen test in a Docker cluster on the runner, through `coord-jepsen`, and an etcd baseline on a second runner ([jepsen.md](../operations/jepsen.md)); not part of `CI` |
@@ -139,8 +140,8 @@ duplicating the checks.
 
 ### The model job (task-d134)
 
-`build-test.yml`'s `model (TLA+)` job checks the TLA+ model of recovery
-in [`spec/tla`](../../spec/tla/README.md). It installs the two pinned
+`model.yml`'s `model (TLA+)` jobs check the TLA+ models
+in [`spec/tla`](../../spec/tla/README.md). Each installs the two pinned
 model checkers from `tools/manifest.toml` (`install_tools.py --models`:
 Apalache 0.63.0 and TLC from tla2tools 1.7.4, Java tools; the job puts
 the runner's Java 21 on `PATH`, since Apalache 0.63.0's classes need it), verifies them with `cargo xtask check-tools --models`, and runs
@@ -149,19 +150,39 @@ tools only, so neither downloads the other's.
 
 `spec/tla/checks.toml` lists every run with the outcome it must have:
 `holds`, or `violates:<invariant>` for a witness, whose history must still
-be found. A pull request runs the `pr` set: Apalache's type check, the
-witnesses (TLC replays each script; Apalache checks seeds 19/3/507 and
-19/3/2564's shapes symbolically) and the short bounds, split over four
-jobs (`model (TLA+) K/4`, `check_model.py --shard K/4`), each with 75 minutes.
-The weekly full run (`full: true`) runs every set, the deeper bounds included,
-split over seven the same way. Each job takes the runs `shards()` gives it,
+be found. Each run is in one set:
+
+| Set | When | What |
+|---|---|---|
+| `pr` | Every pull request and push to `main` | The witnesses, which TLC replays, and the bounds of up to a minute. The type check runs with every set |
+| `nightly` | Every night on `main`, and on a pull request or push that can affect the run | The bounds and Apalache runs of more than a minute (Apalache checks seeds 19/3/507 and 19/3/2564's shapes symbolically) |
+| `weekly` | In the weekly full run (`full: true`), which runs all three sets | The deeper bounds |
+
+A run's outcome depends only on what it reads: the model's modules, its
+configuration, its entry in `checks.toml`, and the tools. So
+`check_model.py --set pr --changed-from BASE` compares those files with the
+base's and adds each `nightly` run for which one differs. The base is `main` as
+a pull request would merge into it (`HEAD^1` of its merge commit), the revision
+before a push, or a merge group's base. If it can't be read, all of them run. A change to `Recovery.tla`
+brings in all 14, and a change to `tools/manifest.toml`, `install_tools.py`,
+`check_model.py` or `model.yml` does too. A change to the Rust code alone brings in none. What it
+could break is the match between code and model, which the `traces (TLA+)` jobs
+check on every pull request. The night's run is the backstop for what the
+comparison doesn't see, such as a new runner image.
+
+The runs are split over four jobs (`model (TLA+) K/4`, `check_model.py --shard
+K/4`), each with 75 minutes, and the weekly full run's over seven, each with
+360. Each job takes the runs `split()` gives it, the same ones whichever
+`nightly` runs a change brings in,
 balanced by `seconds` in `checks.toml`, and the type check runs in the first.
 `seconds` is a run's median time on CI's runners. Give it to a new bound or
 Apalache run once CI has timed it; until then the split counts a third of the
-run's limit. The same run takes up to about 1.7 times its median on a slow
+run's limit. A run whose `seconds` is over 60 can't be in the `pr` set. The same run takes up to about 1.7 times its median on a slow
 runner, so `test_check_model.py` keeps each job's sum under two thirds of the
 job's limit. One job of 300 minutes no longer held the
 set once task-d134's storage bounds joined it. The README records each run's states and time.
+
+To make a set by hand, dispatch `model.yml` with it.
 
 ### The proof job (task-d137)
 
