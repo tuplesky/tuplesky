@@ -260,11 +260,30 @@ each voter turns frame ballots on that many seconds after its own start. A resta
 counts again, so with kills the voters turn it on at quite different times.
 
 - **LazyFS:** the kill test of task-j05 with the switch after 10 s and 16 rounds, under both
-  profiles. Every answered put (752 and 659) was read back at every quorum.
+  profiles. Every answered put (1,073 and 834) was read back at every quorum.
 - **Jepsen,** 300 s at 20 operations a second, valid in every run. What each voter logs shows
   that all of them went over while the domain served:
 
-@@TABLE@@
+| Code | Workload | Voters | On after | Faults | CPU | ok | fail | info |
+|---|---|---|---|---|---|---|---|---|
+| after | append | 5 | 60 s | kill, pause, partition | EPYC 9V74 | 2,258 | 218 | 1 |
+| after | wr | 5 | 30 s | kill, pause, partition | EPYC 7763 | 3,014 | 200 | 0 |
+| after | register | 3 | 30 s | kill, pause, partition | Xeon 6975P-C | 1,005 | 507 | 10 |
+| after | append | 5 | 60 s | packets, three regions | EPYC 9V74 | 3,032 | 2,206 | 0 |
+| before | append | 5 | 60 s | kill, pause, partition | EPYC 9V74 | 2,990 | 213 | 0 |
+| before | register | 5 | 60 s | kill, pause, partition | EPYC 7763 | 1,479 | 722 | 22 |
+| before | append | 3 | 20 s | kill, pause, partition | Xeon 6975P-C | 1,647 | 141 | 0 |
+| before | append | 5 | 60 s | packets, three regions | EPYC 9V74 | 3,452 | 2,462 | 0 |
+| before | wr | 5 | 45 s | kill, pause, partition | Xeon 6975P-C | 3,619 | 183 | 1 |
+| before | append | 5 | 30 s | kill, pause, partition | EPYC 9V45 | 2,868 | 197 | 2 |
+| before | register | 3 | 30 s | kill, pause, partition | Xeon 6975P-C | 1,799 | 752 | 13 |
+| before | append | 3 | 75 s | kill, pause, partition | Xeon 6975P-C | 2,098 | 140 | 0 |
+
+  "Before" and "after" are the review's five fixes to going over and to the way back. An
+  operation that failed did not happen. Under kills most of those of `append` and `wr` are
+  clients that got no connection. With `register` and over the regions they are compares
+  that didn't match, and today's protocol over the regions has as many (3,658 ok, 2,573
+  fail).
 
 - **What none of them reached:** the way back to a ballot by command. No voter was alone in a
   frame ballot that the others then passed over. The simulator and the daemon's tests have it.
