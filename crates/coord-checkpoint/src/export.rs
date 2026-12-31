@@ -8,7 +8,12 @@
 //!   2), every row at or below the boundary; `payload_v1` holds executed
 //!   commands' payloads only (an unexecuted payload is pending in the
 //!   node-private `pending_payload_v1`, post-boundary evidence the donor
-//!   supplies separately);
+//!   supplies separately). The payload of a command that a frame ballot
+//!   decided (TIP-0003) is in a row of the frame log instead. That log is
+//!   the voter's own, the payload is not: the artifact has it as the
+//!   `payload_v1` row it would be. So voters that executed the same
+//!   commands give the same artifact, whichever ballots each of them
+//!   learned the decisions in, and who installs it needs no log;
 //! * `events_v1`: every revision at or above the floor and, below it,
 //!   each key's newest put at or below the floor (task-d105: the version a
 //!   read at the floor finds, which the key index is rebuilt from);
@@ -24,14 +29,18 @@
 //! ([`crate::manifest::MAX_MANIFEST_BYTES`]): a
 //! successful export is one that can actually be transmitted.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::time::Instant;
 
+use coord_consensus::frames::wire::LogEntry;
+use coord_consensus::rows::encode_payload;
 use coord_storage::codecs;
 use coord_storage::lowering::DurableMeta;
+use coord_storage::protocol::FrameLogs;
 use coord_store_api::engine::{EngineError, ErrorClass, OrderedRead, ScanRequest};
 use coord_store_api::registry::{Collection, meta_fields};
-use coord_types::ids::{ClusterId, DomainId, KvRevision};
+use coord_types::ids::{ClusterId, DomainId, ExecutionPosition, KvRevision};
 
 use crate::maintain::Bounded;
 use crate::manifest::{
@@ -201,13 +210,71 @@ fn beyond(collection: Collection) -> ExportError {
     }
 }
 
+/// The payloads of executed commands that `payload_v1` has no row for, since the rows of a
+/// frame log have them (TIP-0003), as the rows of `payload_v1` that they would be. They are
+/// read in position order, a row of the log at a time.
+struct Logged {
+    logs: FrameLogs,
+    /// How far it has read.
+    through: ExecutionPosition,
+    rows: VecDeque<RowV1>,
+}
+
+impl Logged {
+    fn new<V: OrderedRead>(view: &V) -> Result<Self, EngineError> {
+        let logs = FrameLogs::read(view)?;
+        // Every command up to there has its row.
+        let through = logs.start().unwrap_or(ExecutionPosition::ZERO);
+        Ok(Logged {
+            logs,
+            through,
+            rows: VecDeque::new(),
+        })
+    }
+
+    /// `payload_v1` has the payload at `position`, and what is before it was asked for.
+    fn pass(&mut self, position: ExecutionPosition) {
+        self.through = self.through.max(position);
+    }
+
+    /// The next one, if there is one through `last`.
+    fn next<V: OrderedRead>(
+        &mut self,
+        view: &V,
+        last: ExecutionPosition,
+    ) -> Result<Option<RowV1>, EngineError> {
+        while self.rows.is_empty() && self.logs.start().is_some() && self.through < last {
+            let found = self.logs.executed(view, self.through, last)?;
+            let Some((through, _)) = found.last() else {
+                return Err(EngineError::new(
+                    ErrorClass::Corrupt,
+                    "a position with no executed row",
+                ));
+            };
+            self.through = *through;
+            for (position, entry) in found {
+                // Decided as nothing, it has no payload.
+                if let Some(LogEntry::Command(payload)) = entry {
+                    self.rows.push_back(RowV1 {
+                        collection: Collection::PayloadV1.id().0,
+                        key: codecs::position_key(position).to_vec(),
+                        value: encode_payload(&payload)?,
+                    });
+                }
+            }
+        }
+        Ok(self.rows.pop_front())
+    }
+}
+
 /// The key and value bytes of every row in the collections an export
 /// reads, counted until they pass `stop_above`: a result above it is how
 /// far the count got, not the whole.
 ///
-/// Every row counts, a payload not yet executed as well, so the count is
-/// never less than what an export of the same view would carry; stopping
-/// early bounds its cost by `stop_above` rather than by the state.
+/// Every row counts, a payload not yet executed as well, and one that both
+/// `payload_v1` and a frame log have counts twice, so the count is never less
+/// than what an export of the same view would carry; stopping early bounds its
+/// cost by `stop_above` rather than by the state.
 pub fn common_state_bytes<V: OrderedRead>(
     view: &V,
     stop_above: u64,
@@ -230,6 +297,16 @@ pub fn common_state_bytes<V: OrderedRead>(
             match page.rows.last() {
                 Some(last) if !page.exhausted => request.resume_after = Some(last.key.clone()),
                 _ => break,
+            }
+        }
+    }
+    let mut logged = Logged::new(view)?;
+    if logged.logs.start().is_some() {
+        let executed = DurableMeta::read(view)?.frontier.execution_position;
+        while let Some(row) = logged.next(view, executed)? {
+            bytes += row.bytes() as u64;
+            if bytes > stop_above {
+                break;
             }
         }
     }
@@ -376,9 +453,16 @@ fn traverse<V: OrderedRead>(
     } else {
         None
     };
+    let mut logged = match collection {
+        Collection::PayloadV1 => Some(Logged::new(view)?),
+        _ => None,
+    };
     let mut rows = 0u64;
     let mut bytes = 0u64;
     let mut include = |row: RowV1, writer: &mut ChunkWriter| -> Result<(), ExportError> {
+        if row.key.len() > MAX_ROW_KEY_BYTES || row.value.len() > MAX_ROW_VALUE_BYTES {
+            return Err(ExportError::RowTooLarge { collection: id.0 });
+        }
         rows += 1;
         bytes += row.bytes() as u64;
         writer.push(row)
@@ -405,6 +489,15 @@ fn traverse<V: OrderedRead>(
                         codecs::position_of(&row.key).map_err(|_| corrupt(collection))?;
                     if position > boundary.execution_position {
                         return Err(beyond(collection));
+                    }
+                    if let Some(logged) = &mut logged {
+                        let before = position.get().saturating_sub(1);
+                        let before =
+                            ExecutionPosition::new(before).map_err(|_| corrupt(collection))?;
+                        while let Some(row) = logged.next(view, before)? {
+                            include(row, writer)?;
+                        }
+                        logged.pass(position);
                     }
                     include(row, writer)?;
                 }
@@ -481,6 +574,11 @@ fn traverse<V: OrderedRead>(
                 )
                 .into());
             }
+        }
+    }
+    if let Some(logged) = &mut logged {
+        while let Some(row) = logged.next(view, boundary.execution_position)? {
+            include(row, writer)?;
         }
     }
     Ok((rows, bytes))

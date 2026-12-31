@@ -76,17 +76,25 @@ pub enum LogEntry {
 }
 
 impl LogEntry {
+    /// The command.
+    pub fn command(&self) -> CommandId {
+        match self {
+            LogEntry::Command(payload) => {
+                CommandId::from_canonical(&payload.retry_key, &payload.logical)
+            }
+            LogEntry::Nothing(command) => *command,
+        }
+    }
+
     /// The command and its admission: what the log's digest chains.
     pub fn entry(&self) -> Entry {
-        match self {
-            LogEntry::Command(payload) => Entry {
-                command: CommandId::from_canonical(&payload.retry_key, &payload.logical),
-                admission: payload.admission_digest(),
-            },
-            LogEntry::Nothing(command) => Entry {
-                command: *command,
-                admission: NOTHING_ADMISSION,
-            },
+        let admission = match self {
+            LogEntry::Command(payload) => payload.admission_digest(),
+            LogEntry::Nothing(_) => NOTHING_ADMISSION,
+        };
+        Entry {
+            command: self.command(),
+            admission,
         }
     }
 }

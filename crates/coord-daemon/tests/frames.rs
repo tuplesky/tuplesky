@@ -617,6 +617,27 @@ impl Cluster {
         rows.map(|(_, row)| row.command).collect()
     }
 
+    /// Voters that executed the same commands have the same state root, whether they
+    /// learned each by command or by frame, and whichever rows they still have it in.
+    #[track_caller]
+    fn same_state(&self) {
+        let origin = coord_checkpoint::CheckpointOrigin {
+            cluster: CLUSTER,
+            domain: DOMAIN,
+        };
+        let limits = coord_checkpoint::ExportLimits::default();
+        let mut roots = BTreeMap::new();
+        for (i, voter) in self.voters.iter().enumerate() {
+            let gated = voter.node().applier().read_view().unwrap();
+            let state = coord_checkpoint::state_root(gated.view(), origin, &limits, None);
+            let state = state.expect("a state root");
+            let through = voter.node().machine().executed_through();
+            assert_eq!(state.boundary.execution_position, through, "voter {i}");
+            let known = roots.entry(through).or_insert(state);
+            assert_eq!(*known, state, "voter {i}");
+        }
+    }
+
     /// A collector that heard nothing of `sequence` settles it from the record of
     /// voter `i`, its own node, as `coordd`'s does once it asked twice.
     fn settle_from_record(&mut self, i: usize, sequence: u64) {
@@ -679,6 +700,7 @@ fn commands_execute_everywhere_and_are_released_once() {
     for i in ALL {
         assert_eq!(w.executed(i), commands, "voter {i}");
     }
+    w.same_state();
     assert_eq!(w.released.len(), 20);
     assert!(w.released.values().all(|(_, times)| *times == 1));
     assert!(w.refused.is_empty());
@@ -846,6 +868,7 @@ fn another_voter_goes_on_with_the_log() {
     for i in ALL {
         assert_eq!(w.executed(i), commands, "voter {i}");
     }
+    w.same_state();
     assert!(commands.iter().all(|c| w.released.contains_key(c)));
 }
 
@@ -1133,6 +1156,7 @@ fn large_commands_of_one_turn_take_several_records() {
     for i in ALL {
         assert_eq!(w.executed(i), commands, "voter {i}");
     }
+    w.same_state();
 }
 
 /// Reviewer's case on #496: the turn is larger than the store's queue as well, and
@@ -1306,6 +1330,7 @@ fn a_domain_goes_on_after_every_voter_restarts() {
     for i in ALL {
         assert_eq!(w.executed(i), commands, "voter {i}");
     }
+    w.same_state();
 }
 
 /// Random schedules: links lose and repeat, voters stop and start again from
@@ -1387,6 +1412,7 @@ fn random_schedules_execute_one_order() {
         assert!(done, "seed {seed}");
         let orders = ALL.map(|i| w.executed(i));
         assert!(orders.iter().all(|o| *o == orders[0]), "seed {seed}");
+        w.same_state();
         for sequence in 1..=sent {
             if !w.released.contains_key(&command(sequence)) {
                 from_record += 1;
@@ -1423,6 +1449,7 @@ fn all_by_frame(w: &Cluster, leader: usize) {
         assert_eq!(label_of(w, i), label_of(w, leader), "voter {i}");
         assert!(!has_unexecuted_rows(w, i), "voter {i}");
     }
+    w.same_state();
 }
 
 /// TIP-0003, Section 7: a domain that ran by command goes on by frame from its next
@@ -1472,8 +1499,60 @@ fn a_running_domain_goes_on_by_frame() {
     for i in ALL {
         assert_eq!(w.executed(i), commands, "voter {i}");
     }
+    w.same_state();
     all_by_frame(&w, w.leader().expect("a leader"));
     assert!(w.refused.is_empty(), "{:?}", w.refused);
+}
+
+/// A voter alone executes two commands before the domain goes on by frame, since who voted
+/// for them with it crashed at once. So it has them by command, and the others have them
+/// in the log. Their state is one all the same, before and after the rows of the log leave
+/// memory.
+#[test]
+fn a_voter_that_executed_past_the_logs_start_has_the_same_state() {
+    let mut w = Cluster::new_by_command();
+    for sequence in 1..=3 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+    }
+    w.down = Some(2);
+    w.submit(4, &ALL, false);
+    w.submit(5, &ALL, false);
+    w.flush(0);
+    while w.deliver() {}
+    let votes = w.voters[1].flush().expect("flushed");
+    w.carry(1, votes);
+    w.restart(1);
+    w.peers.retain(|(to, ..)| *to == 0);
+    while w.deliver() {}
+    w.flush(0);
+    w.peers.clear();
+    assert_eq!(ALL.map(|i| w.executed(i).len()), [5, 3, 3]);
+    w.down = Some(0);
+    w.campaign(1);
+    w.repair();
+    w.down = None;
+    w.repair();
+    all_by_frame(&w, 1);
+    let before = log_start(&w, 0).get();
+    // A voter started again keeps a few commands in memory.
+    for i in ALL {
+        w.restart(i);
+    }
+    w.campaign(1);
+    w.repair();
+    for sequence in 6..=20 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+        all_by_frame(&w, 1);
+    }
+    for i in ALL {
+        let through = w.voters[i].node().machine().executed_through().get();
+        assert_eq!((w.executed(i).len(), through - before), (20, 17));
+        assert!(w.dropped(i) > 2, "voter {i}");
+        w.restart(i);
+        w.same_state();
+    }
 }
 
 /// The leader turns the feature on, and nobody lost it: it campaigns once more, and
@@ -1499,6 +1578,7 @@ fn a_leader_that_turns_it_on_campaigns_once_more() {
     for i in ALL {
         assert_eq!(w.executed(i), commands, "voter {i}");
     }
+    w.same_state();
 }
 
 /// A voter that was away while the others went on by frame is behind the log's
@@ -1689,6 +1769,7 @@ fn a_voter_comes_back_from_a_frame_ballot() {
         for i in ALL {
             assert_eq!(w.executed(i), w.executed(2), "voter {i}");
         }
+        w.same_state();
         assert_eq!(w.executed(1).len(), 8);
         // And on by frame again, with voter 1 among them.
         leads_by_frame(&mut w, 0, true);

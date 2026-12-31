@@ -1760,6 +1760,8 @@ struct FrameLogStore {
     log: coord_consensus::frames::rows::LogRowV1,
     /// Where each row starts, and where the log ends.
     places: Vec<coord_consensus::frames::wire::Place>,
+    /// How many commands it executed.
+    executed: u64,
 }
 
 /// Commands 3 to 9. The sixth was decided as nothing.
@@ -1818,7 +1820,16 @@ impl FrameLogStore {
             start,
             log,
             places,
+            executed: by_command,
         }
+    }
+
+    /// The voter executes through `n`.
+    fn execute(&mut self, n: u64) {
+        for n in self.executed + 1..=n {
+            self.store.application(n, vec![executed(&command_of(n), n)]);
+        }
+        self.executed = n;
     }
 
     /// The voter dropped what is before the row that `from` names.
@@ -1894,7 +1905,8 @@ impl FrameLogStore {
                 1 | 2 => LogEntry::Command(payload_of(n)),
                 n => entries[usize::try_from(n - 3).unwrap()].clone(),
             };
-            assert_eq!(found, Some(expected), "at {n}");
+            let expected = (n <= self.executed).then_some(expected);
+            assert_eq!(found, expected, "at {n}");
         }
         // Recovery by command has the two that went by command.
         let recovered = read_protocol(view, epoch(), ViewBudget::default()).unwrap();
@@ -1923,9 +1935,7 @@ fn the_rows_that_a_frame_voter_dropped_move_to_the_history() {
         for store in [Store::journaled(), Store::worker()] {
             let mut log = FrameLogStore::new(store, materialize, by_command);
             log.check(0);
-            for n in by_command + 1..=8 {
-                log.store.application(n, vec![executed(&command_of(n), n)]);
-            }
+            log.execute(8);
             log.check(0);
             // Not the last row, which has a command that did not execute.
             log.move_to(2);
@@ -1938,7 +1948,7 @@ fn the_rows_that_a_frame_voter_dropped_move_to_the_history() {
             log.check(2);
             // The same log row again moves nothing.
             log.move_to(2);
-            log.store.application(9, vec![executed(&command_of(9), 9)]);
+            log.execute(9);
             log.check(2);
             log.move_to(3);
             log.check(3);
@@ -1956,9 +1966,7 @@ fn the_rows_that_a_frame_voter_dropped_move_to_the_history() {
 fn a_donor_serves_what_a_frame_ballot_decided() {
     for store in [Store::journaled(), Store::worker()] {
         let mut log = FrameLogStore::new(store, true, 2);
-        for n in 3..=9 {
-            log.store.application(n, vec![executed(&command_of(n), n)]);
-        }
+        log.execute(9);
         for moved in [0, 2, 3] {
             log.move_to(moved);
             log.store.materialize();
