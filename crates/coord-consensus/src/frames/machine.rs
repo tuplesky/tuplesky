@@ -22,10 +22,11 @@
 //! it takes anything else in; and it calls [`Machine::tick`] at times, which sends
 //! again what seems lost.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
-use coord_core::effect::{CollectionId, StoreUpdate};
+use coord_core::effect::{CollectionId, PeerId, StoreUpdate};
 use coord_store_api::engine::EngineError;
 use coord_store_api::registry::Collection;
 use coord_types::CommandId;
@@ -41,9 +42,15 @@ use super::select::{Said, select, top};
 use super::voter::{Refusal, Report, VoterLog, is_above};
 use super::wire::{FrameMessage, LogEntry, LogReport, MAX_FRAME_BYTES, MAX_TAIL, Place};
 use super::{Entry, FrameLog};
+use crate::leader::CONSERVATIVE_KEY;
+use crate::messages::{MAX_PAYLOAD_TRANSFER, ProtocolMessage};
+use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
-use crate::recovery::CountedStore;
-use crate::rows::{PromiseRecordV1, dependency_key, payload_delete, promise_update};
+use crate::recovery::{CountedStore, RecoveryReport, ReportEntry};
+use crate::rows::{
+    PayloadRecordV1, PromiseRecordV1, dependency_key, payload_delete, promise_update,
+};
+use crate::summary::ServedReport;
 
 /// The most that one batch's keys and values take, so that it fits one record of
 /// the journal. `coord-storage` holds its records to it.
@@ -96,8 +103,11 @@ const ROW: usize = 256;
 pub enum Say {
     /// A candidate asks for a promise: today's `NewLeader`.
     Campaign(Ballot),
-    /// Everything else.
+    /// A frame ballot's message.
     Frame(FrameMessage),
+    /// An answer to a candidate by command, in a message of its own. A frame voter
+    /// takes none.
+    ByCommand(Box<ProtocolMessage>),
 }
 
 /// A message and who it is for.
@@ -839,6 +849,7 @@ impl Machine {
                 return;
             }
             Say::Frame(message) => message,
+            Say::ByCommand(_) => return,
         };
         if !message.is_well_formed() || self.is_crossing() && !self.is_of_the_crossing(&message) {
             return;
@@ -1593,6 +1604,105 @@ impl Machine {
         rows.filter_map(|(from, (count, ballot))| Some((self.position(*from)?, *count, *ballot)))
     }
 
+    /// A candidate by command counts this voter, and its label isn't the newest. Nothing
+    /// was decided in its log, but a command there may have been decided before, by
+    /// votes that rest on the payload that this voter has. Without that payload in some
+    /// report the candidate could decide it as nothing (task-d121). So it reports what it
+    /// did not execute, as a voter by command has what it took in and no more.
+    pub(crate) fn report_by_command(
+        &self,
+        ballot: Ballot,
+        executed: ExecutionPosition,
+    ) -> RecoveryReport {
+        let from = self.index(executed).unwrap_or(0);
+        let entries = self.bytes.iter().zip(self.names()).skip(from);
+        let entry = |(entry, name): (&LogEntry, &Entry)| {
+            matches!(entry, LogEntry::Command(_)).then(|| ReportEntry {
+                command: name.command,
+                phase: Phase::PreAccept,
+                deps: Vec::new(),
+                path: Digest32([0; 32]),
+                paths: Vec::new(),
+                seqnum: 0,
+                keys: alloc::vec![CONSERVATIVE_KEY.to_vec()],
+                payload_present: true,
+                admission: Some(name.admission),
+            })
+        };
+        RecoveryReport {
+            replica: self.domain.me,
+            ballot,
+            committed_ballot: self.log.label(),
+            entries: entries.filter_map(entry).collect(),
+        }
+    }
+
+    /// The payloads of its log after `executed`.
+    pub(crate) fn payloads_after(&self, executed: ExecutionPosition) -> Vec<PayloadRecordV1> {
+        let from = self.index(executed).unwrap_or(0);
+        let entries = self.bytes.iter().skip(from);
+        let payload = |entry: &LogEntry| match entry {
+            LogEntry::Command(payload) => Some(payload.clone()),
+            LogEntry::Nothing(_) => None,
+        };
+        entries.filter_map(payload).collect()
+    }
+
+    /// The payload of a command in its log.
+    pub(crate) fn payload(&self, command: &CommandId) -> Option<&PayloadRecordV1> {
+        match self.bytes.get(self.position_of(command)?)? {
+            LogEntry::Command(payload) => Some(payload),
+            LogEntry::Nothing(_) => None,
+        }
+    }
+
+    /// A candidate by command asks for the pages of that report. They are of the promise
+    /// that it reported with, and the same each time.
+    pub(crate) fn on_page_request(&mut self, from: ReplicaId, ballot: Ballot, asked: &[u32]) {
+        let Some(FrameMessage::Report {
+            ballot: of,
+            label,
+            executed,
+            store,
+            ..
+        }) = &self.reported
+        else {
+            return;
+        };
+        if *of != ballot || ballot.leader != from || *label != self.log.label() {
+            return;
+        }
+        let report = self.report_by_command(ballot, *executed);
+        let to = PeerId {
+            replica: from,
+            incarnation: ReplicaIncarnation::ZERO,
+        };
+        let pages = ServedReport::new(to, &report, *store).answer(from, ballot, asked);
+        for page in pages {
+            self.say_by_command(from, ProtocolMessage::ReportPage(page));
+        }
+    }
+
+    /// It asks for payloads that the report has.
+    pub(crate) fn on_payload_request(&mut self, from: ReplicaId, commands: &[CommandId]) {
+        let Some(FrameMessage::Report { ballot, .. }) = &self.reported else {
+            return;
+        };
+        if ballot.leader != from {
+            return;
+        }
+        let held = |c: &CommandId| {
+            Some(ProtocolMessage::PayloadResponse {
+                command: *c,
+                payload: self.payload(c)?.clone(),
+            })
+        };
+        let held = commands.iter().filter_map(held).take(MAX_PAYLOAD_TRANSFER);
+        for payload in held.collect::<Vec<_>>() {
+            self.say_by_command(from, payload);
+        }
+    }
+
     fn on_part(&mut self, from: ReplicaId, log: Place, after: Place, entries: Vec<LogEntry>) {
         let (Some(end), Some(start)) = (self.index(log.position), self.index(after.position))
         else {
@@ -2141,6 +2251,11 @@ impl Machine {
 
     fn say(&mut self, to: ReplicaId, message: FrameMessage) {
         let say = Say::Frame(message);
+        self.sends.push(Send { to, say });
+    }
+
+    fn say_by_command(&mut self, to: ReplicaId, message: ProtocolMessage) {
+        let say = Say::ByCommand(Box::new(message));
         self.sends.push(Send { to, say });
     }
 
