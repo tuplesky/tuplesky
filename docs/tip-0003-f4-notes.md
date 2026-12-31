@@ -279,6 +279,12 @@ feature on later. A restart reads its rows with the daemon's own code.
   from a frame voter's empty report ([The candidate](#the-candidate)). A review found the
   last one first. The rows had to be made for it: Syncs that reach one voter, reports in
   part, and much that is decided and that nobody executed.
+- **It found two more once it compared values.** The first version held each decided command
+  to its place and not to its value, which a review noticed. Then a command decided with
+  its payload was executed as nothing, once in some thousand runs: a frame voter's log had
+  the last copy, and the candidate didn't see it ([The candidate](#the-candidate)) or the
+  voter had let the log go ([The way back](#the-way-back)). It also counts a follower's vote
+  from the rows that land, since a vote that no message carried can be read by a candidate.
 - **A decision isn't an answer yet.** The simulator first held each decided command before
   every command that came later. One that waits for an undecided command can still come after
   a later one. It holds from when all that it waits for is decided too.
