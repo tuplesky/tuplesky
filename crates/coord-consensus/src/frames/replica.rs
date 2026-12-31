@@ -581,11 +581,13 @@ impl Replica {
 
     /// Proposes one of the service's own commands, as [`crate::Leader`] does. A follower
     /// takes none ahead: it's the leader that has them ordered. Only a frame ballot's
-    /// leader ends a configuration (rule 13), and only its own.
+    /// leader ends a configuration (rule 13), and only its own. An end acknowledges no
+    /// request: its entry doesn't say what it would, and all who have the entry have to
+    /// have the same bytes.
     pub fn propose_service(&mut self, frame: &[u8]) -> Vec<Effect> {
         let epoch = self.quorum.epoch();
         let is_ours = |payload: &PayloadRecordV1| match transition_of(payload) {
-            Some(end) => end.from == epoch && end.to > epoch,
+            Some(end) => end.from == epoch && end.to > epoch && payload.ack_through == 0,
             None => is_service_request(frame),
         };
         match payload_of(frame, None).filter(is_ours) {

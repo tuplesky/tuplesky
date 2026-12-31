@@ -302,6 +302,13 @@ where the digest of the selection does.
   the log's, and not for damage.
 - **A follower took the service's commands ahead.** `coordd` only asks a leader, so it never
   happened. With the end it would have mattered: the follower takes nothing after it.
+- **An end that was not decided got out of its log.** A review found it. A voter that was
+  alone in the first frame ballot reports its log to a candidate by command, and takes the
+  payloads along when it goes back. The end went with them. Then a ballot by command executed
+  it with others after it, or the next first log had it somewhere in the middle. Now it stays
+  where it is. A ballot by command never orders one, so no voter's copy of it can have
+  counted for a decision. The proof and the model start after the first frame ballot, and
+  can't see this. The switch simulator has a row for it now.
 - **The simulator's reads hid the case that matters.** A read at a leader that is cut off
   waited there for good, and no second one came. Whether one that comes after the end is
   refused was never asked. Reads give up now in that row.
@@ -324,6 +331,9 @@ is the rule, its proof, and the libraries.
   crashes or is cut off, often with two leaders that end it for different voters. In
   4,000 runs 480 reads came to a leader that did not know of the end yet, and none was
   answered. The model accepts the traces, and refuses them without either guard.
+- **On the way to the first frame ballot:** `switch_sim`'s row 10 asks a voter that is alone
+  in its frame ballot for the end. In 200 runs 50 of them left the log again, and 13 were
+  decided. It fails if the end goes along in the report or among the payloads.
 - **Daemon:** the last configuration ends in a frame ballot with a voter down. Three new ones
   start from the certified state, go on by command, then by frame, restart, and end in turn.
 
