@@ -80,6 +80,13 @@ const EXECUTION: usize = 1;
 /// due: large payloads are cut into more segments rather than larger ones.
 pub const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 
+/// How far behind the last executed position a frame log's rows may be, and how
+/// many bytes of rows the memory may have, before a segment no longer waits for
+/// them: a log that stopped moving must not keep the rest in memory. A voter drops
+/// a command from memory well within this.
+const MOVES_WITHIN: u64 = 2 * coord_consensus::frames::machine::KEEP as u64;
+const MOVES_WITHIN_BYTES: usize = 4 * SEGMENT_BYTES;
+
 /// The column `collection` is, if it is executed history.
 pub(crate) fn column(collection: CollectionId) -> Option<usize> {
     HISTORY.iter().position(|c| c.id() == collection)
@@ -247,6 +254,8 @@ pub struct HistoryJob {
     again: Vec<(u64, u64)>,
     /// The first position no segment holds.
     first: u64,
+    /// The last one that a segment may hold.
+    last: u64,
 }
 
 impl HistoryJob {
@@ -259,10 +268,8 @@ impl HistoryJob {
     /// megabytes, and at the disk's speed the journal's syncs wait behind it.
     pub fn run_over(self, over: Duration) -> Result<HistoryWritten, EngineError> {
         let mut runs = self.again;
-        runs.push((
-            self.first,
-            self.from.cut(self.first, self.store.positions()),
-        ));
+        let positions = self.store.positions();
+        runs.push((self.first, self.from.cut(self.first, self.last, positions)));
         let segments = u32::try_from(runs.len()).unwrap_or(u32::MAX);
         self.store.spread(over / segments);
         layer::write(&self.store, self.from, &runs)
@@ -277,10 +284,9 @@ impl HistoryWritten {
 }
 
 impl Layer {
-    /// Where the segment from `first` ends: at the last executed position in
-    /// memory, or with as many as one holds.
-    fn cut(&self, first: u64, positions: u64) -> u64 {
-        let last = self.tail[EXECUTION].last().unwrap_or(first).max(first);
+    /// Where the segment from `first` ends: at `last`, or with as many as one
+    /// holds.
+    fn cut(&self, first: u64, last: u64, positions: u64) -> u64 {
         let most = last.min(first.saturating_add(positions - 1));
         let mut held = 0;
         for position in first..most {
@@ -388,16 +394,29 @@ impl History {
     /// place to write them. What it writes goes to [`Self::install`], or a
     /// failure to [`Self::give_up`].
     pub fn due(&mut self) -> Option<HistoryJob> {
+        self.due_through(None)
+    }
+
+    /// [`Self::due`], when the rows of a frame log are here through `moved`
+    /// (TIP-0003): those of later commands come once the voter drops them from
+    /// memory, long after they executed. A segment cut past there would be
+    /// written again for them.
+    pub(crate) fn due_through(&mut self, moved: Option<u64>) -> Option<HistoryJob> {
         if self.writing.is_some() || self.settling.is_some() {
             return None;
         }
         let store = self.segments().store()?.clone();
         let executed = &self.now.tail[EXECUTION];
-        let last = executed.last()?;
+        let mut last = executed.last()?;
         let first = match self.segments().last() {
             Some(held) => held + 1,
             None => executed.first()?,
         };
+        if let Some(moved) = moved
+            && self.bytes < MOVES_WITHIN_BYTES
+        {
+            last = last.min(moved.max(last.saturating_sub(MOVES_WITHIN)));
+        }
         let held = (last + 1).saturating_sub(first);
         if held == 0 || held < store.positions() && self.bytes < SEGMENT_BYTES {
             return None;
@@ -425,6 +444,7 @@ impl History {
             store,
             again,
             first,
+            last,
         })
     }
 
@@ -450,9 +470,14 @@ impl History {
     /// Write what is due and take it, here: a boot's replay, or a store
     /// nothing else writes the segments of.
     pub fn write_due(&mut self) -> Result<usize, EngineError> {
+        self.write_due_through(None)
+    }
+
+    /// [`Self::write_due`], as [`Self::due_through`] has it.
+    pub(crate) fn write_due_through(&mut self, moved: Option<u64>) -> Result<usize, EngineError> {
         let mut written = 0;
         self.settle(usize::MAX);
-        while let Some(job) = self.due() {
+        while let Some(job) = self.due_through(moved) {
             match job.run() {
                 Ok(segments) => self.install(segments)?,
                 Err(e) => {

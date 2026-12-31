@@ -51,11 +51,13 @@ use std::num::NonZeroU32;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use coord_consensus::frames::rows::{decode_log, log_epoch};
 use coord_core::effect::{CollectionId, StoreUpdate};
 use coord_store_api::engine::{
     Direction, EngineError, ErrorClass, OrderedRead, Row, RowPage, ScanRequest,
 };
 use coord_store_api::registry::Collection;
+use coord_types::ids::ConfigurationEpoch;
 use imbl::OrdMap;
 
 use crate::history::events::{EventAt, EventLog, EventsImageV1, Revisions};
@@ -114,6 +116,9 @@ pub struct RecoveryMap {
     history: History,
     /// The event rows.
     events: EventLog,
+    /// The newest epoch with a frame log, and the position through which that
+    /// log's rows are in executed history: what its log row says (TIP-0003).
+    moved: Option<(ConfigurationEpoch, u64)>,
     /// Key and value bytes held in the tables (diagnostic).
     bytes: usize,
     /// The journal sequence of the last commit published into it.
@@ -266,11 +271,13 @@ impl RecoveryMap {
     /// if any are and none is being. The rows are the same before, while they
     /// are and after.
     pub(crate) fn due(&mut self) -> Option<HistoryJob> {
-        let logs = [&mut self.history, self.events.revisions_mut()];
-        if logs.iter().any(|log| log.is_writing()) {
+        let revisions = self.events.revisions_mut();
+        if self.history.is_writing() || revisions.is_writing() {
             return None;
         }
-        logs.into_iter().find_map(History::due)
+        let moved = self.moved.map(|(_, through)| through);
+        let job = self.history.due_through(moved);
+        job.or_else(|| revisions.due())
     }
 
     /// Take what the job [`Self::due`] made wrote.
@@ -290,7 +297,9 @@ impl RecoveryMap {
 
     /// Write what is due and take it, here ([`History::write_due`]).
     pub(crate) fn write_due(&mut self) -> Result<usize, EngineError> {
-        Ok(self.history.write_due()? + self.events.revisions_mut().write_due()?)
+        let moved = self.moved.map(|(_, through)| through);
+        let history = self.history.write_due_through(moved)?;
+        Ok(history + self.events.revisions_mut().write_due()?)
     }
 
     /// The segments under the map.
@@ -372,6 +381,14 @@ impl RecoveryMap {
                 self.history.put(column, position, value);
             }
             return;
+        }
+        if collection == Collection::ProtocolV1.id()
+            && let Some(epoch) = log_epoch(key)
+            && self.moved.is_none_or(|(newest, _)| newest <= epoch)
+        {
+            // The lowering has read the row.
+            let log = value.and_then(|row| decode_log(row).ok());
+            self.moved = log.map(|log| (epoch, log.from.position.get()));
         }
         let Some(table) = self.table_mut(collection) else {
             debug_assert!(false, "a row of a collection the projection keeps");
@@ -1043,7 +1060,17 @@ mod tests {
 
     impl Beside {
         fn commit(&mut self, rows: &[(usize, u64, Option<Vec<u8>>)]) {
+            self.commit_with(rows, None);
+        }
+
+        /// The same, with a voter's log row, which is no row of history.
+        fn commit_with(
+            &mut self,
+            rows: &[(usize, u64, Option<Vec<u8>>)],
+            log: Option<StoreUpdate>,
+        ) {
             let at = self.map.stamp();
+            let mut log = log.into_iter();
             for (map, collections) in [(&mut self.map, HISTORY), (&mut self.table, TABLES)] {
                 let mut delta = RecoveryDelta::over(at);
                 for (column, position, value) in rows {
@@ -1053,6 +1080,7 @@ mod tests {
                         value: value.clone(),
                     });
                 }
+                log.by_ref().for_each(|row| delta.keep(row));
                 map.publish(delta, at + 1);
             }
         }
@@ -1271,6 +1299,123 @@ mod tests {
             now.map.write_due().unwrap();
             let history = now.map.history();
             assert!(history.len_of(1) < cut as usize, "seed {seed}");
+        }
+    }
+
+    /// The log row of a voter whose entries rows are in `decided_v1` through
+    /// `moved`.
+    fn log_row(epoch: u64, moved: u64) -> StoreUpdate {
+        use coord_consensus::frames::{rows::LogRowV1, wire::Place};
+        let place = |position| Place {
+            position: coord_types::ids::ExecutionPosition::new(position).unwrap(),
+            digest: coord_types::identity::Digest32([7; 32]),
+        };
+        let epoch = ConfigurationEpoch::new(epoch).unwrap();
+        let label = coord_types::ids::Ballot {
+            epoch,
+            number: 1,
+            leader: coord_types::ids::ReplicaId([1; 16]),
+        };
+        let row = LogRowV1 {
+            label,
+            start: place(0),
+            from: place(moved),
+            accepted: place(moved),
+            staged: None,
+        };
+        coord_consensus::frames::rows::log_update(epoch, &row).unwrap()
+    }
+
+    /// Commits of `each` commands by frame through `last`, whose log rows go
+    /// to `decided_v1` once `kept` later commands executed. Returns the segments
+    /// each job wrote.
+    fn by_frame(
+        now: &mut Beside,
+        commands: std::ops::RangeInclusive<u64>,
+        kept: u64,
+    ) -> Vec<usize> {
+        const EACH: u64 = 5;
+        let mut wrote = Vec::new();
+        for last in commands.step_by(EACH as usize) {
+            let executed = |at| (1, at, Some(vec![at as u8; 20]));
+            let mut rows: Vec<_> = (last..last + EACH).map(executed).collect();
+            let moves = last.checked_sub(kept).filter(|first| *first > 0);
+            rows.extend(moves.map(|first| (2, first, Some(vec![last as u8; 90]))));
+            now.commit_with(&rows, moves.map(|first| log_row(1, first + EACH - 1)));
+            if let Some(job) = now.map.due() {
+                let done = job.run().unwrap();
+                wrote.push(done.segments());
+                now.map.install(done).unwrap();
+            }
+        }
+        wrote
+    }
+
+    /// A frame log's rows come to executed history long after their commands
+    /// executed. No segment is cut before they are there, so none is written
+    /// again for them.
+    #[test]
+    fn a_segment_waits_for_a_frame_logs_rows() {
+        let (cut, kept) = (50, 200);
+        let files = Arc::new(history::MemorySegments::default());
+        let mark = coord_types::identity::Digest32([3; 32]);
+        let store = history::SegmentStore::cut_at(files, mark, cut);
+        let over = history::Segments::in_store(store);
+        let mut now = Beside {
+            map: RecoveryMap::at(0).over_history(over, &[]).unwrap(),
+            table: RecoveryMap::at(0),
+        };
+        now.commit_with(&[], Some(log_row(1, 0)));
+        let wrote = by_frame(&mut now, 1..=2000, kept);
+        assert!(wrote.len() > 30, "{wrote:?}");
+        assert!(wrote.iter().all(|segments| *segments == 1), "{wrote:?}");
+        now.check_all();
+        // What waits is the rows kept, and under a segment's worth beside them.
+        now.map.write_due().unwrap();
+        let waits = now.map.history().len_of(1) as u64;
+        assert!((kept..kept + cut).contains(&waits), "{waits}");
+
+        // An older epoch's log says nothing of this one, and a log that is gone
+        // holds nothing back.
+        now.commit_with(&[], Some(log_row(2, 0)));
+        now.map.write_due().unwrap();
+        assert_eq!(now.map.history().len_of(1) as u64, waits);
+        now.commit_with(&[], Some(log_row(1, 2000)));
+        assert!(now.map.due().is_none());
+        let gone = StoreUpdate {
+            value: None,
+            ..log_row(2, 0)
+        };
+        now.commit_with(&[], Some(gone));
+        now.map.write_due().unwrap();
+        assert!((now.map.history().len_of(1) as u64) < cut);
+        now.check_all();
+    }
+
+    /// A log that stopped moving, as when the ballots after it decide by command,
+    /// keeps so many positions in memory and no more, nor bytes.
+    #[test]
+    fn a_frame_log_that_stopped_does_not_hold_history_in_memory() {
+        let most = 2 * coord_consensus::frames::machine::KEEP as u64;
+        for (commands, size) in [(most + 500, 10), (600, 100_000)] {
+            let files = Arc::new(history::MemorySegments::default());
+            let mark = coord_types::identity::Digest32([4; 32]);
+            let store = history::SegmentStore::cut_at(files, mark, 100);
+            let over = history::Segments::in_store(store);
+            let mut map = RecoveryMap::at(0).over_history(over, &[]).unwrap();
+            map.put(
+                Collection::ProtocolV1.id(),
+                &log_row(1, 10).key,
+                log_row(1, 10).value.as_deref(),
+            );
+            for at in 1..=commands {
+                map.history.put(1, at, Some(&[1]));
+                map.history.put(0, at, Some(&vec![at as u8; size]));
+                map.write_due().unwrap();
+                assert!(map.history().len_of(1) as u64 <= most + 100, "{at}");
+                assert!(map.history().bytes() < 5 * history::SEGMENT_BYTES, "{at}");
+            }
+            assert!(map.history().segments().len() > 1);
         }
     }
 
