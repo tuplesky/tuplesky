@@ -3147,6 +3147,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The rule, its evidence and the libraries. Not in it: who asks for the end, how a checkpoint gets to the next voters, and who starts them, which `coordd` has for neither kind of ballot.
 
+<a id="task-d197"></a>
+### task-d197: TIP-0003 F5: a feature turns frame ballots on
+
+**Prerequisites:** task-d196, task-d99.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f5-notes.md#the-feature).
+
+**Why.** Only a build made to measure could decide by frame, since a domain couldn't be kept that way. Now it can.
+
+**Implement.** `Feature::FrameLog` and its prepare marker, which rest on `BatchedRound`. A leader whose store has it active campaigns once more and leads a frame ballot. A voter takes part once it has prepared. The leader activates a feature only once every voter has answered that feature's own prepare. `coordd` opens a store that has a frame log if it names the feature or the marker. The measured build and `COORDD_FRAMES_AFTER` go.
+
+**Acceptance:** `coordctl feature activate frame-log` takes a running domain to frame ballots with no restart, and is refused before what it rests on. What was written before is read after, through restarts of one voter and of all. A backup of such a domain restores every voter of another. The kill test, on real disks and on LazyFS, kills by command, through the switch and by frame. Jepsen passes with the activation under load.
+
+**Review boundary:** The feature, the driver's count of answers and `coordd`. Not in it: the feature on by default for new domains, which is F6.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

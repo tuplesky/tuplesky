@@ -178,7 +178,9 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 **What the feature needs,** carried over from the batching rule's Section 10.7:
 - **`FrameLog` requires `BatchedRound`, which requires `AnswerOnRelease` (R8).** A frame ballot sends no per-command votes, so a collector that counts them would never answer.
 - **Every decoder is listed by role (R9),** in F2's change. Task-d99 counts voters, not frontends, so F2 says for each new kind who reads it, and activation waits for each role on that list. It is voters alone ([F2's notes](tip-0003-f2-notes.md#who-reads-what)).
-- **A build knows the feature only from the change that completes F5.** Activation is one-way, and until then a domain can neither trim nor change voters. The simulator, the tests and the measured builds turn it on by themselves.
+- **A build knows the feature only from the change that completes F5.** Activation is one-way, and before that a domain could neither trim nor change voters.
+- **A voter takes part once it has prepared.** Its store then has the marker that no build without the feature opens. Before that it says nothing to a frame candidate and takes no frame ballot's Sync. Every voter has prepared before any store has the feature active, so no candidate waits for that ([F5's notes](tip-0003-f5-notes.md#the-feature)).
+- **A new domain starts by command too,** also if its genesis names the feature. Its first leader goes over at once, so there is one way in.
 - **The name:** in Section 10.7 `FrameLog` was the dark step and `FrameDecision` the one that decides. Here there is one feature, and it decides.
 
 **There is no ordered switch, and none is needed.** Each store turns a feature on at its own time ([design](design/tuplesky-design.md), "No ordered switch"), so a candidate that has not yet done so may come after a frame ballot. The newest label among its majority's reports says what it does:
@@ -239,7 +241,7 @@ Each has its own changes and notes file. No phase starts paid runs.
 | **F5** | Storage: executed history cut from frames, checkpoints, reinstall. A change of voters | A domain can trim, reinstall and change voters in frame ballots |
 | **F6** | Milestone 2's full reading, on two CPU models, then the feature on by default for new domains | The milestone's target |
 
-**Until F5,** a domain in frame ballots refuses a change of voters, and no released build knows the feature (Section 7).
+**No released build before F5** knows the feature (Section 7).
 
 ### The F3 gate
 
