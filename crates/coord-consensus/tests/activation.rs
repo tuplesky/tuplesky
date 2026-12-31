@@ -18165,3 +18165,165 @@ fn a_voter_on_its_way_promises_another_ballot() {
     }
     domain.all_follow(2, ballot(3, 2), 12, 20);
 }
+
+/// What a per-command voter says beside its pages.
+fn of_commands(to: Ballot, from: u8, label: Ballot, executed: u64) -> ProtocolMessage {
+    ProtocolMessage::FrameLog(FrameMessage::Report {
+        ballot: to,
+        replica: r(from),
+        store: coord_types::ids::StoreInstanceId([from; 16]),
+        label,
+        executed: ExecutionPosition::new(executed).unwrap(),
+        log: None,
+    })
+}
+
+impl Chained {
+    fn hears(&mut self, i: u8, from: u8, message: ProtocolMessage) {
+        let effects = self.voter(i).step(peer_event(r(from), message));
+        self.take(i, effects);
+    }
+}
+
+/// Voters 1 and 2 accepted 13 to 20, so they are decided. Voter 0 alone installed an
+/// older frame ballot with them, and voter 2 alone a newer ballot by command. The
+/// candidate has voter 2's position without its pages, and voter 0's log. It counts
+/// voter 0 and itself, whose newest label is the log's: it goes by that log, and never
+/// by voter 0's empty report.
+#[test]
+fn a_newer_label_without_its_pages_is_not_counted() {
+    let to = ballot(5, 1);
+    for leads in [true, false] {
+        for log_last in [true, false] {
+            let mut domain = Chained::new([(20, 12), (20, 12), (20, 12)]);
+            domain.held = vec![0, 1, 2];
+            domain.voter(1).set_leads_by_frame(leads);
+            domain.campaign(1, to);
+            domain.sent.clear();
+            let mut said = [
+                (2, of_commands(to, 2, ballot(4, 2), 12)),
+                (0, of_a_log(to, 0, ballot(3, 0), 12, 12)),
+            ];
+            if !log_last {
+                said.swap(0, 1);
+            }
+            for (from, message) in said {
+                domain.hears(1, from, message);
+            }
+            assert!(domain.voter(1).won().is_none());
+            let step = domain.voter(1).take_frame_step();
+            let Some(FrameStep::Follow { start, reports, .. }) = &step else {
+                panic!("{step:?} {:?}", domain.voter(1).take_rejections());
+            };
+            let from: Vec<_> = reports.iter().map(|(from, _, _)| *from).collect();
+            assert_eq!((start.position.get(), from), (12, vec![r(0)]));
+            domain.run();
+            assert_eq!(domain.syncs, 0);
+        }
+    }
+}
+
+/// The frame machine selects at the first majority, itself in it, so the report with
+/// the log comes before one of a lower voter without it.
+#[test]
+fn the_report_with_the_log_comes_first() {
+    let to = ballot(5, 1);
+    let mut domain = Chained::new([(20, 20), (20, 9), (20, 20)]);
+    domain.held = vec![1];
+    domain.campaign(1, to);
+    domain.sent.clear();
+    domain.hears(1, 0, of_commands(to, 0, ballot(1, 0), 20));
+    domain.hears(1, 2, of_a_log(to, 2, ballot(3, 2), 12, 20));
+    assert_eq!(domain.voter(1).take_frame_step(), None, "it is behind");
+    domain.held.clear();
+    for _ in 0..3 {
+        domain.tick(1);
+    }
+    let step = domain.voter(1).take_frame_step();
+    let Some(FrameStep::Follow { reports, .. }) = &step else {
+        panic!("{step:?} {:?}", domain.voter(1).take_rejections());
+    };
+    let from: Vec<_> = reports.iter().map(|(from, _, _)| *from).collect();
+    assert_eq!(from, [r(2), r(0)]);
+}
+
+/// A candidate that would lead by command heard of a log, and lacks how far another
+/// voter executed: it asks that voter again too.
+#[test]
+fn a_candidate_that_heard_of_a_log_asks_for_a_lost_position() {
+    let to = ballot(5, 1);
+    let mut domain = Chained::new([(20, 12), (20, 9), (20, 20)]);
+    domain.held = vec![0, 1];
+    domain.voter(1).set_leads_by_frame(false);
+    domain.voter(0).set_frame_reports(false);
+    domain.voters[2] = None;
+    domain.campaign(1, to);
+    domain.sent.retain(|(_, to, _)| *to == 0);
+    domain.hears(1, 2, of_a_log(to, 2, ballot(3, 2), 12, 20));
+    domain.run();
+    let asks = |domain: &mut Chained| {
+        let effects = domain.voter(1).request_report_pages();
+        sent_to(&effects, r(0))
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::ReportPageRequest { .. }))
+    };
+    assert!(asks(&mut domain));
+    domain.hears(1, 0, of_commands(to, 0, ballot(1, 0), 12));
+    assert!(!asks(&mut domain));
+}
+
+/// It executes more after its log was laid out: the log it gives starts after that,
+/// without it. Then the campaign came to its step, and what is said later makes no
+/// other.
+#[test]
+fn a_step_is_current_and_given_once() {
+    let mut domain = Chained::new([(20, 12), (20, 12), (20, 12)]);
+    domain.held = vec![0, 1, 2];
+    let to = ballot(2, 1);
+    domain.campaign(1, to);
+    domain.run();
+    let next = domain.voter(1).next_executable().unwrap();
+    assert_eq!(next, domain.commands[12].0);
+    let done = AppliedOutcome {
+        position: ExecutionPosition::new(13).unwrap(),
+        revision: None,
+        result_digest: Digest32(next.0.0),
+        response: Vec::new(),
+    };
+    let more = domain.voter(1).applied(next, &done).unwrap();
+    domain.take(1, more);
+    let step = domain.voter(1).take_frame_step();
+    let Some(FrameStep::First { start, entries, .. }) = &step else {
+        panic!("{step:?} {:?}", domain.voter(1).take_rejections());
+    };
+    assert_eq!((start.get(), entries), (13, &domain.log(14..=20)));
+    for from in [0, 2] {
+        domain.hears(1, from, of_commands(to, from, ballot(1, 0), 12));
+        domain.tick(1);
+        assert_eq!(domain.voter(1).take_frame_step(), None);
+    }
+    assert!(domain.voter(1).won().is_none() && domain.syncs == 0);
+}
+
+/// A Sync by command that was bound before a crash goes out again, whatever this
+/// voter's later campaigns lead by.
+#[test]
+fn a_bound_sync_is_sent_again_with_the_feature_on() {
+    for leads in [false, true] {
+        let mut domain = Chained::new([(20, 20), (20, 20), (20, 20)]);
+        let to = ballot(1, 1);
+        domain.voters[1] = Some(chained_voter(1, to, &domain.commands.clone(), 20, 20));
+        domain.voter(1).set_leads_by_frame(leads);
+        let decision = SyncDecision {
+            ballot: to,
+            source_ballot: ballot(1, 0),
+            entries: BTreeMap::new(),
+            reproposed: BTreeSet::new(),
+            counted: Default::default(),
+            nothing: Default::default(),
+        };
+        let effects = domain.voter(1).resume_campaign(decision);
+        domain.take(1, effects);
+        assert!(domain.syncs > 0, "{leads}");
+    }
+}

@@ -128,8 +128,16 @@ reports say and one for leading by frame. Nothing sets them yet.
   executes it, and a selection made in between would not name those commits. The layout
   refuses such a state (`Waiting`), so the order is not left to luck.
 - **A voter in a frame ballot counts as one that reports nothing,** at its label, and what
-  it executed is pulled. That holds only where a newer per-command ballot is reported too.
-  If its label is the newest, the candidate goes by its log.
+  it executed is pulled. That holds only where the selection counts the report of a newer
+  per-command ballot. If its label is the newest, the candidate goes by its log.
+- **The labels it heard are not the labels it counts.** A voter's position can come without
+  its pages, or its report can be set aside. The first version took that voter's newer label
+  for its answer, then selected without it. The frame voter's empty report was the newest
+  that was left, and what a majority had accepted before was lost. So the source of the
+  selection is checked. If it is a frame ballot, the candidate goes by its log, and leaves
+  out the voters with newer labels.
+- **It can execute more after the log is laid out.** The log is then laid out again when the
+  step is taken. A campaign gives one step.
 - **It drops no reporter.** If the one furthest ahead is lost, the next campaign has a new
   ballot, which that voter doesn't answer. So the verified set of answers stays as it was.
 - **A step is for one promise.** A higher ballot can come between the selection and the
