@@ -145,7 +145,7 @@ const fn knobs(row: u8) -> Knobs {
         },
         // A frame ballot that one voter alone is in, which then comes back.
         3 => Knobs {
-            alone: 300_000,
+            alone: MILLION,
             campaign: 2_500,
             admit: 80_000,
             commands: 100,
@@ -154,8 +154,8 @@ const fn knobs(row: u8) -> Knobs {
         // The same, and it crashes on its way out of its log: before it is in another
         // ballot, or before the log's rows are gone.
         4 => Knobs {
-            alone: 300_000,
-            parked_crash: 60_000,
+            alone: 600_000,
+            parked_crash: 8_000,
             campaign: 2_500,
             crash: 1_500,
             admit: 80_000,
@@ -1489,7 +1489,7 @@ impl Sim {
                 break;
             };
             self.hear_written(v, written);
-            if self.knobs.parked_crash > 0 && self.has_left_rows(v) && self.rng.chance(300_000) {
+            if self.knobs.parked_crash > 0 && self.has_left_rows(v) && self.rng.chance(600_000) {
                 self.stop(v);
                 return;
             }
@@ -2147,8 +2147,9 @@ fn follower_votes(v: usize, follower: &Follower, updates: &[StoreUpdate]) -> Vec
     updates.iter().filter_map(vote).collect()
 }
 
+/// Enough that what a row is for happens in it, but for a part of row 7.
 fn seeds() -> u64 {
-    std::env::var("SWITCH_SIM_SEEDS").map_or(40, |n| n.parse().unwrap())
+    std::env::var("SWITCH_SIM_SEEDS").map_or(100, |n| n.parse().unwrap())
 }
 
 /// The row at three and five voters. What it is for must have happened.
