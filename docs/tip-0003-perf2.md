@@ -88,6 +88,7 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 13. **The end of a configuration** is one of the service's own commands, and the last one of the configuration's log. It names the next configuration.
     - A leader proposes nothing after it. A follower takes nothing ahead after it: neither after one in its accepted log nor after one in its tail.
     - It is decided as any command is. Until then it can be lost with its ballot, and the log goes on with others.
+    - Only a frame ballot orders it. If a voter leaves the log for a ballot by command ([Section 7](#7-starting-it-in-a-running-domain)), the end stays there: no majority installed that log, so it was not decided. The voter neither reports it nor takes it along, as it does the other commands.
     - A leader whose log has it answers no reads. The next configuration may write once it is decided, and this one doesn't hear of that.
     - An entry says that it is the end by its admission, which no other command's can be. So names and digests are enough to know that a log has ended.
 
@@ -185,7 +186,7 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 - **A frame ballot:** it selects by rule 8 and leads a frame ballot itself, active in its store or not. Every voter supports it by then.
 - **A per-command ballot:** it selects by today's rules. From a reporter with an older label, it takes as decided:
   - if that label is a per-command ballot, its records at COMMIT, executed or not, as today's source rule takes them (task-d12). The rest of what it reports is proposed again, as now;
-  - if that label is a frame ballot, what it executed. No majority installed that ballot, so nothing else in its log was decided there. The rest of its log is proposed again if the selection has it: it can have been decided before, by votes that rest on this voter's copy of the payload, and only the log still has that copy.
+  - if that label is a frame ballot, what it executed. No majority installed that ballot, so nothing else in its log was decided there. The rest of its log is proposed again if the selection has it: it can have been decided before, by votes that rest on this voter's copy of the payload, and only the log still has that copy. An end of the configuration is not (rule 13).
 
 So a per-command ballot can only follow a frame ballot that no majority installed. If a majority had, the candidate would have met one of its voters, or a later ballot that did, and led by frame. A ballot that no majority installed decided nothing, so nothing is lost by passing over it.
 

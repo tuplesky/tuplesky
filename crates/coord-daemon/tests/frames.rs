@@ -7,7 +7,7 @@ use coord_checkpoint::{CheckpointOrigin, LogEnd, SharedCheckpointV1};
 use coord_collector::wire::{
     ReadV1, SubmitV1, decode_evidence, decode_read_answer, decode_release, read_frame, submit_frame,
 };
-use coord_collector::{KIND_EVIDENCE, KIND_RELEASE, MonotonicMillis, ReadOutcomeV1};
+use coord_collector::{KIND_EVIDENCE, KIND_RELEASE, MonotonicMillis, ReadOutcomeV1, ReadRefusal};
 use coord_consensus::frames::machine::Limits;
 use coord_consensus::frames::replica::{Replica, ReplicaConfig, start_of};
 use coord_consensus::frames::rows::{EntriesRowV1, LogRowV1};
@@ -286,7 +286,7 @@ fn submission(sequence: u64, relayed: bool) -> Frame {
 }
 
 /// The service's own command that ends the configuration.
-fn end_frame(end: Transition) -> Vec<u8> {
+fn end_frame(end: Transition, ack_through: u64) -> Vec<u8> {
     let Transition { from, to, subject } = end;
     let mut logical = LogicalRequest::new(
         NS,
@@ -298,7 +298,7 @@ fn end_frame(end: Transition) -> Vec<u8> {
         client_instance_id: ClientInstanceId([0; 16]),
         ..retry_key(to.get())
     };
-    let request = RequestV1::new(key, &logical, 0, 0).unwrap();
+    let request = RequestV1::new(key, &logical, 0, ack_through).unwrap();
     MessageV1::Request(request).encode().unwrap()
 }
 
@@ -586,8 +586,14 @@ impl Cluster {
 
     /// Voter `i` is asked to end its configuration for `end`.
     fn end(&mut self, i: usize, end: Transition) {
-        let out = self.voters[i].propose_service(&end_frame(end));
+        let out = self.voters[i].propose_service(&end_frame(end, 0));
         self.carry(i, out.expect("driven"));
+    }
+
+    /// Whether the voter's log has its configuration's end, decided or not.
+    fn is_ended(&self, i: usize) -> bool {
+        let machine = self.voters[i].node().machine();
+        matches!(machine, Machine::Frame(replica) if replica.is_ended())
     }
 
     /// What the voter's store says of its configuration's end.
@@ -2388,6 +2394,10 @@ fn a_configuration_ends_with_the_last_command_of_its_log() {
             ..to_epoch(3)
         },
     );
+    // Its entry would not say that it acknowledges a request.
+    let out = w.voters[0].propose_service(&end_frame(to_epoch(2), 1));
+    w.carry(0, out.expect("driven"));
+    assert!(!w.is_ended(0));
     w.settle();
     assert_eq!(w.executed(0).len(), 12);
     assert!(ALL.iter().all(|i| w.log_end(*i).is_none()));
@@ -2417,15 +2427,13 @@ fn a_configuration_ends_with_the_last_command_of_its_log() {
     w.same_state();
     assert!((13..=15).all(|n| !w.released.contains_key(&command(n))));
 
-    // The next configuration may have written since, so this one answers no read.
-    w.read_at_leader(1);
+    // The next configuration may have written since, so this one answers no read. The
+    // read is of a request that nobody has seen, which the leader answered before.
+    w.read_at_leader(20);
     w.settle();
     w.pump();
-    assert!(
-        matches!(w.reads[..], [ReadOutcomeV1::Refused { .. }]),
-        "{:?}",
-        w.reads
-    );
+    let reason = ReadRefusal::NotLeading;
+    assert_eq!(w.reads, [ReadOutcomeV1::Refused { reason }]);
 
     // Nor does it go on after a restart, or with another leader.
     for i in ALL {
@@ -2440,6 +2448,85 @@ fn a_configuration_ends_with_the_last_command_of_its_log() {
     for i in ALL {
         assert_eq!(w.log_end(i), Some(end), "voter {i}");
         assert_eq!(w.executed(i).len(), 13, "voter {i}");
+    }
+}
+
+/// Rule 13, for a domain on its way to its first frame ballot. The end in a log that no
+/// majority installed was not decided, and stays there when its voter leaves that log:
+/// in a ballot by command, or in another first frame ballot, others would come after it.
+#[test]
+fn an_end_that_was_not_decided_stays_in_its_log() {
+    for (by_frame, reports, restarts) in [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let mut w = bound_alone();
+        w.end(1, to_epoch(2));
+        w.flush(1);
+        w.peers.clear();
+        assert!(w.is_ended(1));
+        if restarts {
+            w.restart(1);
+            assert!(w.is_ended(1));
+        }
+        if !reports {
+            // It leaves its log for the others' ballot, and then votes in the next one.
+            w.down = None;
+            let sent = w.voters[2].welcome(r(1));
+            w.carry(2, sent);
+            w.repair();
+            assert!(!w.voters[1].node().by_frame());
+            if restarts {
+                w.restart(1);
+            }
+        }
+        // It's one of the two that the candidate counts.
+        w.down = Some(2);
+        leads_by_frame(&mut w, 0, by_frame);
+        w.campaign(0);
+        w.repair();
+        assert!(w.voters[0].leads());
+        assert_eq!(w.voters[0].node().by_frame(), by_frame);
+        catch_up(&mut w, 1, 0);
+        w.repair();
+        for sequence in 9..=12 {
+            w.submit(sequence, &[0, 1], false);
+            w.settle();
+        }
+        w.down = None;
+        w.repair();
+        catch_up(&mut w, 2, 0);
+        for i in ALL {
+            assert_eq!(w.executed(i), w.executed(0), "voter {i}");
+            // Only voter 1 has the fourth, and what it reports it doesn't lose.
+            assert_eq!(w.executed(i).len(), 12, "voter {i}");
+            assert_eq!(w.log_end(i), None, "voter {i}");
+            assert!(!w.is_ended(i), "voter {i}");
+        }
+
+        // The same end can still be ordered, where nothing comes after it.
+        for i in ALL {
+            leads_by_frame(&mut w, i, true);
+        }
+        w.campaign(0);
+        w.repair();
+        all_by_frame(&w, 0);
+        w.end(0, to_epoch(2));
+        w.submit(13, &ALL, false);
+        w.repair();
+        let end = w.log_end(0).expect("it ended");
+        assert_eq!(end.transition(), to_epoch(2));
+        for i in ALL {
+            assert_eq!(w.log_end(i), Some(end), "voter {i}");
+            assert_eq!(w.executed(i).len(), 13, "voter {i}");
+        }
+        w.same_state();
     }
 }
 

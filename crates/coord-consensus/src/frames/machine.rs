@@ -1916,6 +1916,10 @@ impl Machine {
     /// votes that rest on the payload that this voter has. Without that payload in some
     /// report the candidate could decide it as nothing (task-d121). So it reports what it
     /// did not execute, as a voter by command has what it took in and no more.
+    ///
+    /// The end of the configuration stays in its log. Only a frame ballot orders one, so
+    /// it was not decided before either, and a ballot by command would execute it among
+    /// others (rule 13).
     pub(crate) fn report_by_command(
         &self,
         ballot: Ballot,
@@ -1927,7 +1931,8 @@ impl Machine {
             .saturating_sub(self.gone());
         let entries = self.entries().iter().zip(self.names()).skip(from);
         let entry = |(entry, name): (&LogEntry, &Entry)| {
-            matches!(entry, LogEntry::Command(_)).then(|| ReportEntry {
+            let goes = matches!(entry, LogEntry::Command(_)) && !name.is_end();
+            goes.then(|| ReportEntry {
                 command: name.command,
                 phase: Phase::PreAccept,
                 deps: Vec::new(),
@@ -1947,16 +1952,17 @@ impl Machine {
         }
     }
 
-    /// The payloads of its log after `executed`.
+    /// The payloads of its log after `executed` that a voter takes along when it goes on
+    /// by command: those of the commands that it reports then.
     pub(crate) fn payloads_after(&self, executed: ExecutionPosition) -> Vec<PayloadRecordV1> {
         let from = self
             .index(executed)
             .unwrap_or(0)
             .saturating_sub(self.gone());
-        let entries = self.entries().iter().skip(from);
-        let payload = |entry: &LogEntry| match entry {
-            LogEntry::Command(payload) => Some(payload.clone()),
-            LogEntry::Nothing(_) => None,
+        let entries = self.entries().iter().zip(self.names()).skip(from);
+        let payload = |(entry, name): (&LogEntry, &Entry)| match entry {
+            LogEntry::Command(payload) if !name.is_end() => Some(payload.clone()),
+            _ => None,
         };
         entries.filter_map(payload).collect()
     }
