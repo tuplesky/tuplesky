@@ -2398,7 +2398,7 @@ mod frames_after_tests {
     /// A value that no clock reaches is refused like one that is no number.
     #[test]
     fn a_switch_time_is_a_number_of_seconds_that_the_clock_reaches() {
-        let minute = std::time::Duration::from_mins(1);
+        let minute = std::time::Duration::from_secs(60);
         assert_eq!(seconds_from_now("60"), Ok(minute));
         for bad in ["", "-1", "1.5", "18446744073709551615"] {
             assert!(seconds_from_now(bad).is_err(), "{bad}");
