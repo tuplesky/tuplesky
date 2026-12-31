@@ -143,6 +143,14 @@ pr = [506]
 weekly = [506, 562, 594]
 fired = ["donor_crashes", "staged"]
 
+[[row]]
+row = 25
+what = "the configuration ends, its leader crashed or cut off"
+steps = 400
+pr = [9]
+weekly = [9, 11, 26]
+fired = ["ends", "refused", "deposes"]
+
 [[mutant]]
 name = "ack-before-durable"
 what = "a follower acknowledges what its journal has not"
@@ -218,3 +226,38 @@ new = '''
 row = 9
 steps = 400
 seed = 2
+
+[[mutant]]
+name = "goes-on-after-the-end"
+what = "a voter does not see that its log has come to its configuration's end"
+file = "crates/coord-consensus/src/frames.rs"
+old = '''
+            kept => self.entries.at(kept - 1).is_end(),'''
+new = '''
+            _ => false,'''
+row = 25
+steps = 400
+seed = 1
+
+[[mutant]]
+name = "ahead-after-the-end"
+what = "a follower votes ahead for what comes after its configuration's end"
+file = "crates/coord-consensus/src/frames/voter.rs"
+old = '''
+        if self.log.is_ended() {
+            return Err(Refusal::Ended);
+        }
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
+        self.log.push(entry);
+        let end = self.log.len();'''
+new = '''
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
+        self.log.push(entry);
+        let end = self.log.len();'''
+row = 25
+steps = 400
+seed = 26

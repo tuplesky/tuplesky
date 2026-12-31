@@ -45,6 +45,9 @@ class Trace:
         if ends and ends != [len(rest) - 1]:
             raise Unsupported("a line after the counters")
         self.end = rest.pop()["end"] if ends else None
+        # The commands that end the configuration, each named before a line has it.
+        self.ending = [line["ending"] for line in rest if "ending" in line]
+        rest = [line for line in rest if "ending" not in line]
         self.lines = rest
         self.restarts = sum(line["e"] == "boot" for line in rest)
         numbers = {0}
@@ -91,7 +94,8 @@ def write_run(trace: Trace, work: Path) -> None:
         state[line["v"]] = line["o"]
     (work / "FrameTraceRun.tla").write_text(
         "----------------------------- MODULE FrameTraceRun -----------------------------\n"
-        "EXTENDS FrameTrace\n\nTheTrace ==\n  <<\n    " + ",\n    ".join(body) + "\n  >>\n"
+        "EXTENDS FrameTrace\n\nTheEnds == {" + ", ".join(map(str, trace.ending)) + "}\n\n"
+        "TheTrace ==\n  <<\n    " + ",\n    ".join(body) + "\n  >>\n"
         "================================================================================\n"
     )
     commands = ", ".join(map(str, range(1, max(trace.commands, 1) + 1)))
@@ -105,6 +109,7 @@ def write_run(trace: Trace, work: Path) -> None:
         '    Learning = "any"\n'
         '    ReadAt = "none"\n'
         "    Broken = {}\n"
+        "    Ends <- TheEnds\n"
         "    Trace <- TheTrace\n"
         "INIT TraceInit\n"
         "NEXT TraceNext\n"

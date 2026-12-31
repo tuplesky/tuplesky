@@ -2108,6 +2108,46 @@ minutes = 5
 expect = "violates:Safety"
 
 [[check]]
+name = "frame-end"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-end.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
+name = "frame-end-proposes"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-end-proposes.cfg"
+parallel = true
+minutes = 5
+expect = "violates:NothingAfterEnd"
+
+[[check]]
+name = "frame-end-tail"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-end-tail.cfg"
+parallel = true
+minutes = 5
+expect = "violates:NothingAfterEnd"
+
+[[check]]
+name = "frame-end-answers"
+set = "pr"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-end-answers.cfg"
+parallel = true
+minutes = 5
+expect = "violates:ReadsBeforeEnd"
+
+[[check]]
 name = "frame-start-digest"
 set = "pr"
 tool = "tlc"
@@ -2215,6 +2255,16 @@ set = "weekly"
 tool = "tlc"
 module = "FrameLogMC"
 config = "bounds/frame-reads-end.cfg"
+parallel = true
+minutes = 20
+expect = "holds"
+
+[[check]]
+name = "frame-end-reads"
+set = "weekly"
+tool = "tlc"
+module = "FrameLogMC"
+config = "bounds/frame-end-reads.cfg"
 parallel = true
 minutes = 20
 expect = "holds"
