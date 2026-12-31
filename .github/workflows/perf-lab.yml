@@ -13,7 +13,7 @@ on:
     inputs:
       base:
         description: "The build to compare the head with"
-        default: "v0.1.0-alpha.2"
+        default: "57c51187ddb082cf9a6c979652a7ce8a885e8ab8" # v0.1.0-alpha.2
       rounds:
         description: "Rounds of every side at each condition"
         default: "3"
@@ -34,7 +34,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   ETCD_VERSION: "3.7.5"
-  BASE: ${{ inputs.base || 'v0.1.0-alpha.2' }}
+  # v0.1.0-alpha.2, by its commit: a fork has no tags.
+  BASE: ${{ inputs.base || '57c51187ddb082cf9a6c979652a7ce8a885e8ab8' }}
   ROUNDS: ${{ inputs.rounds || '3' }}
 
 jobs:
@@ -143,7 +144,7 @@ jobs:
               --server-cpus 0-2 --client-cpus 3 \
               --side "alpha2=$bin/base" --side "head@runtime.worker_threads=0=$bin/head" \
               --side "head-pgo@runtime.worker_threads=0=$bin/head-pgo" --side "etcd=$bin/etcd" "$@" \
-              || { echo "$name did not finish"; failed=1; }
+              || { echo "$name has a round without a reading"; failed=1; }
             { echo "### ${{ matrix.limit }}: $name — $MODEL"; echo; cat "$RUNNER_TEMP/lab/$name/table.md" || true; echo; } \
               | tee -a "$RUNNER_TEMP/lab/summary.md" >> "$GITHUB_STEP_SUMMARY"
           }
