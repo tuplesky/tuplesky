@@ -25,7 +25,8 @@ use coord_storage::lowering::{DurableMeta, ExecutionFrontier};
 use coord_storage::policy::{bootstrap_session, rule_update};
 use coord_storage_redb::{Generation, OpenOptions, StoreIdentity};
 use coord_store_api::engine::{
-    EngineError, LocalEngine, OrderedRead, RowPage, ScanRequest, SnapshotSource, WriteTxn,
+    CollectionId, EngineError, LocalEngine, OrderedRead, RowPage, ScanRequest, SnapshotSource,
+    WriteTxn,
 };
 use coord_store_api::envelope::AppliedStamp;
 use coord_store_api::registry::{Collection, meta_fields};
@@ -1504,6 +1505,49 @@ fn an_artifact_does_not_tell_how_a_command_was_decided() {
             assert!(counted >= carried, "{learned:?}: {counted} < {carried}");
         }
     }
+}
+
+/// A view that counts what is asked of it.
+struct Counted<'a, V>(&'a V, std::cell::Cell<usize>);
+
+impl<V: OrderedRead> OrderedRead for Counted<'_, V> {
+    fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
+        self.1.set(self.1.get() + 1);
+        self.0.get(collection, key)
+    }
+
+    fn scan_page(
+        &self,
+        collection: CollectionId,
+        request: &ScanRequest,
+    ) -> Result<RowPage, EngineError> {
+        self.1.set(self.1.get() + 1);
+        self.0.scan_page(collection, request)
+    }
+}
+
+/// What `payload_v1` has isn't looked for in a log, one command at a time, by the count
+/// any more than by the export.
+#[test]
+fn the_count_looks_in_a_log_for_what_only_it_has() {
+    let limits = ExportLimits::default();
+    let asked = |learned: Learned| {
+        let engine = nine_executed(learned);
+        let view = engine.reader().snapshot().unwrap();
+        let counted = Counted(&view, std::cell::Cell::new(0));
+        coord_checkpoint::export::common_state_bytes(&counted, u64::MAX, &limits).unwrap();
+        counted.1.get()
+    };
+    let none_of_the_log = asked(Learned::ByFrame {
+        moved: 2,
+        by_command: 9,
+    });
+    let no_log = asked(Learned::ByCommand);
+    // It finds that there is a log, and looks once for the nothing, which has no payload.
+    assert!(
+        none_of_the_log <= no_log + 8,
+        "{none_of_the_log} against {no_log}"
+    );
 }
 
 /// A command that a frame ballot decided is not in the artifact unless the store executed

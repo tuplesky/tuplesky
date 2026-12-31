@@ -1300,6 +1300,8 @@ impl Machine {
                 store: self.domain.store,
                 label: report.label,
                 executed: executed.position,
+                // A candidate that counts it goes by its log, which has what is decided.
+                heard: executed.position,
                 log: Some(LogReport {
                     start: self.domain.start,
                     accepted,

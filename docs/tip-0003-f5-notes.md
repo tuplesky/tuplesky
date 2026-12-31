@@ -204,14 +204,15 @@ Two things were wrong, and each is mended:
   command it was so already: there the ballot's Sync counts as soon as it is taken.
 - **A candidate gives up if its majority knows less than some voter executed.** What one
   voter executed was decided, so any majority has it. If none of theirs does, stores were
-  lost or were never the domain's. Voters say how far they executed in their reports and in
-  a frame ballot's Sync. The switch simulator fails if a sound domain ever comes to this:
-  it didn't in 36,000 runs.
+  lost or were never the domain's. Voters say how far they executed in their reports and
+  in a frame ballot's Sync. A report also passes on what its voter heard from others,
+  since the next candidate may never hear from the one that is ahead. The switch simulator
+  fails if a sound domain ever comes to this: it didn't in 36,000 runs.
 
-**What is left:** a voter remembers that in memory only. If every empty voter restarts while
-the restored one is down, they serve an empty state. By command they do so too, without a
-restart. The restore guide says now that such a majority serves after an election. It said
-that they couldn't.
+**What is left:** a voter remembers that in memory only. If every empty voter that heard
+it restarts while the restored one is down, they serve an empty state. By command they do
+so too, without a restart. The restore guide says now that such a majority serves after an
+election. It said that they couldn't.
 
 ### A voter that lacks much of the log
 

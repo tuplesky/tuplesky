@@ -265,22 +265,42 @@ impl Logged {
         }
         Ok(self.rows.pop_front())
     }
+
+    /// Adds the bytes of those through `last` to `bytes`, until it is above `stop_above`.
+    fn count<V: OrderedRead>(
+        &mut self,
+        view: &V,
+        last: ExecutionPosition,
+        stop_above: u64,
+        bytes: &mut u64,
+    ) -> Result<(), EngineError> {
+        while *bytes <= stop_above
+            && let Some(row) = self.next(view, last)?
+        {
+            *bytes += row.bytes() as u64;
+        }
+        Ok(())
+    }
 }
 
 /// The key and value bytes of every row in the collections an export
 /// reads, counted until they pass `stop_above`: a result above it is how
 /// far the count got, not the whole.
 ///
-/// Every row counts, a payload not yet executed as well, and one that both
-/// `payload_v1` and a frame log have counts twice, so the count is never less
-/// than what an export of the same view would carry; stopping early bounds its
-/// cost by `stop_above` rather than by the state.
+/// Every row counts, and with them the payloads that only a frame log has, so
+/// the count is never less than what an export of the same view would carry;
+/// stopping early bounds its cost by `stop_above` rather than by the state.
 pub fn common_state_bytes<V: OrderedRead>(
     view: &V,
     stop_above: u64,
     limits: &ExportLimits,
 ) -> Result<u64, ExportError> {
     let mut bytes = 0u64;
+    let mut logged = Logged::new(view)?;
+    let executed = match logged.logs.start() {
+        Some(_) => DurableMeta::read(view)?.frontier.execution_position,
+        None => ExecutionPosition::ZERO,
+    };
     for collection in Collection::ALL {
         if !collection.in_common_hash() {
             continue;
@@ -290,6 +310,15 @@ pub fn common_state_bytes<V: OrderedRead>(
             let page = view.scan_page(collection.id(), &request)?;
             for row in &page.rows {
                 bytes += (row.key.len() + row.value.len()) as u64;
+                if collection == Collection::PayloadV1 && executed > ExecutionPosition::ZERO {
+                    // What it has itself isn't looked for in a log.
+                    let position =
+                        codecs::position_of(&row.key).map_err(|_| corrupt(collection))?;
+                    let before = position.get().saturating_sub(1).min(executed.get());
+                    let before = ExecutionPosition::new(before).map_err(|_| corrupt(collection))?;
+                    logged.count(view, before, stop_above, &mut bytes)?;
+                    logged.pass(position);
+                }
             }
             if bytes > stop_above {
                 return Ok(bytes);
@@ -300,16 +329,7 @@ pub fn common_state_bytes<V: OrderedRead>(
             }
         }
     }
-    let mut logged = Logged::new(view)?;
-    if logged.logs.start().is_some() {
-        let executed = DurableMeta::read(view)?.frontier.execution_position;
-        while let Some(row) = logged.next(view, executed)? {
-            bytes += row.bytes() as u64;
-            if bytes > stop_above {
-                break;
-            }
-        }
-    }
+    logged.count(view, executed, stop_above, &mut bytes)?;
     Ok(bytes)
 }
 

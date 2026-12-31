@@ -1178,6 +1178,7 @@ fn a_counted_store_is_known_before_the_turn_ends() {
                 store,
                 label: ballot(),
                 executed: machine.executed_through(),
+                heard: machine.executed_through(),
                 log: None,
             });
             let from = PeerProvenance::from_local_voter(r(2), inc());
@@ -1413,6 +1414,10 @@ fn a_sync_on_its_way_is_refused_for_another_store() {
         assert!(w.deliver(), "no Sync came");
     }
     let ballot = held(&w).unwrap();
+    // It has a leader, though it is still in the ballot before.
+    let node = w.voters[0].node();
+    assert_ne!(node.machine().active(), ballot);
+    assert_eq!(node.synchronized(), ballot);
     w.peers.clear();
     let machine = w.voters[2].node().machine();
     let report = ProtocolMessage::FrameLog(FrameMessage::Report {
@@ -1425,6 +1430,7 @@ fn a_sync_on_its_way_is_refused_for_another_store() {
         store: StoreInstanceId([0x77; 16]),
         label: ballot,
         executed: machine.executed_through(),
+        heard: machine.executed_through(),
         log: None,
     });
     let from = PeerProvenance::from_local_voter(r(2), inc());
@@ -1692,19 +1698,7 @@ fn a_voter_that_executed_past_the_logs_start_has_the_same_state() {
 /// more than they two know of, so they are no majority of this domain (#512).
 #[test]
 fn empty_voters_do_not_go_on_without_what_another_executed() {
-    let mut w = Cluster::new_by_command();
-    for sequence in 1..=3 {
-        w.submit(sequence, &ALL, false);
-        w.settle();
-    }
-    for me in [1u8, 2] {
-        w.boots += 1;
-        let boot = BootId([w.boots; 16]);
-        let applier = journaled_applier(boot, r(me));
-        w.voters[usize::from(me)] = voter_by_command(me, boot, applier, true);
-    }
-    w.peers.clear();
-    w.serves_nothing = true;
+    let mut w = empties_beside_a_restored_one();
     leads_by_frame(&mut w, 0, true);
     w.repair();
     assert!(w.voters[0].leads() && w.voters[0].node().by_frame());
@@ -1733,6 +1727,97 @@ fn empty_voters_do_not_go_on_without_what_another_executed() {
     for i in [1, 2] {
         assert_eq!(w.voters[i].node().synchronized(), w.voters[0].ballot());
     }
+}
+
+/// Voter 0 starts from a checkpoint with three commands, and can serve them to nobody. The
+/// other two have empty stores.
+fn empties_beside_a_restored_one() -> Cluster {
+    let mut w = Cluster::new_by_command();
+    for sequence in 1..=3 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+    }
+    for me in 0..3u8 {
+        w.boots += 1;
+        let boot = BootId([w.boots; 16]);
+        let applier = match me {
+            0 => installed_applier(boot, r(me), w.voters[0].node().applier()),
+            _ => journaled_applier(boot, r(me)),
+        };
+        w.voters[usize::from(me)] = voter_by_command(me, boot, applier, true);
+    }
+    w.peers.clear();
+    w.serves_nothing = true;
+    w
+}
+
+/// An empty voter stood, and heard how far the restored one executed. That voter is gone,
+/// and the other empty one, which never heard from it, stands at a higher ballot. It hears
+/// it from the first, which also knows it still if it has to stand again itself (reviewer's
+/// case on #519).
+#[test]
+fn an_empty_voter_passes_on_what_another_executed() {
+    for restarts in [false, true] {
+        let mut w = empties_beside_a_restored_one();
+        leads_by_frame(&mut w, 1, true);
+        leads_by_frame(&mut w, 2, true);
+        w.campaign(1);
+        w.repair();
+        assert_eq!(w.leader(), None);
+        w.down = Some(0);
+        let stood = w.voters[1].node().machine().promised();
+        w.campaign(2);
+        if restarts {
+            while w.voters[1].node().machine().promised() == stood {
+                if !w.deliver() {
+                    w.flush(2);
+                }
+            }
+            w.restart(2);
+            leads_by_frame(&mut w, 2, true);
+            w.peers.clear();
+            w.campaign(1);
+        }
+        for round in 0..6 {
+            w.repair();
+            assert_eq!(w.leader(), None, "restarts {restarts}, round {round}");
+            w.campaign(1 + round % 2);
+        }
+        for i in [1, 2] {
+            assert!(w.executed(i).is_empty());
+        }
+    }
+}
+
+/// A voter by command has a frame ballot's Sync and not yet the log's commands. It is still
+/// by command, and has a leader: it doesn't stand against it.
+#[test]
+fn a_voter_on_its_way_into_a_frame_ballot_has_a_leader() {
+    let mut w = Cluster::new_by_command();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.down = Some(2);
+    w.submit(2, &[0, 1], false);
+    w.campaign(1);
+    w.repair();
+    assert!(w.voters[1].leads() && w.voters[1].node().by_frame());
+    w.down = None;
+    let ballot = w.voters[1].ballot();
+    for _ in 0..12 {
+        w.says_again();
+        ALL.iter().for_each(|i| w.flush(*i));
+        while !w.voters[2].node().is_crossing() && w.deliver() {
+            ALL.iter().for_each(|i| w.flush(*i));
+        }
+    }
+    w.peers.clear();
+    let node = w.voters[2].node();
+    assert!(node.is_crossing() && !node.by_frame());
+    assert_ne!(node.machine().active(), ballot);
+    assert_eq!(node.synchronized(), ballot);
+    w.repair();
+    assert_eq!(w.executed(2), w.executed(1));
+    assert_eq!(w.voters[2].ballot(), ballot);
 }
 
 /// A voter starts from another's state, past the start of the domain's log. It has every
@@ -1869,6 +1954,7 @@ fn hears_of_another_store(w: &mut Cluster, me: usize, number: u64) {
         store: StoreInstanceId([0x77; 16]),
         label: ballot(),
         executed: machine.executed_through(),
+        heard: machine.executed_through(),
         log: None,
     });
     let from = PeerProvenance::from_local_voter(r(2), inc());

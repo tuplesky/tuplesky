@@ -719,8 +719,9 @@ pub struct Follower {
     /// ([`Follower::cannot_back`]).
     unsupplied: Option<Ballot>,
     /// The highest position a voter ahead has named to this replica: one
-    /// that refused its campaign (task-d10), or a candidate it promised
-    /// (task-d33). It has that much history to fetch, and holds its
+    /// that refused its campaign (task-d10), a candidate it promised
+    /// (task-d33), or a voter that reported to a frame candidate, this one or
+    /// another that told it (#512). It has that much history to fetch, and holds its
     /// campaigns back while it fetches it ([`Self::held_behind`]). Not
     /// durable; a restart campaigns and is refused again.
     behind_voters: Option<ExecutionPosition>,
@@ -1700,16 +1701,13 @@ impl Follower {
         // The open campaign still waits for what a voter that it counts executed, and
         // that may serve it to nobody: it was restored, say. Another voter can lead.
         // So the campaign is held back, as for a voter that refused it.
-        let awaited = self.awaits_executed();
-        if let Some(needed) = awaited {
-            self.behind_voters = Some(self.behind_voters.map_or(needed, |p| p.max(needed)));
-        }
+        let awaited = self.awaits_executed().is_some();
         if let Some((executed, needed)) = self.held_behind() {
             self.rejections
                 .push(FollowerRejection::BehindVoters { executed, needed });
             return Vec::new();
         }
-        if awaited.is_some() {
+        if awaited {
             // The one after this is held back again.
             self.campaign_held_at = None;
         }
