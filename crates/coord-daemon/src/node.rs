@@ -1214,8 +1214,8 @@ pub struct Node<P: Persistence> {
     unordered_since: std::collections::BTreeMap<CommandId, std::time::Instant>,
 }
 
-/// The leader of a Sync, and the store that it counted for itself.
-fn own_store(
+/// The leader of a Sync of either kind, and the store that it counted for itself.
+pub(crate) fn own_store(
     sync: &coord_consensus::ProtocolMessage,
 ) -> Option<(
     coord_types::ids::ReplicaId,

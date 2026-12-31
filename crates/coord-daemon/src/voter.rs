@@ -779,29 +779,15 @@ impl<P: Persistence> Voter<P> {
                     crate::peer_store::Named::Candidate,
                 ))
             }
-            Some(coord_consensus::ProtocolMessage::Sync(decision)) => {
-                decision.counted.get(&decision.ballot.leader).map(|own| {
-                    (
-                        decision.ballot.leader,
-                        own.incarnation,
-                        own.store,
-                        crate::peer_store::Named::SyncLeader,
-                    )
-                })
-            }
-            Some(coord_consensus::ProtocolMessage::FrameLog(FrameMessage::Sync {
-                ballot,
-                counted,
-                ..
-            })) => counted.get(&ballot.leader).map(|own| {
+            Some(sync) => crate::node::own_store(sync).map(|(leader, own)| {
                 (
-                    ballot.leader,
+                    leader,
                     own.incarnation,
                     own.store,
                     crate::peer_store::Named::SyncLeader,
                 )
             }),
-            _ => None,
+            None => None,
         };
         if let Some((leader, incarnation, store, named)) = leader_store
             && self
