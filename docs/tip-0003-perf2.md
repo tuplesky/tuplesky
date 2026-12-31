@@ -63,7 +63,7 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
    - **What it acknowledges:** the frame's end, once that is durable. One acknowledgement covers all before it.
 4. **The tail after a frame.** If the frame agrees with the tail, the follower drops from the tail what the frame covers. The row then names the range and carries no payload again. If they disagree, the whole tail goes, and the row carries the frame's payloads and facts.
 5. **The fast path.** A follower in the fast set that gets a command from its collector first puts it at the end of its tail, unless it knows the command already: from its log, its tail, what it executed or the retry window, under any admission facts. It votes for the digest of its whole log through that command once that is durable. A command is decided fast when the leader's durable log and every other fast-set member's vote have the same digest at its position.
-6. **Decided** means that a majority holds the log durably at one ballot, or rule 5. Everything before a decided position is decided with it. The leader counts, and tells the others its frontier as a position and a digest. A voter executes as far as it knows the log to be decided. It takes missing positions from any voter that executed them.
+6. **Decided** means that a majority holds the log durably at one ballot, or rule 5. Everything before a decided position is decided with it. The leader counts, and tells the others its frontier as a position and a digest, with the position where its log starts, since digests of logs that start elsewhere can't be compared. A voter executes as far as it knows the log to be decided. It takes missing positions from any voter that executed them.
 
 ### Taking over
 

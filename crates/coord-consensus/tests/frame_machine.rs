@@ -567,6 +567,7 @@ fn what_was_executed_is_accepted_after_a_restart() {
 
     let through = start().after(&[command(1)]).unwrap();
     let decided = FrameMessage::Decided {
+        start: start().position,
         ballot: first,
         through,
     };
@@ -651,6 +652,7 @@ fn a_report_is_the_one_of_the_promise() {
     let report = voter.finish();
     assert!(matches!(&report[..], [FrameMessage::Report { .. }]));
     let frame = FrameMessage::Decided {
+        start: start().position,
         ballot: first,
         through: place(&[1]),
     };
@@ -743,6 +745,7 @@ fn a_turn_says_nothing_of_what_it_gave_up() {
     voter.hear(
         2,
         FrameMessage::Decided {
+            start: start().position,
             ballot: next,
             through: place(&[8, 9]),
         },
@@ -774,6 +777,7 @@ fn a_sync_is_acknowledged_at_its_end() {
     voter.hear(
         0,
         FrameMessage::Decided {
+            start: start().position,
             ballot: first,
             through: place(&[1, 2]),
         },
@@ -800,6 +804,7 @@ fn a_decision_comes_from_its_leader() {
     voter.hear(
         0,
         FrameMessage::Decided {
+            start: start().position,
             ballot: first,
             through: place(&[1]),
         },
@@ -808,6 +813,7 @@ fn a_decision_comes_from_its_leader() {
     voter.hear(
         2,
         FrameMessage::Decided {
+            start: start().position,
             ballot: first,
             through,
         },
@@ -817,6 +823,7 @@ fn a_decision_comes_from_its_leader() {
     voter.hear(
         0,
         FrameMessage::Decided {
+            start: start().position,
             ballot: elsewhere,
             through,
         },
@@ -1270,6 +1277,7 @@ fn what_is_too_large_for_a_batch_takes_several() {
                 2,
                 if decided {
                     FrameMessage::Decided {
+                        start: start().position,
                         ballot: next,
                         through,
                     }
@@ -1436,6 +1444,7 @@ fn a_leader_that_others_went_on_without_stops_leading() {
     leader.hear(
         2,
         FrameMessage::Decided {
+            start: start().position,
             ballot: ballot(2, 2),
             through: log,
         },
@@ -1456,6 +1465,7 @@ fn a_leader_that_others_went_on_without_stops_leading() {
 #[test]
 fn a_fetch_moves_to_who_is_up_and_goes_on() {
     let decided = |leader: usize, commands: &[u64]| FrameMessage::Decided {
+        start: start().position,
         ballot: ballot(5 + leader as u64, leader),
         through: place(commands),
     };
@@ -1574,6 +1584,7 @@ fn a_follower_says_where_it_is_at_a_gap() {
             entries: vec![command(3)],
         },
         FrameMessage::Decided {
+            start: start().position,
             ballot: first,
             through: place(&[1, 2]),
         },
@@ -1739,6 +1750,7 @@ fn a_voter_learns_while_it_is_repaired() {
     voter.hear(
         0,
         FrameMessage::Decided {
+            start: start().position,
             ballot: first,
             through: place(&[1, 2, 3, 4]),
         },
@@ -1795,6 +1807,7 @@ fn a_step_makes_room_after_what_the_turn_has() {
     voter.machine.hear(
         0,
         FrameMessage::Decided {
+            start: start().position,
             ballot: first,
             through: end(3),
         },

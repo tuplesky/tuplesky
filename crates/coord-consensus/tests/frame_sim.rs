@@ -1486,7 +1486,9 @@ impl ModelTrace {
                     let logs: Vec<_> = logs.iter().map(|log| self.ids(log)).collect();
                     json!({"k": "ahead", "b": self.ballot(ballot), "l": [], "m": logs})
                 }
-                FrameMessage::Decided { ballot, through } => {
+                FrameMessage::Decided {
+                    ballot, through, ..
+                } => {
                     json!({"k": "decided", "b": self.ballot(ballot), "l": self.at(through)})
                 }
                 FrameMessage::Report {
