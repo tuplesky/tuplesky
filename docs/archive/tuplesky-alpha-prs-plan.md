@@ -3075,6 +3075,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The way back. Mixed versions and activation are not in it.
 
+<a id="task-d192"></a>
+### task-d192: TIP-0003 F4: voters of both kinds in one simulator, and the activation
+
+**Prerequisites:** task-d191.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f4-notes.md#both-kinds-in-one-domain).
+
+**Why.** `protocol_sim` has voters by command and `frame_sim` voters by frame. Nothing runs a domain that goes from one to the other with faults, or whose voters turn the feature on at different times.
+
+**Implement.** `coord-daemon`'s `tests/switch_sim.rs`: a voter is a leader or follower by command or a frame voter, as its store says, and changes as the daemon's node does. Eight rows of faults at three and five voters. It runs in the `checked` profile.
+
+**Acceptance:** Voters execute one order, what the votes by command decided keeps its place, no promise is taken back and no voter stops. Once the faults stop, every command is answered, and all are by frame if all have the feature on. Each row's own event happens. Guards taken out of the candidate, the step and the restart are caught.
+
+**Review boundary:** The simulator and what runs it. Jepsen and LazyFS are not in it.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

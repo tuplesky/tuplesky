@@ -5,6 +5,7 @@
 mod deps;
 mod tools;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
@@ -290,19 +291,22 @@ fn lint(root: &Path) -> Result<()> {
     run(&go_dir(root), "go", &["vet", "./..."])
 }
 
-/// The package whose slow suites run in the checked profile (task-d132).
-const CHECKED_PACKAGE: &str = "coord-consensus";
-/// task-d30's protocol simulator and task-d184's frame simulator: every test
-/// in each binary.
-const CHECKED_SIMULATORS: [&str; 2] = ["protocol_sim", "frame_sim"];
+/// The simulators that run in the checked profile (task-d132), each with its
+/// package: task-d30's of the protocol, task-d184's of frame ballots and
+/// task-d192's of the way from one to the other. Every test in each binary.
+const CHECKED_SIMULATORS: [(&str, &str); 3] = [
+    ("coord-consensus", "protocol_sim"),
+    ("coord-consensus", "frame_sim"),
+    ("coord-daemon", "switch_sim"),
+];
 /// The capped-`Sync` progress test: one test of `activation`.
+const CHECKED_PROGRESS_PACKAGE: &str = "coord-consensus";
 const CHECKED_PROGRESS_BINARY: &str = "activation";
 const CHECKED_PROGRESS_TEST: &str =
     "a_leader_crash_right_after_a_capped_sync_is_followed_by_a_campaign_that_completes";
 
-/// `cargo xtask test`. Three suites, task-d30's protocol simulator,
-/// task-d184's frame simulator and the capped-`Sync` progress test, run in
-/// the `checked` profile (task-d132): optimized, with `coord-core`'s and
+/// `cargo xtask test`. Four suites, the three simulators and the
+/// capped-`Sync` progress test, run in the `checked` profile (task-d132): optimized, with `coord-core`'s and
 /// `coord-consensus`'s debug assertions on. In the test profile they were
 /// nearly all of a pull request's test time, and the frame simulator alone
 /// was too slow for the arm64 job's 90 minutes. Every other test runs in
@@ -315,11 +319,11 @@ fn test(root: &Path, extended: bool) -> Result<()> {
     let mut failed = Vec::new();
     if has_program("cargo", &["nextest", "--version"]) {
         let simulators = CHECKED_SIMULATORS
-            .map(|simulator| format!("binary_id({CHECKED_PACKAGE}::{simulator})"))
+            .map(|(package, simulator)| format!("binary_id({package}::{simulator})"))
             .join(" or ");
         let checked = format!(
             "{simulators} or \
-             (binary_id({CHECKED_PACKAGE}::{CHECKED_PROGRESS_BINARY}) and test(={CHECKED_PROGRESS_TEST}))"
+             (binary_id({CHECKED_PROGRESS_PACKAGE}::{CHECKED_PROGRESS_BINARY}) and test(={CHECKED_PROGRESS_TEST}))"
         );
         let unchecked = format!("not ({checked})");
         let nextest = |args: &[&str]| -> Result<()> {
@@ -330,7 +334,7 @@ fn test(root: &Path, extended: bool) -> Result<()> {
         note(&mut failed, nextest(&["--workspace", "-E", &unchecked]));
         // One invocation per suite, so each fails on its own if it matches
         // nothing.
-        for simulator in CHECKED_SIMULATORS {
+        for (package, simulator) in CHECKED_SIMULATORS {
             note(
                 &mut failed,
                 nextest(&[
@@ -338,7 +342,7 @@ fn test(root: &Path, extended: bool) -> Result<()> {
                     "checked",
                     "--no-tests=fail",
                     "-p",
-                    CHECKED_PACKAGE,
+                    package,
                     "--test",
                     simulator,
                 ]),
@@ -352,7 +356,7 @@ fn test(root: &Path, extended: bool) -> Result<()> {
                 "checked",
                 "--no-tests=fail",
                 "-p",
-                CHECKED_PACKAGE,
+                CHECKED_PROGRESS_PACKAGE,
                 "--test",
                 CHECKED_PROGRESS_BINARY,
                 "-E",
@@ -402,8 +406,8 @@ fn note(failed: &mut Vec<String>, result: Result<()>) {
 }
 
 /// The `cargo test` fallback of `test`'s two passes. libtest can't leave
-/// out a binary, so the first pass names `coord-consensus`'s test targets
-/// one by one, from `cargo metadata`, all but the simulators.
+/// out a binary, so the first pass names the test targets of a package that has
+/// a simulator one by one, from `cargo metadata`, all but the simulators.
 fn cargo_test_split(root: &Path, failed: &mut Vec<String>) -> Result<()> {
     let base = ["test", "--locked", "--no-fail-fast"];
     let cargo = |args: &[&str]| -> Result<()> {
@@ -411,51 +415,46 @@ fn cargo_test_split(root: &Path, failed: &mut Vec<String>) -> Result<()> {
         all.extend_from_slice(args);
         run(root, "cargo", &all)
     };
-    note(
-        failed,
-        cargo(&["--workspace", "--exclude", CHECKED_PACKAGE]),
-    );
-    let mut targets = Vec::new();
+    let split: BTreeSet<&str> = CHECKED_SIMULATORS.iter().map(|(p, _)| *p).collect();
+    let mut rest = vec!["--workspace"];
+    rest.extend(split.iter().flat_map(|package| ["--exclude", package]));
+    note(failed, cargo(&rest));
     let metadata: serde_json::Value = serde_json::from_str(&output(
         root,
         "cargo",
         &["metadata", "--no-deps", "--format-version", "1", "--locked"],
     )?)
     .context("parsing cargo metadata")?;
-    let package = metadata["packages"]
-        .as_array()
-        .and_then(|ps| ps.iter().find(|p| p["name"] == CHECKED_PACKAGE))
-        .with_context(|| format!("no package {CHECKED_PACKAGE} in cargo metadata"))?;
-    for target in package["targets"].as_array().into_iter().flatten() {
-        let is_test = target["kind"]
+    for name in split {
+        let package = metadata["packages"]
             .as_array()
-            .is_some_and(|ks| ks.iter().any(|k| k == "test"));
-        let name = target["name"].as_str().unwrap_or_default();
-        if is_test && !CHECKED_SIMULATORS.contains(&name) {
-            targets.push(name.to_owned());
+            .and_then(|ps| ps.iter().find(|p| p["name"] == name))
+            .with_context(|| format!("no package {name} in cargo metadata"))?;
+        let mut first = vec!["-p", name, "--lib", "--bins"];
+        let mut has_progress = false;
+        for target in package["targets"].as_array().into_iter().flatten() {
+            let is_test = target["kind"]
+                .as_array()
+                .is_some_and(|ks| ks.iter().any(|k| k == "test"));
+            let test = target["name"].as_str().unwrap_or_default();
+            if is_test && !CHECKED_SIMULATORS.contains(&(name, test)) {
+                has_progress |= test == CHECKED_PROGRESS_BINARY;
+                first.extend(["--test", test]);
+            }
         }
+        if name == CHECKED_PROGRESS_PACKAGE {
+            if !has_progress {
+                bail!("{name} has no test target {CHECKED_PROGRESS_BINARY}");
+            }
+            first.extend(["--", "--skip", CHECKED_PROGRESS_TEST, "--exact"]);
+        }
+        note(failed, cargo(&first));
+        note(failed, cargo(&["-p", name, "--doc"]));
     }
-    if !targets.iter().any(|t| t == CHECKED_PROGRESS_BINARY) {
-        bail!("{CHECKED_PACKAGE} has no test target {CHECKED_PROGRESS_BINARY}");
-    }
-    let mut first = vec!["-p", CHECKED_PACKAGE, "--lib", "--bins"];
-    for t in &targets {
-        first.extend(["--test", t.as_str()]);
-    }
-    first.extend(["--", "--skip", CHECKED_PROGRESS_TEST, "--exact"]);
-    note(failed, cargo(&first));
-    note(failed, cargo(&["-p", CHECKED_PACKAGE, "--doc"]));
-    for simulator in CHECKED_SIMULATORS {
+    for (package, simulator) in CHECKED_SIMULATORS {
         note(
             failed,
-            cargo(&[
-                "--profile",
-                "checked",
-                "-p",
-                CHECKED_PACKAGE,
-                "--test",
-                simulator,
-            ]),
+            cargo(&["--profile", "checked", "-p", package, "--test", simulator]),
         );
     }
     // `--exact` with a name that matches nothing runs no test and passes.
@@ -468,7 +467,7 @@ fn cargo_test_split(root: &Path, failed: &mut Vec<String>) -> Result<()> {
             "--profile",
             "checked",
             "-p",
-            CHECKED_PACKAGE,
+            CHECKED_PROGRESS_PACKAGE,
             "--test",
             CHECKED_PROGRESS_BINARY,
             "--",
@@ -489,7 +488,7 @@ fn cargo_test_split(root: &Path, failed: &mut Vec<String>) -> Result<()> {
             "--profile",
             "checked",
             "-p",
-            CHECKED_PACKAGE,
+            CHECKED_PROGRESS_PACKAGE,
             "--test",
             CHECKED_PROGRESS_BINARY,
             "--",

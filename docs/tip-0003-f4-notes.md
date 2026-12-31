@@ -217,3 +217,24 @@ a Sync, so that voter would have been out of its domain for good.
   equality, and that voter never came back.
 - **The log row goes last.** A restart finds the other rows by it, and its label shows that
   they are of a ballot that the voter left.
+
+## Both kinds in one domain
+
+`coord-daemon`'s `tests/switch_sim.rs` has voters by command and by frame in one domain.
+Each learns at a time of its own that all read a frame ballot's messages, and turns the
+feature on later. A restart reads its rows with the daemon's own code.
+
+- **It found three faults** that the tests by hand had not: a step that took a newer promise
+  back, payload rows that stayed after it, and with a row that loses pages, the selection
+  from a frame voter's empty report ([The candidate](#the-candidate)). A review found the
+  last one first. The rows had to be made for it: Syncs that reach one voter, reports in
+  part, and much that is decided and that nobody executed.
+- **A decision isn't an answer yet.** The simulator first held each decided command before
+  every command that came later. One that waits for an undecided command can still come after
+  a later one. It holds from when all that it waits for is decided too.
+- **One break isn't caught:** a candidate that doesn't wait for what its reporters executed.
+  Every command waits for the one before it today, so the layout has the executed commands
+  in the order of their execution, and nothing differs. With narrower conflicts it would.
+- **One seed of 5,000 fails a debug check before any voter goes by frame:** row 5, three
+  voters, seed 2033. A voter that led keeps the history of an executed command that is not
+  queued to be forgotten. That is memory only, and a later sweep takes it.
