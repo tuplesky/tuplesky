@@ -18379,7 +18379,7 @@ impl Chained {
 /// older frame ballot with them, and voter 2 alone a newer ballot by command. The
 /// candidate has voter 2's position without its pages, and voter 0's log. It counts
 /// voter 0 and itself, whose newest label is the log's: it goes by that log, and never
-/// by voter 0's empty report.
+/// by voter 0's report of it for a candidate by command.
 #[test]
 fn a_newer_label_without_its_pages_is_not_counted() {
     let to = ballot(5, 1);
@@ -18401,7 +18401,27 @@ fn a_newer_label_without_its_pages_is_not_counted() {
                 domain.hears(1, from, message);
             }
             assert!(domain.voter(1).won().is_none());
-            let step = domain.voter(1).take_frame_step();
+            let mut step = domain.voter(1).take_frame_step();
+            if log_last {
+                // It had heard of a newer label by then, so it counts first.
+                assert_eq!(step, None, "without the pages of voter 0");
+                let asks = |(from, to, m): &(u8, u8, ProtocolMessage)| {
+                    let asks = matches!(m, ProtocolMessage::ReportPageRequest { .. });
+                    asks && (*from, *to) == (1, 0)
+                };
+                assert!(domain.sent.iter().any(asks), "it asks for them at once");
+                let report = RecoveryReport {
+                    replica: r(0),
+                    ballot: to,
+                    committed_ballot: ballot(3, 0),
+                    entries: Vec::new(),
+                };
+                let store = coord_types::ids::StoreInstanceId([0; 16]);
+                for page in coord_consensus::paginate(&report, store, 8) {
+                    domain.hears(1, 0, ProtocolMessage::ReportPage(page));
+                }
+                step = domain.voter(1).take_frame_step();
+            }
             let Some(FrameStep::Follow { start, reports, .. }) = &step else {
                 panic!("{step:?} {:?}", domain.voter(1).take_rejections());
             };
