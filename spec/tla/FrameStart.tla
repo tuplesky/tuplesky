@@ -42,7 +42,7 @@ VARIABLES
     log,
     \* A ballot's kind ("none" until its Sync is bound), its start, its Sync's
     \* order, the commands of it that are selected entries (of a first frame ballot
-    \* for the witnesses alone), and the leader's order.
+    \* `Carried`, for a witness alone), and the leader's order.
     kind, st, slog, ent, plog,
     live, camp, rep,
     \* The votes: the commands a voter accepted at a per-command ballot, and
@@ -164,9 +164,12 @@ Promise(v, b) ==
                 [on |-> TRUE, lab |-> lab[v], exe |-> exe[v],
                  \* Not what it executed: it no longer has those records. A commit
                  \* stands for its record.
-                 acc |-> {r \in acc[v] : r[1] \notin In(exe[v]) \union Of(com[v])},
+                 \* "commit-unreported" says of a commit only that it was accepted.
+                 acc |-> {r \in acc[v] : r[1] \notin In(exe[v]) /\
+                            (r[1] \notin Of(com[v]) \/ "commit-unreported" \in Broken)},
                  kno |-> kno[v] \ (In(exe[v]) \union Of(com[v])),
-                 com |-> {r \in com[v] : r[1] \notin In(exe[v])},
+                 com |-> IF "commit-unreported" \in Broken THEN {}
+                         ELSE {r \in com[v] : r[1] \notin In(exe[v])},
                  log |-> log[v]]]
     /\ UNCHANGED <<lab, exe, dex, acc, kno, com, log, kind, st, slog, ent, plog, vote, aack, inst, restarts>>
 
@@ -321,6 +324,14 @@ BindCmd(b, Q) ==
     /\ log' = [log EXCEPT ![l] = Empty]
     /\ UNCHANGED <<prom, exe, dex, com, aack, restarts>>
 
+\* For the witness `NoCarriedCommit` alone: the entries that a voter of Q reported
+\* as committed, that nobody has executed yet, and that depend on another entry.
+Carried(b, Q, E) ==
+    {x[1] : x \in {x \in E :
+        /\ \E v \in Q : x \in rep[b][v].com
+        /\ \A v \in Voters : x[1] \notin In(exe[v])
+        /\ x[2] \in Of(E)}}
+
 \* The first frame ballot: the start is what the candidate executed, which is as
 \* far as any reporter had. "behind" leaves the second part out.
 BindFirst(b, Q) ==
@@ -333,7 +344,7 @@ BindFirst(b, Q) ==
     /\ kind[src] = "cmd"
     /\ \A v \in Q : Len(rep[b][v].exe) <= Len(e) \/ "behind" \in Broken
     /\ \E p \in Layouts(e, E, A) :
-        /\ Bound(b, "frame", Len(e), e \o p, Of(E))
+        /\ Bound(b, "frame", Len(e), e \o p, Carried(b, Q, E))
         /\ TakesLog(l, e \o p)
         /\ aack' = [aack EXCEPT ![b][l] = e \o p]
     /\ UNCHANGED <<prom, exe, vote, restarts>>
@@ -364,18 +375,19 @@ Select(b) ==
 Installs(v, b) == kind[b] # "none" /\ v # LeaderOf(b) /\ lab[v] < b /\ prom[v] = b
 
 \* The Sync's entries are accepted as it is installed. What v holds that the Sync
-\* leaves out is undecided from here on, but for its commits.
+\* leaves out is undecided from here on, but for its commits. A commit that the Sync
+\* has under another dependency stays too, and v doesn't vote for that entry.
 InstallCmd(v, b) ==
-    LET took == {Rec(slog[b], c) : c \in ent[b]}
+    LET took == {x \in {Rec(slog[b], c) : c \in ent[b]} : Agrees(v, {x})}
         kept == {r \in com[v] : r[1] \notin Of(took)}
     IN
-    /\ Installs(v, b) /\ kind[b] = "cmd" /\ Agrees(v, took)
+    /\ Installs(v, b) /\ kind[b] = "cmd"
     /\ lab' = [lab EXCEPT ![v] = b]
     /\ inst' = [inst EXCEPT ![b] = @ \union {v}]
     /\ acc' = [acc EXCEPT ![v] = took \union kept]
     /\ kno' = [kno EXCEPT ![v] = (@ \union Of(acc[v])) \ Of(took \union kept)]
     /\ log' = [log EXCEPT ![v] = Empty]
-    /\ vote' = [vote EXCEPT ![b][v] = ent[b]]
+    /\ vote' = [vote EXCEPT ![b][v] = Of(took)]
     /\ UNCHANGED <<prom, exe, dex, com, kind, st, slog, ent, plog, live, camp, rep, aack, restarts>>
 
 InstallFrame(v, b) ==
@@ -476,12 +488,9 @@ AlwaysAnOrder ==
 \* command proposed again.
 FrameAt(b) == kind[b] = "frame" /\ DecidedLog(b) = slog[b]
 NoExecutedStart == ~\E b \in Ballots : FrameAt(b) /\ st[b] > 0 /\ Len(slog[b]) > st[b]
-\* The same with an entry that was committed and executed by nobody before, right
-\* after the entry that it depends on.
-NoCarriedCommit ==
-    ~\E a, b \in Ballots : \E x \in DecidedCmds(a) :
-        /\ a < b /\ FrameAt(b) /\ st[b] > 0
-        /\ {x[1], x[2]} \subseteq ent[b] \intersect In(Past(slog[b], st[b]))
+\* A frame ballot decides an entry that was reported as committed, and that nobody
+\* had executed when the candidate bound, after the entry that it depends on.
+NoCarriedCommit == ~\E b \in Ballots : FrameAt(b) /\ ent[b] # {}
 \* A per-command ballot decides after a frame ballot that no majority installed.
 NoCommandAfterFrame ==
     ~\E a, b \in Ballots : a < b /\ kind[a] = "frame" /\ kind[b] = "cmd" /\ DecidedCmds(b) # {}

@@ -1195,8 +1195,9 @@ Each of these leaves out one rule, and must violate what is named:
 | `start-no-compare` | A voter that executed past the start does not compare that with the Sync. | `StartHeld` |
 
 And these are witnesses. Each must find its history: `start-executed` (a frame ballot
-decides from an executed start), `start-carried-commit` (the same with a commit that
-nobody executed, after the entry it depends on), `start-command-after`
+decides from an executed start), `start-carried-commit` (it decides a commit that a voter reported and nobody had
+executed when the candidate bound, after the entry it depends on; with commits
+reported as accepted only, `start-carried-unreported` finds none), `start-command-after`
 (a per-command ballot decides after a frame ballot that no majority installed), and
 `start-no-order` (a late candidate has reports that no order fits, whatever it learned
 since).
