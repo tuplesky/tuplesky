@@ -443,7 +443,11 @@ class TupleSky:
         voters = [self.state / f"n{i}" / "coordd.log" for i in range(1, MEMBERS + 1)]
         wait_for("not every voter was live", lambda: all(
             log.exists() and "phase=live" in log.read_text(errors="replace") for log in voters))
-        self.pids = [int(pid) for pid in (self.state / "harness.pids").read_text().split()]
+        # The harness writes these once it has started all of them, which can be
+        # after they are live.
+        pids = self.state / "harness.pids"
+        wait_for("the harness did not name its processes", lambda: pids.exists() and pids.read_text().endswith("\n"))
+        self.pids = [int(pid) for pid in pids.read_text().split()]
 
     def client(self, load, callers, seconds, out):
         return [self.args.bin / "coord-wan-bench", "--dir", self.state, "--label", out.stem,
