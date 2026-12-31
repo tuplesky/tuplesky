@@ -658,6 +658,60 @@ fn the_relay_is_activated_only_after_answer_on_release() {
     }
 }
 
+/// A voter's support row names all that its build has, so the one that it wrote for
+/// the first feature names the second too. That says nothing of the second's marker,
+/// which keeps an older build off the store: the leader waits until each voter says
+/// that it has it, and asks again for a prepare that was lost.
+#[test]
+fn a_second_feature_waits_for_every_voters_own_marker() {
+    let mut d = Domain::new(3, &[]);
+    assert_eq!(d.activate(1, EP), Ok(Activation::Started));
+    let second = Feature::ReleaseAtExecution;
+    let marked = |d: &Domain, n| d.record(n).is_some_and(|r| r.is_prepared(second));
+
+    d.cut.insert((replica(1), replica(2)));
+    d.hold.insert(replica(3));
+    assert_eq!(d.activate(1, second), Ok(Activation::Started));
+    d.resend(1);
+    assert!(!d.features(1).active().contains(&second));
+    assert!(!marked(&d, 2) && !marked(&d, 3));
+
+    d.cut.clear();
+    d.resend(1);
+    assert!(marked(&d, 2) && !d.features(1).active().contains(&second));
+    assert!(d.features(2).is_prepared(second) && !d.features(3).is_prepared(second));
+
+    d.hold.clear();
+    d.run();
+    for n in 1..=3 {
+        assert_eq!(d.features(n).active(), set(&[EP, second]), "voter {n}");
+    }
+}
+
+/// TIP-0003's frame ballots come after the relay, and so after what that rests on.
+#[test]
+fn frame_ballots_are_activated_only_after_the_batched_round() {
+    let mut d = Domain::new(3, &[]);
+    for (feature, before) in [
+        (Feature::FrameLog, Feature::BatchedRound),
+        (Feature::BatchedRound, Feature::AnswerOnRelease),
+    ] {
+        let refused = Err(ActivateRefusal::Requires { feature, before });
+        assert_eq!(d.activate(1, feature), refused);
+    }
+    let all = [
+        Feature::AnswerOnRelease,
+        Feature::BatchedRound,
+        Feature::FrameLog,
+    ];
+    for feature in all {
+        assert_eq!(d.activate(1, feature), Ok(Activation::Started));
+    }
+    for n in 1..=3 {
+        assert_eq!(d.features(n).active(), set(&all), "voter {n}");
+    }
+}
+
 /// A store whose activation record names a feature this build has never
 /// heard of is refused at open (Codex on #98), not read as nothing active:
 /// `Features::active` turns a record whose features do not parse into an

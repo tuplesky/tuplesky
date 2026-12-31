@@ -17,8 +17,8 @@
 //! every configured voter advertised the feature under this configuration.
 //! It then asks each to prepare: write its support row and the feature's
 //! prepare marker in one batch, and answer once that is durable. The
-//! leader records each answer in its own store. Once every voter's
-//! prepared report is durable there, it writes the activation over them,
+//! leader records each answer in its own store. Once every voter has
+//! answered and every report is durable there, it writes the activation,
 //! and once that is durable it sends the record. A voter installs it only
 //! over its own durable support row naming every feature in it.
 //!
@@ -291,6 +291,11 @@ pub struct Features {
     owed_held: bool,
     /// The feature this leader is activating.
     activating: Option<Feature>,
+    /// The voters that answered its prepare, each after its marker was
+    /// durable. The support rows alone don't say so: a row names every
+    /// feature of its voter's build, so one written for another feature
+    /// names this one too.
+    answered: BTreeSet<ReplicaId>,
     standing: Option<Standing>,
     unsettled: VecDeque<Batch>,
     /// The switch or the window may have moved since the node last read
@@ -326,6 +331,7 @@ impl Features {
             owed_prepared: BTreeSet::new(),
             owed_held: false,
             activating: None,
+            answered: BTreeSet::new(),
             standing: None,
             unsettled: VecDeque::new(),
             changed: true,
@@ -422,6 +428,14 @@ impl Features {
             .unwrap_or_default()
     }
 
+    /// Whether this voter's own durable record names `feature` or its prepare
+    /// marker, so that no build without the feature opens its store. Every
+    /// configured voter's does before any store turns the feature on.
+    pub fn is_prepared(&self, feature: Feature) -> bool {
+        let record = self.durable_record.as_ref();
+        record.is_some_and(|r| r.is_prepared(feature))
+    }
+
     /// The voters that said, since their last link and in this ballot,
     /// that they hold `feature` active. A gated behaviour acts toward a
     /// voter only while it is here. Empty unless this node leads.
@@ -512,6 +526,7 @@ impl Features {
         if moved {
             self.holders.clear();
             self.activating = None;
+            self.answered.clear();
         }
         if promoted {
             // The candidate of this ballot became its leader: what voters
@@ -714,18 +729,25 @@ impl Features {
         };
         let held = self.rows.get(&voter).map(|r| r.row.clone());
         if held.as_ref() == Some(&row) {
-            return step;
+            self.answered_by(voter, feature);
+            return self.try_activate();
         }
         if check_support(held.as_ref(), &self.voters, &row).is_err() || row.features().is_err() {
             self.counts.refused += 1;
             return step;
         }
-        let _ = feature;
+        self.answered_by(voter, feature);
         self.counts.recorded += 1;
         if let Some(batch) = self.journal(Some(row), None, None) {
             step.batches.push(batch);
         }
         step
+    }
+
+    fn answered_by(&mut self, voter: ReplicaId, feature: Feature) {
+        if self.activating == Some(feature) {
+            self.answered.insert(voter);
+        }
     }
 
     /// The record another voter holds, installed here if this voter's own
@@ -882,7 +904,9 @@ impl Features {
                 voters: missing,
             });
         }
-        self.activating = Some(feature);
+        if self.activating.replace(feature).is_none() {
+            self.answered.clear();
+        }
         let mut step = self.on_prepare(self.me, feature.id(), epoch);
         for peer in self.peers().collect::<Vec<_>>() {
             step.sends.push((
@@ -907,6 +931,17 @@ impl Features {
         })
     }
 
+    /// Whether `voter` prepared the feature that this leader is activating:
+    /// it said so since, and its report is durable here.
+    fn has_prepared(&self, voter: &ReplicaId, feature: Feature) -> bool {
+        self.recorded(voter, feature)
+            && if *voter == self.me {
+                self.durably_prepared(feature)
+            } else {
+                self.answered.contains(voter)
+            }
+    }
+
     /// Activate once every voter's prepared report is durable here.
     fn try_activate(&mut self) -> FeatureStep {
         let mut step = FeatureStep::default();
@@ -919,13 +954,8 @@ impl Features {
         if self.unsettled.iter().any(|b| b.announce == Some(feature)) {
             return step;
         }
-        if !self.durably_prepared(feature)
-            || !self
-                .voters
-                .voters()
-                .iter()
-                .all(|v| self.recorded(v, feature))
-        {
+        let voters = self.voters.voters();
+        if !voters.iter().all(|v| self.has_prepared(v, feature)) {
             return step;
         }
         let rows: Vec<FeatureSupportV1> = self.rows.values().map(|r| r.row.clone()).collect();
@@ -1048,8 +1078,8 @@ impl Features {
     /// durable record turns on, every voter that has not said it holds it
     /// is asked to prepare and sent the record -- after a lost message, a
     /// leader change, or a voter that joined after the activation -- and,
-    /// while an activation waits for prepared reports, the voters whose
-    /// reports are not durable here are asked again.
+    /// while an activation waits for prepared reports, the voters that did
+    /// not answer, or whose reports are not durable here, are asked again.
     pub fn resend(&mut self) -> FeatureStep {
         let mut step = FeatureStep::default();
         if !self.standing.is_some_and(|s| s.leading) {
@@ -1066,7 +1096,7 @@ impl Features {
         }
         if let Some(feature) = self.activating {
             for peer in &peers {
-                if !self.recorded(peer, feature) {
+                if !self.has_prepared(peer, feature) {
                     step.sends.push((
                         *peer,
                         ProtocolMessage::FeaturePrepare {
