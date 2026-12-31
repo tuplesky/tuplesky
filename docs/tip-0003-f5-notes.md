@@ -370,7 +370,7 @@ it moves rows. No verdict was false or unknown, and no voter stopped:
 | `register`, twice | 3 | never: asked for between the faults | 624 |
 
 In the last four the domain stayed by command, with some of its voters prepared and others
-not. The run is there for that state only.
+not.
 
 LazyFS killed a voter in 28 of 34 rounds, and all 2,017 answered puts were read back at every
 quorum. 649 of those that were answered between kills were decided by frame.
