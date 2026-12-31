@@ -231,6 +231,19 @@ a Sync, so that voter would have been out of its domain for good.
   equality, and that voter never came back.
 - **The log row goes last.** A restart finds the other rows by it, and its label shows that
   they are of a ballot that the voter left.
+- **The old log stays until the new label is durable.** The label moves in memory while its
+  batch is on its way. The first version let the log go then. If that batch definitely
+  failed, the voter went back to the frame ballot's label with nothing to report for it.
+  The next selection went by that empty report and changed an order that was chosen (found
+  in review of #509).
+- **It stops at a lost batch until the old rows are gone,** as a voter in a frame ballot does.
+  The deletions rest on the label, and a later log on the deletions. The simulator crashes
+  voters but fails no batch, so it could not find this. Now a failed batch is a crash.
+- **Its report is its promise.** A per-command leader sent its Sync again only for a `Promise`,
+  which a frame voter never says. So a voter that lost the one Sync stayed out until the
+  next election. It also makes its report again after a restart.
+- **Two logs agree at a position only with the same admission.** One can have decided nothing
+  for a command that the other has.
 
 ## Both kinds in one domain
 

@@ -7141,6 +7141,7 @@ impl Follower {
         // vote stages (task-d90). Left to the votes' batches, it was never
         // served and never counted durable.
         if let StorageEvent::JournalDurable { barrier_id, .. } = event {
+            self.left_the_log(*barrier_id);
             durability::land(
                 &mut self.durable_payloads,
                 &mut self.history,

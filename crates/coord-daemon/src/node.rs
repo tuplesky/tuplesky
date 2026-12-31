@@ -1356,6 +1356,16 @@ impl<P: Persistence> Node<P> {
         matches!(self.machine.as_ref(), Some(Machine::Frame(_)))
     }
 
+    /// Whether what it writes rests on every batch before, whoever's that is: in a
+    /// frame ballot, and by command until the rows of one that it left are gone.
+    fn rests_on_every_batch(&self) -> bool {
+        match self.machine.as_ref() {
+            Some(Machine::Frame(_)) => true,
+            Some(Machine::Follower(follower)) => follower.is_leaving_a_log(),
+            _ => false,
+        }
+    }
+
     /// Sets what this voter does about frame ballots while it is in none.
     pub fn set_frame_rules(&mut self, rules: FrameRules) {
         self.frames = rules;
@@ -3140,9 +3150,12 @@ impl<P: Persistence> Node<P> {
                         // hold its links would campaign: the domain would
                         // stall. Ended instead, it restarts as a follower
                         // of its ballot and campaigns.
-                        Err(Refused::Fenced) if self.machine().leads() || self.by_frame() => {
+                        Err(Refused::Fenced)
+                            if self.machine().leads() || self.rests_on_every_batch() =>
+                        {
                             return Err(DriveError::Fenced(
-                                "a transition this voter made while leading".into(),
+                                "a transition this voter made while leading, or in a frame log"
+                                    .into(),
                             ));
                         }
                         Err(Refused::Fenced) => {
@@ -3354,7 +3367,8 @@ impl<P: Persistence> Node<P> {
     /// in its journal, whoever's it is. Those after it rest on it, and none names
     /// it: the log row on the rows of the turn's other batches, and a Sync's
     /// label on the stores it counted. The store drops what is queued behind a
-    /// failed one, so nothing gets there unless this voter goes on.
+    /// failed one, so nothing gets there unless this voter goes on. The same holds by
+    /// command until the rows of a frame log that it left are gone.
     fn frame_row_lost(&self, events: &[StorageEvent]) -> Result<(), DriveError> {
         let lost = |event: &StorageEvent| {
             matches!(
@@ -3365,7 +3379,7 @@ impl<P: Persistence> Node<P> {
                 }
             )
         };
-        if self.by_frame() && events.iter().any(lost) {
+        if self.rests_on_every_batch() && events.iter().any(lost) {
             return Err(DriveError::Engine(
                 "a batch of a voter in frame ballots was definitely not journaled".into(),
             ));
