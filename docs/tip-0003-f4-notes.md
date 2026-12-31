@@ -140,7 +140,8 @@ reports say and one for leading by frame. Nothing sets them yet.
   step is taken. A campaign gives one step.
 - **It takes no page once it has its step.** What a page brings is compared with what the
   donor executed, and a change of role would drop that. So a voter heard of later, or a page
-  that was on its way, opens nothing any more.
+  that was on its way, opens nothing any more. A step that wasn't taken
+  ends with its campaign: the voter is a follower again then, and takes pages.
 - **It drops no reporter.** If the one furthest ahead is lost, the next campaign has a new
   ballot, which that voter doesn't answer. So the verified set of answers stays as it was.
 - **A step is for one promise.** A higher ballot can come between the selection and the
@@ -153,8 +154,8 @@ the per-command one until the step, and then takes its place.
 
 - **The per-command voter goes on until the step.** It promises, serves catch-up and
   answers for what it executed, and the crossing has nothing to write. So dropping the
-  crossing undoes nothing. It is dropped when the voter promises another ballot or
-  executes one more command.
+  crossing undoes nothing. It is dropped when the voter promises another ballot, executes
+  one more command, or takes a catch-up page, which it can once its campaign ended.
 - **A voter installs a Sync only when it has nothing left to execute.** It pulls from the
   Sync's leader as far as the log's start, and the leader says the Sync again until it is
   acknowledged, so there is no timer of its own.
