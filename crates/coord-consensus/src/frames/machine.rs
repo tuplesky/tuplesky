@@ -1121,13 +1121,7 @@ impl Machine {
         if is_above(&ballot, &promised) {
             self.promise(ballot, true);
         } else if ballot == promised && self.log.label() != ballot {
-            // The report was lost, or the candidate asks again too soon. After a
-            // restart it is made again: this voter accepted nothing since.
-            if self.reported.is_none()
-                && let Ok(report) = self.log.report()
-            {
-                self.keep_report(ballot, &report);
-            }
+            // The report was lost, or the candidate asks again too soon.
             if let Some(report) = self.reported.clone() {
                 self.after(ballot.leader, report);
             }

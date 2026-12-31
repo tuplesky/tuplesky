@@ -241,6 +241,9 @@ a Sync, so that voter would have been out of its domain for good.
   voters but fails no batch, so it could not find this. Now a failed batch is a crash.
 - **Its report is its promise.** A per-command leader sent its Sync again only for a `Promise`,
   which a frame voter never says. So a voter that lost the one Sync stayed out until the
-  next election. It also makes its report again after a restart.
+  next election. The leader takes the report for that now. A voter that restarted has no
+  report for the ballot: a new one could differ from the first, and rule 8 is proved for
+  one a promise (F3). It comes back with the next election, which its own
+  campaign brings about.
 - **Two logs agree at a position only with the same admission.** One can have decided nothing
   for a command that the other has.
