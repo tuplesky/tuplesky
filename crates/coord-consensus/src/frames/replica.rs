@@ -40,7 +40,7 @@ use crate::learner::AppliedOutcome;
 use crate::messages::{ProtocolMessage, SubmissionRefusal};
 use crate::quorum::BallotConfiguration;
 use crate::recovery::CountedStore;
-use crate::rows::{PayloadRecordV1, dependency_key, payload_key};
+use crate::rows::PayloadRecordV1;
 
 /// Who the voter is, and its limits.
 #[derive(Clone, Debug)]
@@ -225,10 +225,7 @@ impl Replica {
     /// ballots, it would report them at a label that they aren't of. A crash can
     /// come between the step and this, so a restarted voter does it again.
     pub fn drop_unexecuted(&mut self, commands: impl IntoIterator<Item = CommandId>) {
-        let epoch = self.config.identity.epoch;
-        let rows = commands.into_iter();
-        let rows = rows.flat_map(|c| [dependency_key(epoch, &c), payload_key(&c)]);
-        self.machine.drop_rows(rows);
+        self.machine.drop_commands(commands);
     }
 
     pub(super) const fn machine_mut(&mut self) -> &mut Machine {

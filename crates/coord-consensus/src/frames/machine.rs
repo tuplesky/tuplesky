@@ -25,7 +25,7 @@
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
-use coord_core::effect::StoreUpdate;
+use coord_core::effect::{CollectionId, StoreUpdate};
 use coord_store_api::engine::EngineError;
 use coord_store_api::registry::Collection;
 use coord_types::CommandId;
@@ -43,7 +43,7 @@ use super::wire::{FrameMessage, LogEntry, LogReport, MAX_FRAME_BYTES, MAX_TAIL, 
 use super::{Entry, FrameLog};
 use crate::quorum::BallotConfiguration;
 use crate::recovery::CountedStore;
-use crate::rows::{PromiseRecordV1, promise_update};
+use crate::rows::{PromiseRecordV1, dependency_key, payload_delete, promise_update};
 
 /// The most that one batch's keys and values take, so that it fits one record of
 /// the journal. `coord-storage` holds its records to it.
@@ -201,7 +201,7 @@ struct Sealed {
     then: Vec<Then>,
 }
 
-type Updates = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+type Updates = BTreeMap<(CollectionId, Vec<u8>), Option<Vec<u8>>>;
 
 /// A log to be had from another voter, from a point that both have.
 #[derive(Clone, Debug)]
@@ -558,12 +558,17 @@ impl Machine {
         self.on_report_from_elsewhere(ballot, self.domain.me, counted, self.log.label());
     }
 
-    /// Deletes rows of the voter that it was, once it took the step: that is in the
-    /// journal before these are.
-    pub fn drop_rows(&mut self, keys: impl IntoIterator<Item = Vec<u8>>) {
+    /// Deletes the per-command rows of `commands`, once it took the step: that is in
+    /// the journal before these are. A command's rows go in one batch. A restart finds
+    /// its payload by the other row.
+    pub fn drop_commands(&mut self, commands: impl IntoIterator<Item = CommandId>) {
         debug_assert!(!self.is_crossing());
-        for key in keys {
-            self.delete(key);
+        let epoch = self.log.label().epoch;
+        for command in commands {
+            self.room(2 * ROW, 2);
+            self.update(dependency_key(epoch, &command), None);
+            let payload = payload_delete(&command);
+            self.update_in(payload.collection, payload.key, None);
         }
     }
 
@@ -1782,8 +1787,8 @@ impl Machine {
             self.last += 1;
             let id = self.last;
             self.waiting.push_back(Waiting { id, end, then });
-            let update = |(key, value)| StoreUpdate {
-                collection: Collection::ProtocolV1.id(),
+            let update = |((collection, key), value)| StoreUpdate {
+                collection,
                 key,
                 value,
             };
@@ -2042,10 +2047,14 @@ impl Machine {
     }
 
     fn update(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        self.update_in(Collection::ProtocolV1.id(), key, value);
+    }
+
+    fn update_in(&mut self, collection: CollectionId, key: Vec<u8>, value: Option<Vec<u8>>) {
         let takes = |value: &Option<Vec<u8>>| value.as_ref().map_or(0, Vec::len);
         self.pending += key.len() + takes(&value);
         let key_bytes = key.len();
-        if let Some(old) = self.updates.insert(key, value) {
+        if let Some(old) = self.updates.insert((collection, key), value) {
             self.pending -= key_bytes + takes(&old);
         }
     }

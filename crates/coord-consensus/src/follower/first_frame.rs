@@ -180,11 +180,26 @@ impl Follower {
         self.first_frame.leads = on;
     }
 
+    /// The highest ballot that it promised, durably or not yet. A step writes the
+    /// promise row, so it is for this ballot or for none: after a newer promise in the
+    /// journal it would take that one back.
+    pub fn promising(&self) -> Ballot {
+        let promised = self.ballots.promised();
+        let in_flight = self.ballots.in_flight().map(|pending| pending.ballot);
+        in_flight
+            .filter(|ballot| {
+                ballot
+                    .compare_same_epoch(&promised)
+                    .is_some_and(|o| o.is_gt())
+            })
+            .unwrap_or(promised)
+    }
+
     /// The frame ballot that it can step into, once: its campaign came to it, or
     /// it has executed to where the log of the Sync that it holds starts. The driver
     /// makes a [`crate::frames::crossing::Crossing`] of it.
     pub fn take_frame_step(&mut self) -> Option<FrameStep> {
-        let promised = self.ballots.promised();
+        let promised = self.promising();
         self.lay_out_again();
         if let Some(step) = self.first_frame.step.take() {
             self.first_frame.taken = true;

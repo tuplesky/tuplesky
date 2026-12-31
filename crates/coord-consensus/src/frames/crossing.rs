@@ -44,7 +44,7 @@ impl Crossing {
         let count = past.len();
         let reached = step.start().get().checked_add(count as u64);
         let ballots = follower.ballots();
-        if reached != Some(executed.get()) || ballots.promised() != step.ballot() {
+        if reached != Some(executed.get()) || follower.promising() != step.ballot() {
             return Err(NotAVoter::State);
         }
         let config = follower.as_replica(step.start(), limits);
@@ -91,7 +91,7 @@ impl Crossing {
 
     /// Whether the voter is still the one that it began with. If not it is dropped.
     pub fn stands(&self, follower: &Follower) -> bool {
-        self.replica.promised() == follower.ballots().promised()
+        self.replica.promised() == follower.promising()
             && self.executed == follower.executed_through()
             && self.replica.stopped().is_none()
     }

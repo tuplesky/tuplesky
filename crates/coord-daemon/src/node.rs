@@ -1355,6 +1355,12 @@ impl<P: Persistence> Node<P> {
         }
     }
 
+    /// Whether this voter leads by command and is to lead by frame: its store has the
+    /// feature active since it won. It campaigns once more ([`crate::Voter::follow_machine`]).
+    pub fn is_to_lead_by_frame(&self) -> bool {
+        self.frames.leads && matches!(self.machine.as_ref(), Some(Machine::Leader(_)))
+    }
+
     /// Whether this voter is on its way to a frame ballot.
     pub const fn is_crossing(&self) -> bool {
         self.crossing.is_some()
@@ -1468,7 +1474,7 @@ impl<P: Persistence> Node<P> {
             (self.frame_step, self.crossing) = (Some(step), None);
         }
         if let Some(step) = self.frame_step.take()
-            && step.ballot() == follower.ballots().promised()
+            && step.ballot() == follower.promising()
         {
             let epoch = follower.ballots().identity().epoch;
             let (from, to) = (step.start(), follower.executed_through());
@@ -2238,6 +2244,8 @@ impl<P: Persistence> Node<P> {
         let quorum = l.config_quorum();
         let mut follower = Follower::from_recovered(l.into_recovered(), quorum);
         follower.set_selection_rules(self.selection_rules());
+        follower.set_frame_reports(self.frames.reports);
+        follower.set_leads_by_frame(self.frames.leads);
         self.won = None;
         self.machine = Some(Machine::Follower(Box::new(follower)));
         self.carry_out(Vec::new(), at)

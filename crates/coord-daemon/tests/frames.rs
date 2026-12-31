@@ -432,7 +432,8 @@ impl Cluster {
         Self::of(None)
     }
 
-    /// Voters in the first ballot, by command, that go on by frame.
+    /// Voters in the first ballot, by command, that go on by frame. Its leader has
+    /// not turned that on yet.
     fn new_by_command() -> Self {
         Self::of(Some(true))
     }
@@ -442,7 +443,7 @@ impl Cluster {
             let boot = BootId([me + 1; 16]);
             let applier = journaled_applier(boot, r(me));
             match by_command {
-                Some(leads) => voter_by_command(me, boot, applier, leads),
+                Some(leads) => voter_by_command(me, boot, applier, leads && me != 0),
                 None => voter_over(me, boot, applier),
             }
         });
@@ -1429,6 +1430,31 @@ fn a_running_domain_goes_on_by_frame() {
     }
     all_by_frame(&w, w.leader().expect("a leader"));
     assert!(w.refused.is_empty(), "{:?}", w.refused);
+}
+
+/// The leader turns the feature on, and nobody lost it: it campaigns once more, and
+/// leads the domain's first frame ballot with what it had proposed.
+#[test]
+fn a_leader_that_turns_it_on_campaigns_once_more() {
+    let mut w = Cluster::new_by_command();
+    for sequence in 1..=4 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+    }
+    w.submit(5, &ALL, false);
+    let led = w.voters[0].ballot().number;
+    leads_by_frame(&mut w, 0, true);
+    w.repair();
+    all_by_frame(&w, 0);
+    assert_eq!(w.voters[0].ballot().number, led + 1);
+    w.submit(5, &ALL, false);
+    w.submit(6, &ALL, false);
+    w.repair();
+    let commands = w.executed(0);
+    assert_eq!(commands.len(), 6);
+    for i in ALL {
+        assert_eq!(w.executed(i), commands, "voter {i}");
+    }
 }
 
 /// A voter that was away while the others went on by frame is behind the log's

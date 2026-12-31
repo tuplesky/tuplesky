@@ -635,12 +635,17 @@ impl<P: Persistence> Voter<P> {
         // an election per refused campaign, bounded because the refused
         // voter then has this leader to follow, and holds its campaigns
         // back while it catches up (`Follower::campaign`).
+        //
+        // A leader by command whose store has frame ballots active steps down the
+        // same way, and its campaign is for the domain's first one (TIP-0003,
+        // Section 7).
         if self.leads()
-            && self
-                .node
-                .machine()
-                .outranked()
-                .is_some_and(|refused| higher(&refused, &self.ballot))
+            && (self.node.is_to_lead_by_frame()
+                || self
+                    .node
+                    .machine()
+                    .outranked()
+                    .is_some_and(|refused| higher(&refused, &self.ballot)))
         {
             out.absorb(self.node.step_down(&self.ballot)?);
             if let Some((_, campaigned)) = self.campaign()? {

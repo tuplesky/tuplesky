@@ -160,7 +160,13 @@ the per-command one until the step, and then takes its place.
   installs the Sync when it comes again.
 - **The old rows go after the step, not in it.** The journal keeps the order, so a crash can
   leave the step without the deletions but not the other way around. A voter that restarts
-  in a frame ballot has to delete them again (`Replica::drop_unexecuted`).
+  in a frame ballot has to delete them again (`Replica::drop_unexecuted`). The first version
+  deleted a command's payload by the right key in the wrong collection, so it stayed. A
+  command's rows also go in one batch now, since a restart finds the payload by the record.
+- **A step is for the highest promise, durable or not.** The promise of a newer ballot can be
+  in the journal and not yet known to be. The step writes the promise row too, so it would
+  have taken that promise back, and a vote that the voter had promised away with it
+  (`Follower::promising`).
 - **The boot goes on, so its barriers do.** The frame machine takes the allocator over at
   the step. With a new one, a barrier of the old voter's could complete a batch of the new.
 
@@ -169,7 +175,9 @@ the per-command one until the step, and then takes its place.
 `Node::change_role` takes the step where it changes roles today, so every path that steps
 a voter ends there. `FrameRules` has the two switches. Only the measured build of
 `coordd` sets them, which now also starts from a used store: such a voter begins by
-command and goes on by frame from the next election.
+command and goes on by frame from the next election. A leader by command that turns the
+feature on doesn't wait for one. It steps down and campaigns once more, as one that a
+follower outranked does.
 
 - **What a voter executed after the start is read from its store.** A pipelined store may not
   show it yet, so the step waits a turn and is tried again.
