@@ -78,12 +78,23 @@ mod takeover;
 mod voting;
 use history::History;
 pub use takeover::layout::NoLayout;
-pub(crate) use takeover::layout::lay_out;
 use takeover::{Reproposal, Takes};
 
 /// The single conservative conflict key: every command in a domain
 /// conflicts with every other (design Section 3, reference contract).
 pub const CONSERVATIVE_KEY: &[u8] = b"*";
+
+/// The log of a domain's first frame ballot, if its candidate starts it where it
+/// executed to ([`takeover::layout`]). It has executed as far as every reporter that
+/// `decision` counts, and `decision` is a selection of its own campaign.
+pub(crate) fn first_log(
+    decision: &SyncDecision,
+    table: &CommandTable,
+) -> Result<Vec<crate::frames::Entry>, NoLayout> {
+    let order =
+        crate::recovery::entry_order(decision).map_err(|left| NoLayout::Unordered(left.len()))?;
+    takeover::layout::lay_out(decision, &order, table, CONSERVATIVE_KEY)
+}
 
 /// Static configuration of a leader.
 #[derive(Clone, Debug, PartialEq, Eq)]

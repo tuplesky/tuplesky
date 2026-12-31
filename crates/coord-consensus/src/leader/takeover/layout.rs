@@ -37,6 +37,8 @@ pub enum NoLayout {
     /// The command was committed here since the report was cut, and waits to
     /// be executed. What catch-up brings is executed before the layout.
     Waiting(CommandId),
+    /// So many entries name each other: no order has them all.
+    Unordered(usize),
     /// Neither the selection nor this replica has the command's admission.
     Unnamed(CommandId),
 }
@@ -105,7 +107,7 @@ fn comes_after_all(table: &CommandTable, deps: &[CommandId], placed: &CommandSet
     ensures
         r matches Ok(log) ==> is_layout(won(*decision, table@, key@), log@),
 ))]
-pub(crate) fn lay_out(
+pub(in crate::leader) fn lay_out(
     decision: &SyncDecision,
     order: &[CommandId],
     table: &CommandTable,

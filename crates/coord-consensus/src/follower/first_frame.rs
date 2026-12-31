@@ -20,9 +20,9 @@ use crate::campaign::Campaign;
 use crate::commands::{CommandTable, NOTHING_ADMISSION};
 use crate::frames::voter::is_above;
 use crate::frames::wire::{FrameMessage, LogEntry, Place};
-use crate::leader::{CONSERVATIVE_KEY, NoLayout, lay_out};
+use crate::leader::{NoLayout, first_log};
 use crate::messages::ProtocolMessage;
-use crate::recovery::{CountedStore, RecoveryReport, SyncDecision, entry_order};
+use crate::recovery::{CountedStore, RecoveryReport, SyncDecision};
 use crate::role::publish_all;
 use crate::rows::PayloadRecordV1;
 use crate::summary::ServedReport;
@@ -347,11 +347,7 @@ fn log_of(
     table: &CommandTable,
     payloads: &BTreeMap<CommandId, PayloadRecordV1>,
 ) -> Result<Vec<LogEntry>, NoLayout> {
-    let order = entry_order(decision).map_err(|left| match left.first() {
-        Some(command) => NoLayout::Early(*command),
-        None => NoLayout::Early(CommandId(coord_types::identity::Digest32([0; 32]))),
-    })?;
-    let log = lay_out(decision, &order, table, CONSERVATIVE_KEY)?;
+    let log = first_log(decision, table)?;
     let entry = |entry: crate::frames::Entry| {
         if entry.admission == NOTHING_ADMISSION {
             return Ok(LogEntry::Nothing(entry.command));
