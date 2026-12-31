@@ -609,7 +609,20 @@ async fn a_successor_serves_exactly_what_the_backup_held() {
         assert_eq!(answer["type"], "ok", "{answer}");
     }
 
-    // So all that was answered is in voter 1's backup.
+    // It can answer before its own journal has the execution, and a watch goes no further
+    // than that. So all that was answered is in its backup once a watch has come so far.
+    let list = json!({"f": "group-list", "key": 1});
+    let listed = ask(&mut old, &codec, list).await;
+    let last = listed["value"]["revision"].as_u64().expect("a revision");
+    let watch = json!({"f": "group-watch", "key": 1, "value": {"from": last, "ms": 200}});
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let seen = ask(&mut old, &codec, watch.clone()).await;
+        if seen["value"]["through"].as_u64() >= Some(last) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{seen}");
+    }
     drop(daemons.remove(0));
     let backup = dir.join("backup");
     let said = run(
