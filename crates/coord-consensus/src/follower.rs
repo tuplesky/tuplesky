@@ -1687,10 +1687,21 @@ impl Follower {
             self.rejections.push(FollowerRejection::CatchingUp);
             return Vec::new();
         }
+        // The open campaign still waits for what a voter that it counts executed, and
+        // that may serve it to nobody: it was restored, say. Another voter can lead.
+        // So the campaign is held back, as for a voter that refused it.
+        let awaited = self.awaits_executed();
+        if let Some(needed) = awaited {
+            self.behind_voters = Some(self.behind_voters.map_or(needed, |p| p.max(needed)));
+        }
         if let Some((executed, needed)) = self.held_behind() {
             self.rejections
                 .push(FollowerRejection::BehindVoters { executed, needed });
             return Vec::new();
+        }
+        if awaited.is_some() {
+            // The one after this is held back again.
+            self.campaign_held_at = None;
         }
         let Ok(config) = BallotConfiguration::c2_default(
             self.config.identity.epoch,
