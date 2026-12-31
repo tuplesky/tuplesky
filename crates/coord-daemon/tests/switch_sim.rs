@@ -33,7 +33,7 @@ use coord_consensus::{
     AppliedOutcome, BallotConfiguration, CatchUpEntry, CommandRecord, ConfigurationIdentity,
     FastAck, Follower, FollowerConfig, FollowerRejection, FrameStep, Leader, LeaderConfig, Learned,
     LearningMode, PayloadRecordV1, Phase, ProtocolMessage, ReplicaRole, SelectionRules, SlowAck,
-    SubmissionRefusal, SyncDecision, Vote, VoteSet, is_nothing,
+    SubmissionRefusal, SyncDecision, Vote, VoteSet, demoted_path, is_nothing,
 };
 use coord_core::capability::{AdmissionReceipt, AttestedAdmission, VerifierToken};
 use coord_core::effect::{BarrierId, BootId, Effect, PeerId, StoreUpdate};
@@ -412,6 +412,15 @@ enum Work {
     Batch(BarrierId, Vec<StoreUpdate>, Vec<Vote>),
     /// The voter's state after so many commands.
     Execution(usize),
+}
+
+impl Work {
+    /// Whether it has votes of a follower. A voter that led keeps its batches when it
+    /// steps down, so what it is now does not say.
+    fn has_follower_votes(&self) -> bool {
+        let of_follower = |vote: &Vote| vote.replica() != vote.ballot().leader;
+        matches!(self, Work::Batch(_, _, votes) if votes.iter().any(of_follower))
+    }
 }
 
 /// A command that a store executed. Its rows moved to its position.
@@ -1079,21 +1088,28 @@ impl Sim {
 
     /// The journal has any part of what it was given, from the start.
     fn crash(&mut self, v: usize) {
-        if self.up(v).is_none() {
-            return;
+        if self.up(v).is_some() {
+            let some = self.rng.below(self.nodes[v].queue.len() + 1);
+            self.crash_after(v, some);
         }
-        let some = self.rng.below(self.nodes[v].queue.len() + 1);
-        let follows = matches!(self.up(v), Some(Voter::Follower(_)));
-        let before = self.decided.len();
+    }
+
+    /// Its journal has the first `some` of what it was given. Nobody hears from it of
+    /// the votes in them, and those in the rest are lost.
+    fn crash_after(&mut self, v: usize, some: usize) {
         for _ in 0..some {
+            let follows = self.nodes[v]
+                .queue
+                .front()
+                .is_some_and(Work::has_follower_votes);
+            let before = self.decided.len();
             self.write(v);
+            if follows {
+                self.stats.decided_unheard += self.decided.len() - before;
+            }
         }
-        if follows {
-            // Nobody hears of these votes from the voter that crashes.
-            self.stats.decided_unheard += self.decided.len() - before;
-            let lost = |work: &&Work| matches!(work, Work::Batch(_, _, votes) if !votes.is_empty());
-            self.stats.votes_lost += self.nodes[v].queue.iter().filter(lost).count();
-        }
+        let rest = self.nodes[v].queue.iter();
+        self.stats.votes_lost += rest.filter(|work| work.has_follower_votes()).count();
         self.stop(v);
     }
 
@@ -1476,14 +1492,11 @@ impl Sim {
                 // What it knows to be decided is the order.
                 let machine = f.machine();
                 let start = count(machine.start().position);
-                let known = &machine.entries()[..machine.decided()];
+                let known = machine.names()[..machine.decided()].iter();
+                let known = known.map(|name| (name.command, is_nothing(&name.admission)));
                 let order = self.order.iter().skip(start);
-                if known
-                    .iter()
-                    .zip(order)
-                    .any(|(entry, (command, _))| entry.entry().command != *command)
-                {
-                    wrong = Some("its log decides another order".into());
+                if known.zip(order).any(|(name, executed)| name != *executed) {
+                    wrong = Some("its log decides another order or value".into());
                 }
             }
         }
@@ -2141,7 +2154,8 @@ fn votes_in(ballot: Ballot, updates: &[StoreUpdate]) -> Vec<Vote> {
 }
 
 /// The votes that a follower's batch makes durable. They count from there: its
-/// acknowledgement leaves later, or never if it crashes.
+/// acknowledgement leaves later, or never if it crashes. A command that it took
+/// without a vote has a row too, with no path ([`demoted_path`]).
 fn follower_votes(v: usize, follower: &Follower, updates: &[StoreUpdate]) -> Vec<Vote> {
     let ballot = follower.quorum().ballot();
     let promise = promise_key(epoch());
@@ -2157,6 +2171,7 @@ fn follower_votes(v: usize, follower: &Follower, updates: &[StoreUpdate]) -> Vec
         let (replica, command) = (r(v), Sim::command_in(&update.key));
         let admission = record.payload?;
         match record.phase {
+            Phase::PreAccept if record.path == demoted_path() => None,
             Phase::PreAccept => Some(Vote::Fast(FastAck {
                 replica,
                 ballot,
@@ -2298,6 +2313,87 @@ fn row_8_reports_in_part() {
 #[test]
 fn row_9_every_voter_crashes_at_once() {
     row(9, |s| vec![s.all_crashes, s.carried]);
+}
+
+/// Three voters by command, of which the first leads, before anything happens.
+fn three_by_command() -> Sim {
+    let mut sim = Sim::new(5, 3, 1);
+    for node in &mut sim.nodes {
+        (node.reports_at, node.leads_at) = (NEVER, NEVER);
+    }
+    assert_eq!(sim.leader(), Some(0));
+    sim.offer(1);
+    sim
+}
+
+/// A follower that is in the fast set, or the one that isn't.
+fn follower(in_fast_set: bool) -> usize {
+    let quorum = quorum(genesis(), 3);
+    let of = |v: &usize| quorum.fast_set().contains(&r(*v)) == in_fast_set;
+    (1..3).find(of).unwrap()
+}
+
+/// `(decided_unheard, votes_lost)` when a voter crashes after its journal has all that
+/// it was given, or none.
+fn counted(mut sim: Sim, v: usize, all: bool) -> (usize, usize) {
+    let queue = sim.nodes[v].queue.len();
+    assert!(queue > 0);
+    let before = (sim.stats.decided_unheard, sim.stats.votes_lost);
+    assert_eq!(before, (0, 0));
+    sim.crash_after(v, if all { queue } else { 0 });
+    (sim.stats.decided_unheard, sim.stats.votes_lost)
+}
+
+/// What row 5 counts: a follower's vote, durable or lost, that nobody hears of.
+#[test]
+fn a_followers_vote_counts_when_it_crashes() {
+    let voter = follower(true);
+    let sim = || {
+        let mut sim = three_by_command();
+        sim.present(0, 1);
+        while sim.write(0).is_some() {}
+        sim.present(voter, 1);
+        sim
+    };
+    assert_eq!(counted(sim(), voter, true), (1, 0));
+    assert_eq!(counted(sim(), voter, false), (0, 1));
+}
+
+/// A leader that has stepped down crashes with its proposal in its queue.
+#[test]
+fn a_leaders_proposal_is_no_followers_vote() {
+    let voter = follower(true);
+    let sim = || {
+        let mut sim = three_by_command();
+        sim.present(voter, 1);
+        while sim.write(voter).is_some() {}
+        sim.present(0, 1);
+        sim.step_down(0);
+        assert!(matches!(sim.up(0), Some(Voter::Follower(_))));
+        assert!(sim.decided.is_empty());
+        sim
+    };
+    // It decides the command all the same.
+    let mut decides = sim();
+    while decides.write(0).is_some() {}
+    assert_eq!(decides.decided.len(), 1);
+    assert_eq!(counted(sim(), 0, true), (0, 0));
+    assert_eq!(counted(sim(), 0, false), (0, 0));
+}
+
+/// A follower outside the fast set writes a command down, and that is no vote.
+#[test]
+fn a_command_taken_without_a_vote_is_none() {
+    let other = follower(false);
+    let sim = || {
+        let mut sim = three_by_command();
+        sim.present(0, 1);
+        while sim.write(0).is_some() {}
+        sim.present(other, 1);
+        sim
+    };
+    assert_eq!(counted(sim(), other, true), (0, 0));
+    assert_eq!(counted(sim(), other, false), (0, 0));
 }
 
 #[test]
