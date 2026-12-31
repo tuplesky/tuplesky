@@ -18909,4 +18909,19 @@ fn the_pages_of_a_frame_voters_report_stay_as_they_were() {
     );
     assert_eq!(voters[0].promised(), to);
     assert_eq!(pages(&mut voters[0]), before);
+
+    // It leaves the log, and still gives those.
+    let commands = chained_commands();
+    let mut left = chained_rows(Phase::Commit, 0, (to, old), &commands, 12, 12);
+    left.set_frame_reports(true);
+    left.take_place(Box::new(voters.swap_remove(0))).unwrap();
+    assert!(left.is_parked());
+    let ask = ProtocolMessage::ReportPageRequest {
+        ballot: to,
+        pages: Vec::new(),
+    };
+    let said = left.step(peer_event(r(1), ask));
+    let mut again = sent_to(&said, r(1));
+    again.retain(|m| matches!(m, ProtocolMessage::ReportPage(_)));
+    assert_eq!(again, before);
 }
