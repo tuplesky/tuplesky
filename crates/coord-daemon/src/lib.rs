@@ -85,6 +85,7 @@ pub mod domain_rate;
 pub mod fanout;
 pub mod feature;
 pub mod floor;
+pub mod frame_voter;
 pub mod identity;
 pub mod learned;
 pub mod lifecycle;

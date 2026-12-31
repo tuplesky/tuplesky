@@ -29,8 +29,12 @@ use coord_types::{CommandId, RetryKey};
 use super::Entry;
 use super::machine::{Domain, Fault, Limits, Machine, NotAVoter, Say, Send};
 use super::rows::{EntriesRowV1, LogRowV1, NotALog, restore};
-use super::wire::{LogEntry, Place};
+use super::voter::is_above;
+use super::wire::{FrameMessage, LogEntry, Place};
 use crate::ballot::ConfigurationIdentity;
+use crate::commands::NOTHING_ADMISSION;
+use crate::digest::{self, DigestSet};
+use crate::follower::FollowerConfig;
 use crate::leader::is_service_request;
 use crate::learner::AppliedOutcome;
 use crate::messages::{ProtocolMessage, SubmissionRefusal};
@@ -121,6 +125,13 @@ pub struct Replica {
     /// The next admitted request came to this voter alone.
     relayed: bool,
     release_again: Vec<(CommandId, RetryKey, Digest32)>,
+    /// What was executed before the log's first command. A client may ask for it
+    /// again, and it has its place already.
+    before: DigestSet<CommandId>,
+    /// The Sync of a ballot that this machine can't install.
+    elsewhere: Option<(PeerId, ProtocolMessage)>,
+    /// The admission of those whose records still say it.
+    admissions: BTreeMap<CommandId, Digest32>,
     rejections: Vec<FrameRejection>,
     failed: bool,
 }
@@ -166,7 +177,11 @@ impl Replica {
             .map_err(NotRestored::Voter)
     }
 
-    fn over(config: ReplicaConfig, machine: Machine, executed: usize) -> Result<Self, NotAVoter> {
+    pub(super) fn over(
+        config: ReplicaConfig,
+        machine: Machine,
+        executed: usize,
+    ) -> Result<Self, NotAVoter> {
         let quorum = configuration(&config, machine.label()).ok_or(NotAVoter::Voters)?;
         Ok(Replica {
             config,
@@ -179,9 +194,42 @@ impl Replica {
             entered: 0,
             relayed: false,
             release_again: Vec::new(),
+            before: digest::set(),
+            elsewhere: None,
+            admissions: BTreeMap::new(),
             rejections: Vec::new(),
             failed: false,
         })
+    }
+
+    /// Boots it with the allocator of the voter that it was, whose boot goes on.
+    pub(super) fn boot_with(&mut self, boot_id: BootId, alloc: BarrierAllocator) {
+        self.boot = Some((boot_id, alloc));
+    }
+
+    /// Learns what this voter executed before the log's first command, with the
+    /// admission that each was executed under, where a record still says it.
+    pub fn remember(&mut self, executed: impl IntoIterator<Item = (CommandId, Option<Digest32>)>) {
+        for (command, admission) in executed {
+            if self.machine.position_of(&command).is_none() {
+                self.before.insert(command);
+                if let Some(admission) = admission {
+                    self.admissions.insert(command, admission);
+                }
+            }
+        }
+    }
+
+    /// Deletes the per-command rows of commands that this voter had and did not
+    /// execute. No frame ballot reads them, and were it to go back to per-command
+    /// ballots, it would report them at a label that they aren't of. A crash can
+    /// come between the step and this, so a restarted voter does it again.
+    pub fn drop_unexecuted(&mut self, commands: impl IntoIterator<Item = CommandId>) {
+        self.machine.drop_commands(commands);
+    }
+
+    pub(super) const fn machine_mut(&mut self) -> &mut Machine {
+        &mut self.machine
     }
 
     /// Takes one event. What a submission or a message leads to comes with the
@@ -333,7 +381,7 @@ impl Replica {
         }
     }
 
-    fn follow_label(&mut self) {
+    pub(super) fn follow_label(&mut self) {
         let label = self.machine.label();
         if label != self.quorum.ballot()
             && let Some(quorum) = configuration(&self.config, label)
@@ -361,6 +409,10 @@ impl Replica {
         incarnation: ReplicaIncarnation,
         message: ProtocolMessage,
     ) {
+        let message = match self.meet_elsewhere(from, incarnation, message) {
+            Some(message) => message,
+            None => return,
+        };
         let say = match message {
             ProtocolMessage::NewLeader { ballot, .. } => Say::Campaign(ballot),
             ProtocolMessage::FrameLog(message) => Say::Frame(message),
@@ -376,6 +428,91 @@ impl Replica {
             self.machine.receive(from, incarnation, say);
             self.follow_label();
         }
+    }
+
+    /// The Sync of a ballot above its label whose log starts elsewhere, or that is a
+    /// ballot by command. So no majority installed this voter's own ballot. It is
+    /// promised first, as after its candidate's campaign, and kept for whom this
+    /// voter steps aside for ([`Replica::steps_aside`]). Anything else is given back.
+    fn meet_elsewhere(
+        &mut self,
+        from: ReplicaId,
+        incarnation: ReplicaIncarnation,
+        message: ProtocolMessage,
+    ) -> Option<ProtocolMessage> {
+        let ballot = match &message {
+            ProtocolMessage::Sync(decision) => decision.ballot,
+            ProtocolMessage::FrameLog(FrameMessage::Sync { ballot, start, .. })
+                if *start != self.machine.start() && !self.machine.is_crossing() =>
+            {
+                *ballot
+            }
+            _ => return Some(message),
+        };
+        if self.boot.is_none() || ballot.leader != from || !is_above(&ballot, &self.machine.label())
+        {
+            return None;
+        }
+        if is_above(&ballot, &self.machine.promised()) {
+            self.machine
+                .receive(from, incarnation, Say::Campaign(ballot));
+        }
+        if self.machine.promised() == ballot {
+            let from = PeerId {
+                replica: from,
+                incarnation,
+            };
+            self.elsewhere = Some((from, message));
+        }
+        None
+    }
+
+    /// The Sync that this voter can only install as a voter by command, once its
+    /// store has all that it wrote. Whoever runs it then makes that voter from the
+    /// store, which takes this one along ([`Follower::take_place`]).
+    pub fn steps_aside(&mut self) -> Option<(PeerId, ProtocolMessage)> {
+        let ballot = match &self.elsewhere.as_ref()?.1 {
+            ProtocolMessage::Sync(decision) => decision.ballot,
+            ProtocolMessage::FrameLog(FrameMessage::Sync { ballot, .. }) => *ballot,
+            _ => return None,
+        };
+        if ballot != self.machine.promised() {
+            self.elsewhere = None;
+            return None;
+        }
+        if !self.machine.is_settled() || !self.batches.is_empty() || self.stopped().is_some() {
+            return None;
+        }
+        self.elsewhere.clone()
+    }
+
+    /// Gives that Sync up: it names another store than its leader's.
+    pub fn refuse_to_step_aside(&mut self) {
+        self.elsewhere = None;
+    }
+
+    /// The configuration of a voter by command in its place.
+    pub fn follower_config(&self) -> FollowerConfig {
+        FollowerConfig {
+            identity: self.config.identity.clone(),
+            quorum: self.quorum.clone(),
+            genesis: self.machine.label(),
+            frontend: self.config.frontend,
+            capacity: self.config.capacity,
+        }
+    }
+
+    /// The boot of the voter that takes its place.
+    pub(crate) fn hand_over(&mut self) -> Option<(BootId, BarrierAllocator)> {
+        self.boot.take()
+    }
+
+    /// The admission that a command of its log, or from before it, has.
+    pub(crate) fn admission(&self, command: &CommandId) -> Option<Digest32> {
+        let at = self.machine.position_of(command);
+        let name = at.and_then(|at| self.machine.names().get(at));
+        name.map(|name| name.admission)
+            .or_else(|| self.admissions.get(command).copied())
     }
 
     /// Says again what seems lost.
@@ -444,6 +581,13 @@ impl Replica {
                 Vec::new()
             };
         }
+        if self.before.contains(&command) {
+            return if leads && client {
+                self.present_older(command, retry_key, name.admission)
+            } else {
+                Vec::new()
+            };
+        }
         if !leads {
             // Rule 5. It votes only from the fast set, and only below a bound.
             let _ = self.machine.take_ahead_named(name, entry);
@@ -469,15 +613,37 @@ impl Replica {
                 return self.refuse(name.command, SubmissionRefusal::DecidedNothing);
             }
         } else if name.admission != admission {
-            self.rejections
-                .push(FrameRejection::OtherFacts(name.command));
-            let accepted = name.admission;
-            return self.refuse(name.command, SubmissionRefusal::OtherFacts { accepted });
+            return self.refuse_facts(name.command, name.admission);
         } else if at < self.executed {
             self.release_again.push((name.command, key, admission));
         }
         // Else its release is still to come.
         Vec::new()
+    }
+
+    /// The command was executed before the log's first one.
+    fn present_older(
+        &mut self,
+        command: CommandId,
+        key: RetryKey,
+        admission: Digest32,
+    ) -> Vec<Effect> {
+        match self.admissions.get(&command) {
+            Some(held) if *held == NOTHING_ADMISSION => {
+                return self.refuse(command, SubmissionRefusal::DecidedNothing);
+            }
+            Some(held) if *held != admission => return self.refuse_facts(command, *held),
+            Some(_) => self.release_again.push((command, key, admission)),
+            // It is history. Its collector answers from its own node's record, as
+            // it does for a leader by command that forgot it.
+            None => {}
+        }
+        Vec::new()
+    }
+
+    fn refuse_facts(&mut self, command: CommandId, accepted: Digest32) -> Vec<Effect> {
+        self.rejections.push(FrameRejection::OtherFacts(command));
+        self.refuse(command, SubmissionRefusal::OtherFacts { accepted })
     }
 
     fn refuse(&self, command: CommandId, refusal: SubmissionRefusal) -> Vec<Effect> {
@@ -621,6 +787,11 @@ impl Replica {
         self.executed as u64 >= count
     }
 
+    /// The payloads of its log that it did not execute.
+    pub(crate) fn unexecuted_payloads(&self) -> Vec<PayloadRecordV1> {
+        self.machine.payloads_after(self.executed_through())
+    }
+
     /// The position it executed through.
     pub fn executed_through(&self) -> ExecutionPosition {
         self.position(self.executed).unwrap_or(self.config.start)
@@ -641,9 +812,9 @@ impl Replica {
         self.machine.decided() - self.executed
     }
 
-    /// Whether its log has the command.
+    /// Whether its log has the command, or it was executed before that.
     pub fn knows(&self, command: &CommandId) -> bool {
-        self.machine.position_of(command).is_some()
+        self.machine.position_of(command).is_some() || self.before.contains(command)
     }
 
     /// Its machine.
@@ -694,7 +865,7 @@ impl Replica {
     }
 }
 
-fn domain(config: &ReplicaConfig) -> Domain {
+pub(super) fn domain(config: &ReplicaConfig) -> Domain {
     let identity = &config.identity;
     Domain {
         me: identity.replica,

@@ -3035,6 +3035,48 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The follower and its tests. The daemon doesn't set the switches or take the step yet.
 
+<a id="task-d189"></a>
+### task-d189: TIP-0003 F4: a running voter goes over to the frame machine
+
+**Prerequisites:** task-d188.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f4-notes.md#going-over).
+
+**Why.** The candidate comes to a step and the frame machine can take one, but nothing brings a running voter from one machine to the other, and a follower doesn't take a frame ballot's Sync.
+
+**Implement.** `frames/crossing.rs`: the frame machine beside the per-command one until the step, and in its place after. A follower holds a frame ballot's Sync, pulls to the log's start, and gives the step.
+
+**Acceptance:** A domain of per-command voters goes on by frame: the candidate, a voter that missed the campaign, one that is behind the log's start, one that executed past it, and a candidate that comes to an existing log. A voter on its way promises a higher ballot and is the voter that it was. After the step no row of an unexecuted command is left, and no barrier is used twice. Each of these, broken, fails a test.
+
+**Review boundary:** The consensus crate. The daemon doesn't drive it yet.
+
+<a id="task-d190"></a>
+### task-d190: TIP-0003 F4: the daemon takes a running voter to a frame ballot
+
+**Prerequisites:** task-d189.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f4-notes.md#the-daemon).
+
+**Why.** The two machines can hand a voter over, and the runtime has to do it: with the voter's store, its links and its restarts.
+
+**Implement.** `Node::change_role` takes the step, `FrameRules` says whether a voter reports for frame ballots and leads by them, and `coordd`'s measured build sets both and starts from a used store. No other build changes.
+
+**Acceptance:** Over journal-first stores, a domain that served by command goes on by frame at its next election. Every voter has executed the same commands in one order, across the step, across a restart of each voter, and where one was away and is behind the log's start.
+
+**Review boundary:** The daemon and `coordd`'s start. The way back and activation are not in it.
+
+<a id="task-d191"></a>
+### task-d191: TIP-0003 F4: a voter leaves a frame ballot that no majority installed
+
+**Prerequisites:** task-d190.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f4-notes.md#the-way-back).
+
+**Why.** A leader can bind a frame ballot and crash before anyone installs it. The others may then go on by command, or by a log that starts further on. That voter has neither ballot's start in its log, and passed over their Syncs.
+
+**Implement.** The frame voter gives out the Sync that it can't install, and the node puts a follower by command in its place, made from its store. Until it installs another ballot that follower reports the old log, serves its parts and doesn't campaign. `frame_voter::restore` says which voter a store is of, for `coordd` and the tests alike.
+
+**Acceptance:** A voter alone in a frame ballot joins a ballot by command and a frame ballot whose log starts elsewhere, over journal-first stores, also when it restarts before, during and after. A candidate whose newest report is that voter's leads from its log. The old log's rows are gone once it is in another ballot.
+
+**Review boundary:** The way back. Mixed versions and activation are not in it.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

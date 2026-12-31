@@ -1,8 +1,8 @@
 # TIP-0003 notes: phase F4
 
 The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Section 7).
-**Being built.** The model, the layout, the frame machine's side of the step and the
-candidate's are there. The daemon joins the two next.
+**Being built.** The model, the layout, both sides of the step and what joins them are
+there. The daemon drives them next.
 
 ## The parts
 
@@ -152,7 +152,120 @@ reports say and one for leading by frame. Nothing sets them yet.
   donor executed, and a change of role would drop that. So a voter heard of later, or a page
   that was on its way, opens nothing any more. A step that wasn't taken
   ends with its campaign: the voter is a follower again then, and takes pages.
+- **It lets another voter stand if nobody can bring it that far.** A restored voter has
+  executed what it can't serve. The first version waited for that and campaigned anew each
+  time that its timer fired, before the others' did, so the domain had no leader. `coordd`'s
+  test of a successor with one empty voter found it, once its voters turned frame ballots
+  on. Now each second campaign is held back, as today's are after a refusal.
 - **It drops no reporter.** If the one furthest ahead is lost, the next campaign has a new
   ballot, which that voter doesn't answer. So the verified set of answers stays as it was.
 - **A step is for one promise.** A higher ballot can come between the selection and the
   step, and the step is then for nobody.
+
+## Going over
+
+`frames/crossing.rs` joins the two machines. A `Crossing` holds the frame machine beside
+the per-command one until the step, and then takes its place.
+
+- **The per-command voter goes on until the step.** It promises, serves catch-up and
+  answers for what it executed, and the crossing has nothing to write. So dropping the
+  crossing undoes nothing. It is dropped when the voter promises another ballot, executes
+  one more command, or takes a catch-up page, which it can once its campaign ended.
+- **A voter installs a Sync only when it has nothing left to execute.** It pulls from the
+  Sync's leader as far as the log's start, and the leader says the Sync again until it is
+  acknowledged, so there is no timer of its own.
+- **A Sync can come to a voter that never heard the campaign,** a deposed leader among
+  them. It takes the Sync as the campaign first, by the code that answers one, and
+  installs the Sync when it comes again.
+- **It takes only what is of its ballot.** The first version gave every frame message to the
+  crossing, which passes over the Sync of a newer ballot. A voter that missed that ballot's
+  campaign and had lost its leader would have waited for good. The voter by command takes
+  such a Sync now, and drops the crossing for it.
+- **It pulls at its active ballot,** also where a newer one is synchronized and not active
+  yet (#422). The first version pulled only at the synchronized one, so a voter in that
+  state never reached the log's start.
+- **The old rows go after the step, not in it.** The journal keeps the order, so a crash can
+  leave the step without the deletions but not the other way around. A voter that restarts
+  in a frame ballot has to delete them again (`Replica::drop_unexecuted`). The first version
+  deleted a command's payload by the right key in the wrong collection, so it stayed. A
+  command's rows also go in one batch now, since a restart finds the payload by the record.
+- **A step is for the highest promise, durable or not.** The promise of a newer ballot can be
+  in the journal and not yet known to be. The step writes the promise row too, so it would
+  have taken that promise back, and a vote that the voter had promised away with it
+  (`Follower::promising`).
+- **The boot goes on, so its barriers do.** The frame machine takes the allocator over at
+  the step. With a new one, a barrier of the old voter's could complete a batch of the new.
+
+## The daemon
+
+`Node::change_role` takes the step where it changes roles today, so every path that steps
+a voter ends there. `FrameRules` has the two switches. Only the measured build of
+`coordd` sets them, which now also starts from a used store: such a voter begins by
+command and goes on by frame from the next election. A leader by command that turns the
+feature on doesn't wait for one. It steps down and campaigns once more, as one that a
+follower outranked does.
+
+- **What a voter executed after the start is read from its store.** A pipelined store may not
+  show it yet, so the step waits a turn and is tried again.
+- **A held Sync is checked again when a peer's store is recorded,** as today's are. It can be
+  with the follower, with the node or with the crossing. The Sync that a voter leaves its
+  log for is checked once more as it leaves, since it can have waited for the disk.
+- **What the Sync counted is learned at the step.** A store learned a turn later could come
+  after its owner's next message, which may name another one.
+- **The label moves before the turn ends.** A candidate leads as soon as it binds, and its
+  batches are cut later. The first version said its old ballot's configuration in between.
+- **On restart the promise row says which voter it is.** If its synchronized ballot is the
+  log row's label, it is in that frame ballot.
+- **The log is not all that was executed.** A frame leader knew a repeated command by its log
+  alone, and this log starts after the domain's first commands. A client that asked again for
+  one of those had it proposed again, and every voter stopped at its execution. A frame voter
+  now knows what was executed before its log, at the step and after a restart.
+
+## The way back
+
+A leader that crashes right after it binds a frame ballot is in it alone. The others may go
+on by command, or by a frame log that starts further on. `Machine::on_sync` passed over such
+a Sync, so that voter would have been out of its domain for good.
+
+- **One way for both cases.** `Replica::steps_aside` gives out the Sync it can't install,
+  and the node makes a follower by command from the voter's store. The follower keeps the
+  old frame voter inside it (`Follower::take_place`) for its log and its boot. It then
+  installs the Sync as any follower does, or crosses into the other log.
+- **It waits for its own writes.** The follower is read from the store, so the frame voter
+  steps aside only when its promise and its log are durable, and the node only when the
+  store shows them.
+- **The report comes from the log, not from the last message.** A voter that restarted has
+  no message to repeat. The first version then said its label without a log, and a candidate
+  would have waited for report pages that no one had.
+- **It doesn't campaign.** Today's report has nothing of its log. If it hears no leader, it
+  stops with an error, and the restarted process is a frame voter again, which can.
+- **A store can have executed more than its voter says.** It pulled what the other log
+  starts after, and crashed. On restart `frame_voter::restore` finds where the two agree
+  and gives the frame voter that position. The store stays ahead, so the follower that it
+  becomes next starts from the store's position. The first version compared the two for
+  equality, and that voter never came back.
+- **The log row goes last.** A restart finds the other rows by it, and its label shows that
+  they are of a ballot that the voter left.
+- **What the log has becomes rows of the voter's own first.** The step into the frame ballot
+  moved its payloads into the log, and the log goes. A command there may have been decided
+  before that step, by votes that rest on this voter's copy. The first version let the log
+  go with it. The next selection found the command and no payload, and decided it as
+  nothing. (`switch_sim`, row 7, seed 840, found it.) So the follower that takes the voter's
+  place records each command that isn't executed as one that comes after a higher promise:
+  with its payload and without a vote. These batches go before the new label's.
+- **The old log stays until the new label is durable.** The label moves in memory while its
+  batch is on its way. The first version let the log go then. If that batch definitely
+  failed, the voter went back to the frame ballot's label with nothing to report for it.
+  The next selection went by that empty report and changed an order that was chosen (found
+  in review of #509).
+- **It stops at a lost batch until the old rows are gone,** as a voter in a frame ballot does.
+  The deletions rest on the label, and a later log on the deletions. The simulator crashes
+  voters but fails no batch, so it could not find this. Now a failed batch is a crash.
+- **Its report is its promise.** A per-command leader sent its Sync again only for a `Promise`,
+  which a frame voter never says. So a voter that lost the one Sync stayed out until the
+  next election. The leader takes the report for that now. A voter that restarted has no
+  report for the ballot: a new one could differ from the first, and rule 8 is proved for
+  one a promise (F3). It comes back with the next election, which its own
+  campaign brings about.
+- **Two logs agree at a position only with the same admission.** One can have decided nothing
+  for a command that the other has.

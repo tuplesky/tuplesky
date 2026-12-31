@@ -97,6 +97,7 @@ use adoption::{Adoptions, Arrival, Taken};
 use binding::{CampaignRefusal, holds_nothing};
 use durability::{PayloadsInFlight, RowsHere};
 pub use first_frame::FrameStep;
+pub(crate) use first_frame::unheard_campaign;
 use first_frame::{FrameStart, Way};
 use history::{
     History, Waiting, adopted_as_nothing, awaits_named_facts, carries_nothing, proposes_nothing,
@@ -280,6 +281,9 @@ pub enum FollowerRejection {
     },
     /// A campaign was requested for a ballot this replica cannot lead.
     CannotLead,
+    /// It has the log of a frame ballot that it was in, which it doesn't lead from
+    /// (TIP-0003).
+    InFrameLog,
     /// This replica is further behind than recovery carries anyone: a
     /// selection it was about to bind depends on `missing`, which the
     /// selection does not carry and this replica has not committed. The
@@ -1654,6 +1658,10 @@ impl Follower {
             self.rejections.push(FollowerRejection::CannotLead);
             return Vec::new();
         }
+        if self.is_parked() {
+            self.rejections.push(FollowerRejection::InFrameLog);
+            return Vec::new();
+        }
         if let Some(missing) = self.behind {
             self.rejections.push(FollowerRejection::Behind { missing });
             return Vec::new();
@@ -1679,10 +1687,21 @@ impl Follower {
             self.rejections.push(FollowerRejection::CatchingUp);
             return Vec::new();
         }
+        // The open campaign still waits for what a voter that it counts executed, and
+        // that may serve it to nobody: it was restored, say. Another voter can lead.
+        // So the campaign is held back, as for a voter that refused it.
+        let awaited = self.awaits_executed();
+        if let Some(needed) = awaited {
+            self.behind_voters = Some(self.behind_voters.map_or(needed, |p| p.max(needed)));
+        }
         if let Some((executed, needed)) = self.held_behind() {
             self.rejections
                 .push(FollowerRejection::BehindVoters { executed, needed });
             return Vec::new();
+        }
+        if awaited.is_some() {
+            // The one after this is held back again.
+            self.campaign_held_at = None;
         }
         let Ok(config) = BallotConfiguration::c2_default(
             self.config.identity.epoch,
@@ -1924,6 +1943,11 @@ impl Follower {
             if let Some(outbox) = self.outbox.as_mut() {
                 outbox.publish(reply);
             }
+            return self.release();
+        }
+        if self.is_parked() {
+            // What it has is that log. It executed and has no record of the rest.
+            self.tell_executed(due.to, due.ballot);
             return self.release();
         }
         let report = self.report(due.ballot);
@@ -4361,9 +4385,15 @@ impl Follower {
     /// donor is at (`serves_catch_up_at`), and this one ballot, unchanged
     /// until a Sync is activated, is only what an ask and its page are
     /// matched by. Voting stays fenced by the ballots as it was.
+    ///
+    /// The same holds for a voter on its way to a frame ballot (TIP-0003), which
+    /// pulls as far as its log's start.
     fn catch_up_ballot(&self) -> Option<Ballot> {
         let at = self.config.quorum.ballot();
-        (self.ballots.synced() == at || self.sync_behind_execution.is_some()).then_some(at)
+        (self.ballots.synced() == at
+            || self.sync_behind_execution.is_some()
+            || self.pulls_for_first_frame())
+        .then_some(at)
     }
 
     /// Whether a catch-up page is in hand (task-d08).
@@ -5531,6 +5561,7 @@ impl Follower {
             && self.config.identity.role == ReplicaRole::Voter
             && self.ballots.promised() == self.config.quorum.ballot()
             && self.ballots.in_flight().is_none()
+            && !self.left_its_ballot()
     }
 
     /// Mark `command` as answered by its collector on the leader's
@@ -5914,7 +5945,9 @@ impl Follower {
         // replica's own campaign selected and is fetching before it binds
         // (task-d33): refused, the campaign waits for it for ever, and a
         // domain whose voters all hold full tables elects no one.
-        let recovering = self.sync_pending.contains_key(&command)
+        // And so does one from the log of a frame ballot that it left.
+        let recovering = self.is_parked()
+            || self.sync_pending.contains_key(&command)
             || self.campaign.as_ref().is_some_and(|c| {
                 c.binding().is_none()
                     && !c.is_durable()
@@ -7122,6 +7155,7 @@ impl Follower {
         // vote stages (task-d90). Left to the votes' batches, it was never
         // served and never counted durable.
         if let StorageEvent::JournalDurable { barrier_id, .. } = event {
+            self.left_the_log(*barrier_id);
             durability::land(
                 &mut self.durable_payloads,
                 &mut self.history,
@@ -7498,6 +7532,11 @@ impl Follower {
                             if let Some(outbox) = self.outbox.as_mut() {
                                 outbox.publish(reply);
                             }
+                            // Not while its report waits for the promise to be
+                            // durable: this goes with that.
+                            if self.report_due.is_none() {
+                                self.tell_executed(from, ballot);
+                            }
                             return self.release();
                         }
                         // Asked again for the ballot this replica already
@@ -7613,6 +7652,19 @@ impl Follower {
                     c.promise_from(from, store);
                 }
                 self.advance_campaign()
+            }
+            // Its report is the log that it left.
+            ProtocolMessage::ReportPageRequest { ballot, pages } if self.is_parked() => {
+                if ballot == self.ballots.promised()
+                    && ballot.leader == from.replica
+                    && self.report_due.is_none()
+                {
+                    if pages.is_empty() {
+                        self.tell_executed(from, ballot);
+                    }
+                    self.answer_pages_from_log(from, ballot, &pages);
+                }
+                self.release()
             }
             ProtocolMessage::ReportPageRequest { ballot, pages } => {
                 self.answer_report_pages(from.replica, ballot, &pages)

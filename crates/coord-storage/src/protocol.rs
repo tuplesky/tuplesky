@@ -211,6 +211,37 @@ impl Default for RecoveredProtocol {
 }
 
 impl RecoveredProtocol {
+    /// Every command that this store executed, with the admission that its record
+    /// says it was executed under, if there is one.
+    pub fn executed_commands(&self) -> Vec<(CommandId, Option<coord_types::Digest32>)> {
+        let records = self.records.iter();
+        let mut admissions: std::collections::BTreeMap<_, _> = records
+            .filter_map(|(c, r)| Some((*c, r.payload?)))
+            .collect();
+        for command in &self.nothing_history {
+            admissions.insert(*command, coord_consensus::commands::NOTHING_ADMISSION);
+        }
+        let commands = self.identities.iter();
+        commands
+            .map(|(c, _)| (*c, admissions.get(c).copied()))
+            .collect()
+    }
+
+    /// The commands with a dependency or payload row here that this store didn't
+    /// execute. A voter in a frame ballot drops them (TIP-0003, Section 7).
+    pub fn unexecuted(&self) -> std::collections::BTreeSet<CommandId> {
+        let mut rows: std::collections::BTreeSet<CommandId> = self
+            .records
+            .iter()
+            .map(|(c, _)| *c)
+            .chain(self.payloads.iter().map(|(c, _)| *c))
+            .collect();
+        for (command, _) in &self.identities {
+            rows.remove(command);
+        }
+        rows
+    }
+
     /// The highest executed position among the executed identities.
     /// The highest executed position among the executed identities that
     /// still have protocol rows.

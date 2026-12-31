@@ -494,6 +494,15 @@ impl<P: Persistence> Voter<P> {
         if self.leads() {
             return Ok(None);
         }
+        if self.node.is_parked() {
+            // It has a log that it can't campaign with as it is. Started again, it is
+            // the voter of that log, which can.
+            return Err(DriveError::Engine(
+                "a voter that left a frame ballot has no leader to follow: it has to \
+                 start again in that ballot to campaign"
+                    .into(),
+            ));
+        }
         // Above the fence as well: after a promise that did not become
         // durable the voter is back below the ballot its store is fenced
         // at, and the successor of what it holds and has promised can be
@@ -625,12 +634,17 @@ impl<P: Persistence> Voter<P> {
         // an election per refused campaign, bounded because the refused
         // voter then has this leader to follow, and holds its campaigns
         // back while it catches up (`Follower::campaign`).
+        //
+        // A leader by command whose store has frame ballots active steps down the
+        // same way, and its campaign is for the domain's first one (TIP-0003,
+        // Section 7).
         if self.leads()
-            && self
-                .node
-                .machine()
-                .outranked()
-                .is_some_and(|refused| higher(&refused, &self.ballot))
+            && (self.node.is_to_lead_by_frame()
+                || self
+                    .node
+                    .machine()
+                    .outranked()
+                    .is_some_and(|refused| higher(&refused, &self.ballot)))
         {
             out.absorb(self.node.step_down(&self.ballot)?);
             if let Some((_, campaigned)) = self.campaign()? {
@@ -931,7 +945,14 @@ impl<P: Persistence> Voter<P> {
         message: Option<coord_consensus::ProtocolMessage>,
     ) -> Result<Outbound, DriveError> {
         let before = self.ballot;
-        if let Some(coord_consensus::ProtocolMessage::NewLeader { ballot, .. }) = &message
+        // A frame ballot's Sync is its candidate's question too, for a voter that didn't
+        // hear that one: the promise has to go under the new ballot as well.
+        if let Some(
+            coord_consensus::ProtocolMessage::NewLeader { ballot, .. }
+            | coord_consensus::ProtocolMessage::FrameLog(
+                coord_consensus::frames::wire::FrameMessage::Sync { ballot, .. },
+            ),
+        ) = &message
             && higher(ballot, &self.ballot)
         {
             self.set_ballot(*ballot);
@@ -1029,6 +1050,12 @@ impl<P: Persistence> Voter<P> {
                 let ballot = self.ballot;
                 out.absorb(self.node.hear_frame(from, incarnation, message, &ballot)?);
             }
+        } else if let Some(message) = message
+            .as_ref()
+            .filter(|message| self.node.crossing_takes(message))
+        {
+            let (from, incarnation) = (provenance.from(), provenance.incarnation());
+            self.node.hear_crossing(from, incarnation, message.clone());
         } else {
             out.absorb(self.node.on_event(
                 Event::Peer(AuthenticatedPeerMessage::new(provenance, frame)),

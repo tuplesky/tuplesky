@@ -2,7 +2,7 @@
 
 **Status:** Index of the plan. The task specifications are in two files, one for open work and one for finished work.  
 **Companion:** [TupleSky implementation design](tuplesky-design.md).  
-**Scope:** 280 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
+**Scope:** 283 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
 
 | File | What it holds |
 |---|---|
@@ -361,6 +361,9 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d186"></a>[task-d186](../archive/tuplesky-alpha-prs-plan.md#task-d186) | TIP-0003 F4: the first frame ballot's log, proved | task-d139, task-d182, task-d185 |
 | <a id="task-d187"></a>[task-d187](../archive/tuplesky-alpha-prs-plan.md#task-d187) | TIP-0003 F4: the frame machine's step into a first ballot | task-d182, task-d186 |
 | <a id="task-d188"></a>[task-d188](../archive/tuplesky-alpha-prs-plan.md#task-d188) | TIP-0003 F4: a per-command candidate for a frame ballot | task-d186, task-d187 |
+| <a id="task-d189"></a>[task-d189](../archive/tuplesky-alpha-prs-plan.md#task-d189) | TIP-0003 F4: a running voter goes over to the frame machine | task-d188 |
+| <a id="task-d190"></a>[task-d190](../archive/tuplesky-alpha-prs-plan.md#task-d190) | TIP-0003 F4: the daemon takes a running voter to a frame ballot | task-d189 |
+| <a id="task-d191"></a>[task-d191](../archive/tuplesky-alpha-prs-plan.md#task-d191) | TIP-0003 F4: a voter leaves a frame ballot that no majority installed | task-d190 |
 
 ## Gate checklist and deferred work
 

@@ -1771,9 +1771,11 @@ fn early_proposal(active: &std::collections::BTreeSet<coord_types::formats::Feat
 }
 
 /// The voter of a frame ballot that TIP-0003's measured build starts
-/// (`frame-ballots-without-activation`), from its rows or new. `None` in every
-/// other build, which refuses a store that has a frame log: its rules would
-/// count the domain's decisions another way.
+/// (`frame-ballots-without-activation`), from its rows or new. By command over a used
+/// store without a frame log: that voter starts by command and goes on by frame
+/// from the domain's next election (Section 7). By command in every other build, which
+/// refuses a store that has a frame log: its rules would count the domain's
+/// decisions another way.
 fn frame_replica(
     applier: &coord_storage::Applier<store::Persistence>,
     identity: coord_consensus::ConfigurationIdentity,
@@ -1784,8 +1786,10 @@ fn frame_replica(
         coord_types::ids::ExecutionPosition,
     ),
     (first, fresh): (coord_types::ids::Ballot, bool),
-) -> Result<Option<coord_consensus::frames::replica::Replica>, String> {
+    recovered: &coord_storage::protocol::RecoveredProtocol,
+) -> Result<coord_daemon::frame_voter::Restored, String> {
     use coord_consensus::frames::replica::{Replica, ReplicaConfig};
+    use coord_daemon::frame_voter::{self, Restored};
     use coord_storage::Persistence;
     let rows = {
         let gated = applier.store().reader().snapshot();
@@ -1799,7 +1803,7 @@ fn frame_replica(
             Some(_) => Err("this store has a frame log (TIP-0003), which this build \
                             reads and does not vote with"
                 .into()),
-            None => Ok(None),
+            None => Ok(Restored::ByCommand(Vec::new())),
         };
     }
     eprintln!(
@@ -1816,15 +1820,18 @@ fn frame_replica(
     let replica = match rows {
         Some(rows) => {
             let at = (promised, executed);
-            let (entries, staged) = (rows.entries, rows.staged);
-            Replica::restore(config, at, &rows.log, entries, staged)
+            match frame_voter::restore(config, at, rows, recovered)
                 .map_err(|e| format!("the frame log is not this voter's: {e:?}"))?
+            {
+                Restored::ByFrame(replica) => *replica,
+                left => return Ok(left),
+            }
         }
         None if fresh => Replica::new(config, first, true)
             .map_err(|e| format!("this voter cannot start in a frame ballot: {e:?}"))?,
-        None => return Err("a frame ballot needs a new store until TIP-0003's phase F4".into()),
+        None => return Ok(Restored::ByCommand(Vec::new())),
     };
-    Ok(Some(replica))
+    Ok(Restored::ByFrame(Box::new(replica)))
 }
 
 /// This node's voter, booted, over the store it will write.
@@ -1993,15 +2000,21 @@ fn voter(
     // Read before the records move into the follower below.
     let resumable_sync = recovered.resumable_sync(&placed.replica).is_some();
     let building = std::time::Instant::now();
-    let machine = if let Some(replica) = frame_replica(
+    let restored = frame_replica(
         &applier,
         identity.clone(),
         collector,
         capacity,
         (promised, executed_through),
         (ballot, fresh),
-    )? {
-        coord_daemon::Machine::Frame(Box::new(replica))
+        &recovered,
+    )?;
+    let mut left_rows = Vec::new();
+    if let coord_daemon::frame_voter::Restored::ByCommand(rows) = &restored {
+        left_rows.clone_from(rows);
+    }
+    let machine = if let coord_daemon::frame_voter::Restored::ByFrame(replica) = restored {
+        coord_daemon::Machine::Frame(replica)
     } else if placed.replica == ballot.leader && promised == ballot && fresh {
         let mut leader = Leader::new_sealed(
             LeaderConfig {
@@ -2035,6 +2048,7 @@ fn voter(
             executed_through,
         );
         follower.set_learning(LearningMode::Full);
+        follower.set_left_rows(left_rows);
         coord_daemon::Machine::Follower(Box::new(follower))
     };
     phases.follower = building.elapsed();
@@ -2058,6 +2072,14 @@ fn voter(
     // feature driver, which turns it on once its own activation row is
     // durable and keeps the followers known to hold it (task-d99).
     voter.node_mut().set_early_proposal(early_proposal);
+    if cfg!(feature = "frame-ballots-without-activation") {
+        voter
+            .node_mut()
+            .set_frame_rules(coord_daemon::node::FrameRules {
+                reports: true,
+                leads: true,
+            });
+    }
     let features = {
         use coord_storage::Persistence;
         let voters = coord_consensus::quorum::EpochVoters::new(

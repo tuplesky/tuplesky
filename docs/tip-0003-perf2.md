@@ -195,10 +195,16 @@ So a per-command ballot can only follow a frame ballot that no majority installe
 
 **A command decided as nothing** (task-d121) takes an execution position today, so it takes a position in the log. It is an entry like another, whose admission is the nothing marker, and voters execute it as a refusal, as now. So positions do not shift. The first frame ballot may still decide one, since it selects by today's rules. Later ones decide no new ones (Section 6).
 
-**A voter that installs it** drops its undecided per-command records in the same durable step. Its journal has all that it executed before that step, whatever ballot it comes from: after a crash it must still be as far as the start, and what was dropped can't be executed again. If it is behind the start, it catches up first, as now. If it executed past the start, it keeps what it executed and compares it with the Sync, position by position, admission digests included. If one differs, it refuses the Sync (rule 10).
+**A voter that installs it** drops its undecided per-command records after that durable step, never before it. A crash can come between the two, so a voter that restarts in a frame ballot drops what is left of them. Its journal has all that it executed before that step, whatever ballot it comes from: after a crash it must still be as far as the start, and what was dropped can't be executed again. If it is behind the start, it catches up first, as now. If it executed past the start, it keeps what it executed and compares it with the Sync, position by position, admission digests included. If one differs, it refuses the Sync (rule 10).
 - **It stops only if what differs is known to be decided,** by the leader's frontier or a peer's executions. Then two decisions differ, and the store is damaged or there is a bug.
 - **A refusal alone shows neither.** The candidate may be late: a majority went on to a higher ballot, which decided what this Sync lacks. Any other first Sync has all that was decided.
 - **So it takes what records there are.** A voter compares the positions whose executed records it still has. One that was restored from a checkpoint, or has trimmed them, skips the rest and counts how many it skipped.
+
+**A voter in a frame ballot that no majority installed** can meet a newer ballot that its log doesn't lead to: one by command, or a frame ballot whose log starts elsewhere. It promises that ballot as any other, and goes on by command until it has installed it:
+- **It keeps its label and its log until then.** It reports that log and serves its parts, since a later candidate may still find that label to be the newest.
+- **It executes what the newer ballot decided first,** by catch-up. That can differ from its own log, where nothing was decided.
+- **Installing drops the old log.** A ballot by command writes the promise row, and the log's rows go after it. A frame ballot replaces them in its step.
+- **After a crash on the way it is the voter that it was,** in its old frame ballot. It takes as executed only what its log agrees with, and goes the same way again when it hears the newer Sync.
 
 **No way back** once a majority has installed a frame ballot. Until a leader leads one, a domain is untouched.
 

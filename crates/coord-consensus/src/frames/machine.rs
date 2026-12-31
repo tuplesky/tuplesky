@@ -26,7 +26,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
-use coord_core::effect::{PeerId, StoreUpdate};
+use coord_core::effect::{CollectionId, PeerId, StoreUpdate};
 use coord_store_api::engine::EngineError;
 use coord_store_api::registry::Collection;
 use coord_types::CommandId;
@@ -47,8 +47,10 @@ use crate::messages::{MAX_PAYLOAD_TRANSFER, ProtocolMessage};
 use crate::phase::Phase;
 use crate::quorum::BallotConfiguration;
 use crate::recovery::{CountedStore, RecoveryReport, ReportEntry};
-use crate::rows::{PayloadRecordV1, PromiseRecordV1, promise_update};
-use crate::summary::ServedReport;
+use crate::rows::{
+    PayloadRecordV1, PromiseRecordV1, dependency_key, payload_delete, promise_update,
+};
+use crate::summary::{ReportPage, ServedReport};
 
 /// The most that one batch's keys and values take, so that it fits one record of
 /// the journal. `coord-storage` holds its records to it.
@@ -218,7 +220,7 @@ struct Sealed {
     then: Vec<Then>,
 }
 
-type Updates = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+type Updates = BTreeMap<(CollectionId, Vec<u8>), Option<Vec<u8>>>;
 
 /// A log to be had from another voter, from a point that both have.
 #[derive(Clone, Debug)]
@@ -575,6 +577,20 @@ impl Machine {
         self.on_report_from_elsewhere(ballot, self.domain.me, counted, self.log.label());
     }
 
+    /// Deletes the per-command rows of `commands`, once it took the step: that is in
+    /// the journal before these are. A command's rows go in one batch. A restart finds
+    /// its payload by the other row.
+    pub fn drop_commands(&mut self, commands: impl IntoIterator<Item = CommandId>) {
+        debug_assert!(!self.is_crossing());
+        let epoch = self.log.label().epoch;
+        for command in commands {
+            self.room(2 * ROW, 2);
+            self.update(dependency_key(epoch, &command), None);
+            let payload = payload_delete(&command);
+            self.update_in(payload.collection, payload.key, None);
+        }
+    }
+
     /// Where its log starts.
     pub const fn start(&self) -> Place {
         self.domain.start
@@ -913,7 +929,7 @@ impl Machine {
 
     /// Whether a voter that is on its way takes the message: only what brings it to
     /// the ballot that it promised. What is decided there it learns after that.
-    fn is_of_the_crossing(&self, message: &FrameMessage) -> bool {
+    pub(super) fn is_of_the_crossing(&self, message: &FrameMessage) -> bool {
         match message {
             FrameMessage::Sync { ballot, .. } | FrameMessage::Report { ballot, .. } => {
                 *ballot == self.log.promised()
@@ -1556,23 +1572,54 @@ impl Machine {
     }
 
     fn on_part_request(&mut self, from: ReplicaId, after: ExecutionPosition, log: Place) {
-        let (Some(after), Some(end)) = (self.index(after), self.index(log.position)) else {
-            return;
-        };
-        if self.log.log().digest_at(end) != Some(log.digest) {
-            return;
+        if let Some(part) = self.part(after, log) {
+            self.say(from, part);
         }
-        let Some(place) = self.place(after) else {
-            return;
-        };
-        let rest = &self.bytes[after..end];
+    }
+
+    /// The next part of the log that ends at `log`, if this one has it.
+    pub(crate) fn part(&self, after: ExecutionPosition, log: Place) -> Option<FrameMessage> {
+        let (after, end) = (self.index(after)?, self.index(log.position)?);
+        if self.log.log().digest_at(end) != Some(log.digest) {
+            return None;
+        }
+        let place = self.place(after)?;
+        let rest = self.bytes.get(after..end)?;
         let entries = rest[..portion(rest, self.domain.limits.frame)].to_vec();
-        let part = FrameMessage::Part {
+        Some(FrameMessage::Part {
             log,
             after: place,
             entries,
-        };
-        self.say(from, part);
+        })
+    }
+
+    /// What a report says of its log, once all of that is durable.
+    pub(crate) fn log_report(&self) -> Option<LogReport> {
+        let report = self.log.report().ok()?;
+        Some(LogReport {
+            start: self.domain.start,
+            accepted: self.place(report.accepted)?,
+            tail: report.tail,
+        })
+    }
+
+    /// Whether its promise is durable, and its log is in entries rows, as it is.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.kept == Some(self.log.promised())
+            && self.wanted.is_none()
+            && self.staged.is_none()
+            && self.written == self.bytes.len()
+            && self.waiting.is_empty()
+            && !self.has_turn()
+    }
+
+    /// Its entries rows: what each follows, how many commands it has, and the ballot
+    /// that it was accepted at.
+    pub(crate) fn entries_rows(
+        &self,
+    ) -> impl Iterator<Item = (ExecutionPosition, usize, Option<Ballot>)> + '_ {
+        let rows = self.rows.iter();
+        rows.filter_map(|(from, (count, ballot))| Some((self.position(*from)?, *count, *ballot)))
     }
 
     /// A candidate by command counts this voter, and its label isn't the newest. Nothing
@@ -1608,6 +1655,17 @@ impl Machine {
         }
     }
 
+    /// The payloads of its log after `executed`.
+    pub(crate) fn payloads_after(&self, executed: ExecutionPosition) -> Vec<PayloadRecordV1> {
+        let from = self.index(executed).unwrap_or(0);
+        let entries = self.bytes.iter().skip(from);
+        let payload = |entry: &LogEntry| match entry {
+            LogEntry::Command(payload) => Some(payload.clone()),
+            LogEntry::Nothing(_) => None,
+        };
+        entries.filter_map(payload).collect()
+    }
+
     /// The payload of a command in its log.
     pub(crate) fn payload(&self, command: &CommandId) -> Option<&PayloadRecordV1> {
         match self.bytes.get(self.position_of(command)?)? {
@@ -1620,12 +1678,20 @@ impl Machine {
     /// promise, though the voter can learn more of its log since: pages of two reports
     /// don't go together.
     pub(crate) fn on_page_request(&mut self, from: ReplicaId, ballot: Ballot, asked: &[u32]) {
-        let Some(reported) = &self.reported else {
-            return;
-        };
-        for page in reported.pages.answer(from, ballot, asked) {
+        for page in self.reported_pages(from, ballot, asked).unwrap_or_default() {
             self.say_by_command(from, ProtocolMessage::ReportPage(page));
         }
+    }
+
+    /// The pages of the report that it gave for `ballot`, if it gave one.
+    pub(crate) fn reported_pages(
+        &self,
+        from: ReplicaId,
+        ballot: Ballot,
+        asked: &[u32],
+    ) -> Option<Vec<ReportPage>> {
+        let reported = self.reported.as_ref().filter(|r| r.ballot == ballot)?;
+        Some(reported.pages.answer(from, ballot, asked))
     }
 
     /// It asks for payloads that the report has.
@@ -1840,8 +1906,8 @@ impl Machine {
             self.last += 1;
             let id = self.last;
             self.waiting.push_back(Waiting { id, end, then });
-            let update = |(key, value)| StoreUpdate {
-                collection: Collection::ProtocolV1.id(),
+            let update = |((collection, key), value)| StoreUpdate {
+                collection,
                 key,
                 value,
             };
@@ -2100,10 +2166,14 @@ impl Machine {
     }
 
     fn update(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        self.update_in(Collection::ProtocolV1.id(), key, value);
+    }
+
+    fn update_in(&mut self, collection: CollectionId, key: Vec<u8>, value: Option<Vec<u8>>) {
         let takes = |value: &Option<Vec<u8>>| value.as_ref().map_or(0, Vec::len);
         self.pending += key.len() + takes(&value);
         let key_bytes = key.len();
-        if let Some(old) = self.updates.insert(key, value) {
+        if let Some(old) = self.updates.insert((collection, key), value) {
             self.pending -= key_bytes + takes(&old);
         }
     }
