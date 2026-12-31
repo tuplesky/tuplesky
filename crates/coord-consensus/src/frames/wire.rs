@@ -171,6 +171,8 @@ pub enum FrameMessage {
         label: Ballot,
         /// How far it executed.
         executed: ExecutionPosition,
+        /// How far it knows of a voter that executed: itself, or one that said so.
+        heard: ExecutionPosition,
         /// Its log, if its label is a frame ballot.
         log: Option<LogReport>,
     },
@@ -266,10 +268,12 @@ impl FrameMessage {
                 ballot,
                 label,
                 executed,
+                heard,
                 log,
                 ..
             } => {
                 super::voter::is_above(ballot, label)
+                    && executed <= heard
                     && log.as_ref().is_none_or(|log| {
                         // Whoever has a log has executed all before it, and
                         // executes no more of it than it accepted.

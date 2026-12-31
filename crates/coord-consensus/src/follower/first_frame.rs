@@ -485,12 +485,14 @@ impl Follower {
             },
             None => (self.ballots.synced(), None),
         };
+        let executed = self.learner.executed_through();
         let report = FrameMessage::Report {
             ballot,
             replica: self.config.identity.replica,
             store: self.ballots.identity().store,
             label,
-            executed: self.learner.executed_through(),
+            executed,
+            heard: self.behind_voters.map_or(executed, |at| at.max(executed)),
             log,
         };
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
@@ -516,6 +518,7 @@ impl Follower {
             ballot,
             replica,
             store,
+            heard,
             ref log,
             ..
         } = message
@@ -530,6 +533,9 @@ impl Follower {
         {
             return Vec::new();
         }
+        // That stays so when this campaign is over, and whoever this voter promises next
+        // may never hear from the one that executed it.
+        self.hear_executed(heard);
         let Some(campaign) = self.campaign.as_mut().filter(|c| c.ballot() == ballot) else {
             return Vec::new();
         };
@@ -560,6 +566,14 @@ impl Follower {
         effects.extend(self.pull_for_first_frame());
         effects.extend(self.release());
         effects
+    }
+
+    /// A voter executed through `executed`: it said so, or another that heard it did.
+    fn hear_executed(&mut self, executed: ExecutionPosition) {
+        if executed > self.learner.executed_through() {
+            let ahead = self.behind_voters.map_or(executed, |at| at.max(executed));
+            self.behind_voters = Some(ahead);
+        }
     }
 
     /// A candidate goes by the log that this voter was in, and asks for its parts.
@@ -599,11 +613,7 @@ impl Follower {
             return Vec::new();
         }
         // Its leader executed that far.
-        let start_at = start.position;
-        if start_at > self.learner.executed_through() {
-            let ahead = self.behind_voters.map_or(start_at, |at| at.max(start_at));
-            self.behind_voters = Some(ahead);
-        }
+        self.hear_executed(start.position);
         self.first_frame.sync = Some(FrameStep::Install {
             ballot,
             start,

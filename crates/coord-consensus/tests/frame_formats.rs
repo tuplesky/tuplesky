@@ -109,6 +109,7 @@ fn messages() -> Vec<(&'static str, FrameMessage)> {
                 store: StoreInstanceId([6; 16]),
                 label: ballot(3, 1),
                 executed: at(41),
+                heard: at(41),
                 log: Some(LogReport {
                     start: start(),
                     accepted: through,
@@ -124,6 +125,7 @@ fn messages() -> Vec<(&'static str, FrameMessage)> {
                 store: StoreInstanceId([6; 16]),
                 label: ballot(3, 1),
                 executed: at(41),
+                heard: at(43),
                 log: None,
             },
         ),
@@ -303,6 +305,7 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
         store: StoreInstanceId([6; 16]),
         label,
         executed: at(executed),
+        heard: at(executed),
         log: Some(LogReport {
             start: start(),
             accepted: Place {
