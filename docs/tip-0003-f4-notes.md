@@ -136,7 +136,9 @@ reports say and one for leading by frame. Nothing sets them yet.
   showed the payload, and today's rule then decides the command as nothing (task-d121),
   though it was decided. `switch_sim` found it (row 4, seed 336), once it compared each
   decision's value and not only its place. So the candidate asks for the report's pages,
-  which the voter makes from its log, and for the payloads. The switch's TLA+ model can't
+  which the voter makes from its log at its promise, and for the payloads. It keeps those
+  pages: an old leader's frontier can still bring it more of the log, and pages of two
+  reports don't go together (found in review of #507). The switch's TLA+ model can't
   show it, since it has no payloads that can be lost.
 - **The labels it heard are not the labels it counts.** A voter's position can come without
   its pages, or its report can be set aside. The first version took that voter's newer label

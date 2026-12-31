@@ -117,6 +117,15 @@ pub struct Send {
     pub say: Say,
 }
 
+/// What a voter reported with a promise.
+#[derive(Clone, Debug)]
+struct Reported {
+    ballot: Ballot,
+    said: FrameMessage,
+    /// The same for a candidate by command, which asks for it.
+    pages: ServedReport,
+}
+
 /// Rows to be made durable as one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Batch {
@@ -311,7 +320,7 @@ pub struct Machine {
     /// ballot. Rule 8 is proved for one report a promise, so this one is sent
     /// again and never a newer one. A restart forgets it: then the candidate's
     /// next ballot asks.
-    reported: Option<FrameMessage>,
+    reported: Option<Reported>,
     /// The Sync or the selection that is being fetched.
     taking: Option<(Purpose, Fetch)>,
     /// The decided log that is being fetched.
@@ -1117,7 +1126,7 @@ impl Machine {
             self.promise(ballot, true);
         } else if ballot == promised && self.log.label() != ballot {
             // The report was lost, or the candidate asks again too soon.
-            if let Some(report) = self.reported.clone() {
+            if let Some(report) = self.reported.as_ref().map(|r| r.said.clone()) {
                 self.after(ballot.leader, report);
             }
         }
@@ -1146,7 +1155,7 @@ impl Machine {
                     }
                 } else {
                     self.keep_report(ballot, &report);
-                    if tell && let Some(report) = self.reported.clone() {
+                    if tell && let Some(report) = self.reported.as_ref().map(|r| r.said.clone()) {
                         self.after(ballot.leader, report);
                     }
                 }
@@ -1176,17 +1185,26 @@ impl Machine {
         else {
             return self.stop(Fault::Full);
         };
-        self.reported = Some(FrameMessage::Report {
+        let to = PeerId {
+            replica: ballot.leader,
+            incarnation: ReplicaIncarnation::ZERO,
+        };
+        let by_command = self.report_by_command(ballot, executed.position);
+        self.reported = Some(Reported {
             ballot,
-            replica: self.domain.me,
-            store: self.domain.store,
-            label: report.label,
-            executed: executed.position,
-            log: Some(LogReport {
-                start: self.domain.start,
-                accepted,
-                tail: report.tail.clone(),
-            }),
+            said: FrameMessage::Report {
+                ballot,
+                replica: self.domain.me,
+                store: self.domain.store,
+                label: report.label,
+                executed: executed.position,
+                log: Some(LogReport {
+                    start: self.domain.start,
+                    accepted,
+                    tail: report.tail.clone(),
+                }),
+            },
+            pages: ServedReport::new(to, &by_command, self.domain.store),
         });
     }
 
@@ -1598,39 +1616,22 @@ impl Machine {
         }
     }
 
-    /// A candidate by command asks for the pages of that report. They are of the promise
-    /// that it reported with, and the same each time.
+    /// A candidate by command asks for the pages of that report. They are as it was at the
+    /// promise, though the voter can learn more of its log since: pages of two reports
+    /// don't go together.
     pub(crate) fn on_page_request(&mut self, from: ReplicaId, ballot: Ballot, asked: &[u32]) {
-        let Some(FrameMessage::Report {
-            ballot: of,
-            label,
-            executed,
-            store,
-            ..
-        }) = &self.reported
-        else {
+        let Some(reported) = &self.reported else {
             return;
         };
-        if *of != ballot || ballot.leader != from || *label != self.log.label() {
-            return;
-        }
-        let report = self.report_by_command(ballot, *executed);
-        let to = PeerId {
-            replica: from,
-            incarnation: ReplicaIncarnation::ZERO,
-        };
-        let pages = ServedReport::new(to, &report, *store).answer(from, ballot, asked);
-        for page in pages {
+        for page in reported.pages.answer(from, ballot, asked) {
             self.say_by_command(from, ProtocolMessage::ReportPage(page));
         }
     }
 
     /// It asks for payloads that the report has.
     pub(crate) fn on_payload_request(&mut self, from: ReplicaId, commands: &[CommandId]) {
-        let Some(FrameMessage::Report { ballot, .. }) = &self.reported else {
-            return;
-        };
-        if ballot.leader != from {
+        let leader = self.reported.as_ref().map(|r| r.ballot.leader);
+        if leader != Some(from) {
             return;
         }
         let held = |c: &CommandId| {

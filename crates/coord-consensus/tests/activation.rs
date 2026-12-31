@@ -18013,3 +18013,108 @@ fn a_payload_in_the_log_of_a_frame_voter_counts() {
     assert!(won.entries.contains_key(&command) || won.reproposed.contains(&command));
     assert!(pages > 0 && payloads > 0);
 }
+
+/// A voter promised, and an old leader's frontier then brings it more of the log that it
+/// follows. A candidate by command that asks for the report's pages again gets the same
+/// ones. If they were made from the log as it is by then, the candidate couldn't use them
+/// beside a page that it had.
+#[test]
+fn the_pages_of_a_frame_voters_report_stay_as_they_were() {
+    let old = ballot(3, 2);
+    let mut voters: Vec<Replica> = (0..3)
+        .map(|i| {
+            let config = ReplicaConfig {
+                identity: identity(i),
+                frontend: FRONTEND,
+                capacity: 32,
+                start: ExecutionPosition::new(12).unwrap(),
+                limits: Default::default(),
+            };
+            let mut voter = Replica::new(config, old, i == 2).unwrap();
+            voter.step(boot_event(i));
+            settle_frames(&mut voter);
+            voter
+        })
+        .collect();
+    // Until nothing is said. Gives what `cut_off` didn't hear.
+    let run = |voters: &mut Vec<Replica>, first: Vec<Effect>, cut_off: Option<u8>| {
+        let mut lost = Vec::new();
+        let mut sent: VecDeque<(u8, Vec<Effect>)> = VecDeque::from([(2, first)]);
+        while let Some((from, effects)) = sent.pop_front() {
+            for to in (0..3u8).filter(|to| *to != from) {
+                for message in sent_to(&effects, r(to)) {
+                    if Some(to) == cut_off {
+                        lost.push(message);
+                        continue;
+                    }
+                    let voter = &mut voters[usize::from(to)];
+                    let mut said = voter.step(peer_event(r(from), message));
+                    said.extend(settle_frames(voter));
+                    said.extend(voter.sends());
+                    sent.push_back((to, said));
+                }
+            }
+        }
+        lost
+    };
+    let submit = |voters: &mut Vec<Replica>, n: u64| {
+        let mut said = voters[2].step(admission(n, 7).1);
+        said.extend(settle_frames(&mut voters[2]));
+        said
+    };
+    let said = submit(&mut voters, 13);
+    run(&mut voters, said, None);
+    let said = submit(&mut voters, 14);
+    let lost = run(&mut voters, said, Some(0));
+    assert_eq!(voters[0].machine().entries().len(), 1);
+    assert_eq!(voters[2].machine().decided(), 2);
+
+    let to = ballot(5, 1);
+    let campaign = ProtocolMessage::NewLeader {
+        ballot: to,
+        executed: ExecutionPosition::new(12).unwrap(),
+        store: identity(1).store,
+    };
+    voters[0].step(peer_event(r(1), campaign));
+    settle_frames(&mut voters[0]);
+    assert_eq!(voters[0].promised(), to);
+    let pages = |voter: &mut Replica| {
+        let ask = ProtocolMessage::ReportPageRequest {
+            ballot: to,
+            pages: Vec::new(),
+        };
+        let mut said = voter.step(peer_event(r(1), ask));
+        said.extend(settle_frames(voter));
+        said.extend(voter.sends());
+        let pages = sent_to(&said, r(1)).into_iter();
+        let pages = pages.filter(|m| matches!(m, ProtocolMessage::ReportPage(_)));
+        pages.collect::<Vec<_>>()
+    };
+    let before = pages(&mut voters[0]);
+    let named = |pages: &[ProtocolMessage]| match pages {
+        [ProtocolMessage::ReportPage(page)] => page.entries.len(),
+        other => panic!("one page, and not {other:?}"),
+    };
+    assert!(named(&before) <= 1);
+
+    // What it missed, late: the frontier with the second command.
+    let decided = lost.into_iter().rev().find(|m| {
+        matches!(m, ProtocolMessage::FrameLog(FrameMessage::Decided { through, .. })
+            if through.position.get() == 14)
+    });
+    let decided = decided.expect("the leader said it");
+    let mut said = voters[0].step(peer_event(r(2), decided));
+    said.extend(settle_frames(&mut voters[0]));
+    for message in sent_to(&said, r(2)) {
+        let mut parts = voters[2].step(peer_event(r(0), message));
+        parts.extend(settle_frames(&mut voters[2]));
+        run(&mut voters, parts, Some(1));
+    }
+    assert_eq!(
+        voters[0].machine().entries().len(),
+        2,
+        "it learned the rest"
+    );
+    assert_eq!(voters[0].promised(), to);
+    assert_eq!(pages(&mut voters[0]), before);
+}
