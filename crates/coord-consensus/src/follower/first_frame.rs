@@ -51,7 +51,8 @@ pub enum FrameStep {
         ballot: Ballot,
         /// Where the log starts.
         start: Place,
-        /// What the others reported, and from which incarnation.
+        /// What the others reported, and from which incarnation: the newest label
+        /// first, which is this log's, and none that is newer.
         reports: Vec<(ReplicaId, ReplicaIncarnation, FrameMessage)>,
     },
 }
@@ -77,6 +78,8 @@ pub(super) struct FrameStart {
     reports: BTreeMap<ReplicaId, (ReplicaIncarnation, FrameMessage)>,
     /// What the campaign came to.
     step: Option<FrameStep>,
+    /// That was taken: the campaign goes no further here.
+    taken: bool,
 }
 
 impl FrameStart {
@@ -130,14 +133,29 @@ impl Follower {
 
     /// The frame ballot that its campaign came to, once.
     pub fn take_frame_step(&mut self) -> Option<FrameStep> {
+        self.lay_out_again();
         let step = self.first_frame.step.take()?;
+        self.first_frame.taken = true;
         (self.ballots.promised() == step.ballot()).then_some(step)
+    }
+
+    /// A log starts after all that its candidate executed. One laid out before it
+    /// executed more is laid out again.
+    fn lay_out_again(&mut self) {
+        let executed = self.learner.executed_through();
+        if let Some(FrameStep::First { start, .. }) = &self.first_frame.step
+            && *start != executed
+        {
+            self.first_frame.step = None;
+            self.lays_out();
+        }
     }
 
     /// A campaign begins: what was said to an earlier one is not for it.
     pub(super) fn begin_first_frame(&mut self) {
         self.first_frame.reports.clear();
         self.first_frame.step = None;
+        self.first_frame.taken = false;
     }
 
     /// Whether a campaign takes catch-up pages: one that may come to a frame
@@ -247,7 +265,7 @@ impl Follower {
 
     /// The voters that promised and haven't said how far they executed.
     pub(super) fn silent_on_executed(&self) -> Vec<ReplicaId> {
-        let Some(campaign) = self.campaign.as_ref().filter(|_| self.first_frame.leads) else {
+        let Some(campaign) = self.campaign.as_ref().filter(|_| self.may_come_to_frames()) else {
             return Vec::new();
         };
         let me = self.config.identity.replica;
@@ -277,28 +295,67 @@ impl Follower {
                 newest = (label, start);
             }
         }
-        let own = self.learner.executed_through();
-        let pulled = self.catch_up.running.is_empty();
         if let Some(start) = newest.1 {
-            if !pulled || own.get() < start.position.get() {
-                return Way::Wait;
-            }
-            self.first_frame.step = Some(FrameStep::Follow {
-                ballot: campaign.ballot(),
-                start,
-                reports: self
-                    .first_frame
-                    .reports
-                    .iter()
-                    .map(|(r, (incarnation, report))| (*r, *incarnation, report.clone()))
-                    .collect(),
-            });
-            return Way::Log;
+            return self.goes_by_log(newest.0, start);
         }
-        if !pulled || self.furthest().is_some() {
+        if !self.catch_up.running.is_empty() || self.furthest().is_some() {
             return Way::Wait;
         }
         Way::Clear
+    }
+
+    /// The candidate goes by the log of the frame ballot `label`, once it has executed
+    /// to where that starts. The newer labels it heard of are left out: a majority
+    /// without them is as if they had said nothing.
+    fn goes_by_log(&mut self, label: Ballot, start: Place) -> Way {
+        let Some(campaign) = self.campaign.as_ref() else {
+            return Way::Clear;
+        };
+        let of = |report: &FrameMessage| said(report).map(|(_, label, _)| label);
+        let mut reports: Vec<(ReplicaId, ReplicaIncarnation, FrameMessage)> = self
+            .first_frame
+            .reports
+            .iter()
+            .filter(|(_, (_, report))| of(report).is_some_and(|l| !is_above(&l, &label)))
+            .map(|(r, (incarnation, report))| (*r, *incarnation, report.clone()))
+            .collect();
+        // The frame machine selects as soon as a majority has reported, itself one of
+        // them. So who has the newest label comes first.
+        reports.sort_by_key(|(_, _, report)| of(report) != Some(label));
+        let majority = self.config.identity.voters.len() / 2 + 1;
+        if reports.len() + 1 < majority
+            || !self.catch_up.running.is_empty()
+            || self.learner.executed_through().get() < start.position.get()
+        {
+            return Way::Wait;
+        }
+        self.first_frame.step = Some(FrameStep::Follow {
+            ballot: campaign.ballot(),
+            start,
+            reports,
+        });
+        Way::Log
+    }
+
+    /// Today's selection was made from a frame ballot: that is the newest label of the
+    /// voters that it counted, whatever another one said of its own. To that selection
+    /// a frame voter's report has nothing in it, so it lacks what was decided. The
+    /// candidate goes by the log instead.
+    pub(super) fn selected_from_a_log(&mut self) -> bool {
+        let decision = self.campaign.as_ref().and_then(Campaign::decision);
+        let Some(source) = decision.map(|d| d.source_ballot) else {
+            return false;
+        };
+        let mut said = self.first_frame.reports.values().map(|(_, r)| said(r));
+        let of_log = said.find_map(|s| {
+            let (_, label, start) = s?;
+            start.filter(|_| label == source)
+        });
+        let Some(start) = of_log else {
+            return false;
+        };
+        self.goes_by_log(source, start);
+        true
     }
 
     /// The selection stands, and nothing of it is lacking here. If the campaign
@@ -337,7 +394,7 @@ impl Follower {
 
     /// Whether the campaign has come to a frame ballot already.
     pub(super) const fn has_frame_step(&self) -> bool {
-        self.first_frame.step.is_some()
+        self.first_frame.step.is_some() || self.first_frame.taken
     }
 }
 

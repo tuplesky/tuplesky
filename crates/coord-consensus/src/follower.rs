@@ -1976,7 +1976,7 @@ impl Follower {
         if self
             .campaign
             .as_ref()
-            .is_some_and(|c| c.binding().is_none())
+            .is_some_and(|c| c.binding().is_none() && !c.is_durable())
             && (self.has_frame_step() || !matches!(self.way_to_first_frame(), Way::Clear))
         {
             return Vec::new();
@@ -2070,6 +2070,12 @@ impl Follower {
             }
         }
         if campaign.binding().is_none() && !campaign.is_durable() {
+            if self.selected_from_a_log() {
+                return Vec::new();
+            }
+            let Some(campaign) = self.campaign.as_mut() else {
+                return Vec::new();
+            };
             let (table, payloads) = (&self.table, &self.history.payloads);
             // The whole-selection checks and what the selection lacks are
             // read once per decision, not on every payload frame (the
