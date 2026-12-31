@@ -654,6 +654,17 @@ impl Dispatcher {
         Ok(self.deliver(progress))
     }
 
+    /// What the voter beside the collector executed
+    /// ([`crate::Collector::on_own_result`]).
+    pub fn on_own_result(
+        &mut self,
+        me: coord_types::ids::ReplicaId,
+        released: ReleasedResult,
+    ) -> Result<Option<Delivery>, EvidenceError> {
+        let progress = self.collector.on_own_result(me, released)?;
+        Ok(self.deliver(progress))
+    }
+
     /// Pending commands the collector holds half of a release for
     /// (task-c02), and those the record may settle alone (task-d22): the
     /// ones a durable record is consulted for.

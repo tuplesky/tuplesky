@@ -1031,3 +1031,63 @@ fn a_decided_nothing_after_an_answer_of_facts_is_a_divergence() {
         }
     }
 }
+
+/// What the voter beside a collector executed as a follower that counts votes answers a
+/// marked command, under the same rule as the leader's release: at the ballot, and under
+/// the admission it was submitted with. The leader's release then says the same, or the
+/// node stops.
+#[test]
+fn a_followers_own_result_answers_and_is_compared_with_the_leaders() {
+    let answered = || {
+        let mut c = collector(4);
+        c.set_answer_on_release(true);
+        let (command, request) = admitted(1);
+        let admission = coord_core::capability::admission_digest(Some(&request.receipt.facts()), 0);
+        assert!(matches!(
+            c.submit(MonotonicMillis::ZERO, &request),
+            Ok(Submitted::FanOut(_))
+        ));
+        let result = move |digest: u8, admission: Digest32| {
+            final_release(command, Digest32([digest; 32]), vec![digest], 4, None)
+                .with_admission(admission)
+        };
+        // Another's command is nothing to this collector.
+        let (other, _) = admitted(2);
+        let others = final_release(other, Digest32([9; 32]), vec![9], 3, None);
+        assert_eq!(c.on_own_result(r(1), others), Ok(Progress::Settled));
+        let Ok(Progress::Released(release)) = c.on_own_result(r(1), result(9, admission)) else {
+            panic!("it answers");
+        };
+        assert_eq!((release.command, release.speculative), (command, false));
+        (c, result, admission)
+    };
+    let (mut c, result, admission) = answered();
+    let late = c.on_release(from(0), result(9, admission));
+    assert_eq!(late, Ok(Progress::Settled));
+    let (mut c, result, admission) = answered();
+    match c.on_release(from(0), result(8, admission)) {
+        Err(EvidenceError::AnsweredOtherwise(mismatch)) => {
+            assert_eq!(mismatch.check, MismatchCheck::LateReleaseAgainstAnswer);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Under other facts it waits, and so it does after a change of ballot.
+    let mut c = collector(4);
+    c.set_answer_on_release(true);
+    let command = submit(&mut c, 1);
+    let result = || final_release(command, Digest32([9; 32]), vec![9], 4, None);
+    assert!(matches!(
+        c.on_own_result(r(1), result().with_admission(Digest32([1; 32]))),
+        Ok(Progress::Held(HoldReason::ReleaseNotAnswerable))
+    ));
+    let mut c = collector(4);
+    c.set_answer_on_release(true);
+    submit(&mut c, 1);
+    c.reconfigure(quorum(ballot(1, 1)));
+    assert!(matches!(
+        c.on_own_result(r(1), result()),
+        Ok(Progress::Held(HoldReason::AwaitingRelease))
+    ));
+    assert!(c.is_pending(&command));
+}

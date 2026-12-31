@@ -1788,6 +1788,14 @@ pub(crate) fn frames_after() -> Option<std::time::Duration> {
     }
 }
 
+/// Whether followers count votes and answer the frontend beside them, from
+/// `COORDD_COUNT_HERE=1`: an experiment of TIP-0003's measured build. Every voter of a
+/// domain is given the same.
+pub(crate) fn counts_here() -> bool {
+    cfg!(feature = "frame-ballots-without-activation")
+        && std::env::var_os("COORDD_COUNT_HERE").is_some_and(|on| on == "1")
+}
+
 fn seconds_from_now(value: &str) -> Result<std::time::Duration, String> {
     let seconds: u64 = value
         .parse()
@@ -2108,6 +2116,7 @@ fn voter(
                 reports: true,
                 // The serving loop turns it on otherwise (`frames_after`).
                 leads: frames_after().is_none(),
+                counts_here: counts_here(),
             });
     }
     let features = {

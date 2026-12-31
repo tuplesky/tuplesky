@@ -252,6 +252,9 @@ pub struct Counts {
     /// record of their execution, because half of what a release needs
     /// had arrived and the other half had not (task-c02).
     pub settled_from_record: u64,
+    /// Commands answered from what the voter beside this frontend decided and
+    /// executed itself (`COORDD_COUNT_HERE`).
+    pub answered_here: u64,
 }
 
 impl Frontend {
@@ -4496,6 +4499,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 .set_frame_rules(coord_daemon::node::FrameRules {
                     reports: true,
                     leads: true,
+                    counts_here: crate::counts_here(),
                 });
         }
         if voter.node().by_frame() != self.by_frame_said {
@@ -4935,6 +4939,25 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         }
         for frame in out.frontend {
             self.hand_to_collector(provenance, frame, &mut returning);
+        }
+        for released in out.own {
+            let dispatcher = self.frontend.frontend.dispatcher_mut();
+            match dispatcher.on_own_result(provenance.from(), released) {
+                Ok(Some(delivery)) => {
+                    self.frontend.counts.answered_here += 1;
+                    let answered = self.frontend.counts.answered_here;
+                    if answered.is_power_of_two() {
+                        eprintln!("this voter decided and answered {answered} command(s) itself");
+                    }
+                    self.answer(delivery);
+                }
+                Ok(None) => {}
+                // It answers nobody. Voters that execute one log otherwise are a
+                // divergence, which the checks of a release against the record stop on.
+                Err(e) => {
+                    eprintln!("what this voter executed is not what the leader released: {e:?}")
+                }
+            }
         }
         self.return_to_collectors(api, returning);
         let mut turn = Vec::with_capacity(out.peer.len());

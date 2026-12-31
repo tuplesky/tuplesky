@@ -1523,6 +1523,38 @@ impl Collector {
         }
     }
 
+    /// Take what the voter `me` beside this collector executed, as a follower that
+    /// counts votes itself (`frames::machine::Machine::count_here`).
+    ///
+    /// It says what the leader's release will: the command is decided at that
+    /// position, and execution is the same at every voter. So it is held, compared
+    /// and answered from as one. The leader's own is compared with the answer when it
+    /// comes ([`MismatchCheck::LateReleaseAgainstAnswer`]). A command that is not
+    /// this collector's is nothing to it.
+    pub fn on_own_result(
+        &mut self,
+        me: ReplicaId,
+        released: ReleasedResult,
+    ) -> Result<Progress, EvidenceError> {
+        let command = released.established().command();
+        let quorum = &self.config.quorum;
+        let Some(entry) = self.pending.get_mut(&command) else {
+            return Ok(Progress::Settled);
+        };
+        if released.established().epoch() != quorum.epoch()
+            || released.established().ballot() != quorum.ballot()
+        {
+            return Ok(Progress::Held(HoldReason::AwaitingRelease));
+        }
+        if !entry.held.hear(me, released) {
+            return Err(EvidenceError::ReleaseMismatch);
+        }
+        record(&mut self.trace, || {
+            evidence_event(&command, &me, "own-result", true, None)
+        });
+        Ok(self.try_release(command))
+    }
+
     /// `Ok(true)` when the command was already released.
     fn check_release(
         &mut self,

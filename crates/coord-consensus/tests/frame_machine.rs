@@ -126,6 +126,9 @@ struct Sim {
     dropped: usize,
     older: usize,
     limits: Limits,
+    /// Followers count votes ([`Machine::count_here`]), and how often one knew first.
+    here: bool,
+    first_here: usize,
     /// One leader, and nobody crashes or campaigns.
     calm: bool,
     /// Batches with staged rows in them, and restarts that found some.
@@ -176,11 +179,23 @@ impl Sim {
             dropped: 0,
             older: 0,
             limits,
+            here: false,
+            first_here: 0,
             calm: false,
             staged: 0,
             interrupted: 0,
             staging: None,
         }
+    }
+
+    /// The same, with followers that count votes.
+    fn counting(n: usize, seed: u64) -> Self {
+        let mut sim = Self::new(n, seed);
+        sim.here = true;
+        for voter in &mut sim.voters {
+            voter.machine.count_here(true);
+        }
+        sim
     }
 
     /// Ends the voter's turn, unless more is to happen in it.
@@ -260,6 +275,9 @@ impl Sim {
             "seed {}: two logs decided",
             self.seed
         );
+        if known.len() > both && machine.leads().is_none() {
+            self.first_here += 1;
+        }
         self.decided.extend_from_slice(&known[both..]);
     }
 
@@ -341,6 +359,7 @@ impl Sim {
             &voter.disk,
             voter.executed,
         );
+        voter.machine.count_here(self.here);
         self.turn(v);
     }
 
@@ -533,13 +552,27 @@ fn boot(domain: Domain, disk: &Disk, executed: usize) -> Machine {
 
 #[test]
 fn every_run_decides_one_log_and_goes_on() {
+    every_run(false);
+}
+
+#[test]
+fn every_run_decides_one_log_where_followers_count() {
+    every_run(true);
+}
+
+fn every_run(here: bool) {
     let runs = std::env::var("FRAME_RUNS").map_or(1_000, |n| n.parse().unwrap());
+    let mut first_here = 0;
     let (mut decided, mut crashes, mut led, mut ahead, mut parts) = (0, 0, 0, 0, 0);
     let (mut staged, mut interrupted) = (0, 0);
     let (mut dropped, mut older) = (0, 0);
     for seed in 1..=runs {
         let n = if seed % 3 == 0 { 5 } else { 3 };
-        let mut sim = Sim::new(n, seed);
+        let mut sim = if here {
+            Sim::counting(n, seed)
+        } else {
+            Sim::new(n, seed)
+        };
         for v in 0..n {
             sim.turn(v);
         }
@@ -557,8 +590,11 @@ fn every_run_decides_one_log_and_goes_on() {
         parts += sim.parts;
         dropped += sim.dropped;
         older += sim.older;
+        first_here += sim.first_here;
     }
     println!("{decided} decided, {crashes} crashes, {led} led, {ahead} votes ahead, {parts} parts");
+    println!("a follower knew first {first_here} times");
+    assert!(!here || first_here > runs as usize);
     println!("{staged} batches with staged rows, {interrupted} restarts that found some");
     println!("{dropped} dropped, {older} messages of what only a store had");
     assert!(staged > runs as usize && interrupted > 0);
@@ -909,6 +945,82 @@ fn a_leader_waits_for_its_journal() {
     assert_eq!((without.decided(), without.journaled()), (1, 0));
     leader.durable(turn.batches[0].id);
     assert_eq!((leader.decided(), leader.journaled()), (1, 1));
+}
+
+/// Rule 6 at a follower that counts: its own vote and the leader's decide, each only once
+/// its voter's journal has the frame, and in whichever order they come.
+#[test]
+fn a_follower_counts_what_is_durable() {
+    let first = ballot(1, 0);
+    let accepted = |voter: usize, commands: &[u64]| FrameMessage::Accepted {
+        ballot: first,
+        replica: replica(voter),
+        through: place(commands),
+    };
+    let follower = |n: usize| {
+        let mut follower = Machine::new(domain(1, n), first, false).unwrap();
+        follower.count_here(true);
+        follower.finish();
+        follower
+    };
+
+    // The leader says its vote when its journal has the frame, and not with the frame.
+    let mut leader = Machine::new(domain(0, 3), first, true).unwrap();
+    leader.count_here(true);
+    leader.finish();
+    leader.propose(command(1)).unwrap();
+    let turn = leader.turn();
+    let vote = |sends: &[Send]| {
+        let is = |s: &&Send| s.say == Say::Frame(accepted(0, &[1]));
+        sends.iter().filter(is).count()
+    };
+    assert_eq!((turn.sends.len(), vote(&turn.sends)), (2, 0));
+    leader.durable(turn.batches[0].id);
+    assert!(leader.has_sends());
+    assert_eq!(vote(&leader.take_sends()), 2);
+    assert!(!leader.has_sends(), "it says so once");
+
+    // The leader's vote first, and then the follower's own.
+    let mut voter = follower(3);
+    voter.hear(0, frame(first, &[1]));
+    let turn = voter.turn();
+    voter.hear(0, accepted(0, &[1]));
+    assert_eq!(voter.decided(), 0, "its own journal has not the frame");
+    voter.durable(turn.batches[0].id);
+    assert_eq!(voter.decided(), 1);
+
+    // And the other way round. A vote for more than it has decides what it has.
+    let mut voter = follower(3);
+    voter.hear(0, frame(first, &[1]));
+    voter.finish();
+    assert_eq!(voter.decided(), 0, "one durable copy that it knows of");
+    voter.hear(0, accepted(0, &[1, 2]));
+    assert_eq!((voter.decided(), voter.fault()), (1, None));
+
+    // Neither another ballot's vote counts, nor one for another log.
+    let mut voter = follower(3);
+    voter.hear(0, frame(first, &[1]));
+    voter.finish();
+    voter.hear(0, accepted(0, &[5]));
+    voter.hear(
+        2,
+        FrameMessage::Accepted {
+            ballot: ballot(2, 2),
+            replica: replica(2),
+            through: place(&[1]),
+        },
+    );
+    assert_eq!((voter.decided(), voter.fault()), (0, None));
+
+    // Of five voters it takes a third, so followers tell each other.
+    let mut voter = follower(5);
+    voter.hear(0, frame(first, &[1]));
+    let said = voter.finish();
+    assert_eq!(said, vec![accepted(1, &[1]); 4]);
+    voter.hear(0, accepted(0, &[1]));
+    assert_eq!(voter.decided(), 0);
+    voter.hear(3, accepted(3, &[1]));
+    assert_eq!(voter.decided(), 1);
 }
 
 /// Rule 9: a candidate asks once its own promise is durable, and says its Sync

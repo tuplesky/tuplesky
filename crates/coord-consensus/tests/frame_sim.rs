@@ -13,7 +13,9 @@
 //!
 //! `FRAME_SIM_ONE=ROW,VOTERS,SEED` runs one (row 0 is the crash matrix, whose
 //! crash `FRAME_SIM_CUT=VOTER,WRITES,HEARD` names, or else the seed does), `FRAME_SIM_SCALE=COMMANDS,STEPS`
-//! shortens it, `FRAME_SIM_SEEDS=N` sets how many seeds a row runs, and
+//! shortens it, `FRAME_SIM_SEEDS=N` sets how many seeds a row runs,
+//! `FRAME_SIM_COUNT_HERE=1` has followers count votes and answer in every run
+//! ([`Machine::count_here`]), and
 //! `FRAME_SIM_MODEL_TRACE=FILE` writes the one run's trace, which
 //! `scripts/ci/frame_trace.py` checks against `spec/tla/FrameLog.tla`.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -470,6 +472,10 @@ struct Stats {
     gate_crashes: usize,
     donor_crashes: usize,
     reads: usize,
+    /// Results that a follower released, and those of them that no leader knew to be
+    /// decided.
+    here: usize,
+    here_first: usize,
     votes_ahead: usize,
     parts: usize,
     staged: usize,
@@ -487,6 +493,8 @@ struct Sim {
     seed: u64,
     knobs: Knobs,
     limits: Limits,
+    /// Followers count votes and answer.
+    counts_here: bool,
     rng: Rng,
     nodes: Vec<Node>,
     net: Vec<Msg>,
@@ -515,6 +523,11 @@ struct Sim {
 
 impl Sim {
     fn new(row: u8, n: usize, seed: u64) -> Self {
+        let here = std::env::var_os("FRAME_SIM_COUNT_HERE").is_some_and(|on| on == "1");
+        Self::counting(row, n, seed, here)
+    }
+
+    fn counting(row: u8, n: usize, seed: u64, counts_here: bool) -> Self {
         let mut knobs = knobs(row);
         let small = seed.is_multiple_of(2);
         let mut limits = if small { SMALL } else { Limits::default() };
@@ -543,6 +556,7 @@ impl Sim {
             seed,
             knobs,
             limits,
+            counts_here,
             rng: Rng(mixed | 1),
             nodes: Vec::new(),
             net: Vec::new(),
@@ -639,6 +653,7 @@ impl Sim {
                 Replica::new(config, ballot(1, 0), true).unwrap()
             }
         };
+        replica.count_here(self.counts_here);
         replica.step(Event::Boot {
             boot_id: BootId([node.boots; 16]),
             incarnation: inc(),
@@ -750,6 +765,12 @@ impl Sim {
                     let expected = result_of(&command, established.position());
                     if established.result_digest() != expected || result.response() != expected.0 {
                         self.fail("another result");
+                    }
+                    if !self.up(v).is_some_and(Replica::leads) {
+                        let leader = self.leader().and_then(|l| self.up(l));
+                        let first = leader.is_none_or(|l| l.machine().decided() < at);
+                        self.stats.here += 1;
+                        self.stats.here_first += usize::from(first);
                     }
                     self.release(command);
                     self.out = self.out.max(at);
@@ -1783,6 +1804,31 @@ fn row_24_a_donor_fails() {
     row(24, |s| s.donor_crashes);
 }
 
+/// The faults that a decision can be lost to, with followers that count votes and
+/// answer before their leader knows that the command is decided.
+#[test]
+fn followers_count_and_answer() {
+    if std::env::var_os("FRAME_SIM_ONE").is_some() {
+        return;
+    }
+    for (row, n) in [(2, 3), (2, 5), (9, 3), (18, 3), (18, 5), (22, 3), (23, 5)] {
+        let runs = (1..=seeds()).map(|seed| Sim::counting(row, n, seed, true).run());
+        let (mut here, mut first, mut reads) = (0, 0, 0);
+        for stats in runs {
+            here += stats.here;
+            first += stats.here_first;
+            reads += stats.reads;
+        }
+        println!(
+            "row {row} voters {n}: {here} answered here, {first} before a leader, {reads} reads"
+        );
+        assert!(
+            first > 0 && reads > 0,
+            "row {row} voters {n}: {first}, {reads}"
+        );
+    }
+}
+
 /// Each voter crashes once, after each of its writes: before it hears that the
 /// write is durable, and after. Two ballots are led in most runs.
 #[test]
@@ -1797,8 +1843,9 @@ fn a_crash_after_each_write() {
     };
     for n in [3, 5] {
         let (mut runs, mut led, mut staged) = (0, 0, 0);
-        // The last has small limits, and voters that lack much of a Sync.
-        for seed in [1, 3, 8] {
+        // The last two have small limits, and voters that lack much of a Sync. Where
+        // the followers count votes, only 14 has such voters among five.
+        for seed in [1, 3, 8, 14] {
             for voter in 0..n {
                 for heard in [false, true] {
                     // Until a run ends before the voter has written so much.

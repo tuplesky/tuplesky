@@ -233,6 +233,8 @@ enum Then {
     Heard(Ballot, Report),
     /// The leader's own vote.
     Journaled(Ballot, usize),
+    /// A follower's own vote, for its own count ([`Machine::count_here`]).
+    Kept(Ballot, usize),
     /// The ballot is bound, so its Sync can go out and its leader propose.
     Bound(Ballot),
     /// The promise is durable.
@@ -331,6 +333,9 @@ struct Reign {
     bound: bool,
     /// How far it said that the log is decided.
     announced: usize,
+    /// How far its own journal has its log, and how far it told its followers so.
+    voted: usize,
+    told: usize,
 }
 
 /// One voter of a domain in frame ballots.
@@ -350,6 +355,10 @@ pub struct Machine {
     /// taken ahead.
     written: usize,
     reign: Option<Reign>,
+    /// Whether followers count votes too ([`Machine::count_here`]).
+    counts_here: bool,
+    /// What this follower counted of a ballot's votes.
+    tally: Option<(Ballot, VoteCount)>,
     candidacy: Option<Candidacy>,
     /// A ballot to promise once the leader's own log is durable.
     wanted: Option<Ballot>,
@@ -675,6 +684,8 @@ impl Machine {
             kept_log,
             rows,
             reign: None,
+            counts_here: false,
+            tally: None,
             candidacy: None,
             wanted: None,
             kept: None,
@@ -809,7 +820,10 @@ impl Machine {
 
     /// Whether [`Machine::take_sends`] has something to give.
     pub fn has_sends(&self) -> bool {
-        let owed = |r: &Reign| r.bound && r.announced < self.log.decided();
+        let owed = |r: &Reign| {
+            let decided = self.log.decided();
+            r.bound && (r.announced < decided || self.counts_here && r.voted > r.told.max(decided))
+        };
         self.fault.is_none() && (!self.sends.is_empty() || self.reign.as_ref().is_some_and(owed))
     }
 
@@ -1053,6 +1067,9 @@ impl Machine {
         let Some(end) = self.index(through.position) else {
             return;
         };
+        if ballot.leader != self.domain.me {
+            return self.on_vote_here(ballot, from, end, &through.digest);
+        }
         // What this leader dropped is decided, so a vote for it is not needed. It says
         // where the voter is, all the same.
         let votes = end >= self.gone();
@@ -1114,6 +1131,79 @@ impl Machine {
         {
             reign.votes.settle(end);
             self.in_use = true;
+            self.learn(end, &digest, Vec::new());
+        }
+    }
+
+    /// Turns on counting at the followers. A follower then learns what is decided
+    /// from the votes that it hears, and not from the leader's frontier alone: with
+    /// three voters from its own and the leader's, which is one round trip after the
+    /// command left it for the leader.
+    ///
+    /// It is rule 6 as it stands: whoever holds the leader's log may count
+    /// ([`VoteCount`]). A read then has to wait for the leader's log end (rule 12),
+    /// as the leader may be the last to learn.
+    ///
+    /// An experiment, and off by default. All voters of a domain set the same.
+    pub fn count_here(&mut self, on: bool) {
+        self.counts_here = on;
+        if !on {
+            self.tally = None;
+        }
+    }
+
+    /// Whether followers count.
+    pub const fn counts_here(&self) -> bool {
+        self.counts_here
+    }
+
+    /// The votes that this follower counts, if it does and follows the ballot.
+    fn tally_of(&mut self, ballot: &Ballot) -> Option<&mut VoteCount> {
+        if !self.counts_here || ballot.leader == self.domain.me || !self.log.follows(ballot) {
+            return None;
+        }
+        if self.tally.as_ref().is_none_or(|(of, _)| of != ballot) {
+            let of = self.domain.configuration(ballot)?;
+            let fast = self.voters.iter().map(|v| of.fast_set().contains(v));
+            let votes = VoteCount::new(self.number(&ballot.leader), fast.collect())?;
+            self.tally = Some((*ballot, votes));
+        }
+        self.tally.as_mut().map(|(_, votes)| votes)
+    }
+
+    /// Another voter's vote, at a follower: the leader's own, or a peer's.
+    fn on_vote_here(&mut self, ballot: Ballot, from: ReplicaId, end: usize, digest: &Digest32) {
+        // The vote is for the leader's log, and so is what this voter accepted of it.
+        // Of the rest it can't tell: a tail may differ, and frames may be on their way.
+        let accepted = end >= self.gone() && end <= self.log.accepted();
+        if accepted && self.log.log().digest_at(end) != Some(*digest) {
+            return;
+        }
+        let voter = self.number(&from);
+        if let Some(votes) = self.tally_of(&ballot) {
+            votes.accept(voter, end);
+            self.advance_here();
+        }
+    }
+
+    /// Rule 6, at a follower: learns what the votes that it heard decide of what it
+    /// accepted.
+    fn advance_here(&mut self) {
+        let Some((ballot, votes)) = self.tally.as_mut() else {
+            return;
+        };
+        if !self.log.follows(ballot) {
+            self.tally = None;
+            return;
+        }
+        let known = self.log.decided();
+        let end = votes.frontier(self.log.log(), known);
+        let end = end.min(self.log.accepted());
+        if end > known
+            && let Some(digest) = self.log.log().digest_at(end)
+        {
+            votes.settle(end);
+            self.in_use |= end > self.sync_end;
             self.learn(end, &digest, Vec::new());
         }
     }
@@ -2111,6 +2201,7 @@ impl Machine {
             self.promise(ballot, true);
         }
         self.advance();
+        self.advance_here();
     }
 
     fn carry_out(&mut self, then: Then) {
@@ -2129,7 +2220,14 @@ impl Machine {
                     let me = self.number(&self.domain.me);
                     if let Some(reign) = self.reign_of(&ballot) {
                         reign.votes.accept(me, end);
+                        reign.voted = reign.voted.max(end);
                     }
+                }
+            }
+            Then::Kept(ballot, end) => {
+                let me = self.number(&self.domain.me);
+                if let Some(votes) = self.tally_of(&ballot) {
+                    votes.accept(me, end);
                 }
             }
             Then::Bound(ballot) => {
@@ -2153,12 +2251,23 @@ impl Machine {
         loop {
             self.flush();
             self.vote_ahead();
-            if let Some((ballot, _, through)) = self.ack.take() {
+            if let Some((ballot, end, through)) = self.ack.take() {
                 let message = FrameMessage::Accepted {
                     ballot,
                     replica: self.domain.me,
                     through,
                 };
+                if self.counts_here {
+                    self.then.push(Then::Kept(ballot, end));
+                    // Of three voters, a follower and the leader are a majority.
+                    if self.voters.len() > 3 {
+                        for to in self.others() {
+                            if to != ballot.leader {
+                                self.after(to, message.clone());
+                            }
+                        }
+                    }
+                }
                 self.after(ballot.leader, message);
             }
             if !self.updates.is_empty() || self.then.is_empty() {
@@ -2175,6 +2284,7 @@ impl Machine {
                 self.carry_out(then);
             }
             self.advance();
+            self.advance_here();
         }
         self.announce();
         if self.fault.is_some() {
@@ -2223,6 +2333,7 @@ impl Machine {
 
     /// Rule 6: the leader tells the others its frontier.
     fn announce(&mut self) {
+        self.tell_vote();
         let end = self.log.decided();
         let Some(through) = self.place(end) else {
             return;
@@ -2240,6 +2351,33 @@ impl Machine {
                 through,
             };
             self.say(to, decided);
+        }
+    }
+
+    /// The leader's own vote, for the followers that count ([`Machine::count_here`]):
+    /// its frames left before its journal had them, so they are none. What it knows to
+    /// be decided needs no vote.
+    fn tell_vote(&mut self) {
+        let decided = self.log.decided();
+        let Some(reign) = self.reign.as_mut().filter(|r| r.bound && self.counts_here) else {
+            return;
+        };
+        let end = reign.voted;
+        if end <= reign.told.max(decided) {
+            return;
+        }
+        reign.told = end;
+        let ballot = reign.ballot;
+        let Some(through) = self.place(end) else {
+            return;
+        };
+        for to in self.synced() {
+            let vote = FrameMessage::Accepted {
+                ballot,
+                replica: self.domain.me,
+                through,
+            };
+            self.say(to, vote);
         }
     }
 
@@ -2487,6 +2625,8 @@ impl Machine {
             sync,
             bound: false,
             announced: 0,
+            voted: 0,
+            told: 0,
         })
     }
 

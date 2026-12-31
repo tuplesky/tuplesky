@@ -974,6 +974,9 @@ pub struct Outbound {
     /// (task-d50), and to freshness asks, each a `FreshnessAnswerV1`
     /// frame for the frontend that asked (#320).
     pub reads: Vec<(crate::voter::Origin, Vec<u8>)>,
+    /// What this voter executed as a follower that counts votes, for the frontend
+    /// beside it and no other (`Machine::count_here`).
+    pub own: Vec<coord_core::capability::ReleasedResult>,
 }
 
 impl Outbound {
@@ -986,6 +989,7 @@ impl Outbound {
         self.views.extend(other.views);
         self.entropy.extend(other.entropy);
         self.reads.extend(other.reads);
+        self.own.extend(other.own);
     }
 
     /// Whether the round asked for nothing.
@@ -997,6 +1001,7 @@ impl Outbound {
             && self.views.is_empty()
             && self.entropy.is_empty()
             && self.reads.is_empty()
+            && self.own.is_empty()
     }
 }
 
@@ -1242,6 +1247,9 @@ pub struct FrameRules {
     pub reports: bool,
     /// Its campaigns lead by frame.
     pub leads: bool,
+    /// In frame ballots followers count votes too, and answer the frontend beside
+    /// them (`Machine::count_here`). An experiment.
+    pub counts_here: bool,
 }
 
 /// The pre-acceptances a replica holds that the leader has not ordered
@@ -1356,6 +1364,13 @@ impl<P: Persistence> Node<P> {
         matches!(self.machine.as_ref(), Some(Machine::Frame(_)))
     }
 
+    /// Whether it follows another voter's frame ballot. What it releases is then for
+    /// the frontend beside it alone (`Machine::count_here`).
+    fn follows_by_frame(&self) -> bool {
+        matches!(self.machine.as_ref(), Some(Machine::Frame(m))
+            if m.quorum().ballot().leader != m.identity().replica)
+    }
+
     /// Whether what it writes rests on every batch before, whoever's that is: in a
     /// frame ballot, and by command until the rows of one that it left are gone.
     fn rests_on_every_batch(&self) -> bool {
@@ -1369,9 +1384,13 @@ impl<P: Persistence> Node<P> {
     /// Sets what this voter does about frame ballots while it is in none.
     pub fn set_frame_rules(&mut self, rules: FrameRules) {
         self.frames = rules;
-        if let Machine::Follower(f) = self.machine_mut() {
-            f.set_frame_reports(rules.reports);
-            f.set_leads_by_frame(rules.leads);
+        match self.machine_mut() {
+            Machine::Follower(f) => {
+                f.set_frame_reports(rules.reports);
+                f.set_leads_by_frame(rules.leads);
+            }
+            Machine::Frame(m) => m.count_here(rules.counts_here),
+            Machine::Leader(_) => {}
         }
     }
 
@@ -1550,7 +1569,8 @@ impl<P: Persistence> Node<P> {
         };
         let refusals = follower.reproposed_commit_dependency_refusals();
         self.machine = Some(match crossing.over(follower) {
-            Ok(replica) => {
+            Ok(mut replica) => {
+                replica.count_here(self.frames.counts_here);
                 self.reproposed_commit_dependency_refusals = self
                     .reproposed_commit_dependency_refusals
                     .saturating_add(refusals);
@@ -3123,6 +3143,13 @@ impl<P: Persistence> Node<P> {
         let mut refused = Vec::new();
         let mut next = Vec::new();
         for effect in effects {
+            let effect = match effect {
+                Effect::Released(released) if self.follows_by_frame() => {
+                    out.own.push(released);
+                    continue;
+                }
+                effect => effect,
+            };
             // A released result is the leader's release-gate output. It
             // is not a `SendWhenDurable` and rests on no barrier of its
             // own: the release rule has already decided it may be
@@ -3609,7 +3636,16 @@ impl<P: Persistence> Node<P> {
                     out.absorb(self.carry_out(batches, ballot)?);
                 }
             }
-            if grouping && (self.release_at_execution || self.by_frame()) {
+            if grouping && self.follows_by_frame() {
+                // What it executed is decided, and the frontend beside it may say so
+                // as soon as a leader's results go out.
+                let released = |e: &Effect| matches!(e, Effect::Released(_));
+                for effect in effects.extract_if(.., |e| released(e)) {
+                    if let Effect::Released(released) = effect {
+                        out.own.push(released);
+                    }
+                }
+            } else if grouping && (self.release_at_execution || self.by_frame()) {
                 Self::release_executed(&mut effects, &mut out, self.frontend, &self.release_held)?;
             }
             self.release_held.remove(&command);

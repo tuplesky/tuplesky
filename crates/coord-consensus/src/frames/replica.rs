@@ -726,7 +726,14 @@ impl Replica {
         self.machine.entry(self.machine.position_of(command)?)
     }
 
-    /// The next command was executed. A leader releases its result.
+    /// Turns on counting at the followers ([`Machine::count_here`]). A follower's
+    /// results then go to the frontend beside it.
+    pub fn count_here(&mut self, on: bool) {
+        self.machine.count_here(on);
+    }
+
+    /// The next command was executed. A leader releases its result, and so does a
+    /// follower that counts, to the frontend beside it.
     pub fn applied(
         &mut self,
         command: CommandId,
@@ -755,7 +762,9 @@ impl Replica {
         .map_err(NotNext::Result)?;
         self.executed += 1;
         let mut effects = alloc::vec![Effect::Established(result.clone())];
-        if self.leads() {
+        let here = self.machine.counts_here()
+            && self.quorum.ballot().leader != self.config.identity.replica;
+        if self.leads() || here {
             let released = ReleasedResult::from_gate(result, outcome.response.clone(), false);
             effects.push(Effect::Released(released.with_admission(entry.admission)));
         }

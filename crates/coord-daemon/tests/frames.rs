@@ -389,6 +389,7 @@ fn voter_by_command(
     let rules = FrameRules {
         reports: true,
         leads,
+        counts_here: false,
     };
     voter.node_mut().set_frame_rules(rules);
     voter.node_mut().lower_in_groups();
@@ -1550,6 +1551,7 @@ fn leads_by_frame(w: &mut Cluster, i: usize, leads: bool) {
     let rules = FrameRules {
         reports: true,
         leads,
+        counts_here: false,
     };
     w.voters[i].node_mut().set_frame_rules(rules);
 }
