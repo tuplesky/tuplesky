@@ -127,12 +127,20 @@ reports say and one for leading by frame. Nothing sets them yet.
 - **It executes first and selects after.** Catch-up commits what it pulls before it
   executes it, and a selection made in between would not name those commits. The layout
   refuses such a state (`Waiting`), so the order is not left to luck.
-- **A voter in a frame ballot counts as one that reports nothing,** at its label, and what
-  it executed is pulled. That holds only where the selection counts the report of a newer
-  per-command ballot. If its label is the newest, the candidate goes by its log.
+- **A voter in a frame ballot reports what is in its log as only taken in,** at its label,
+  and what it executed is pulled. That holds only where the selection counts the report of
+  a newer per-command ballot. If its label is the newest, the candidate goes by its log.
+- **Its log may have the only payload.** The first version counted it as a voter that
+  reports nothing. But a vote rests on a payload, and the step into a frame ballot moves
+  the voter's payloads into its log. If the voter with the other copy is lost, no report
+  showed the payload, and today's rule then decides the command as nothing (task-d121),
+  though it was decided. `switch_sim` found it (row 4, seed 336), once it compared each
+  decision's value and not only its place. So the candidate asks for the report's pages,
+  which the voter makes from its log, and for the payloads. The switch's TLA+ model can't
+  show it, since it has no payloads that can be lost.
 - **The labels it heard are not the labels it counts.** A voter's position can come without
   its pages, or its report can be set aside. The first version took that voter's newer label
-  for its answer, then selected without it. The frame voter's empty report was the newest
+  for its answer, then selected without it. The frame voter's report was the newest
   that was left, and what a majority had accepted before was lost. So the source of the
   selection is checked. If it is a frame ballot, the candidate goes by its log, and leaves
   out the voters with newer labels.

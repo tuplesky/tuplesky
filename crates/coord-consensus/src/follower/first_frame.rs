@@ -22,10 +22,9 @@ use crate::frames::voter::is_above;
 use crate::frames::wire::{FrameMessage, LogEntry, Place};
 use crate::leader::{NoLayout, first_log};
 use crate::messages::ProtocolMessage;
-use crate::recovery::{CountedStore, RecoveryReport, SyncDecision};
+use crate::recovery::{CountedStore, SyncDecision};
 use crate::role::publish_all;
 use crate::rows::PayloadRecordV1;
-use crate::summary::ServedReport;
 
 /// What a candidate's frame ballot starts from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,7 +209,6 @@ impl Follower {
             ballot,
             replica,
             store,
-            label,
             ref log,
             ..
         } = message
@@ -228,29 +226,32 @@ impl Follower {
         let Some(campaign) = self.campaign.as_mut().filter(|c| c.ballot() == ballot) else {
             return Vec::new();
         };
+        let mut asks = false;
         if log.is_some() {
-            // It is its promise too. To today's selection it is a report with
-            // nothing in it: what it executed the candidate executes as well, and
-            // nothing else in its log was decided there, or its label is the newest.
+            // It is its promise too. Today's selection counts it by the pages of its
+            // report, which it gives only when it is asked: it can't tell how this
+            // candidate leads. The timer asks again.
             campaign.promise_from(from, store);
-            let nothing = RecoveryReport {
-                replica,
-                ballot,
-                committed_ballot: label,
-                entries: Vec::new(),
-            };
-            for page in ServedReport::new(from, &nothing, store).pages {
-                if let Err(e) = campaign.page(page) {
-                    self.rejections.push(FollowerRejection::Page(e));
-                    return Vec::new();
-                }
-            }
+            let missing = campaign.missing_pages();
+            let missing = missing.iter().any(|(r, p)| *r == replica && p.is_empty());
+            asks = missing && !self.first_frame.reports.contains_key(&replica);
         }
         self.first_frame
             .reports
             .insert(replica, (from.incarnation, message));
+        if asks && let Some(boot) = self.boot {
+            let pages = Vec::new();
+            let send = PendingSend {
+                context: self.ballots.context(boot, ballot, LocalJournalSeq::ZERO),
+                requires: Vec::new(),
+                to: from,
+                frame: ProtocolMessage::ReportPageRequest { ballot, pages }.encode(),
+            };
+            publish_all(self.outbox.as_mut(), [send]);
+        }
         let mut effects = self.advance_campaign();
         effects.extend(self.pull_for_first_frame());
+        effects.extend(self.release());
         effects
     }
 

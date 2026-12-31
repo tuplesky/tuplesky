@@ -171,7 +171,7 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 - **A frame ballot:** it selects by rule 8 and leads a frame ballot itself, active in its store or not. Every voter supports it by then.
 - **A per-command ballot:** it selects by today's rules. From a reporter with an older label, it takes as decided:
   - if that label is a per-command ballot, its records at COMMIT, executed or not, as today's source rule takes them (task-d12). The rest of what it reports is proposed again, as now;
-  - if that label is a frame ballot, what it executed. No majority installed that ballot, so nothing else in its log was decided there.
+  - if that label is a frame ballot, what it executed. No majority installed that ballot, so nothing else in its log was decided there. The rest of its log is proposed again if the selection has it: it can have been decided before, by votes that rest on this voter's copy of the payload, and only the log still has that copy.
 
 So a per-command ballot can only follow a frame ballot that no majority installed. If a majority had, the candidate would have met one of its voters, or a later ballot that did, and led by frame. A ballot that no majority installed decided nothing, so nothing is lost by passing over it.
 
