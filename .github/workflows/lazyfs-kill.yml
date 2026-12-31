@@ -19,6 +19,10 @@ on:
         description: "KILL_ROUNDS (empty: the test's default)"
         required: false
         default: ""
+      frames-after:
+        description: "Seconds after its start that a voter turns TIP-0003's frame ballots on, with coordd's measured build (empty: today's build)"
+        required: false
+        default: ""
   schedule:
     # Weekly, Tuesdays 04:41 UTC.
     - cron: "41 4 * * 2"
@@ -51,9 +55,13 @@ jobs:
         with:
           key: lazyfs-kill
       - name: Build the cli tests
-        run: cargo test --locked -p coordd --test cli --no-run
+        env:
+          KILL_FEATURES: ${{ inputs.frames-after && 'frame-ballots-without-activation' || '' }}
+        run: cargo test --locked -p coordd ${KILL_FEATURES:+--features "$KILL_FEATURES"} --test cli --no-run
       - name: Kill rounds on LazyFS, under both profiles
         env:
           KILL_SEED: ${{ inputs.seed }}
           KILL_ROUNDS: ${{ inputs.rounds }}
+          KILL_FEATURES: ${{ inputs.frames-after && 'frame-ballots-without-activation' || '' }}
+          COORDD_FRAMES_AFTER: ${{ inputs.frames-after }}
         run: scripts/ci/lazyfs_kill.sh

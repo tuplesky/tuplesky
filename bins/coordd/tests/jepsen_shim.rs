@@ -592,6 +592,9 @@ async fn a_successor_serves_exactly_what_the_backup_held() {
         namespace: old.namespace,
         prefix: "jepsen-test/".into(),
     };
+    // Without voter 3 every answer needs what voter 1 has in its own journal. With it
+    // the other two are enough, and voter 1 can be killed a command short of its answer.
+    drop(daemons.remove(2));
     let write = |value: Value| json!({"f": "group-write", "key": 1, "value": value});
     let mut revisions = Vec::new();
     for value in [json!([[0, 1], [1, 1]]), json!([[1, null], [2, 2]])] {
@@ -606,7 +609,7 @@ async fn a_successor_serves_exactly_what_the_backup_held() {
         assert_eq!(answer["type"], "ok", "{answer}");
     }
 
-    // Voter 1 has answered all of it, so it is in voter 1's backup.
+    // So all that was answered is in voter 1's backup.
     drop(daemons.remove(0));
     let backup = dir.join("backup");
     let said = run(
@@ -620,6 +623,11 @@ async fn a_successor_serves_exactly_what_the_backup_held() {
         .expect("a recovery point");
     assert!(boundary > revisions[1], "{said}");
     // And what the others go on to acknowledge isn't.
+    let third = &provisioned.voters[2];
+    daemons.push(
+        coord_harness::run::start_node(&binary(), &third.node, &third.config, &third.directory)
+            .expect("started"),
+    );
     let mut other = Session::open(&dir, 1, 2, timing()).await.expect("bound");
     let lost = ask(&mut other, &codec, write(json!([[2, 3]]))).await;
     assert!(lost["value"].as_u64() > Some(boundary), "{lost}");

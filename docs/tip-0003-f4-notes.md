@@ -1,8 +1,8 @@
 # TIP-0003 notes: phase F4
 
 The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Section 7).
-**Being built.** The model, the layout, both sides of the step and what joins them are
-there. The daemon drives them next.
+**Built, in review.** The model, the layout, the machines, the daemon, and a simulator
+with voters of both kinds. Jepsen and LazyFS switched running domains.
 
 ## The parts
 
@@ -134,8 +134,9 @@ reports say and one for leading by frame. Nothing sets them yet.
   reports nothing. But a vote rests on a payload, and the step into a frame ballot moves
   the voter's payloads into its log. If the voter with the other copy is lost, no report
   showed the payload, and today's rule then decides the command as nothing (task-d121),
-  though it was decided. `switch_sim` found it (row 4, seed 336), once it compared each
-  decision's value and not only its place. So the candidate asks for the report's pages,
+  though it was decided. `switch_sim` found it (row 4 as it was then, seed 336), once it
+  compared each decision's value and not only its place. So the candidate asks for the
+  report's pages,
   which the voter makes from its log at its promise, and for the payloads. It keeps those
   pages: an old leader's frontier can still bring it more of the log, and pages of two
   reports don't go together (found in review of #507). The switch's TLA+ model can't
@@ -269,3 +270,100 @@ a Sync, so that voter would have been out of its domain for good.
   campaign brings about.
 - **Two logs agree at a position only with the same admission.** One can have decided nothing
   for a command that the other has.
+
+## Both kinds in one domain
+
+`coord-daemon`'s `tests/switch_sim.rs` has voters by command and by frame in one domain.
+Each learns at a time of its own that all read a frame ballot's messages, and turns the
+feature on later. A restart reads its rows with the daemon's own code.
+
+- **It found three faults** that the tests by hand had not: a step that took a newer promise
+  back, payload rows that stayed after it, and with a row that loses pages, the selection
+  from a frame voter's empty report ([The candidate](#the-candidate)). A review found the
+  last one first. The rows had to be made for it: Syncs that reach one voter, reports in
+  part, and much that is decided and that nobody executed.
+- **It found two more once it compared values.** The first version held each decided command
+  to its place and not to its value, which a review noticed. Then a command decided with
+  its payload was executed as nothing, once in some thousand runs: a frame voter's log had
+  the last copy, and the candidate didn't see it ([The candidate](#the-candidate)) or the
+  voter had let the log go ([The way back](#the-way-back)). It also counts a follower's vote
+  from the rows that land, since a vote that no message carried can be read by a candidate.
+- **A decision isn't an answer yet.** The simulator first held each decided command before
+  every command that came later. One that waits for an undecided command can still come after
+  a later one. It holds from when all that it waits for is decided too.
+- **Every voter at once is a row of its own.** All crash together, so each has only what its
+  disk has. With a voter that treats a batch as durable before it is, this row fails (three
+  voters, seed 86), and so does the one with long cut-offs (seed 28). The other seven pass.
+- **One break isn't caught:** a candidate that doesn't wait for what its reporters executed.
+  Every command waits for the one before it today, so the layout has the executed commands
+  in the order of their execution, and nothing differs. With narrower conflicts it would.
+- **One seed of 5,000 fails a debug check before any voter goes by frame:** row 5, three
+  voters, seed 2033. A voter that led keeps the history of an executed command that is not
+  queued to be forgotten. That is memory only, and a later sweep takes it.
+
+## Jepsen and LazyFS
+
+`coordd`'s measured build takes `COORDD_FRAMES_AFTER`: a new domain starts by command, and
+each voter turns frame ballots on that many seconds after its own start. A restarted voter
+counts again, so with kills the voters turn it on at quite different times.
+
+- **LazyFS:** the kill test of task-j05 with the switch after 10 s and 16 rounds, under both
+  profiles. Every answered put (1,359 and 652) was read back at every quorum, and 1,342 and
+  635 of them were answered after the switch.
+- **Jepsen,** 300 s at 20 operations a second, valid in every run. What each voter logs shows
+  that all of them went over while the domain served:
+
+| Workload | Voters | On after | Faults | CPU | ok | fail | info |
+|---|---|---|---|---|---|---|---|
+| append | 5 | 60 s | kill, pause, partition | Xeon 8370C | 2,605 | 208 | 1 |
+| wr | 5 | 30 s | kill, pause, partition | EPYC 9V45 | 2,675 | 196 | 0 |
+| register | 3 | 30 s | kill, pause, partition | Xeon 8573C | 1,718 | 736 | 16 |
+| append | 5 | 60 s | packets, three regions | EPYC 7763 | 3,624 | 2,570 | 0 |
+
+  An operation that failed did not happen. Under kills most of those of `append` and `wr`
+  are clients that got no connection. With `register` and over the regions they are compares
+  that didn't match, and today's protocol over the regions has as many (3,658 ok, 2,573
+  fail). Twenty runs before these, on earlier states of the code, were valid too, with
+  every voter gone over. Sixteen of those had the two faults that lose a payload, and none
+  of them met one.
+
+- **`coordd`'s own tests** in the measured build, with the switch after 5 s: two of 88 fail.
+  - One waits for a voter to lead ballot 1, a number that the switch has used by then.
+  - One, in one of four runs, has a restored voter beside two that were `init`ed by mistake.
+    The two can't execute to where its log starts, and elect one of themselves. Today's
+    protocol lets them once the restored voter is gone. Restores are F5's
+    ([#512](https://github.com/tuplesky/tuplesky/issues/512)).
+
+  Without `COORDD_FRAMES_AFTER` a new domain is by frame from its start in that build, and
+  five fail. Three look for what only a ballot by command does. Two have restored voters,
+  which begin by command, beside one that begins by frame, and no domain that is activated
+  has both.
+- **What none of them reached:** the way back to a ballot by command. No voter was alone in a
+  frame ballot that the others then passed over. The simulator and the daemon's tests have it.
+- **The runs are from the fork,** whose Jepsen workflow builds the measured `coordd`. That
+  workflow has no input left for it here. When a build knows the feature, its `features`
+  input does this without a special build.
+
+## What F4 costs
+
+`main` before F4 (`a8cf2bcc`) and the whole of F4 (`40d60b4c`), one after the other on the
+same runner, five voters, `replay`: 60 rounds a load on ten runners with seven CPU models,
+Intel, AMD and arm64. In memory but for the last row. A value is F4's over the earlier one's,
+with its 95% interval:
+
+| Load | By command, ops/s | p99 | By frame, ops/s | p99 | The same build twice, ops/s |
+|---|---|---|---|---|---|
+| writes, 120 callers | 0.996 (0.991–1.001) | 1.004 | 0.995 (0.990–1.000) | 1.007 | 1.001 |
+| mixed, 120 | 0.994 (0.989–0.999) | 1.012 | 0.992 (0.989–0.996) | 1.011 | 1.000 |
+| writes, 30 | 0.992 (0.987–0.996) | 1.011 | 0.997 (0.994–0.999) | 1.001 | 1.006 |
+| mixed, 30 | 0.995 (0.992–0.998) | 1.007 | 0.991 (0.988–0.994) | 1.008 | 1.003 |
+| writes, 1 | 0.995 (0.992–0.997) | 0.995 | 0.990 (0.987–0.993) | 1.008 | 1.009 |
+| writes, 120, on disk | 1.001 (0.989–1.014) | 0.987 | 0.988 (0.969–1.007) | 0.997 | 0.994 |
+
+- **At most about 1%,** and memory is within 1% too. The same build measured twice differs by
+  up to 0.9%, and the code's layout can move a build by more, so what part of it is F4's
+  isn't known.
+- **By frame stays far ahead of by command:** 10,017 ops/s and 4,993 with 120 writers.
+- **It says nothing of etcd.** That reading is F6's.
+- **One of 1,800 starts gave no reading,** of the build before F4: the client's first
+  connection timed out.

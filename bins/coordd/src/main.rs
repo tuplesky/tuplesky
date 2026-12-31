@@ -1770,6 +1770,35 @@ fn early_proposal(active: &std::collections::BTreeSet<coord_types::formats::Feat
     active.contains(&coord_types::formats::Feature::EarlyProposal)
 }
 
+/// How long after its start a voter of TIP-0003's measured build turns frame ballots
+/// on, from `COORDD_FRAMES_AFTER` in seconds, in place of a new domain that starts in
+/// them: the switch under load, for Jepsen and LazyFS. No other build reads it.
+pub(crate) fn frames_after() -> Option<std::time::Duration> {
+    if !cfg!(feature = "frame-ballots-without-activation") {
+        return None;
+    }
+    let value = std::env::var("COORDD_FRAMES_AFTER").ok()?;
+    match seconds_from_now(&value) {
+        Ok(after) => Some(after),
+        Err(e) => {
+            // A run that measures something else than it says is worse than none.
+            eprintln!("coordd: COORDD_FRAMES_AFTER={value}: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn seconds_from_now(value: &str) -> Result<std::time::Duration, String> {
+    let seconds: u64 = value
+        .parse()
+        .map_err(|e: std::num::ParseIntError| e.to_string())?;
+    let after = std::time::Duration::from_secs(seconds);
+    match std::time::Instant::now().checked_add(after) {
+        Some(_) => Ok(after),
+        None => Err("too long from now".to_owned()),
+    }
+}
+
 /// The voter of a frame ballot that TIP-0003's measured build starts
 /// (`frame-ballots-without-activation`), from its rows or new. By command over a used
 /// store without a frame log: that voter starts by command and goes on by frame
@@ -1827,7 +1856,7 @@ fn frame_replica(
                 left => return Ok(left),
             }
         }
-        None if fresh => Replica::new(config, first, true)
+        None if fresh && frames_after().is_none() => Replica::new(config, first, true)
             .map_err(|e| format!("this voter cannot start in a frame ballot: {e:?}"))?,
         None => return Ok(Restored::ByCommand(Vec::new())),
     };
@@ -2077,7 +2106,8 @@ fn voter(
             .node_mut()
             .set_frame_rules(coord_daemon::node::FrameRules {
                 reports: true,
-                leads: true,
+                // The serving loop turns it on otherwise (`frames_after`).
+                leads: frames_after().is_none(),
             });
     }
     let features = {
@@ -2359,4 +2389,19 @@ follower_rss_mib={} restore_tails={} voter_ms={:.1} total_ms={:.1}",
         ms(voter),
         ms(total),
     )
+}
+
+#[cfg(test)]
+mod frames_after_tests {
+    use super::seconds_from_now;
+
+    /// A value that no clock reaches is refused like one that is no number.
+    #[test]
+    fn a_switch_time_is_a_number_of_seconds_that_the_clock_reaches() {
+        let minute = std::time::Duration::from_secs(60);
+        assert_eq!(seconds_from_now("60"), Ok(minute));
+        for bad in ["", "-1", "1.5", "18446744073709551615"] {
+            assert!(seconds_from_now(bad).is_err(), "{bad}");
+        }
+    }
 }

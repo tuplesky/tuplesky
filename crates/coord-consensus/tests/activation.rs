@@ -10810,6 +10810,45 @@ fn a_voter_the_campaign_missed_is_prepared_by_the_leader_and_follows() {
     assert_eq!(cluster.nodes[2].executed, vec![a, y]);
 }
 
+/// A follower says how far it executed beside its promise, and its leader answers the two
+/// with one Sync. A frame voter's report is its promise, and has the log with it.
+#[test]
+fn a_late_answer_in_two_messages_gets_one_sync() {
+    let mut cluster = Cluster::new(83);
+    cluster.admit(1, 1);
+    cluster.settle();
+    cluster.cut = vec![(0, 2), (2, 0), (1, 2), (2, 1)];
+    let b1 = ballot(1, 1);
+    cluster.campaign(1, b1);
+    cluster.settle();
+    let Some(Role::Leader(leader)) = &mut cluster.nodes[1].role else {
+        panic!("it leads");
+    };
+    let start = coord_consensus::frames::wire::Place {
+        position: ExecutionPosition::ZERO,
+        digest: Digest32([0; 32]),
+    };
+    let of_a_log = LogReport {
+        start,
+        accepted: start,
+        tail: Vec::new(),
+    };
+    for (log, syncs) in [(None, 0), (Some(of_a_log), 1)] {
+        let report = FrameMessage::Report {
+            ballot: b1,
+            replica: r(2),
+            store: identity(2).store,
+            label: ballot(0, 0),
+            executed: ExecutionPosition::ZERO,
+            log,
+        };
+        let said = leader.step(peer_event(r(2), ProtocolMessage::FrameLog(report)));
+        let sent = sent_to(&said, r(2)).into_iter();
+        let sent = sent.filter(|m| matches!(m, ProtocolMessage::Sync(_)));
+        assert_eq!(sent.count(), syncs);
+    }
+}
+
 /// task-d33: a voter the campaign missed, whose Sync from the leader was
 /// lost, is asked again and sent the Sync again. The leader used to count
 /// it as following once it promised: nothing asked it again, and it held

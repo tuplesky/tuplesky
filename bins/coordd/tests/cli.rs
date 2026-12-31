@@ -9823,6 +9823,19 @@ const KILL_SITES: [(&str, u64); 4] = [
 #[cfg(debug_assertions)]
 const PUTS_PER_ROUND: usize = 200;
 
+/// TIP-0003's measured build.
+#[cfg(debug_assertions)]
+const MEASURED: bool = cfg!(feature = "frame-ballots-without-activation");
+
+/// Whether the last ballot that a voter said it went over to is a frame ballot.
+#[cfg(debug_assertions)]
+fn decides_by_frame(said: &str) -> bool {
+    let last = said
+        .lines()
+        .rfind(|line| line.starts_with("this voter decides by "));
+    last.is_some_and(|line| line.starts_with("this voter decides by frame"))
+}
+
 /// A small deterministic generator, so a failing seed runs again the
 /// same way (`KILL_SEED`).
 #[cfg(debug_assertions)]
@@ -10045,6 +10058,7 @@ async fn voters_killed_mid_write_keep_every_answer(
         .collect();
     let mut confirmed = std::collections::BTreeSet::new();
     let mut covering = false;
+    let mut put_by_frame = 0;
     let mut round = 0usize;
     loop {
         let Some((site, at)) = plan.pop_front() else {
@@ -10094,6 +10108,12 @@ async fn voters_killed_mid_write_keep_every_answer(
         // session's window (256 outstanding, `checkpoint_after`'s limits)
         // never fills.
         let floor = sequence;
+        let others = [(victim + 1) % 3, (victim + 2) % 3];
+        let switched = || {
+            let voter = |i: &usize| running[*i].as_ref().expect("running");
+            others.iter().all(|i| decides_by_frame(&voter(i).said()))
+        };
+        let by_frame = MEASURED && switched();
         let mut before = None;
         let mut died = None;
         for _ in 0..PUTS_PER_ROUND {
@@ -10105,11 +10125,14 @@ async fn voters_killed_mid_write_keep_every_answer(
             let key = format!("r{round}-k{sequence}").into_bytes();
             let value = format!("v{sequence}").into_bytes();
             let frame = caller.put_acking(sequence, &key, &value, floor);
+            // Two voters in a frame ballot: no ballot by command decides this put.
+            let after_the_switch = MEASURED && (by_frame || switched());
             if let Some(response) = recorded
                 .ask(&caller, &frame, Some(sequence), put_op(&key, &value))
                 .await
             {
                 before = Some(answered.len());
+                put_by_frame += usize::from(after_the_switch);
                 answered.push((sequence, key, value, response));
             }
         }
@@ -10149,7 +10172,10 @@ async fn voters_killed_mid_write_keep_every_answer(
                 "{}",
                 armed.said()
             );
-            confirmed.insert(site);
+            // In the measured build a kill counts once the domain is by frame.
+            if by_frame || !MEASURED {
+                confirmed.insert(site);
+            }
         }
         drop(armed);
         // The power-loss variant: what the victim wrote and did not sync
@@ -10191,6 +10217,28 @@ async fn voters_killed_mid_write_keep_every_answer(
                 .await
                 .unwrap_or_else(|| panic!("the retry of {seq} was not answered"));
             assert_eq!(again, first, "the retry of {seq} was answered differently");
+        }
+    }
+
+    // TIP-0003's measured build, told to switch while this runs: it did, and answered
+    // puts of the kill rounds after that. They are among `answered`.
+    if MEASURED {
+        eprintln!("{put_by_frame} puts of the kill rounds answered by frame");
+        assert!(
+            put_by_frame > 0,
+            "the switch came after the last kill round"
+        );
+        for node in running.iter().flatten() {
+            assert!(node.waits_until(20, decides_by_frame), "{}", node.said());
+        }
+        // Without the variable a new domain is by frame from its start, and nothing
+        // switched. So whoever sets it for this test has to see it reach the voters.
+        if let Ok(after) = std::env::var("COORDD_FRAMES_AFTER") {
+            let wait = after.parse::<u64>().expect("seconds") + 10;
+            for node in running.iter().flatten() {
+                let on = |said: &str| said.contains("this voter turns frame ballots on");
+                assert!(node.waits_until(wait, on), "{}", node.said());
+            }
         }
     }
 
