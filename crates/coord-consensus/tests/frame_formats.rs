@@ -96,6 +96,7 @@ fn messages() -> Vec<(&'static str, FrameMessage)> {
         (
             "decided",
             FrameMessage::Decided {
+                start: start().position,
                 ballot: ballot(3, 1),
                 through,
             },

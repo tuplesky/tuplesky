@@ -836,8 +836,16 @@ impl Machine {
                 first,
                 digests,
             } if replica == from => self.on_ahead(ballot, from, first, &digests),
-            FrameMessage::Decided { ballot, through }
-                if ballot.leader == from && ballot.epoch == self.log.label().epoch =>
+            // The frontier of a log that starts elsewhere says nothing of this one. It
+            // comes from a ballot before this voter's step into its own, or from one
+            // whose Sync it hasn't heard.
+            FrameMessage::Decided {
+                ballot,
+                start,
+                through,
+            } if ballot.leader == from
+                && ballot.epoch == self.log.label().epoch
+                && start == self.domain.start.position =>
             {
                 self.on_decided(ballot, through);
             }
@@ -1770,8 +1778,14 @@ impl Machine {
         };
         reign.announced = end;
         let ballot = reign.ballot;
+        let start = self.domain.start.position;
         for to in self.synced() {
-            self.say(to, FrameMessage::Decided { ballot, through });
+            let decided = FrameMessage::Decided {
+                ballot,
+                start,
+                through,
+            };
+            self.say(to, decided);
         }
     }
 
