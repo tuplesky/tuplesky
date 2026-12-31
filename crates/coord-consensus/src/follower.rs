@@ -5561,6 +5561,7 @@ impl Follower {
             && self.config.identity.role == ReplicaRole::Voter
             && self.ballots.promised() == self.config.quorum.ballot()
             && self.ballots.in_flight().is_none()
+            && !self.left_its_ballot()
     }
 
     /// Mark `command` as answered by its collector on the leader's
@@ -5944,7 +5945,9 @@ impl Follower {
         // replica's own campaign selected and is fetching before it binds
         // (task-d33): refused, the campaign waits for it for ever, and a
         // domain whose voters all hold full tables elects no one.
-        let recovering = self.sync_pending.contains_key(&command)
+        // And so does one from the log of a frame ballot that it left.
+        let recovering = self.is_parked()
+            || self.sync_pending.contains_key(&command)
             || self.campaign.as_ref().is_some_and(|c| {
                 c.binding().is_none()
                     && !c.is_durable()
@@ -7650,13 +7653,16 @@ impl Follower {
                 }
                 self.advance_campaign()
             }
-            // It has no pages. Its report is the log that it left.
-            ProtocolMessage::ReportPageRequest { ballot, .. } if self.is_parked() => {
+            // Its report is the log that it left.
+            ProtocolMessage::ReportPageRequest { ballot, pages } if self.is_parked() => {
                 if ballot == self.ballots.promised()
                     && ballot.leader == from.replica
                     && self.report_due.is_none()
                 {
-                    self.tell_executed(from, ballot);
+                    if pages.is_empty() {
+                        self.tell_executed(from, ballot);
+                    }
+                    self.answer_pages_from_log(from, ballot, &pages);
                 }
                 self.release()
             }

@@ -496,6 +496,7 @@ impl Sim {
                 self.send(to, from, records);
             }
             Said::Say(Say::Frame(message)) => self.on_frame(from, to, message),
+            Said::Say(Say::ByCommand(_)) => unreachable!("nobody asks for it here"),
             Said::Records { ballot, .. } => self.heard(to, from, ballot, said),
             Said::ByCommand { ballot, log } => self.on_command_order(to, ballot, log),
         }

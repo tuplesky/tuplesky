@@ -689,7 +689,7 @@ impl Finish for Machine {
         }
         let frames = said.into_iter().filter_map(|say| match say {
             Say::Frame(message) => Some(message),
-            Say::Campaign(_) => None,
+            Say::Campaign(_) | Say::ByCommand(_) => None,
         });
         frames.collect()
     }

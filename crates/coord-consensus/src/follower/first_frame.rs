@@ -29,7 +29,7 @@ use crate::frames::wire::{FrameMessage, LogEntry, Place};
 use crate::leader::{NoLayout, first_log};
 use crate::messages::ProtocolMessage;
 use crate::phase::Phase;
-use crate::recovery::{CountedStore, RecoveryReport, SyncDecision};
+use crate::recovery::{CountedStore, SyncDecision};
 use crate::role::publish_all;
 use crate::rows::PayloadRecordV1;
 use crate::summary::ServedReport;
@@ -226,10 +226,12 @@ impl Follower {
     /// ballot. It doesn't campaign: a voter that restarts here is that voter again,
     /// and that one can.
     ///
+    /// The batches it returns go before any other of its own.
+    ///
     /// # Errors
     ///
     /// It gives the replica back if this is not the voter that it was.
-    pub fn take_place(&mut self, mut replica: Box<Replica>) -> Result<(), Box<Replica>> {
+    pub fn take_place(&mut self, mut replica: Box<Replica>) -> Result<Vec<Effect>, Box<Replica>> {
         let same = self.boot.is_none()
             && self.ballots.synced() == replica.machine().label()
             && self.ballots.promised() == replica.promised()
@@ -240,8 +242,55 @@ impl Follower {
         self.boot = Some(boot);
         self.alloc = Some(alloc);
         self.outbox = Some(Outbox::new(boot));
+        let payloads = replica.unexecuted_payloads();
         self.first_frame.parked = Some(replica);
-        Ok(())
+        Ok(self.keep_payloads(payloads))
+    }
+
+    /// The step into the frame ballot moved this voter's payloads into its log, and the
+    /// log goes once another ballot is installed. A command there may have been decided
+    /// before, by votes that rest on this voter's copy, so they are rows of their own
+    /// first, as a payload that comes after a higher promise is: without a vote.
+    fn keep_payloads(&mut self, payloads: Vec<PayloadRecordV1>) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for payload in payloads {
+            effects.extend(self.on_request(
+                payload.retry_key,
+                payload.logical,
+                payload.admission,
+                payload.ack_through,
+            ));
+        }
+        self.admitted = None;
+        effects
+    }
+
+    /// Whether the ballot it is in is that of the log that it left. It votes in it no
+    /// more.
+    pub(super) fn left_its_ballot(&self) -> bool {
+        let ballot = self.config.quorum.ballot();
+        let parked = self.first_frame.parked.as_ref();
+        parked.is_some_and(|p| p.machine().label() == ballot)
+    }
+
+    /// The pages of its report for a candidate by command, from the log that it left.
+    pub(super) fn answer_pages_from_log(&mut self, to: PeerId, ballot: Ballot, asked: &[u32]) {
+        let (Some(parked), Some(boot)) = (self.first_frame.parked.as_ref(), self.boot) else {
+            return;
+        };
+        let report = parked
+            .machine()
+            .report_by_command(ballot, parked.executed_through());
+        let served = ServedReport::new(to, &report, self.ballots.identity().store);
+        let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
+        let send = |page| PendingSend {
+            context,
+            requires: Vec::new(),
+            to,
+            frame: ProtocolMessage::ReportPage(page).encode(),
+        };
+        let pages = served.answer(to.replica, ballot, asked);
+        publish_all(self.outbox.as_mut(), pages.into_iter().map(send));
     }
 
     /// Hears what the voter in whose place it is heard and couldn't take.
@@ -464,7 +513,6 @@ impl Follower {
             ballot,
             replica,
             store,
-            label,
             ref log,
             ..
         } = message
@@ -482,29 +530,32 @@ impl Follower {
         let Some(campaign) = self.campaign.as_mut().filter(|c| c.ballot() == ballot) else {
             return Vec::new();
         };
+        let mut asks = false;
         if log.is_some() {
-            // It is its promise too. To today's selection it is a report with
-            // nothing in it: what it executed the candidate executes as well, and
-            // nothing else in its log was decided there, or its label is the newest.
+            // It is its promise too. Today's selection counts it by the pages of its
+            // report, which it gives only when it is asked: it can't tell how this
+            // candidate leads. The timer asks again.
             campaign.promise_from(from, store);
-            let nothing = RecoveryReport {
-                replica,
-                ballot,
-                committed_ballot: label,
-                entries: Vec::new(),
-            };
-            for page in ServedReport::new(from, &nothing, store).pages {
-                if let Err(e) = campaign.page(page) {
-                    self.rejections.push(FollowerRejection::Page(e));
-                    return Vec::new();
-                }
-            }
+            let missing = campaign.missing_pages();
+            let missing = missing.iter().any(|(r, p)| *r == replica && p.is_empty());
+            asks = missing && !self.first_frame.reports.contains_key(&replica);
         }
         self.first_frame
             .reports
             .insert(replica, (from.incarnation, message));
+        if asks && let Some(boot) = self.boot {
+            let pages = Vec::new();
+            let send = PendingSend {
+                context: self.ballots.context(boot, ballot, LocalJournalSeq::ZERO),
+                requires: Vec::new(),
+                to: from,
+                frame: ProtocolMessage::ReportPageRequest { ballot, pages }.encode(),
+            };
+            publish_all(self.outbox.as_mut(), [send]);
+        }
         let mut effects = self.advance_campaign();
         effects.extend(self.pull_for_first_frame());
+        effects.extend(self.release());
         effects
     }
 

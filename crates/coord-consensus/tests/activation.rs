@@ -17384,7 +17384,7 @@ fn no_fast_vote_before_the_whole_sync_is_installed() {
 use coord_consensus::FrameStep;
 use coord_consensus::frames::crossing::Crossing;
 use coord_consensus::frames::machine::Limits;
-use coord_consensus::frames::replica::{Replica, start_of};
+use coord_consensus::frames::replica::{Replica, ReplicaConfig, start_of};
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, LogReport};
 
 /// Voters that hold a chain of commands, each decided after the one before, with
@@ -17613,9 +17613,9 @@ impl Chained {
         let mut f = chained_rows(phase, i, ballots, &self.commands, executed, executed);
         f.set_frame_reports(true);
         f.set_leads_by_frame(true);
-        f.take_place(frame).unwrap();
+        let mut effects = f.take_place(frame).unwrap();
         self.voters[at] = Some(f);
-        let effects = self.voter(i).hear(from, &sync);
+        effects.extend(self.voter(i).hear(from, &sync));
         self.take(i, effects);
     }
 
@@ -18087,6 +18087,50 @@ fn a_voter_that_left_its_log() -> Chained {
     assert_eq!(domain.voter(1).ballots().promised(), ballot(3, 2));
     assert_eq!(domain.voter(1).ballots().synced(), ballot(2, 1));
     domain
+}
+
+/// A command in the log that a voter left may have been decided before, by votes that
+/// rest on this voter's copy of the payload. The voter has rows of its own of each before
+/// the log can go, votes for none, and has them in its report's pages for a candidate by
+/// command.
+#[test]
+fn a_voter_keeps_the_payloads_of_the_log_that_it_left() {
+    let mut domain = a_voter_that_left_its_log();
+    let commands: Vec<CommandId> = domain.commands[12..21].iter().map(|(c, _)| *c).collect();
+    let held =
+        |f: &Follower, c: &CommandId| f.table().record(c).is_some_and(|r| r.payload.is_some());
+    assert!(commands.iter().all(|c| held(domain.voter(1), c)));
+    // The one that no other voter has, as whoever lacks it asks.
+    let ask = ProtocolMessage::PayloadRequest {
+        commands: vec![commands[8]],
+    };
+    let effects = domain.voter(1).step(peer_event(r(0), ask));
+    let answer = sent_to(&effects, r(0));
+    assert!(
+        matches!(&answer[..], [ProtocolMessage::PayloadResponse { command, .. }]
+            if *command == commands[8]),
+        "{answer:?}"
+    );
+    for _ in 0..2 {
+        let ask = ProtocolMessage::ReportPageRequest {
+            ballot: ballot(3, 2),
+            pages: Vec::new(),
+        };
+        let effects = domain.voter(1).step(peer_event(r(2), ask));
+        let pages = sent_to(&effects, r(2)).into_iter();
+        let pages = pages.filter_map(|m| match m {
+            ProtocolMessage::ReportPage(page) => Some(page),
+            _ => None,
+        });
+        let pages: Vec<_> = pages.collect();
+        assert!(pages.iter().all(|p| p.committed_ballot == ballot(2, 1)));
+        let entries: Vec<_> = pages.iter().flat_map(|p| &p.entries).collect();
+        let named: BTreeSet<_> = entries.iter().map(|e| e.command).collect();
+        assert_eq!(named, commands.iter().copied().collect());
+        let taken_in =
+            |e: &&coord_consensus::ReportEntry| e.payload_present && e.phase == Phase::PreAccept;
+        assert!(entries.iter().all(taken_in));
+    }
 }
 
 /// Neither of a majority is in the later ballot, so the newest label there is the one
@@ -18609,4 +18653,135 @@ fn a_bound_sync_is_sent_again_with_the_feature_on() {
         domain.take(1, effects);
         assert!(domain.syncs > 0, "{leads}");
     }
+}
+
+/// Voter 0 in the frame ballot (3, 0), whose log starts at 12 and has one command.
+fn a_frame_voter_with_a_command() -> (Replica, coord_consensus::PayloadRecordV1) {
+    let config = ReplicaConfig {
+        identity: identity(0),
+        frontend: FRONTEND,
+        capacity: 32,
+        start: ExecutionPosition::new(12).unwrap(),
+        limits: Default::default(),
+    };
+    let mut replica = Replica::new(config, ballot(3, 0), true).unwrap();
+    replica.step(boot_event(0));
+    settle_frames(&mut replica);
+    replica.step(admission(13, 7).1);
+    settle_frames(&mut replica);
+    let LogEntry::Command(payload) = &replica.machine().entries()[0] else {
+        panic!("a command")
+    };
+    let payload = payload.clone();
+    (replica, payload)
+}
+
+/// Its batches are durable, and what it says then.
+fn settle_frames(replica: &mut Replica) -> Vec<Effect> {
+    let mut said = Vec::new();
+    loop {
+        let effects = replica.cut();
+        let done = durable_events(&effects);
+        said.extend(effects);
+        for event in &done {
+            said.extend(replica.step(event.clone()));
+        }
+        if done.is_empty() && !replica.owes_cut() {
+            return said;
+        }
+    }
+}
+
+/// A command may have been decided by votes that rest on a payload in the log of a
+/// voter that went into a frame ballot since. No majority is in that ballot, and the
+/// newest label is one by command, whose voter has the command without its payload. The
+/// candidate has the payload from the log, and proposes the command again. Were the frame
+/// voter's report empty, it would decide the command as nothing.
+#[test]
+fn a_payload_in_the_log_of_a_frame_voter_counts() {
+    let (mut frames, payload) = a_frame_voter_with_a_command();
+    let command = CommandId::from_canonical(&payload.retry_key, &payload.logical);
+    let to = ballot(5, 1);
+    let label = ballot(4, 2);
+    let commands = chained_commands();
+    let mut records: Vec<_> = (1..=12)
+        .map(|n| (commands[n - 1].0, chained_record(&commands, n)))
+        .collect();
+    let named = CommandRecord {
+        phase: Phase::Accept,
+        deps: vec![commands[11].0],
+        payload: Some(payload.admission_digest()),
+        ..chained_record(&commands, 1)
+    };
+    records.push((command, named));
+    let mut candidate = Follower::recover_with_syncs(
+        FollowerConfig {
+            identity: identity(1),
+            quorum: quorum(label),
+            genesis: ballot(0, 0),
+            frontend: FRONTEND,
+            capacity: 32,
+        },
+        Some(coord_consensus::PromiseRecordV1 {
+            promised: label,
+            synced: label,
+        }),
+        None,
+        records,
+        commands[..12].iter().cloned(),
+        vec![(
+            label,
+            SyncDecision {
+                ballot: label,
+                source_ballot: ballot(1, 0),
+                entries: BTreeMap::new(),
+                reproposed: BTreeSet::new(),
+                counted: Default::default(),
+                nothing: Default::default(),
+            },
+        )],
+        ExecutionPosition::new(12).unwrap(),
+    )
+    .restore_execution(
+        ExecutionPosition::new(12).unwrap(),
+        commands[..12].iter().map(|(c, _)| *c),
+    );
+    candidate.set_frame_reports(true);
+    candidate.set_selection_rules(DECIDE_NOTHING);
+    candidate.step(boot_event(1));
+
+    let mut effects = candidate.campaign(to);
+    let (mut pages, mut payloads) = (0, 0);
+    for round in 0..40 {
+        if round > 0 && effects.is_empty() {
+            // Nothing came of asking again: voter 2 doesn't come back.
+            effects = candidate.request_report_pages();
+            effects.extend(candidate.end_report_wait());
+        }
+        let mut next = Vec::new();
+        for event in durable_events(&effects) {
+            next.extend(candidate.step(event));
+        }
+        for message in sent_to(&effects, r(0)) {
+            frames.step(peer_event(r(1), message));
+        }
+        for message in sent_to(&settle_frames(&mut frames), r(1)) {
+            pages += usize::from(matches!(message, ProtocolMessage::ReportPage(_)));
+            payloads += usize::from(matches!(message, ProtocolMessage::PayloadResponse { .. }));
+            next.extend(candidate.step(peer_event(r(0), message)));
+        }
+        effects = next;
+        if candidate.won().is_some() {
+            break;
+        }
+    }
+    let won = candidate
+        .won()
+        .unwrap_or_else(|| panic!("no selection: {pages} pages, {payloads} payloads"));
+    assert_eq!(won.source_ballot, label);
+    let as_nothing = won.entries.get(&command).map(|e| e.admission)
+        == Some(Some(coord_consensus::NOTHING_ADMISSION));
+    assert!(!as_nothing && won.nothing.is_empty(), "decided as nothing");
+    assert!(won.entries.contains_key(&command) || won.reproposed.contains(&command));
+    assert!(pages > 0 && payloads > 0);
 }

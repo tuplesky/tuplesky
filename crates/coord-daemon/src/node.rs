@@ -1486,19 +1486,19 @@ impl<P: Persistence> Node<P> {
         let Some(Machine::Frame(replica)) = self.machine.take() else {
             unreachable!("checked above");
         };
-        match follower.take_place(replica) {
-            Ok(()) => self.machine = Some(Machine::Follower(Box::new(follower))),
+        let mut effects = match follower.take_place(replica) {
+            Ok(effects) => effects,
             Err(replica) => {
                 self.machine = Some(Machine::Frame(replica));
                 return Ok(None);
             }
-        }
+        };
+        self.machine = Some(Machine::Follower(Box::new(follower)));
         self.machine_mut().observe_learning();
         self.machine_mut().track_execution_durability();
-        let effects = match self.machine_mut() {
-            Machine::Follower(follower) => follower.hear(from, &sync),
-            _ => Vec::new(),
-        };
+        if let Machine::Follower(follower) = self.machine_mut() {
+            effects.extend(follower.hear(from, &sync));
+        }
         self.carry_out(effects, at).map(Some)
     }
 
