@@ -21,6 +21,26 @@ majority of its voters up (task-d179).
   second time and has executed nothing in between, so the domain elects a
   leader a few seconds later than otherwise.
 
+## After alpha.2: a connection attempt no longer goes unanswered now and then
+
+With a few hundred connections open, one attempt in several thousand got no
+answer and failed after 5 s with `Rejected(Timeout)`. The voter had asked the
+caller to come back under a connection ID that another connection already
+held, because only 24 bits of an ID were random. All 64 are now. Nothing to
+configure, and voters of either version work with callers of the other.
+
+## After alpha.2: a voter can run its network on the domain's thread
+
+`worker_threads = 0` in `[runtime]` was refused. It now runs the network and
+the timers on the main thread, between the domain loop's passes.
+
+- **When.** A voter that has about one core to itself: many voters on one
+  machine, or a small instance. A frame then wakes no other thread.
+- **When not.** A voter with several idle cores. One core is then all that its
+  loop and its network can use. The journal and the projection have threads
+  of their own either way.
+- **The default is unchanged:** a worker a core, or `TOKIO_WORKER_THREADS`.
+
 ## After alpha.2: a voter that cannot catch up is marked for replacement
 
 When a voter's catch-up reserve runs its 10 minutes and the voter is
