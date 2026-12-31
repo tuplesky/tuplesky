@@ -353,7 +353,10 @@ switch that every other feature has. The measured build and its variable are gon
   the prepare itself. That goes for every feature.
 - **A voter that hasn't prepared takes no part,** for the same reason: a store must have the
   marker before it has a row of a frame log. `coordd` opens no store that has the rows
-  without it.
+  without it. A candidate without it that hears of a newer frame ballot waits, since it
+  could neither go by that log nor leave it out.
+- **The leader asks every voter to prepare that doesn't say it holds the feature,** also one
+  whose report it has: a voter that lost its store since takes no record without a marker.
 - **A new domain starts by command,** also where its genesis names the feature. The measured
   build started new voters in a frame ballot, and one that was restored beside them began by
   command. Now there is one way in, and it costs a new domain one election.

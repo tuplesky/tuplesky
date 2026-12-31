@@ -1114,15 +1114,15 @@ impl Features {
                 if self.holders.get(peer).is_some_and(|h| h.contains(&feature)) {
                     continue;
                 }
-                if !self.recorded(peer, feature) {
-                    step.sends.push((
-                        *peer,
-                        ProtocolMessage::FeaturePrepare {
-                            feature: feature.id(),
-                            epoch,
-                        },
-                    ));
-                }
+                // Also where this store has its report: the voter may have lost its
+                // own since, and it takes no record without one.
+                step.sends.push((
+                    *peer,
+                    ProtocolMessage::FeaturePrepare {
+                        feature: feature.id(),
+                        epoch,
+                    },
+                ));
                 step.sends.push((
                     *peer,
                     ProtocolMessage::FeatureActivated {

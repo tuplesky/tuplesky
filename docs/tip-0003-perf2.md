@@ -180,7 +180,7 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 - **`FrameLog` requires `BatchedRound`, which requires `AnswerOnRelease` (R8).** A frame ballot sends no per-command votes, so a collector that counts them would never answer.
 - **Every decoder is listed by role (R9),** in F2's change. Task-d99 counts voters, not frontends, so F2 says for each new kind who reads it, and activation waits for each role on that list. It is voters alone ([F2's notes](tip-0003-f2-notes.md#who-reads-what)).
 - **A build knows the feature only from the change that completes F5.** Activation is one-way, and before that a domain could neither trim nor change voters.
-- **A voter takes part once it has prepared.** Its store then has the marker that no build without the feature opens. Before that it says nothing to a frame candidate and takes no frame ballot's Sync. Every voter has prepared before any store has the feature active, so no candidate waits for that ([F5's notes](tip-0003-f5-notes.md#the-feature)).
+- **A voter takes part once it has prepared.** Its store then has the marker that no build without the feature opens. Before that it says nothing to a frame candidate, takes no frame ballot's Sync, and as a candidate leads neither by frame nor by command once it hears of a newer frame ballot. Every voter has prepared before any store has the feature active, so no candidate waits for that ([F5's notes](tip-0003-f5-notes.md#the-feature)).
 - **A new domain starts by command too,** also if its genesis names the feature. Its first leader goes over at once, so there is one way in.
 - **The name:** in Section 10.7 `FrameLog` was the dark step and `FrameDecision` the one that decides. Here there is one feature, and it decides.
 

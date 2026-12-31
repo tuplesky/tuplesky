@@ -1400,6 +1400,11 @@ impl<P: Persistence> Node<P> {
         }
     }
 
+    /// What this voter does about frame ballots while it is in none.
+    pub const fn frame_rules(&self) -> FrameRules {
+        self.frames
+    }
+
     /// Whether this voter leads by command and is to lead by frame: its store has the
     /// feature active since it won. It campaigns once more ([`crate::Voter::follow_machine`]).
     pub fn is_to_lead_by_frame(&self) -> bool {
@@ -2370,7 +2375,7 @@ impl<P: Persistence> Node<P> {
     /// alone: its leaders send early without an activation, to every
     /// follower that cannot make a fast quorum from the proposal.
     /// The release rule stays off in this build (`follow_features` returns
-    /// before its switch), so a local pair meant to measure both levers
+    /// before its switch, and takes only the rules for frame ballots), so a local pair meant to measure both levers
     /// runs the activated path instead (#199 review).
     pub fn send_early_without_activation(&mut self) {
         self.early_without_activation = true;
@@ -2410,9 +2415,6 @@ impl<P: Persistence> Node<P> {
     /// only toward the followers that said they hold it; release at
     /// execution on once its row for `ReleaseAtExecution` is.
     fn follow_features(&mut self) {
-        if self.early_without_activation {
-            return;
-        }
         let Some(features) = self.features.as_mut() else {
             return;
         };
@@ -2441,8 +2443,11 @@ impl<P: Persistence> Node<P> {
                 .active()
                 .contains(&coord_types::formats::Feature::FrameLog),
         };
-        self.set_early_holders(Some(holders));
         self.set_frame_rules(frames);
+        if self.early_without_activation {
+            return;
+        }
+        self.set_early_holders(Some(holders));
         if on != self.early_proposal {
             self.set_early_proposal(on);
         }

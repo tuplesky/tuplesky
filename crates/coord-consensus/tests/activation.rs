@@ -17935,6 +17935,27 @@ fn a_candidate_that_hears_a_newer_log_goes_by_it() {
     }
 }
 
+/// Without the marker of the feature a voter doesn't go by a log, and it doesn't lead by
+/// command after one either. It goes by it once it has the marker.
+#[test]
+fn a_candidate_that_did_not_prepare_waits_when_it_hears_a_newer_log() {
+    let mut domain = Chained::new([(20, 12), (20, 12), (20, 12)]);
+    domain.held = vec![0, 1, 2];
+    domain.voter(1).set_leads_by_frame(false);
+    domain.voter(1).set_takes_part_by_frame(false);
+    domain.campaign(1, ballot(5, 1));
+    domain.sent.clear();
+    for prepared in [false, true] {
+        domain.voter(1).set_takes_part_by_frame(prepared);
+        let said = of_a_log(ballot(5, 1), 2, ballot(3, 2), 12, 12);
+        let effects = domain.voter(1).step(peer_event(r(2), said));
+        domain.take(1, effects);
+        let step = domain.voter(1).take_frame_step();
+        assert!(domain.voter(1).won().is_none());
+        assert_eq!(matches!(step, Some(FrameStep::Follow { .. })), prepared);
+    }
+}
+
 /// The newest label is this voter's per-command one. An older frame ballot's
 /// voter counts with what it executed alone, and the candidate pulls that first.
 #[test]

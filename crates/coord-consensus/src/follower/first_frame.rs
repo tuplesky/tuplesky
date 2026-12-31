@@ -718,6 +718,11 @@ impl Follower {
             }
         }
         if let Some(start) = newest.1 {
+            if !self.takes_part_by_frame() {
+                // Its store may have no row of a frame log, and a selection by command
+                // would leave out what that ballot decided. Another voter has to lead.
+                return Way::Wait;
+            }
             return self.goes_by_log(newest.0, start);
         }
         if !self.catch_up.running.is_empty() || self.furthest().is_some() {
