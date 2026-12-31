@@ -10,8 +10,9 @@
 //! What is checked, in every run: voters execute one order; a command has one position
 //! and one result, wherever it was released; what the votes by command decide,
 //! counted as they become durable, is executed with the value that they chose, after what
-//! it depends on, and before any later command on its key; no voter stops; and once the faults stop, every command is answered, every voter executes
-//! everything, and they are all by frame if all have the feature on.
+//! it depends on, and before any command that came later; no voter stops; and once the
+//! faults stop, every command is answered, every voter executes everything, and they are
+//! all by frame if all have the feature on.
 //!
 //! `SWITCH_SIM_ONE=ROW,VOTERS,SEED` runs one, and says what happens in it with
 //! `SWITCH_SIM_LOG=1`. `SWITCH_SIM_SEEDS=N` sets how many seeds a row runs.
@@ -936,12 +937,12 @@ impl Sim {
             if !decided.deps.iter().all(after) {
                 self.fail(&format!("{command:?} is before what it was decided after"));
             }
-            let key = key_of(self.offers[command].sequence);
+            // Commands on all keys conflict here, so what came later is after it. An
+            // answer needs no check of its own: the order only grows, and a result is
+            // released once its command is in it.
             for (earlier, _) in &self.order[..*place] {
-                let offer = &self.offers[earlier];
-                if decided.before.is_some_and(|before| offer.came >= before)
-                    && key_of(offer.sequence) == key
-                {
+                let came = self.offers[earlier].came;
+                if decided.before.is_some_and(|before| came >= before) {
                     self.fail(&format!("{command:?} was decided before {earlier:?} came"));
                 }
             }
@@ -1266,11 +1267,11 @@ impl Sim {
         let Some(Voter::Frame(replica)) = self.nodes[v].voter.take() else {
             unreachable!("it was one above");
         };
-        if follower.take_place(replica).is_err() {
+        let Ok(mut effects) = follower.take_place(replica) else {
             self.fail(&format!("voter {v} can't take its own place"));
-        }
+        };
         self.stats.parked += 1;
-        let effects = follower.hear(from, &sync);
+        effects.extend(follower.hear(from, &sync));
         self.nodes[v].voter = Some(Voter::Follower(Box::new(follower)));
         self.note(|| format!("{v} leaves its log: {}", self.what(v)));
         self.carry(v, effects);
