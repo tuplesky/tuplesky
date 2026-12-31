@@ -1,6 +1,7 @@
 //! The first frame ballot's log holds what its candidate won with and has not
 //! executed, each command once and after what it was selected with, and what
-//! was decided comes first in it (TIP-0003, Section 7).
+//! was decided with all that it goes after comes first in it (TIP-0003, Section
+//! 7).
 #![allow(missing_docs)]
 
 use coord_types::CommandId;
@@ -86,6 +87,7 @@ pub(in crate::leader) open spec fn is_layout(on: Taking, log: Seq<Entry>) -> boo
     &&& exists|made: TakeOver| #[trigger] made.takes(on) && lays_out(on, made.made(), log)
     &&& forall|c: CommandId| #[trigger]
         on.decision.reproposed@.contains(c) ==> on.table.executed(c) || names(log).contains(c)
+    &&& forall|c: CommandId| #[trigger] on.table.committed(c) ==> names(log).contains(c)
 }
 
 pub proof fn lemma_names(log: Seq<Entry>, e: Entry)
@@ -282,10 +284,15 @@ proof fn lemma_reaches_the_decided(
     }
 }
 
-/// What was decided comes first: a command that a quorum decided and nobody in
-/// the candidate's majority executed stands right after the start, before all
-/// that was not decided. So it has in the log the position that it is executed
-/// at wherever it was learned.
+/// What was decided comes first, where that is a set with all that its commands
+/// go after: the part of a `grounded` history (`system/invariant.rs`) that
+/// nobody in the candidate's majority executed. It stands right after the start,
+/// before all else. So a command that some voter could execute has in the log the
+/// position at which it is executed there.
+///
+/// That is less than all that a quorum chose. A fast quorum can choose a command
+/// before the one that it depends on, which then stands before it here, decided or
+/// not. Nobody can learn the later one as committed before the earlier.
 ///
 /// The premises are those of [`theorem_proposes_in_one_order`]. A majority that
 /// can still win meets them, since every decision is an entry with what it

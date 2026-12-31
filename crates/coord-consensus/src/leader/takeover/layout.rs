@@ -6,6 +6,7 @@
 )]
 
 use super::*;
+use crate::commands::CommandRecord;
 use crate::frames::Entry;
 use crate::index::CommandSet;
 
@@ -31,21 +32,13 @@ pub(in crate::leader) enum NoLayout {
     /// The entry depends on a command that is neither executed here nor
     /// before it.
     Early(CommandId),
-    /// The command is to be proposed again, and today's takeover proposes it
-    /// nowhere: it was committed here since and waits to be executed, or
-    /// nothing says what it is.
+    /// The command is to be proposed again, and nothing here says what it is.
     Missing(CommandId),
+    /// The command was committed here since the report was cut, and waits to
+    /// be executed. What catch-up brings is executed before the layout.
+    Waiting(CommandId),
     /// Neither the selection nor this replica has the command's admission.
     Unnamed(CommandId),
-}
-
-/// Whether `command` was executed here, however long ago.
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires table.inv(),
-    ensures r == table@.executed(*command),
-))]
-fn is_covered(table: &CommandTable, command: &CommandId) -> bool {
-    matches!(table.phase_of(command), Some(Phase::Executed))
 }
 
 /// The admission of what `made` proposes.
@@ -80,7 +73,7 @@ fn comes_after_all(table: &CommandTable, deps: &[CommandId], placed: &CommandSet
             deps@.len() - i,
     ))]
     while i < deps.len() {
-        if !is_covered(table, &deps[i]) && !placed.contains(&deps[i]) {
+        if !executed_here(table, &deps[i]) && !placed.contains(&deps[i]) {
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert(deps@.contains(deps@[i as int]));
@@ -97,8 +90,12 @@ fn comes_after_all(table: &CommandTable, deps: &[CommandId], placed: &CommandSet
 /// order in which [`plan`] proposes them, without what it executed.
 ///
 /// `order` is that of the entries, and `key` the one that every command names.
-/// What arrived after the candidate cut its report is not in the selection, so
-/// it isn't in here: the leader proposes it in its frames.
+/// Of what arrived after the candidate cut its report, the selection may have a
+/// part, from the others' reports. What it doesn't have isn't in here: the
+/// leader proposes it in its frames.
+///
+/// The caller has executed as far as every reporter it counts: nothing here
+/// tells how far they were.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
         selection_inv(*decision),
@@ -156,7 +153,7 @@ pub(in crate::leader) fn lay_out(
         proof_decl! {
             let ghost before = log@;
         }
-        if !is_covered(table, &one.command) {
+        if !executed_here(table, &one.command) {
             // An entry's place is after what it was selected with. Today's
             // order keeps to that wherever the selection has no gap, which a
             // late candidate's may have.
@@ -188,6 +185,41 @@ pub(in crate::leader) fn lay_out(
     proof! {
         assert(made@.take(i as int) =~= whole.made());
     }
+    // Before the commands to be proposed again, one of which it may be.
+    let committed = table.commands_where(specified!(
+        (r: bool => ensures r == (record.payload is Some && record.phase == Phase::Commit))
+        |record: &CommandRecord| -> bool {
+            record.payload.is_some() && record.phase == Phase::Commit
+        }
+    ));
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            table.inv(),
+            on == won(*decision, table@, key@),
+            i <= committed@.len(),
+            placed@ == names(log@).to_set(),
+            forall|k: int| 0 <= k < i ==> table@.executed(#[trigger] committed@[k])
+                || names(log@).contains(committed@[k]),
+        decreases
+            committed@.len() - i,
+    ))]
+    while i < committed.len() {
+        if !executed_here(table, &committed[i]) && !placed.contains(&committed[i]) {
+            return Err(NoLayout::Waiting(committed[i]));
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|c: CommandId| #[trigger] on.table.committed(c) implies
+            names(log@).contains(c) by {
+            assert(table@.records.contains_key(c));
+            assert(committed@.contains(c));
+            let k = committed@.index_of(c);
+            assert(committed@[k] == c);
+        }
+    }
     let listed = decision.reproposed.iter();
     #[cfg(verus_keep_ghost)]
     proof_decl! {
@@ -207,7 +239,7 @@ pub(in crate::leader) fn lay_out(
                 || names(log@).contains(all[k]),
     ))]
     for command in listed {
-        if !is_covered(table, command) && !placed.contains(command) {
+        if !executed_here(table, command) && !placed.contains(command) {
             return Err(NoLayout::Missing(*command));
         }
     }
@@ -348,7 +380,10 @@ mod tests {
         let mut table = table(2, 1);
         table.accept(id(2), vec![id(1)]).unwrap();
         table.commit(id(2)).unwrap();
-        assert_eq!(laid(&decision, &table), Err(NoLayout::Missing(id(2))));
+        assert_eq!(laid(&decision, &table), Err(NoLayout::Waiting(id(2))));
+        // Nor does it go by the selection alone, which need not name it.
+        let without = won(Vec::new(), &[], &[]);
+        assert_eq!(laid(&without, &table), Err(NoLayout::Waiting(id(2))));
         table.execute(id(2)).unwrap();
         assert_eq!(laid(&decision, &table), Ok(Vec::new()));
     }

@@ -834,13 +834,18 @@ The candidate for a domain's first frame ballot
 - **The log is the selection without what the start covers**
   (`theorem_holds_the_selection`): each other entry and command to be proposed again
   once, and nothing else. `lay_out` checks that every entry comes after what it was
-  selected with, and that each command has an admission. If one doesn't, it gives no log.
-- **What was decided comes first** (`theorem_decided_comes_first`), before all that
-  wasn't. So a command has in the log the position at which it is executed wherever it was
-  learned. The premises are that the selection has no gap, that its entries are in one
-  order as above, and that what was decided is in it with all that it comes after. The
-  theorem doesn't say which selections meet them. The simulator checks the first two on
-  the selections of its runs, and the last is the system proof's (task-d142).
+  selected with, that each command has an admission, and that no commit waits here that
+  isn't in the log. If one of them fails, it gives no log.
+- **What was decided comes first** (`theorem_decided_comes_first`), if it is taken with
+  all that it goes after: a set of entries, each with its dependencies in the set or
+  executed. So a command that a voter can execute has in the log the position at which it
+  is executed there. A command that a fast quorum chose before the one it depends on is in
+  no such set yet, and the theorem says nothing of its place but that it comes after that
+  one. The other premises are that the selection has no gap, and that its entries are in
+  one order as above. The
+  theorem doesn't say which selections meet them. The simulator checks those two on
+  the selections of its runs, and that decided entries survive a selection is the system
+  proof's (task-d142).
 
 A follower:
 

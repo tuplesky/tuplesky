@@ -3001,7 +3001,7 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Implement.** `leader/takeover/layout.rs`: the order of `takeover::plan` without what the candidate executed, with each command's admission, or the reason why there is none.
 
-**Acceptance:** Verus proves that the log has each command of the selection that isn't executed once, each entry after what it was selected with, and what was decided before the rest. The proofs reject a layout that repeats what was executed, one that doesn't check an entry's dependencies, one that leaves a command out and one that ignores the selected facts.
+**Acceptance:** Verus proves that the log has each command of the selection that isn't executed once, each entry after what it was selected with, and what was decided, with all that it goes after, before the rest. The proofs reject a layout that repeats what was executed, one that doesn't check an entry's dependencies, one that leaves a command out and one that ignores the selected facts.
 
 **Review boundary:** One function, its proofs and its tests. Nothing calls it yet.
 
