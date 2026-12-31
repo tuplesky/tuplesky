@@ -564,10 +564,16 @@ impl Follower {
     /// Whether only what others executed takes it to a frame ballot: to the start of the
     /// log whose Sync it holds, or as far as those that its campaign counts.
     pub(super) fn pulls_for_first_frame(&self) -> bool {
-        self.before_the_log().is_some()
-            || self.campaign.is_some()
-                && !self.campaigns_without_pages()
-                && self.furthest().is_some()
+        self.before_the_log().is_some() || self.awaits_executed().is_some()
+    }
+
+    /// How far a voter that its open campaign counts executed, if it waits for that.
+    pub(super) fn awaits_executed(&self) -> Option<ExecutionPosition> {
+        self.campaign.as_ref()?;
+        if self.campaigns_without_pages() {
+            return None;
+        }
+        self.furthest().map(|(_, at)| at)
     }
 
     /// The voter furthest ahead of those that reported, if it is ahead of this one.
