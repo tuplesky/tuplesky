@@ -1428,6 +1428,7 @@ fn a_part_that_denies_the_selection_passes_its_holder_over() {
         store: StoreInstanceId([9; 16]),
         label: first,
         executed: start().position,
+        heard: start().position,
         log: Some(LogReport {
             start: start(),
             accepted: place(commands),
@@ -1615,6 +1616,69 @@ fn what_is_decided_is_learned_part_by_part() {
     }
     assert!(!crosses.is_crossing());
     assert_eq!(crosses.end(), 8);
+}
+
+/// A voter whose log isn't in use yet says of no part that it is decided. Whoever takes
+/// it for that has the log in use, and may then drop what it still has to leave.
+#[test]
+fn a_part_is_decided_only_in_a_log_in_use() {
+    let (first, next) = (ballot(1, 0), ballot(2, 2));
+    let log = [1, 2, 3];
+    let mut voter = Machine::cross(domain(1, 3), first, next, vec![], [], []).unwrap();
+    voter.hear(
+        2,
+        FrameMessage::Sync {
+            ballot: next,
+            source: first,
+            start: start(),
+            through: place(&log),
+            counted: BTreeMap::new(),
+        },
+    );
+    voter.hear(
+        2,
+        FrameMessage::Part {
+            log: place(&log),
+            after: start(),
+            decided: false,
+            entries: log.map(command).to_vec(),
+        },
+    );
+    assert!(!voter.is_crossing());
+    voter.finish();
+    let part_of = |voter: &mut Machine| {
+        let ask = FrameMessage::PartRequest {
+            after: start().position,
+            log: place(&log[..2]),
+        };
+        voter.hear(0, ask);
+        let said = voter.finish().into_iter();
+        let mut parts = said.filter_map(|m| match m {
+            FrameMessage::Part {
+                decided, entries, ..
+            } => Some((decided, entries.len())),
+            _ => None,
+        });
+        parts.next().expect("it has the part")
+    };
+    let decided = |log: &[u64]| FrameMessage::Decided {
+        start: start().position,
+        ballot: next,
+        through: place(log),
+    };
+    voter.hear(2, decided(&log[..2]));
+    assert_eq!(voter.decided(), 2);
+    assert_eq!(part_of(&mut voter), (false, 2));
+    // Votes of the ballot decided what comes after its Sync.
+    let frame = FrameMessage::Frame {
+        ballot: next,
+        after: place(&log),
+        entries: vec![command(4)],
+    };
+    voter.hear(2, frame);
+    voter.hear(2, decided(&[1, 2, 3, 4]));
+    assert_eq!(voter.decided(), 4);
+    assert_eq!(part_of(&mut voter), (true, 2));
 }
 
 /// A leader goes no further ahead of its own journal, nor of what is decided,
@@ -2179,6 +2243,7 @@ fn a_message_waits_for_its_own_batch() {
                 store: StoreInstanceId([9; 16]),
                 label: first,
                 executed: start().position,
+                heard: start().position,
                 log: Some(LogReport {
                     start: start(),
                     accepted: end,
