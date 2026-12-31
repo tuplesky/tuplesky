@@ -2977,6 +2977,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** Tests, the trace check and CI. The machine changes in one thing: a voter asked again for its report sends the one it made for that promise ([F3 notes](../tip-0003-f3-notes.md#the-fault-rows)).
 
+<a id="task-d185"></a>
+### task-d185: TIP-0003 F4: a model of the first frame ballot
+
+**Prerequisites:** task-d134, task-d184.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What it found is in [its notes](../tip-0003-f4-notes.md#what-the-model-found).
+
+**Why.** `FrameLog.tla` starts a domain at a frame ballot, and `Recovery.tla` knows only per-command ones. Neither says that a domain can go from one to the other while its leaders are of both kinds.
+
+**Implement.** `spec/tla/FrameStart.tla`: ballots of either kind, the executed start, today's selection laid out after it, installation by voters behind and past the start, and the executions that a crash takes back. Its runs join `spec/tla/checks.toml`.
+
+**Acceptance:** The rules hold over the whole state graph of each bound. With any one of its rules left out, a run finds the history it allows. The cases that Section 7 names are reached: an executed start, a commit that nobody executed, an accepted entry after a command proposed again (on the layout itself), a per-command ballot after a frame ballot that no majority installed, and a late candidate whose reports no order fits.
+
+**Review boundary:** The model, its runs and two sentences of the design. No code.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

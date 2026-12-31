@@ -11,6 +11,7 @@ to screen #312's beta candidates. The plan entry is
 | [`Recovery.tla`](Recovery.tla) | The model: state, actions, invariants. |
 | [`MC.tla`](MC.tla) | TLC's depth bound over `Recovery`. |
 | [`FrameLog.tla`](FrameLog.tla), [`FrameLogMC.tla`](FrameLogMC.tla) | Another model: the frame log of [TIP-0003](../../docs/tip-0003-perf2.md), whose code nothing calls yet (see [The frame log](#the-frame-log-tip-0003)). |
+| [`FrameStart.tla`](FrameStart.tla), [`FrameStartMC.tla`](FrameStartMC.tla) | How a domain goes over from per-command ballots to the frame log (see [The first frame ballot](#the-first-frame-ballot-tip-0003)). |
 | [`Scripted.tla`](Scripted.tla) | A history given as a script of `Recovery`'s actions, each of which must be enabled where the script takes it. |
 | [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors), calibration's (`Calibration.tla`: task-d77's shape, seed 9/3/296's pending and held cases, seed 5/3/39's shape), and the environment's (`Storage.tla`: the early send at three and five voters, the leader's crash after the third follower's adoption, task-d98's commit hold, an execution lost ahead of its durability). |
 | [`bounds/`](bounds) | TLC configurations of the bound runs. |
@@ -1076,7 +1077,7 @@ answers; and one read.
 leader's log (a follower's step here is its durable step, before which it says
 nothing); messages as such (a step reads what was said, at any time later, any
 number of times); trimming the log; the first frame ballot after per-command
-ones; a change of voters; and results. A command here is one admission of it:
+ones ([`FrameStart.tla`](#the-first-frame-ballot-tip-0003) has it); a change of voters; and results. A command here is one admission of it:
 that one command id cannot stand in a log under two admissions is the proof's.
 
 **What it checks:** `Safety` (decided logs are starts of one log, and each
@@ -1131,6 +1132,75 @@ last two leave out or replace one rule (`Broken`), and hold with the rule back:
 | `frame-read-below-sync` | A read at the leader's commit does not wait for its Sync's end. |
 | `frame-read-peer-learned` | Nothing in the rules, but a read waits for the leader's commit alone while voters learn by their own count. |
 | `frame-read-collector-answers` | As above, with voters that learn from the leader and a collector that answers on its own count. |
+
+### The first frame ballot (TIP-0003)
+
+`FrameLog.tla` starts a domain at a frame ballot. [`FrameStart.tla`](FrameStart.tla)
+has the way there, [Section 7](../../docs/tip-0003-perf2.md#7-starting-it-in-a-running-domain)
+of the design: some leaders lead by frame already and others do not.
+
+**What it keeps:** ballots of either kind, chosen when a candidate binds; per-command
+acceptance in any order, with each command's dependency, which is more than the code
+does (it accepts a command only after what it depends on); commits that a voter can't
+execute yet; executions, and those that a crash takes back; catch-up at any time,
+in a campaign too, which writes the commits it pulled first and executes them later;
+the reports as they stood; what today's rules select, and every way to lay it out
+after the start; the start as a position alone, with nothing before it compared; and
+a per-command ballot after a frame ballot that no majority installed.
+
+**What it leaves out:** the fast path, commands decided as nothing, commands that do
+not conflict, trimming, and a leader's frames ahead of its journal. The first two
+change what today's rules select, which `Recovery.tla` checks, and not how it is
+laid out. The last is `FrameLog.tla`'s. A dependency here is the one command
+before, where the code names a set. And no voter forgets what it executed: here a
+candidate knows by name what its start covers, and leaves it out. One that was
+restored from a checkpoint has no names for that part, so the layout's code has to
+settle it.
+
+**What it checks:** `Safety` (one order of execution, all of it decided where it
+stands; decisions of both kinds agree; each Sync holds what was decided below it,
+where it was decided; no per-command ballot after a frame ballot that a majority
+installed; one order before the start; every voter in a frame ballot executed as far
+as its start, after a crash too) and `AlwaysExact` (any majority's reports can be laid
+out with each entry right after its dependency, as long as the ballot can still win).
+
+| Run | Set | Voters, commands, ballots, restarts | States | Time, one worker |
+| --- | --- | --- | --- | --- |
+| `start-commands` | pr | 3, 2, 0-1, 0 | 0.18M | 1 min |
+| `start-ballots` | pr | 3, 1, 0-2, 1 | 0.24M | 1 min |
+| `start-mixed` | pr | 3, 1, 0-3, 0 | 0.63M | 3 min |
+| `start-layouts` | pr | none: the layout of given selections (`LayoutCases`) | | seconds |
+| `start-crash` | weekly | 3, 2, 0-1, 1 | 1.39M | 5 min |
+| `start-late` | weekly | 5, 2, 0-2, 0, steered (`LateCandidate`) | 3.84M | 36 min |
+| `start-late-skips` | weekly | the same, and voters that can't compare what they executed | 3.86M | 35 min |
+| `start-two-commands` | weekly | 3, 2, 0-2, 0 | 6.34M | 28 min |
+| `start-three-commands` | weekly | 3, 3, 0-1, 0 | 11.48M | 51 min |
+
+`start-late-skips` is for a voter that was restored from a checkpoint or trimmed its
+records. It skips the comparison past the start, and its log may then differ from what
+it executed. The run holds everything else (`Uncompared`).
+
+Each of these leaves out one rule, and must violate what is named:
+
+| Run | What is broken | Violates |
+| --- | --- | --- |
+| `start-behind` | The first frame ballot's candidate binds before it has executed as far as each reporter. | `SyncComplete` |
+| `start-again-last` | All entries come first, also one that depends on a command proposed again. | `SyncComplete` |
+| `start-layouts-again-last` | The same, on a selection the code can meet: an entry that was accepted, after a command proposed again (task-d34). | `LayoutCases` |
+| `start-volatile` | A voter installs a frame ballot before what it executed is durable. | `StartHeld` |
+| `start-volatile-frame` | The same, only for a voter that comes from another frame ballot. | `StartHeld` |
+| `start-back` | A candidate goes by command though the newest label it reads is a frame ballot. | `SyncComplete` |
+| `start-back-empty` | The same without any command: the frame ballot's Sync is empty. | `SyncComplete` |
+| `start-old-frame` | A candidate that goes by command takes the log of an older frame ballot as entries. | `AlwaysExact` |
+| `start-no-compare` | A voter that executed past the start does not compare that with the Sync. | `StartHeld` |
+
+And these are witnesses. Each must find its history: `start-executed` (a frame ballot
+decides from an executed start), `start-carried-commit` (it decides a commit that a voter reported and nobody had
+executed when the candidate bound, after the entry it depends on; with commits
+reported as accepted only, `start-carried-unreported` finds none), `start-command-after`
+(a per-command ballot decides after a frame ballot that no majority installed), and
+`start-no-order` (a late candidate has reports that no order fits, whatever it learned
+since).
 
 ### Traces of its simulator (task-d184)
 
