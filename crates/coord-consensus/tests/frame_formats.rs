@@ -96,6 +96,7 @@ fn messages() -> Vec<(&'static str, FrameMessage)> {
         (
             "decided",
             FrameMessage::Decided {
+                start: start().position,
                 ballot: ballot(3, 1),
                 through,
             },
@@ -764,8 +765,18 @@ fn rows_that_are_not_a_log_are_refused() {
         NotALog::Gap(at(42)),
         "an overlap"
     );
-    let below = (at(39), row(0, 1, None).1);
-    assert_eq!(refused(&log(0), vec![below]), NotALog::Gap(at(39)));
+    // A row that follows a position before the start is of the log that the voter had
+    // before this one (TIP-0003, Section 7), whatever is in it. It adds nothing, and
+    // makes up for nothing that is missing.
+    let below = || (at(39), row(0, 3, Some(ballot(9, 9))).1);
+    let ok = restore(&log(1), [below(), row(0, 2, None), row(2, 4, None)], []).unwrap();
+    assert_eq!((ok.entries, ok.accepted), (entries.clone(), 1));
+    let ok = restore(&log(0), [below()], []).unwrap();
+    assert_eq!((ok.log.len(), ok.accepted), (0, 0));
+    assert_eq!(
+        refused(&log(0), vec![below(), row(2, 4, None)]),
+        NotALog::Gap(at(42))
+    );
     let mut other = row(2, 4, None);
     other.1.before = Digest32([1; 32]);
     assert_eq!(
