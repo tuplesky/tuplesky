@@ -3033,6 +3033,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The follower and its tests. The daemon doesn't set the switches or take the step yet.
 
+<a id="task-d189"></a>
+### task-d189: TIP-0003 F4: a running voter goes over to the frame machine
+
+**Prerequisites:** task-d188.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f4-notes.md#going-over).
+
+**Why.** The candidate comes to a step and the frame machine can take one, but nothing brings a running voter from one machine to the other, and a follower doesn't take a frame ballot's Sync.
+
+**Implement.** `frames/crossing.rs`: the frame machine beside the per-command one until the step, and in its place after. A follower holds a frame ballot's Sync, pulls to the log's start, and gives the step.
+
+**Acceptance:** A domain of per-command voters goes on by frame: the candidate, a voter that missed the campaign, one that is behind the log's start, one that executed past it, and a candidate that comes to an existing log. A voter on its way promises a higher ballot and is the voter that it was. After the step no row of an unexecuted command is left, and no barrier is used twice. Each of these, broken, fails a test.
+
+**Review boundary:** The consensus crate. The daemon doesn't drive it yet.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

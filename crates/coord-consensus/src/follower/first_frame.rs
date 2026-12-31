@@ -7,10 +7,10 @@
 //! by today's rules, and lays the selection out as the log of the first frame
 //! ballot. It binds neither itself: whoever runs it takes the step
 //! ([`Follower::take_frame_step`]) and makes the frame machine.
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use coord_core::effect::{Effect, PeerId};
+use coord_core::effect::{BootId, Effect, PeerId};
 use coord_core::outbox::PendingSend;
 use coord_types::CommandId;
 use coord_types::ids::{Ballot, ExecutionPosition, LocalJournalSeq, ReplicaId, ReplicaIncarnation};
@@ -18,10 +18,13 @@ use coord_types::ids::{Ballot, ExecutionPosition, LocalJournalSeq, ReplicaId, Re
 use super::{Follower, FollowerRejection};
 use crate::campaign::Campaign;
 use crate::commands::{CommandTable, NOTHING_ADMISSION};
+use crate::frames::machine::Limits;
+use crate::frames::replica::ReplicaConfig;
 use crate::frames::voter::is_above;
 use crate::frames::wire::{FrameMessage, LogEntry, Place};
 use crate::leader::{NoLayout, first_log};
 use crate::messages::ProtocolMessage;
+use crate::phase::Phase;
 use crate::recovery::{CountedStore, RecoveryReport, SyncDecision};
 use crate::role::publish_all;
 use crate::rows::PayloadRecordV1;
@@ -54,13 +57,35 @@ pub enum FrameStep {
         /// What the others reported, and from which incarnation.
         reports: Vec<(ReplicaId, ReplicaIncarnation, FrameMessage)>,
     },
+    /// Another voter bound the ballot, which this one promised. It has executed to
+    /// the log's start.
+    Install {
+        /// The ballot, and its leader.
+        ballot: Ballot,
+        /// Where the log starts.
+        start: Place,
+        /// The leader's incarnation.
+        from: ReplicaIncarnation,
+        /// Its Sync.
+        sync: FrameMessage,
+    },
 }
 
 impl FrameStep {
-    /// The ballot to bind.
+    /// The ballot to bind or install.
     pub const fn ballot(&self) -> Ballot {
         match self {
-            FrameStep::First { ballot, .. } | FrameStep::Follow { ballot, .. } => *ballot,
+            FrameStep::First { ballot, .. }
+            | FrameStep::Follow { ballot, .. }
+            | FrameStep::Install { ballot, .. } => *ballot,
+        }
+    }
+
+    /// The position before the log's first command.
+    pub const fn start(&self) -> ExecutionPosition {
+        match self {
+            FrameStep::First { start, .. } => *start,
+            FrameStep::Follow { start, .. } | FrameStep::Install { start, .. } => start.position,
         }
     }
 }
@@ -77,6 +102,9 @@ pub(super) struct FrameStart {
     reports: BTreeMap<ReplicaId, (ReplicaIncarnation, FrameMessage)>,
     /// What the campaign came to.
     step: Option<FrameStep>,
+    /// The Sync of the frame ballot that it promised, until it has executed to that
+    /// log's start.
+    sync: Option<FrameStep>,
 }
 
 impl FrameStart {
@@ -128,10 +156,57 @@ impl Follower {
         self.first_frame.leads = on;
     }
 
-    /// The frame ballot that its campaign came to, once.
+    /// The frame ballot that it can step into, once: its campaign came to it, or
+    /// it has executed to where the log of the Sync that it holds starts. The driver
+    /// makes a [`crate::frames::crossing::Crossing`] of it.
     pub fn take_frame_step(&mut self) -> Option<FrameStep> {
-        let step = self.first_frame.step.take()?;
-        (self.ballots.promised() == step.ballot()).then_some(step)
+        let promised = self.ballots.promised();
+        if let Some(step) = self.first_frame.step.take() {
+            return (promised == step.ballot()).then_some(step);
+        }
+        let held = self.first_frame.sync.as_ref()?;
+        if held.ballot() != promised {
+            self.first_frame.sync = None;
+            return None;
+        }
+        // What it has in hand it executes first: the step counts what was executed.
+        if self.learner.executed_through().get() < held.start().get()
+            || self.next_executable().is_some()
+            || !self.catch_up.running.is_empty()
+        {
+            return None;
+        }
+        self.first_frame.sync.take()
+    }
+
+    /// What a frame machine in this replica's place is made with.
+    pub(crate) fn as_replica(
+        &self,
+        start: ExecutionPosition,
+        limits: Limits,
+    ) -> Option<(BootId, ReplicaConfig)> {
+        let config = ReplicaConfig {
+            identity: self.config.identity.clone(),
+            frontend: self.config.frontend,
+            capacity: self.config.capacity,
+            start,
+            limits,
+        };
+        Some((self.boot?, config))
+    }
+
+    /// What has rows of this replica's and was not executed here: the frame ballot's
+    /// log has whatever of it can still be decided.
+    pub(crate) fn unexecuted_rows(&self) -> BTreeSet<CommandId> {
+        let table = self.table.records().map(|(c, _)| c);
+        let ledger = self.history.ledger.records().map(|(c, _)| c);
+        let staged = self.history.ledger.in_flight_records().into_keys();
+        let known = table.chain(ledger).chain(self.history.payloads.keys());
+        known
+            .copied()
+            .chain(staged)
+            .filter(|c| self.table.phase_of(c) != Some(Phase::Executed) && !self.table.retired(c))
+            .collect()
     }
 
     /// A campaign begins: what was said to an earlier one is not for it.
@@ -174,8 +249,11 @@ impl Follower {
         publish_all(self.outbox.as_mut(), [send]);
     }
 
-    /// A voter's report beside its pages.
+    /// What a voter says of frame ballots: its report beside its pages, or its Sync.
     pub(super) fn on_frame_message(&mut self, from: PeerId, message: FrameMessage) -> Vec<Effect> {
+        if matches!(message, FrameMessage::Sync { .. }) {
+            return self.on_frame_sync(from, message);
+        }
         let FrameMessage::Report {
             ballot,
             replica,
@@ -224,6 +302,41 @@ impl Follower {
         effects
     }
 
+    /// A frame ballot's Sync, which its leader says again until it is acknowledged.
+    fn on_frame_sync(&mut self, from: PeerId, sync: FrameMessage) -> Vec<Effect> {
+        if let Some(campaign) = unheard_campaign(from.replica, &sync, &self.ballots.promised()) {
+            // It heard nothing of the candidate. It promises first, and takes the
+            // Sync when that comes again.
+            return self.on_peer(from, &campaign);
+        }
+        let FrameMessage::Sync { ballot, start, .. } = sync else {
+            return Vec::new();
+        };
+        if ballot.leader != from.replica
+            || ballot.leader == self.config.identity.replica
+            || ballot != self.ballots.promised()
+            || !is_above(&ballot, &self.ballots.synced())
+            || !sync.is_well_formed()
+        {
+            return Vec::new();
+        }
+        self.first_frame.sync = Some(FrameStep::Install {
+            ballot,
+            start,
+            from: from.incarnation,
+            sync,
+        });
+        self.pull_for_first_frame()
+    }
+
+    /// The leader of the Sync that it holds, if it hasn't executed to that log's
+    /// start.
+    fn before_the_log(&self) -> Option<ReplicaId> {
+        let sync = self.first_frame.sync.as_ref()?;
+        let behind = self.learner.executed_through().get() < sync.start().get();
+        (behind && sync.ballot() == self.ballots.promised()).then_some(sync.ballot().leader)
+    }
+
     /// The voter furthest ahead of those that reported, if it is ahead of this one.
     fn furthest(&self) -> Option<(ReplicaId, ExecutionPosition)> {
         let own = self.learner.executed_through();
@@ -236,6 +349,13 @@ impl Follower {
     /// Asks the voter furthest ahead for what it executed. Said again on an
     /// interval: a page can be lost.
     pub(super) fn pull_for_first_frame(&mut self) -> Vec<Effect> {
+        if let Some(leader) = self.before_the_log() {
+            return if self.catching_up() {
+                Vec::new()
+            } else {
+                self.request_catch_up(leader)
+            };
+        }
         if self.campaign.is_none() || !self.may_come_to_frames() {
             return Vec::new();
         }
@@ -339,6 +459,33 @@ impl Follower {
     pub(super) const fn has_frame_step(&self) -> bool {
         self.first_frame.step.is_some()
     }
+}
+
+/// The campaign of a frame ballot whose Sync comes to a voter that never promised
+/// it: the candidate's question, as that would have asked it.
+pub(crate) fn unheard_campaign(
+    from: ReplicaId,
+    sync: &FrameMessage,
+    promised: &Ballot,
+) -> Option<Vec<u8>> {
+    let FrameMessage::Sync {
+        ballot,
+        start,
+        counted,
+        ..
+    } = sync
+    else {
+        return None;
+    };
+    let own = counted.get(&from).filter(|_| ballot.leader == from)?;
+    is_above(ballot, promised).then(|| {
+        ProtocolMessage::NewLeader {
+            ballot: *ballot,
+            executed: start.position,
+            store: own.store,
+        }
+        .encode()
+    })
 }
 
 /// The log of the selection, with every command's bytes.

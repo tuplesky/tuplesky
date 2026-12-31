@@ -2323,6 +2323,25 @@ fn chained_voter(
     held: usize,
     executed: usize,
 ) -> Follower {
+    chained_voter_at(Phase::Commit, me, b, commands, held, executed)
+}
+
+/// The same, which has what it didn't execute at `phase`.
+fn chained_voter_at(
+    phase: Phase,
+    me: u8,
+    b: Ballot,
+    commands: &[(CommandId, coord_consensus::PayloadRecordV1)],
+    held: usize,
+    executed: usize,
+) -> Follower {
+    let record = |i: usize| {
+        let mut record = chained_record(commands, i);
+        if i > executed {
+            record.phase = phase;
+        }
+        (commands[i - 1].0, record)
+    };
     let pos = |n: u64| ExecutionPosition::new(n).unwrap();
     let mut f = Follower::recover_with_syncs(
         FollowerConfig {
@@ -2337,7 +2356,7 @@ fn chained_voter(
             synced: b,
         }),
         None,
-        (1..=held).map(|i| (commands[i - 1].0, chained_record(commands, i))),
+        (1..=held).map(record),
         commands[..held].iter().cloned(),
         vec![(
             b,
@@ -7150,7 +7169,12 @@ fn admission(seq: u64, key: u8) -> (CommandId, Event) {
         request_sequence: RequestSequence::new(seq).unwrap(),
     };
     let command = CommandId::derive(&rk, &request).unwrap();
-    let frame = MessageV1::Request(RequestV1::new(rk, &request, 0, 0).unwrap())
+    (command, admitted_as(rk, &request))
+}
+
+/// A client's request, admitted.
+fn admitted_as(rk: RetryKey, request: &LogicalRequest) -> Event {
+    let frame = MessageV1::Request(RequestV1::new(rk, request, 0, 0).unwrap())
         .encode()
         .unwrap();
     let receipt = AdmissionReceipt::submitting(
@@ -7158,14 +7182,14 @@ fn admission(seq: u64, key: u8) -> (CommandId, Event) {
         AttestedAdmission {
             cluster: ClusterId([1; 16]),
             domain: DomainId([2; 16]),
-            session: SessionId([3; 16]),
+            session: rk.session_id,
             rule_generation: 1,
             scope_ceiling: u32::MAX,
             receipt_id: Digest32([9; 32]),
             admitted_at_ticks: 0,
         },
     );
-    (command, Event::Admitted(AdmittedRequest { receipt, frame }))
+    Event::Admitted(AdmittedRequest { receipt, frame })
 }
 
 /// A Sync entry at ACCEPT with `deps`, naming no admission facts.
@@ -17288,7 +17312,9 @@ fn no_fast_vote_before_the_whole_sync_is_installed() {
 // TIP-0003, Section 7: a candidate's way to a frame ballot.
 
 use coord_consensus::FrameStep;
-use coord_consensus::frames::replica::start_of;
+use coord_consensus::frames::crossing::Crossing;
+use coord_consensus::frames::machine::Limits;
+use coord_consensus::frames::replica::{Replica, start_of};
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, LogReport};
 
 /// Voters that hold a chain of commands, each decided after the one before, with
@@ -17300,6 +17326,19 @@ struct Chained {
     held: Vec<u8>,
     /// Those whose report pages are lost.
     lost_pages: Vec<u8>,
+    /// Those that nothing reaches.
+    cut_off: Vec<u8>,
+    /// Those that go on into the frame ballot that they come to.
+    goes_on: bool,
+    /// On their way there, and there.
+    crossings: Vec<Option<Crossing>>,
+    frames: Vec<Option<Box<Replica>>>,
+    /// Parts of a frame log that are not answered.
+    lost_parts: bool,
+    /// Each voter's rows as it wrote them, a deletion as `None`.
+    rows: Vec<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+    /// The barrier of each voter's last batch. One boot uses none twice.
+    barriers: [u64; 3],
     /// What was said and not heard yet.
     sent: VecDeque<(u8, u8, ProtocolMessage)>,
     /// What every voter said, by its kind.
@@ -17311,10 +17350,15 @@ impl Chained {
     /// Voters at ballot (1, 0). Each holds so many commands decided, and
     /// executed so many.
     fn new(voters: [(usize, usize); 3]) -> Self {
+        Self::with(Phase::Commit, voters)
+    }
+
+    /// The same, which have what they didn't execute at `phase`.
+    fn with(phase: Phase, voters: [(usize, usize); 3]) -> Self {
         let commands = chained_commands();
         let voter = |(me, (held, executed)): (usize, (usize, usize))| {
             let me = u8::try_from(me).unwrap();
-            let mut f = chained_voter(me, ballot(1, 0), &commands, held, executed);
+            let mut f = chained_voter_at(phase, me, ballot(1, 0), &commands, held, executed);
             f.set_frame_reports(true);
             f.set_leads_by_frame(true);
             Some(f)
@@ -17324,6 +17368,13 @@ impl Chained {
             commands,
             held: Vec::new(),
             lost_pages: Vec::new(),
+            cut_off: Vec::new(),
+            goes_on: false,
+            crossings: (0..3).map(|_| None).collect(),
+            frames: (0..3).map(|_| None).collect(),
+            lost_parts: false,
+            rows: vec![BTreeMap::new(); 3],
+            barriers: [0; 3],
             sent: VecDeque::new(),
             syncs: 0,
             pages: 0,
@@ -17335,7 +17386,7 @@ impl Chained {
     }
 
     fn page(&self, donor: u8, at: Ballot, after: ExecutionPosition) -> Option<ProtocolMessage> {
-        let through = self.voters[usize::from(donor)].as_ref()?.executed_through();
+        let through = self.executed(donor)?;
         let entry = |n: u64| {
             let (command, payload) = &self.commands[usize::try_from(n).unwrap() - 1];
             coord_consensus::CatchUpEntry {
@@ -17362,9 +17413,24 @@ impl Chained {
                 self.sent.push_back((i, to, message));
             }
         }
+        for effect in &effects {
+            if let Effect::Persist(batch) = effect {
+                let last = &mut self.barriers[usize::from(i)];
+                assert!(batch.barrier.sequence > *last, "{i}: {:?}", batch.barrier);
+                *last = batch.barrier.sequence;
+                let written = batch.updates.iter();
+                self.rows[usize::from(i)].extend(written.map(|u| (u.key.clone(), u.value.clone())));
+            }
+        }
+        if self.frames[usize::from(i)].is_some() {
+            return self.take_by_frame(i, &effects);
+        }
         for event in durable_events(&effects) {
             let more = self.voter(i).step(event);
             self.take(i, more);
+        }
+        if self.frames[usize::from(i)].is_some() {
+            return;
         }
         if !self.held.contains(&i)
             && let Some(c) = self.voter(i).next_executable()
@@ -17378,6 +17444,106 @@ impl Chained {
             let more = self.voter(i).applied(c, &done).unwrap();
             self.take(i, more);
         }
+        if self.goes_on && self.frames[usize::from(i)].is_none() {
+            self.go_on(i);
+        }
+    }
+
+    /// What a voter's driver does after each of its steps: it begins a crossing, or
+    /// drops one, or goes over.
+    fn go_on(&mut self, i: u8) {
+        let at = usize::from(i);
+        let Some(follower) = self.voters[at].as_mut() else {
+            return;
+        };
+        if self.crossings[at]
+            .as_ref()
+            .is_some_and(|c| !c.stands(follower))
+        {
+            self.crossings[at] = None;
+        }
+        if let Some(step) = follower.take_frame_step() {
+            let (from, to) = (step.start().get(), follower.executed_through().get());
+            let past = self.commands[usize::try_from(from).unwrap()..usize::try_from(to).unwrap()]
+                .iter()
+                .map(|(_, payload)| LogEntry::Command(payload.clone()))
+                .collect();
+            let crossing = Crossing::new(follower, Limits::default(), step, past);
+            self.crossings[at] = Some(crossing.unwrap());
+        }
+        self.step_over(i);
+    }
+
+    fn step_over(&mut self, i: u8) {
+        let at = usize::from(i);
+        let Some(mut crossing) = self.crossings[at].take() else {
+            return;
+        };
+        if crossing.arrived() {
+            let follower = Box::new(self.voters[at].take().unwrap());
+            self.frames[at] = Some(crossing.over(follower).unwrap());
+            return self.take_by_frame(i, &[]);
+        }
+        let asks = crossing.sends();
+        self.crossings[at] = Some(crossing);
+        for to in 0..3 {
+            let asks = sent_to(&asks, r(to)).into_iter();
+            self.sent.extend(asks.map(|message| (i, to, message)));
+        }
+    }
+
+    fn frame(&mut self, i: u8) -> &mut Replica {
+        self.frames[usize::from(i)].as_mut().unwrap()
+    }
+
+    fn take_by_frame(&mut self, i: u8, effects: &[Effect]) {
+        for event in durable_events(effects) {
+            let more = self.frame(i).step(event);
+            self.take(i, more);
+        }
+        while !self.held.contains(&i)
+            && let Some(c) = self.frame(i).next_executable()
+        {
+            let done = AppliedOutcome {
+                position: self.frame(i).executed_through().checked_next().unwrap(),
+                revision: None,
+                result_digest: Digest32(c.0.0),
+                response: Vec::new(),
+            };
+            let more = self.frame(i).applied(c, &done).unwrap();
+            self.take(i, more);
+        }
+        if self.frame(i).owes_cut() {
+            let more = self.frame(i).cut();
+            self.take(i, more);
+        }
+    }
+
+    /// How far a voter executed, if it runs.
+    fn executed(&self, i: u8) -> Option<ExecutionPosition> {
+        let i = usize::from(i);
+        match (&self.voters[i], &self.frames[i]) {
+            (Some(follower), _) => Some(follower.executed_through()),
+            (_, Some(frame)) => Some(frame.executed_through()),
+            _ => None,
+        }
+    }
+
+    /// The frame leader takes the next of the commands from a client.
+    fn submit(&mut self, i: u8, n: usize) {
+        let payload = self.commands[n - 1].1.clone();
+        let logical: LogicalRequest = postcard::from_bytes(&payload.logical).unwrap();
+        let request = admitted_as(payload.retry_key, &logical);
+        let effects = self.frame(i).step(request);
+        // Its admission is this test's, so its bytes are the log's.
+        let entry = self.frame(i).machine().entries().last().unwrap().clone();
+        let LogEntry::Command(taken) = entry else {
+            panic!("a command")
+        };
+        self.commands[n - 1].1 = taken;
+        self.take(i, effects);
+        self.take_by_frame(i, &[]);
+        self.run();
     }
 
     fn campaign(&mut self, i: u8, b: Ballot) {
@@ -17389,7 +17555,16 @@ impl Chained {
     fn run(&mut self) {
         while let Some((from, to, message)) = self.sent.pop_front() {
             let page = matches!(message, ProtocolMessage::ReportPage(_));
-            if self.voters[usize::from(to)].is_none() || page && self.lost_pages.contains(&from) {
+            let part = matches!(
+                message,
+                ProtocolMessage::FrameLog(FrameMessage::PartRequest { .. })
+            );
+            if self.executed(to).is_none()
+                || page && self.lost_pages.contains(&from)
+                || part && self.lost_parts
+                || self.cut_off.contains(&from)
+                || self.cut_off.contains(&to)
+            {
                 continue;
             }
             if let ProtocolMessage::CatchUpRequest { ballot, after } = message {
@@ -17398,13 +17573,35 @@ impl Chained {
                 self.sent.extend(page.map(|page| (to, from, page)));
                 continue;
             }
-            let effects = self.voter(to).step(peer_event(r(from), message));
-            self.take(to, effects);
+            let at = usize::from(to);
+            if self.frames[at].is_some() {
+                let effects = self.frame(to).step(peer_event(r(from), message));
+                self.take(to, effects);
+            } else if let Some(crossing) = &mut self.crossings[at]
+                && Crossing::takes(&message)
+            {
+                crossing.hear(r(from), ReplicaIncarnation::new(1).unwrap(), message);
+                self.step_over(to);
+            } else {
+                let effects = self.voter(to).step(peer_event(r(from), message));
+                self.take(to, effects);
+            }
         }
     }
 
     /// The candidate's timer: it asks again for what it waits for.
     fn tick(&mut self, i: u8) {
+        if self.frames[usize::from(i)].is_some() {
+            self.frame(i).tick();
+            let effects = self.frame(i).sends();
+            self.take(i, effects);
+            return self.run();
+        }
+        if let Some(crossing) = &mut self.crossings[usize::from(i)] {
+            crossing.tick();
+            self.step_over(i);
+            return self.run();
+        }
         let effects = self.voter(i).request_report_pages();
         self.take(i, effects);
         self.run();
@@ -17615,4 +17812,154 @@ fn a_step_is_not_taken_after_a_higher_promise() {
     domain.run();
     assert_eq!(domain.voter(1).take_frame_step(), None);
     assert!(domain.voter(2).take_frame_step().is_some());
+}
+
+// The step, from per-command voters to a domain that decides by frame.
+
+impl Chained {
+    /// Voters that go on into frame ballots, and have accepted what they didn't
+    /// execute.
+    fn going_on(voters: [(usize, usize); 3]) -> Self {
+        let mut domain = Self::with(Phase::Accept, voters);
+        domain.goes_on = true;
+        domain
+    }
+
+    /// Every voter is in the log of `leader`'s ballot, which starts at `start`,
+    /// and executed `count` commands.
+    #[track_caller]
+    fn all_follow(&mut self, leader: u8, at: Ballot, start: u64, count: u64) {
+        assert!(self.frame(leader).leads());
+        let log = self.frame(leader).machine().entries().to_vec();
+        for i in 0..3 {
+            let frame = self.frame(i);
+            assert_eq!(frame.quorum().ballot(), at, "{i}");
+            assert_eq!(frame.machine().start().position.get(), start, "{i}");
+            assert_eq!(frame.executed_through().get(), count, "{i}");
+            assert_eq!(frame.machine().entries(), log, "{i}");
+            assert_eq!(frame.stopped(), None);
+        }
+    }
+
+    /// What a voter's store has to say of the commands `n`, once it is in a frame
+    /// ballot: whether both of their per-command rows were deleted.
+    fn has_dropped(&self, i: u8, n: usize) -> bool {
+        let command = &self.commands[n - 1].0;
+        let rows = &self.rows[usize::from(i)];
+        let keys = [
+            coord_consensus::rows::dependency_key(epoch(), command),
+            coord_consensus::rows::payload_key(command),
+        ];
+        keys.iter().all(|key| rows.get(key) == Some(&None))
+    }
+}
+
+/// The candidate binds the domain's first frame ballot, the others install it, and
+/// the log goes on from what they executed. What a voter had of undecided commands
+/// goes, and what it has of executed ones stays.
+#[test]
+fn a_domain_goes_on_by_frame() {
+    let mut domain = Chained::going_on([(20, 12), (20, 12), (20, 12)]);
+    domain.campaign(1, ballot(2, 1));
+    domain.run();
+    // Who was fetching the log when it was decided is told again.
+    domain.tick(1);
+    domain.all_follow(1, ballot(2, 1), 12, 20);
+    for n in 21..=25 {
+        domain.submit(1, n);
+    }
+    domain.tick(1);
+    domain.all_follow(1, ballot(2, 1), 12, 25);
+    for i in 0..3 {
+        let promise = &domain.rows[usize::from(i)][&coord_consensus::rows::promise_key(epoch())];
+        let promise = decode_promise(promise.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            (promise.promised, promise.synced),
+            (ballot(2, 1), ballot(2, 1))
+        );
+        assert!((13..=20).all(|n| domain.has_dropped(i, n)), "{i}");
+        assert!(!(1..=12).any(|n| domain.has_dropped(i, n)), "{i}");
+    }
+    assert_eq!(domain.syncs, 0);
+}
+
+/// Two voters begin the log at 12. The third heard nothing of that, and executed
+/// further: its Sync comes first. Then one that executed less.
+#[test]
+fn a_voter_that_missed_the_campaign_comes_by_the_sync() {
+    for executed in [20, 5] {
+        let mut domain = Chained::going_on([(20, executed), (20, 12), (20, 12)]);
+        domain.cut_off = vec![0];
+        domain.campaign(1, ballot(2, 1));
+        domain.run();
+        domain.cut_off.clear();
+        for _ in 0..4 {
+            domain.tick(1);
+        }
+        assert!(
+            domain.frames[0].is_some(),
+            "{:?}",
+            domain.voter(0).take_rejections()
+        );
+        domain.all_follow(1, ballot(2, 1), 12, 20);
+        assert_eq!(domain.pages > 0, executed < 12);
+    }
+}
+
+/// The candidate is a voter that the frame ballot never reached. It hears of that
+/// log, goes by it, and leads it.
+#[test]
+fn a_candidate_by_command_comes_to_lead_the_log() {
+    let mut domain = Chained::going_on([(20, 15), (20, 20), (20, 20)]);
+    domain.cut_off = vec![0];
+    domain.campaign(1, ballot(2, 1));
+    domain.run();
+    for n in 21..=23 {
+        domain.submit(1, n);
+    }
+    domain.cut_off = vec![1];
+    domain.campaign(0, ballot(3, 0));
+    domain.run();
+    for _ in 0..4 {
+        domain.tick(0);
+    }
+    assert!(
+        domain.frames[0].is_some(),
+        "{:?}",
+        domain.voter(0).take_rejections()
+    );
+    domain.cut_off.clear();
+    for _ in 0..4 {
+        domain.tick(0);
+    }
+    domain.all_follow(0, ballot(3, 0), 20, 23);
+    domain.submit(0, 24);
+    domain.tick(0);
+    domain.all_follow(0, ballot(3, 0), 20, 24);
+}
+
+/// It waits for the log's parts when another candidate comes. It is the voter that
+/// it was, promises, and says what it had.
+#[test]
+fn a_voter_on_its_way_promises_another_ballot() {
+    let mut domain = Chained::going_on([(20, 12), (20, 12), (20, 12)]);
+    domain.lost_parts = true;
+    domain.campaign(1, ballot(2, 1));
+    domain.run();
+    // It has executed none of the commands that the Sync names.
+    assert!(domain.crossings[0].is_some() && domain.crossings[2].is_some());
+    let log = coord_consensus::frames::rows::log_key(epoch());
+    assert!(domain.rows[1].contains_key(&log) && !domain.rows[0].contains_key(&log));
+    // The voter that leads is lost, and one that is on its way stands.
+    domain.cut_off = vec![1];
+    domain.lost_parts = false;
+    domain.campaign(2, ballot(3, 2));
+    domain.run();
+    assert_eq!(domain.frame(0).quorum().ballot(), ballot(3, 2));
+    assert_eq!(domain.frame(2).quorum().ballot(), ballot(3, 2));
+    domain.cut_off.clear();
+    for _ in 0..3 {
+        domain.tick(2);
+    }
+    domain.all_follow(2, ballot(3, 2), 12, 20);
 }

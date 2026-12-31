@@ -361,6 +361,7 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d186"></a>[task-d186](../archive/tuplesky-alpha-prs-plan.md#task-d186) | TIP-0003 F4: the first frame ballot's log, proved | task-d139, task-d182, task-d185 |
 | <a id="task-d187"></a>[task-d187](../archive/tuplesky-alpha-prs-plan.md#task-d187) | TIP-0003 F4: the frame machine's step into a first ballot | task-d182, task-d186 |
 | <a id="task-d188"></a>[task-d188](../archive/tuplesky-alpha-prs-plan.md#task-d188) | TIP-0003 F4: a per-command candidate for a frame ballot | task-d186, task-d187 |
+| <a id="task-d189"></a>[task-d189](../archive/tuplesky-alpha-prs-plan.md#task-d189) | TIP-0003 F4: a running voter goes over to the frame machine | task-d188 |
 
 ## Gate checklist and deferred work
 

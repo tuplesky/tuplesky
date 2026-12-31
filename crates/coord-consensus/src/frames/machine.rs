@@ -548,6 +548,15 @@ impl Machine {
         self.on_report_from_elsewhere(ballot, self.domain.me, counted, self.log.label());
     }
 
+    /// Deletes rows of the voter that it was, once it took the step: that is in the
+    /// journal before these are.
+    pub fn drop_rows(&mut self, keys: impl IntoIterator<Item = Vec<u8>>) {
+        debug_assert!(!self.is_crossing());
+        for key in keys {
+            self.delete(key);
+        }
+    }
+
     /// Where its log starts.
     pub const fn start(&self) -> Place {
         self.domain.start

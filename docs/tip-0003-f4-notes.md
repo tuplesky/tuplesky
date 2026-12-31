@@ -1,8 +1,8 @@
 # TIP-0003 notes: phase F4
 
 The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Section 7).
-**Being built.** The model, the layout, the frame machine's side of the step and the
-candidate's are there. The daemon joins the two next.
+**Being built.** The model, the layout, both sides of the step and what joins them are
+there. The daemon drives them next.
 
 ## The parts
 
@@ -125,3 +125,24 @@ reports say and one for leading by frame. Nothing sets them yet.
   ballot, which that voter doesn't answer. So the verified set of answers stays as it was.
 - **A step is for one promise.** A higher ballot can come between the selection and the
   step, and the step is then for nobody.
+
+## Going over
+
+`frames/crossing.rs` joins the two machines. A `Crossing` holds the frame machine beside
+the per-command one until the step, and then takes its place.
+
+- **The per-command voter goes on until the step.** It promises, serves catch-up and
+  answers for what it executed, and the crossing has nothing to write. So dropping the
+  crossing undoes nothing. It is dropped when the voter promises another ballot or
+  executes one more command.
+- **A voter installs a Sync only when it has nothing left to execute.** It pulls from the
+  Sync's leader as far as the log's start, and the leader says the Sync again until it is
+  acknowledged, so there is no timer of its own.
+- **A Sync can come to a voter that never heard the campaign,** a deposed leader among
+  them. It takes the Sync as the campaign first, by the code that answers one, and
+  installs the Sync when it comes again.
+- **The old rows go after the step, not in it.** The journal keeps the order, so a crash can
+  leave the step without the deletions but not the other way around. A voter that restarts
+  in a frame ballot has to delete them again (`Replica::drop_unexecuted`).
+- **The boot goes on, so its barriers do.** The frame machine takes the allocator over at
+  the step. With a new one, a barrier of the old voter's could complete a batch of the new.

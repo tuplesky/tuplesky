@@ -97,6 +97,7 @@ use adoption::{Adoptions, Arrival, Taken};
 use binding::{CampaignRefusal, holds_nothing};
 use durability::{PayloadsInFlight, RowsHere};
 pub use first_frame::FrameStep;
+pub(crate) use first_frame::unheard_campaign;
 use first_frame::{FrameStart, Way};
 use history::{
     History, Waiting, adopted_as_nothing, awaits_named_facts, carries_nothing, proposes_nothing,
@@ -7491,6 +7492,11 @@ impl Follower {
                         if let Some(reply) = self.ballots.promise_again(from, ballot, boot) {
                             if let Some(outbox) = self.outbox.as_mut() {
                                 outbox.publish(reply);
+                            }
+                            // Not while its report waits for the promise to be
+                            // durable: this goes with that.
+                            if self.report_due.is_none() {
+                                self.tell_executed(from, ballot);
                             }
                             return self.release();
                         }

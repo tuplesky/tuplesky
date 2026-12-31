@@ -36,7 +36,7 @@ use crate::learner::AppliedOutcome;
 use crate::messages::{ProtocolMessage, SubmissionRefusal};
 use crate::quorum::BallotConfiguration;
 use crate::recovery::CountedStore;
-use crate::rows::PayloadRecordV1;
+use crate::rows::{PayloadRecordV1, dependency_key, payload_key};
 
 /// Who the voter is, and its limits.
 #[derive(Clone, Debug)]
@@ -166,7 +166,11 @@ impl Replica {
             .map_err(NotRestored::Voter)
     }
 
-    fn over(config: ReplicaConfig, machine: Machine, executed: usize) -> Result<Self, NotAVoter> {
+    pub(super) fn over(
+        config: ReplicaConfig,
+        machine: Machine,
+        executed: usize,
+    ) -> Result<Self, NotAVoter> {
         let quorum = configuration(&config, machine.label()).ok_or(NotAVoter::Voters)?;
         Ok(Replica {
             config,
@@ -182,6 +186,26 @@ impl Replica {
             rejections: Vec::new(),
             failed: false,
         })
+    }
+
+    /// Boots it with the allocator of the voter that it was, whose boot goes on.
+    pub(super) fn boot_with(&mut self, boot_id: BootId, alloc: BarrierAllocator) {
+        self.boot = Some((boot_id, alloc));
+    }
+
+    /// Deletes the per-command rows of commands that this voter had and did not
+    /// execute. No frame ballot reads them, and were it to go back to per-command
+    /// ballots, it would report them at a label that they aren't of. A crash can
+    /// come between the step and this, so a restarted voter does it again.
+    pub fn drop_unexecuted(&mut self, commands: impl IntoIterator<Item = CommandId>) {
+        let epoch = self.config.identity.epoch;
+        let rows = commands.into_iter();
+        let rows = rows.flat_map(|c| [dependency_key(epoch, &c), payload_key(&c)]);
+        self.machine.drop_rows(rows);
+    }
+
+    pub(super) const fn machine_mut(&mut self) -> &mut Machine {
+        &mut self.machine
     }
 
     /// Takes one event. What a submission or a message leads to comes with the
@@ -686,7 +710,7 @@ impl Replica {
     }
 }
 
-fn domain(config: &ReplicaConfig) -> Domain {
+pub(super) fn domain(config: &ReplicaConfig) -> Domain {
     let identity = &config.identity;
     Domain {
         me: identity.replica,

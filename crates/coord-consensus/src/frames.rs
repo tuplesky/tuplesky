@@ -16,6 +16,7 @@ use vstd::prelude::*;
 use crate::index::CommandMap;
 
 pub mod count;
+pub mod crossing;
 pub mod machine;
 pub mod replica;
 pub mod rows;
