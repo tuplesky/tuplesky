@@ -13701,15 +13701,17 @@ fn a_sync_over_an_unexecuted_omitted_dependency_waits_for_catch_up() {
             nothing: Default::default(),
         }),
     ));
-    let promise = f.step(peer_event(
-        r(0),
-        ProtocolMessage::NewLeader {
-            ballot: b4,
-            executed: pos(1),
-            store: coord_types::ids::StoreInstanceId([0; 16]),
-        },
-    ));
-    for e in durable_events(&promise) {
+    let promise_to = |f: &mut Follower, ballot: Ballot| {
+        f.step(peer_event(
+            r(0),
+            ProtocolMessage::NewLeader {
+                ballot,
+                executed: pos(1),
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            },
+        ))
+    };
+    for e in durable_events(&promise_to(&mut f, b4)) {
         settle_collecting(&mut f, e);
     }
     for e in durable_events(&marker) {
@@ -13748,6 +13750,61 @@ fn a_sync_over_an_unexecuted_omitted_dependency_waits_for_catch_up() {
         f.ballots().synced(),
         b4,
         "b4 not installed after x executed"
+    );
+
+    // TIP-0003: the same where b4 is a frame ballot, whose log starts after x.
+    let mut f = boot();
+    let marker = f.step(peer_event(
+        r(0),
+        ProtocolMessage::Sync(SyncDecision {
+            ballot: b3,
+            source_ballot: b2,
+            entries: BTreeMap::new(),
+            reproposed: BTreeSet::new(),
+            counted: Default::default(),
+            nothing: Default::default(),
+        }),
+    ));
+    for e in durable_events(&promise_to(&mut f, b4)) {
+        settle_collecting(&mut f, e);
+    }
+    for e in durable_events(&marker) {
+        settle_collecting(&mut f, e);
+    }
+    let ballots = (f.quorum().ballot(), f.ballots().synced());
+    assert_eq!((ballots, f.ballots().promised()), ((b2, b3), b4));
+    let place = start_of(&identity(0).domain, pos(1));
+    let counted = |i: u8| coord_consensus::CountedStore {
+        incarnation: ReplicaIncarnation::new(1).unwrap(),
+        store: coord_types::ids::StoreInstanceId([i; 16]),
+    };
+    let by_frame = FrameMessage::Sync {
+        ballot: b4,
+        source: b3,
+        start: place,
+        through: place,
+        counted: [(r(0), counted(0)), (r(1), counted(1))].into(),
+    };
+    let ask = f.step(peer_event(r(0), ProtocolMessage::FrameLog(by_frame)));
+    assert_eq!(
+        sent_to(&ask, r(0)),
+        vec![ProtocolMessage::CatchUpRequest {
+            ballot: b2,
+            after: pos(0),
+        }],
+        "{:?}",
+        f.catch_up_paths()
+    );
+    settle_collecting(&mut f, peer_event(r(0), page.clone()));
+    assert_eq!(f.next_executable(), Some(x), "{:?}", f.catch_up_paths());
+    let effects = f.applied(x, &x_outcome).unwrap();
+    for e in durable_events(&effects) {
+        settle_collecting(&mut f, e);
+    }
+    let step = f.take_frame_step();
+    assert!(
+        matches!(&step, Some(FrameStep::Install { ballot, .. }) if *ballot == b4),
+        "{step:?}"
     );
 
     // task-d149: the same where y is at ACCEPT. Its candidate executed and
@@ -17630,7 +17687,7 @@ impl Chained {
                 self.take(to, effects);
                 self.go_back(to);
             } else if let Some(crossing) = &mut self.crossings[at]
-                && Crossing::takes(&message)
+                && crossing.takes(&message)
             {
                 crossing.hear(r(from), ReplicaIncarnation::new(1).unwrap(), message);
                 self.step_over(to);
@@ -18164,6 +18221,67 @@ fn a_voter_on_its_way_promises_another_ballot() {
         domain.tick(2);
     }
     domain.all_follow(2, ballot(3, 2), 12, 20);
+}
+
+/// It is on its way, and hears nothing of the next campaign: the leader that it asks
+/// for the log is lost, and another one leads. The Syncs of that one are enough.
+#[test]
+fn a_voter_on_its_way_follows_the_sync_of_a_newer_ballot() {
+    let mut domain = Chained::going_on([(20, 12), (20, 12), (20, 12)]);
+    domain.lost_parts = true;
+    domain.campaign(1, ballot(2, 1));
+    domain.run();
+    assert!(domain.crossings[0].is_some());
+    domain.lost_parts = false;
+    domain.cut_off = vec![0];
+    for _ in 0..3 {
+        domain.tick(2);
+    }
+    assert!(domain.frames[2].is_some());
+    domain.frame(2).campaign(ballot(3, 2));
+    domain.take_by_frame(2, &[]);
+    for _ in 0..4 {
+        domain.tick(2);
+    }
+    assert!(domain.frame(2).leads());
+    domain.cut_off = vec![1];
+    for _ in 0..4 {
+        domain.tick(2);
+    }
+    assert!(domain.frames[0].is_some());
+    assert_eq!(domain.frame(0).quorum().ballot(), ballot(3, 2));
+}
+
+/// A page opens while it waits for the last part of the log. It executes and compares
+/// that first, and joins after.
+#[test]
+fn a_voter_on_its_way_compares_a_page_before_the_step() {
+    let mut domain = Chained::going_on([(20, 12), (20, 12), (20, 12)]);
+    domain.lost_parts = true;
+    domain.held = vec![0];
+    domain.campaign(1, ballot(2, 1));
+    domain.run();
+    assert!(domain.crossings[0].is_some());
+    let after = ExecutionPosition::new(12).unwrap();
+    let at = domain.voter(0).quorum().ballot();
+    let page = Chained::new([(20, 20); 3]);
+    let page = page.page(1, at, after).unwrap();
+    domain.hears(0, 1, page);
+    assert!(domain.voter(0).catching_up());
+    domain.lost_parts = false;
+    for _ in 0..3 {
+        domain.tick(0);
+        domain.tick(1);
+    }
+    assert!(domain.frames[0].is_none());
+    assert!(domain.voter(0).catching_up());
+    domain.held.clear();
+    domain.take(0, Vec::new());
+    for _ in 0..4 {
+        domain.tick(1);
+        domain.tick(2);
+    }
+    domain.all_follow(1, ballot(2, 1), 12, 20);
 }
 
 /// What a per-command voter says beside its pages.
