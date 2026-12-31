@@ -1831,6 +1831,7 @@ fn frame_replica(
                 .map_err(|e| format!("the frame log is not this voter's: {e:?}"))?;
             // A crash can have come between the step to this log and these.
             replica.drop_unexecuted(recovered.unexecuted());
+            replica.remember(recovered.executed_commands());
             replica
         }
         None if fresh => Replica::new(config, first, true)

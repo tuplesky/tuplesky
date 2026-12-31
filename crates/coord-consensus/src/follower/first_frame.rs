@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use coord_core::effect::{BootId, Effect, PeerId};
 use coord_core::outbox::PendingSend;
 use coord_types::CommandId;
+use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ExecutionPosition, LocalJournalSeq, ReplicaId, ReplicaIncarnation};
 
 use super::{Follower, FollowerRejection};
@@ -214,6 +215,21 @@ impl Follower {
             limits,
         };
         Some((self.boot?, config))
+    }
+
+    /// Every command executed here, with the admission that it was executed under
+    /// if a record still says it.
+    pub(crate) fn executed_commands(&self) -> Vec<(CommandId, Option<Digest32>)> {
+        let admission = |command: &CommandId| {
+            if self.table.decided_nothing(command) {
+                return Some(NOTHING_ADMISSION);
+            }
+            let record = self.table.record(command);
+            let record = record.or_else(|| self.history.ledger.record(command));
+            record.and_then(|r| r.payload)
+        };
+        let commands = self.table.executed_commands();
+        commands.map(|c| (*c, admission(c))).collect()
     }
 
     /// What has rows of this replica's and was not executed here: the frame ballot's

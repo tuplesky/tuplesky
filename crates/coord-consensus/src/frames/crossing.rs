@@ -144,11 +144,13 @@ impl Crossing {
             return Err(follower);
         }
         let left = follower.unexecuted_rows();
+        let executed = follower.executed_commands();
         let state = follower.into_recovered();
         let mut replica = self.replica;
         if let (Some(boot), Some(alloc)) = (state.boot, state.alloc) {
             replica.boot_with(boot, alloc);
         }
+        replica.remember(executed);
         replica.drop_unexecuted(left);
         Ok(replica)
     }

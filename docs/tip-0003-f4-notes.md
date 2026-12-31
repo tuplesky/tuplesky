@@ -162,3 +162,7 @@ command and goes on by frame from the next election.
   batches are cut later. The first version said its old ballot's configuration in between.
 - **On restart the promise row says which voter it is.** If its synchronized ballot is the
   log row's label, it is in that frame ballot.
+- **The log is not all that was executed.** A frame leader knew a repeated command by its log
+  alone, and this log starts after the domain's first commands. A client that asked again for
+  one of those had it proposed again, and every voter stopped at its execution. A frame voter
+  now knows what was executed before its log, at the step and after a restart.

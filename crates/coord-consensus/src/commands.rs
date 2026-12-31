@@ -1699,6 +1699,16 @@ impl CommandTable {
             .filter(|(_, r)| r.phase < Phase::Commit)
             .map(|(c, _)| c)
     }
+
+    /// Every command executed here, retired or not, in no order.
+    pub fn executed_commands(&self) -> impl Iterator<Item = &CommandId> {
+        let held = self.records.iter();
+        let held = held.filter(|(c, r)| r.phase == Phase::Executed && !self.history.contains(c));
+        self.history
+            .as_set()
+            .iter()
+            .chain(held.map(|(command, _)| command))
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]

@@ -321,6 +321,7 @@ fn voter_over(me: u8, boot: BootId, applier: Applier<Journaled>) -> Voter<Journa
                 Replica::restore(config, at, &log, entries, staged).expect("its own rows");
             let recovered = applier.store().recovered(epoch(), budget).expect("rows");
             replica.drop_unexecuted(recovered.unexecuted());
+            replica.remember(recovered.executed_commands());
             replica
         }
         (None, None) => Replica::new(config, ballot(), true).expect("a voter"),
@@ -1387,6 +1388,7 @@ fn a_running_domain_goes_on_by_frame() {
     assert!(w.voters[0].leads());
     w.repair();
     all_by_frame(&w, 1);
+    asks_again(&mut w, 3);
     for i in ALL {
         w.restart(i);
         w.repair();
@@ -1398,6 +1400,7 @@ fn a_running_domain_goes_on_by_frame() {
         w.submit(11 + i as u64, &ALL, false);
         w.repair();
     }
+    asks_again(&mut w, 2);
     let commands = w.executed(0);
     assert_eq!(commands.len(), 13);
     assert_eq!(commands[..6], (1..=6).map(command).collect::<Vec<_>>());
@@ -1434,4 +1437,21 @@ fn a_voter_that_was_away_joins_the_log() {
     all_by_frame(&w, 1);
     assert_eq!(w.executed(2), w.executed(1));
     assert_eq!(w.executed(2).len(), 8);
+}
+
+/// A client asks again for what was executed before the log's first command. The
+/// leader answers from its record, and nobody executes it twice.
+#[track_caller]
+fn asks_again(w: &mut Cluster, sequence: u64) {
+    let leader = w.leader().expect("a leader");
+    let (executed, times) = (w.executed(leader), w.released[&command(sequence)].1);
+    w.submit(sequence, &ALL, false);
+    w.settle();
+    let out = w.voters[leader].pump_reads(MonotonicMillis::ZERO);
+    w.carry(leader, out);
+    w.repair();
+    for i in ALL {
+        assert_eq!(w.executed(i), executed, "voter {i}");
+    }
+    assert_eq!(w.released[&command(sequence)].1, times + 1);
 }

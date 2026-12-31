@@ -31,6 +31,8 @@ use super::machine::{Domain, Fault, Limits, Machine, NotAVoter, Say, Send};
 use super::rows::{EntriesRowV1, LogRowV1, NotALog, restore};
 use super::wire::{LogEntry, Place};
 use crate::ballot::ConfigurationIdentity;
+use crate::commands::NOTHING_ADMISSION;
+use crate::digest::{self, DigestSet};
 use crate::leader::is_service_request;
 use crate::learner::AppliedOutcome;
 use crate::messages::{ProtocolMessage, SubmissionRefusal};
@@ -121,6 +123,11 @@ pub struct Replica {
     /// The next admitted request came to this voter alone.
     relayed: bool,
     release_again: Vec<(CommandId, RetryKey, Digest32)>,
+    /// What was executed before the log's first command. A client may ask for it
+    /// again, and it has its place already.
+    before: DigestSet<CommandId>,
+    /// The admission of those whose records still say it.
+    admissions: BTreeMap<CommandId, Digest32>,
     rejections: Vec<FrameRejection>,
     failed: bool,
 }
@@ -183,6 +190,8 @@ impl Replica {
             entered: 0,
             relayed: false,
             release_again: Vec::new(),
+            before: digest::set(),
+            admissions: BTreeMap::new(),
             rejections: Vec::new(),
             failed: false,
         })
@@ -191,6 +200,19 @@ impl Replica {
     /// Boots it with the allocator of the voter that it was, whose boot goes on.
     pub(super) fn boot_with(&mut self, boot_id: BootId, alloc: BarrierAllocator) {
         self.boot = Some((boot_id, alloc));
+    }
+
+    /// Learns what this voter executed before the log's first command, with the
+    /// admission that each was executed under, where a record still says it.
+    pub fn remember(&mut self, executed: impl IntoIterator<Item = (CommandId, Option<Digest32>)>) {
+        for (command, admission) in executed {
+            if self.machine.position_of(&command).is_none() {
+                self.before.insert(command);
+                if let Some(admission) = admission {
+                    self.admissions.insert(command, admission);
+                }
+            }
+        }
     }
 
     /// Deletes the per-command rows of commands that this voter had and did not
@@ -460,6 +482,13 @@ impl Replica {
                 Vec::new()
             };
         }
+        if self.before.contains(&command) {
+            return if leads && client {
+                self.present_older(command, retry_key, name.admission)
+            } else {
+                Vec::new()
+            };
+        }
         if !leads {
             // Rule 5. It votes only from the fast set, and only below a bound.
             let _ = self.machine.take_ahead_named(name, entry);
@@ -485,15 +514,37 @@ impl Replica {
                 return self.refuse(name.command, SubmissionRefusal::DecidedNothing);
             }
         } else if name.admission != admission {
-            self.rejections
-                .push(FrameRejection::OtherFacts(name.command));
-            let accepted = name.admission;
-            return self.refuse(name.command, SubmissionRefusal::OtherFacts { accepted });
+            return self.refuse_facts(name.command, name.admission);
         } else if at < self.executed {
             self.release_again.push((name.command, key, admission));
         }
         // Else its release is still to come.
         Vec::new()
+    }
+
+    /// The command was executed before the log's first one.
+    fn present_older(
+        &mut self,
+        command: CommandId,
+        key: RetryKey,
+        admission: Digest32,
+    ) -> Vec<Effect> {
+        match self.admissions.get(&command) {
+            Some(held) if *held == NOTHING_ADMISSION => {
+                return self.refuse(command, SubmissionRefusal::DecidedNothing);
+            }
+            Some(held) if *held != admission => return self.refuse_facts(command, *held),
+            Some(_) => self.release_again.push((command, key, admission)),
+            // It is history. Its collector answers from its own node's record, as
+            // it does for a leader by command that forgot it.
+            None => {}
+        }
+        Vec::new()
+    }
+
+    fn refuse_facts(&mut self, command: CommandId, accepted: Digest32) -> Vec<Effect> {
+        self.rejections.push(FrameRejection::OtherFacts(command));
+        self.refuse(command, SubmissionRefusal::OtherFacts { accepted })
     }
 
     fn refuse(&self, command: CommandId, refusal: SubmissionRefusal) -> Vec<Effect> {
@@ -657,9 +708,9 @@ impl Replica {
         self.machine.decided() - self.executed
     }
 
-    /// Whether its log has the command.
+    /// Whether its log has the command, or it was executed before that.
     pub fn knows(&self, command: &CommandId) -> bool {
-        self.machine.position_of(command).is_some()
+        self.machine.position_of(command).is_some() || self.before.contains(command)
     }
 
     /// Its machine.
