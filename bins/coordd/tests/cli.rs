@@ -10194,6 +10194,17 @@ async fn voters_killed_mid_write_keep_every_answer(
         }
     }
 
+    // TIP-0003's measured build, told to switch while this runs: it did.
+    if cfg!(feature = "frame-ballots-without-activation") {
+        for node in running.iter().flatten() {
+            assert!(
+                node.waits_to_say("this voter decides by frame"),
+                "{}",
+                node.said()
+            );
+        }
+    }
+
     // A missing hook must not pass as a plain kill.
     let sites: std::collections::BTreeSet<&str> = KILL_SITES.iter().map(|(s, _)| *s).collect();
     assert_eq!(confirmed, sites, "sites whose kill point never fired");

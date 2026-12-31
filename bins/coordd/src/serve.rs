@@ -1191,6 +1191,11 @@ pub struct Domain<P: Persistence> {
     /// The ballot and role this voter last said it had, so the line is
     /// said when either changes and not on every turn.
     role_said: Option<(coord_types::ids::Ballot, bool)>,
+    /// Whether the voter decided by frame (TIP-0003), as last said.
+    by_frame_said: bool,
+    /// When a voter of the measured build turns frame ballots on
+    /// ([`crate::frames_after`]).
+    frames_at: Option<std::time::Instant>,
     /// How many fenced transitions this voter has said it refused.
     fenced_said: u64,
     /// The floor's counts last reported (task-d27).
@@ -2115,6 +2120,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 coord_daemon::config::DEFAULT_MAX_POLICY_STALENESS_MILLIS,
             )),
             role_said: None,
+            by_frame_said: false,
+            frames_at: crate::frames_after().map(|after| std::time::Instant::now() + after),
             fenced_said: 0,
             floor_said: coord_daemon::floor::FloorCounts::default(),
             stopping: None,
@@ -4477,6 +4484,32 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 );
             }
             self.floor_said = counts;
+        }
+        if self
+            .frames_at
+            .take_if(|at| *at <= std::time::Instant::now())
+            .is_some()
+        {
+            eprintln!("this voter turns frame ballots on");
+            voter
+                .node_mut()
+                .set_frame_rules(coord_daemon::node::FrameRules {
+                    reports: true,
+                    leads: true,
+                });
+        }
+        if voter.node().by_frame() != self.by_frame_said {
+            self.by_frame_said = !self.by_frame_said;
+            eprintln!(
+                "this voter decides by {} from ballot {}, executed through {}",
+                if self.by_frame_said {
+                    "frame"
+                } else {
+                    "command"
+                },
+                voter.ballot().number,
+                voter.node().machine().executed_through()
+            );
         }
         let role = (voter.ballot(), voter.leads());
         if self.role_said != Some(role) {

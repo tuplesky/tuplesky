@@ -1770,6 +1770,24 @@ fn early_proposal(active: &std::collections::BTreeSet<coord_types::formats::Feat
     active.contains(&coord_types::formats::Feature::EarlyProposal)
 }
 
+/// How long after its start a voter of TIP-0003's measured build turns frame ballots
+/// on, from `COORDD_FRAMES_AFTER` in seconds, in place of a new domain that starts in
+/// them: the switch under load, for Jepsen and LazyFS. No other build reads it.
+pub(crate) fn frames_after() -> Option<std::time::Duration> {
+    if !cfg!(feature = "frame-ballots-without-activation") {
+        return None;
+    }
+    let value = std::env::var("COORDD_FRAMES_AFTER").ok()?;
+    match value.parse() {
+        Ok(seconds) => Some(std::time::Duration::from_secs(seconds)),
+        Err(e) => {
+            // A run that measures something else than it says is worse than none.
+            eprintln!("coordd: COORDD_FRAMES_AFTER={value}: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 /// The voter of a frame ballot that TIP-0003's measured build starts
 /// (`frame-ballots-without-activation`), from its rows or new. By command over a used
 /// store without a frame log: that voter starts by command and goes on by frame
@@ -1827,7 +1845,7 @@ fn frame_replica(
                 left => return Ok(left),
             }
         }
-        None if fresh => Replica::new(config, first, true)
+        None if fresh && frames_after().is_none() => Replica::new(config, first, true)
             .map_err(|e| format!("this voter cannot start in a frame ballot: {e:?}"))?,
         None => return Ok(Restored::ByCommand(Vec::new())),
     };
@@ -2077,7 +2095,8 @@ fn voter(
             .node_mut()
             .set_frame_rules(coord_daemon::node::FrameRules {
                 reports: true,
-                leads: true,
+                // The serving loop turns it on otherwise (`frames_after`).
+                leads: frames_after().is_none(),
             });
     }
     let features = {
