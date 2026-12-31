@@ -2,7 +2,7 @@
 
 **Status:** Index of the plan. The task specifications are in two files, one for open work and one for finished work.  
 **Companion:** [TupleSky implementation design](tuplesky-design.md).  
-**Scope:** 293 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
+**Scope:** 294 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
 
 | File | What it holds |
 |---|---|
@@ -354,6 +354,7 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d199"></a>[task-d199](../archive/tuplesky-alpha-prs-plan.md#task-d199) | TIP-0003 F6: a lab that compares builds with TLS etcd | task-d174 |
 | <a id="task-d200"></a>[task-d200](../archive/tuplesky-alpha-prs-plan.md#task-d200) | TIP-0003 F6: fewer and larger writes to the journal and the projection | task-d198, task-d86, task-j05 |
 | <a id="task-d201"></a>[task-d201](../archive/tuplesky-alpha-prs-plan.md#task-d201) | TIP-0003 F6: executed history in files of its own | task-d200, task-d117, task-d194 |
+| <a id="task-d202"></a>[task-d202](../archive/tuplesky-alpha-prs-plan.md#task-d202) | TIP-0003 F6: new domains decide by frame | task-d197, task-d201 |
 | <a id="task-d178"></a>[task-d178](../archive/tuplesky-alpha-prs-plan.md#task-d178) | Write a carried row as the Sync marker in flight leaves it | task-d11, task-d90 |
 | <a id="task-d179"></a>[task-d179](../archive/tuplesky-alpha-prs-plan.md#task-d179) | End a voter's wait for one ahead that is lost | task-d10, task-d33, task-d81 |
 | <a id="task-d180"></a>[task-d180](../archive/tuplesky-alpha-prs-plan.md#task-d180) | TIP-0003 F1: the frame log's rules as proved code, without a caller | None |

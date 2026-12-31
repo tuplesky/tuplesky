@@ -2944,6 +2944,20 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** Where executed history and events are kept. Shared checkpoints, state roots and the wire don't change.
 
+<a id="task-d202"></a>
+### task-d202: TIP-0003 F6: new domains decide by frame
+
+**Prerequisites:** task-d197, task-d201.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 8. The readings are in [F6's notes](../tip-0003-f6-notes.md).
+
+**Why.** Milestone 2 ([#481](https://github.com/tuplesky/tuplesky/issues/481)) asks for at least etcd's throughput with TLS, mixed and writes only, on two CPU models. The frame log and the work beside it reach that together.
+
+**Implement.** `frame-log` is among the features that `coord-harness`'s genesis names. The release notes say how to build with a profile.
+
+**Acceptance:** `etcd-parity` meets the milestone's target on two CPU models, with every voter in a frame ballot. The Jepsen and LazyFS runs pass with the new default.
+
+**Review boundary:** What a new domain starts with. A running domain changes only when it is asked to.
+
 <a id="task-d178"></a>
 ### task-d178: Write a carried row as the Sync marker in flight leaves it
 

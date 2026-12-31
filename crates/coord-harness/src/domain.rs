@@ -879,7 +879,8 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
     // (`early-proposal`, `answer-on-release`, `batched-round`): alpha
     // shipped them for an operator to activate, and a domain without
     // them pays about 1.6 times the servers' CPU an operation at the
-    // bar's load ([`GENESIS_FEATURES`]). A manifest that names features
+    // bar's load ([`GENESIS_FEATURES`]). And it decides by frame from its
+    // first election on (`frame-log`, TIP-0003). A manifest that names features
     // carries the version that means it does. A featureless genesis, the
     // features-off control's, is the version-1 manifest written before.
     let mut manifest = serde_json::json!({
@@ -1389,13 +1390,14 @@ fn provision_edge(
 /// The features a provisioned domain's genesis names, in the order a live
 /// activation would take them: each after the one it rests on
 /// (`Feature::requires`).
-pub const GENESIS_FEATURES: [coord_types::formats::Feature; 6] = [
+pub const GENESIS_FEATURES: [coord_types::formats::Feature; 7] = [
     coord_types::formats::Feature::EarlyProposal,
     coord_types::formats::Feature::ReleaseAtExecution,
     coord_types::formats::Feature::AnswerOnRelease,
     coord_types::formats::Feature::BatchedRound,
     coord_types::formats::Feature::DecidedNothing,
     coord_types::formats::Feature::SessionRetirement,
+    coord_types::formats::Feature::FrameLog,
 ];
 
 #[cfg(test)]

@@ -80,7 +80,7 @@ use std::ops::Bound;
 
 use coord_consensus::digest::DigestMap;
 use coord_consensus::frames::rows::{
-    LOG_TAG, LogRowV1, decode_log, entries_key, executed_rows, is_entries, log_key,
+    LogRowV1, decode_log, entries_key, executed_rows, is_entries, log_epoch, log_key,
 };
 use coord_consensus::rows::{DEPENDENCY_TAG, PROPOSAL_TAG, decode_dependency};
 use coord_core::effect::{CollectionId, StoreUpdate};
@@ -676,7 +676,7 @@ fn scan_all<V: OrderedRead>(
 }
 
 fn is_log_key(key: &[u8]) -> bool {
-    key.len() == 9 && key[8] == LOG_TAG
+    log_epoch(key).is_some()
 }
 
 /// The frame log's log row, if this is one.

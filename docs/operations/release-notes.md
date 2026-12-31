@@ -7,19 +7,25 @@ newest entry comes first.
 
 A new feature, `frame-log`, has the leader decide whole frames of commands and
 not each command by itself ([TIP-0003](../tip-0003-perf2.md)). A write costs
-less CPU and less disk on every voter. It is off unless you turn it on, in new
-domains too.
+less CPU and less disk on every voter. A domain that `coord-harness` provisions
+now has it from its first election on. One that is running has it only once you
+turn it on.
 
 - **Turning it on.** Once every voter runs this build and holds
   `answer-on-release` and `batched-round` (a domain that `coord-harness`
   provisioned has both from its start), ask the leader:
   `coordctl feature --socket "$sock" activate frame-log`. No restart is needed.
   The domain has one more election.
+- **Build with a profile for the best speed.** `scripts/build/pgo.sh OUT` builds
+  `coordd` with a profile of itself under load. With it, five voters did 1.03 to
+  1.15 times etcd's operations with 120 writers, on four CPU models and all with
+  TLS. A plain build did 0.95 to 1.13 times
+  ([the readings](../tip-0003-f6-notes.md)).
 - **Seeing it.** Every voter logs `this voter decides by frame from ballot ...`,
   and `coordctl feature --socket "$sock" status` shows who holds it.
 - **There is no way back.** Once a voter has prepared for it, no build without
   the feature opens its store. Take a backup first: restored under a new
-  cluster identity, it starts without the feature.
+  cluster identity, it has the features that its new genesis names.
 - **Any feature is now activated only after every voter has answered its own
   prepare.** Before, a voter that had prepared an earlier feature was counted
   for a later one before it had written the marker that keeps an older build
