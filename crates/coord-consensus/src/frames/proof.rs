@@ -72,6 +72,12 @@ pub open spec fn places_are(places: Map<CommandId, usize>, gone: nat, kept: Seq<
             && places[kept[i].command] <= gone + i
 }
 
+/// No command stands in it twice.
+pub open spec fn once(log: Seq<Entry>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < j < log.len() ==> (#[trigger] log[i]).command != (#[trigger] log[j]).command
+}
+
 /// Some log of `gone` entries that has this digest after `start`.
 pub fn some_log(start: Digest32, gone: usize, base: Digest32) -> (r: Ghost<Seq<Entry>>)
     requires
@@ -107,7 +113,10 @@ impl FrameLog {
     }
 
     pub open(in crate::frames) spec fn inv(&self) -> bool {
+        &&& self.entries.inv()
+        &&& self.heads.inv()
         &&& self.heads@.len() == self.entries@.len()
+        &&& self.once ==> once(self.entries@)
         &&& self.dropped@.len() == self.gone
         &&& self.gone + self.entries@.len() <= usize::MAX
         &&& self.base == through(self.start, self.dropped@)

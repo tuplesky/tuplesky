@@ -1756,6 +1756,8 @@ fn a_store_opened_again_knows_its_frame_log() {
 /// the commands of [`log_entries`].
 struct FrameLogStore {
     store: Store,
+    /// How many commands went by command.
+    by_command: u64,
     start: coord_consensus::frames::wire::Place,
     log: coord_consensus::frames::rows::LogRowV1,
     /// Where each row starts, and where the log ends.
@@ -1817,6 +1819,7 @@ impl FrameLogStore {
         }
         FrameLogStore {
             store,
+            by_command,
             start,
             log,
             places,
@@ -1908,10 +1911,12 @@ impl FrameLogStore {
             let expected = (n <= self.executed).then_some(expected);
             assert_eq!(found, expected, "at {n}");
         }
-        // Recovery by command has the two that went by command.
+        // Recovery by command has what went by command. Once rows of the log moved, that
+        // is what did before the log.
         let recovered = read_protocol(view, epoch(), ViewBudget::default()).unwrap();
         let of: BTreeSet<_> = recovered.records.iter().map(|(c, _)| *c).collect();
-        assert_eq!(of, BTreeSet::from([command_of(1), command_of(2)]));
+        let last = if moved == 0 { self.by_command } else { 2 };
+        assert_eq!(of, (1..=last).map(command_of).collect());
         // A restarted voter reads the log from where the log row says that it begins.
         let read = read_frame_log(view, epoch(), ViewBudget::default()).unwrap();
         let read = read.unwrap();
@@ -1982,6 +1987,79 @@ fn a_donor_serves_what_a_frame_ballot_decided() {
                 assert_eq!(served.position.get(), n);
                 assert_eq!(served.decided.is_some(), n <= 2, "command {n}");
             }
+        }
+    }
+}
+
+/// A voter that was left alone in a frame ballot keeps its log while it executes by
+/// command. That is past the log's start, and the log can have other commands there, or
+/// the same ones with their payloads where they were decided as nothing.
+#[test]
+fn what_went_by_command_beside_a_log_is_not_read_from_it() {
+    use coord_consensus::commands::NOTHING_ADMISSION;
+    use coord_storage::protocol::{executed_entry, read_protocol_kept};
+    use coord_storage::retry::{decided_nothing_digest, executed_update};
+    let at = |n| ExecutionPosition::new(n).unwrap();
+    // The log has the sixth as nothing.
+    for nothings in [[3, 6], [3, 5]] {
+        for store in [Store::journaled(), Store::worker()] {
+            let mut log = FrameLogStore::new(store, true, 2);
+            for n in 3..=6 {
+                let command = command_of(n);
+                let (mut decided, mut payload, mut execution) = (
+                    record(Phase::Commit, &[]),
+                    Some(payload_of(n)),
+                    executed(&command, n),
+                );
+                if nothings.contains(&n) {
+                    decided.payload = Some(NOTHING_ADMISSION);
+                    payload = None;
+                    let digest = decided_nothing_digest();
+                    execution = executed_update(&command, at(n), None, digest).unwrap();
+                }
+                let mut updates = vec![dependency_update(epoch(), &command, &decided).unwrap()];
+                updates.extend(payload.map(|p| payload_update(&command, &p).unwrap()));
+                log.store.protocol(updates);
+                log.store.application(n, vec![execution]);
+            }
+            log.store.materialize();
+            let gated = log.store.reader().snapshot().unwrap();
+            for n in 1..=6 {
+                let payload = (!nothings.contains(&n)).then(|| payload_of(n));
+                let found = executed_entry(gated.view(), at(n)).unwrap();
+                assert_eq!(
+                    found,
+                    payload
+                        .clone()
+                        .map(coord_consensus::frames::wire::LogEntry::Command)
+                );
+                let served = catch_up_entry(&gated, epoch(), &command_of(n)).unwrap();
+                let served = served.unwrap_or_else(|| panic!("command {n} is served"));
+                assert_eq!(served.payload, payload, "command {n}");
+                let decided = served.decided.expect("its record is there");
+                assert_eq!(decided.is_nothing(), nothings.contains(&n));
+            }
+            // A restart knows how each was decided.
+            let all: BTreeSet<_> = (1..=6).map(command_of).collect();
+            let budget = ViewBudget::default();
+            for recovered in [
+                read_protocol(gated.view(), epoch(), budget).unwrap(),
+                read_protocol_kept(gated.view(), epoch(), budget, 100).unwrap(),
+            ] {
+                let of: BTreeSet<_> = recovered.records.iter().map(|(c, _)| *c).collect();
+                assert_eq!(of, all);
+            }
+            // Without its record, the third is not served: the log's payload is not what
+            // was decided.
+            log.store.protocol(vec![StoreUpdate {
+                collection: Collection::DecidedV1.id(),
+                key: coord_storage::codecs::position_key(at(3)).to_vec(),
+                value: None,
+            }]);
+            log.store.materialize();
+            let gated = log.store.reader().snapshot().unwrap();
+            let served = catch_up_entry(&gated, epoch(), &command_of(3)).unwrap();
+            assert_eq!(served, None);
         }
     }
 }

@@ -25,8 +25,7 @@ they are for ballots by command.
 
 F3 kept the whole log of a ballot in memory, at every voter, and a restart read all of it.
 Now a voter keeps what it didn't execute, and of what it did the last 4,096 commands or
-16 MiB, whichever is less. It lets that double before it drops the older half, so that it
-seldom does.
+16 MiB, whichever is less. It drops a sixteenth of that at a time, 256 commands.
 
 - **It is the same log.** Positions still count from the log's start, and digests do too. A
   log says nothing of what it dropped: not its digests, not whether it has a command. So
@@ -97,6 +96,19 @@ or can open a store with one. A store of an older measured build can't be read b
   record at or before a position, met one of these and found nothing. A peer that lacked
   the log from there on would not have got it from this voter. It now goes back to the row,
   no further than the log's start.
+- **Large steps show in the latency.** The first version let what it keeps double, and then
+  dropped 4,096 commands in one turn. Their rows moved in one batch, and what came
+  meanwhile waited for it: at 30 callers p99.9 went from 9 to 13 ms. But a smaller step
+  cost more, since each drop copied the 4,096 names that stayed. Now the log leaves them
+  where they are until as many were dropped, and takes only the dropped ones out of its
+  index. A drop costs about 50 ns a command in steps of any size.
+- **A log that the voter left is in its store still.** A voter that was left alone in a
+  frame ballot goes on by command, and keeps the log until it installs another ballot. What
+  it executes meanwhile is past the log's start, and can be other than what the log has
+  there: the same command decided as nothing, say. So a row of the log counts only where no
+  by-command record says what was decided. And recovery reads those records, however far
+  past the log's start they are, for as long as the voter can still leave the log: until
+  its first row has moved.
 - **The leader doesn't answer for what it dropped.** Asked again for a command that it
   executed, it used to send the release again, for as long as it ran. For a dropped one it
   says nothing, as a leader by command that forgot one. The collector looks at its own

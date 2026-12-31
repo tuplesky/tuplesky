@@ -133,6 +133,7 @@ measured = [
     { file = "crates/coord-consensus/src/frames/count/proof.rs" },
     { file = "crates/coord-consensus/src/frames/select.rs" },
     { file = "crates/coord-consensus/src/frames/select/proof.rs" },
+    { file = "crates/coord-consensus/src/frames/tail.rs" },
     { file = "crates/coord-consensus/src/frames/refine.rs" },
     { file = "crates/coord-consensus/src/frames/refine/names.rs" },
     { file = "crates/coord-consensus/src/frames/refine/decides.rs" },
@@ -9135,7 +9136,7 @@ what = "a log that is cut keeps its old digests"
 crate = "coord-consensus"
 file = "frames.rs"
 old = '''
-        self.heads.truncate(keep);
+        self.heads.cut(keep);
 '''
 new = ""
 fails = ["frames::FrameLog::cut"]
@@ -9145,8 +9146,8 @@ name = "frames-dropped-row-digest"
 what = "a log that dropped its start has the digest before the last entry that it dropped"
 crate = "coord-consensus"
 file = "frames.rs"
-old = "            self.heads[less - 1]"
-new = "            self.heads[less.saturating_sub(2)]"
+old = "            self.heads.at(less - 1)"
+new = "            self.heads.at(less.saturating_sub(2))"
 fails = ["frames::FrameLog::drop_first"]
 
 [[mutant]]
@@ -9154,9 +9155,48 @@ name = "frames-dropped-positions-shift"
 what = "a log that dropped its start counts its positions from there"
 crate = "coord-consensus"
 file = "frames.rs"
-old = "                places.insert(entry.command, self.gone + at);"
-new = "                places.insert(entry.command, at);"
-fails = ["frames::FrameLog::drop_first"]
+old = "                self.places.insert(command, self.gone + at);"
+new = "                self.places.insert(command, at);"
+fails = ["frames::FrameLog::find_places"]
+
+[[mutant]]
+name = "frames-dropped-still-found"
+what = "a log that dropped its start still finds the commands that it dropped"
+crate = "coord-consensus"
+file = "frames.rs"
+old = '''
+            self.places.remove(&command);
+            #[cfg(verus_keep_ghost)]
+'''
+new = '''
+            #[cfg(verus_keep_ghost)]
+'''
+fails = ["frames::FrameLog::drop_places"]
+
+[[mutant]]
+name = "frames-twice-unnoticed"
+what = "a log that gets a command twice believes that it has each once, and a drop loses the second"
+crate = "coord-consensus"
+file = "frames.rs"
+old = '''
+            self.once = false;
+        } else {
+            self.places
+'''
+new = '''
+        } else {
+            self.places
+'''
+fails = ["frames::FrameLog::push"]
+
+[[mutant]]
+name = "frames-dropped-item-back"
+what = "a second drop from a vector brings back what the first one dropped"
+crate = "coord-consensus"
+file = "frames/tail.rs"
+old = "        self.idle += n;"
+new = "        self.idle = n;"
+fails = ["frames::tail::Tail::<T>::drop_first"]
 
 [[mutant]]
 name = "frames-dropped-digest-answered"
