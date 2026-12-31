@@ -131,8 +131,13 @@ impl Follower {
         self.first_frame.leads = on;
     }
 
-    /// The frame ballot that its campaign came to, once.
+    /// The frame ballot that its campaign came to, once. A campaign that ended before
+    /// that takes its step with it: this replica is a follower again, and takes pages.
     pub fn take_frame_step(&mut self) -> Option<FrameStep> {
+        let campaigns = self.campaign.as_ref().map(Campaign::ballot);
+        self.first_frame
+            .step
+            .take_if(|step| campaigns != Some(step.ballot()));
         self.lay_out_again();
         let step = self.first_frame.step.take()?;
         self.first_frame.taken = true;
