@@ -3,14 +3,23 @@
 //! [`FrameLog`](super::FrameLog), which drops the same ones.
 use alloc::vec::Vec;
 
+use coord_types::CommandId;
+use coord_types::identity::Digest32;
+
 use super::wire::LogEntry;
+
+/// What is in the place of a dropped command. Nobody reads it.
+const GONE: LogEntry = LogEntry::Nothing(CommandId(Digest32([0; 32])));
 
 #[derive(Clone, Debug)]
 pub(super) struct Kept {
     /// How many it dropped.
     gone: usize,
+    /// The dropped ones come first in `entries`, without their payloads, until there are
+    /// as many of them as of the others. So a drop takes no longer than what it drops.
+    idle: usize,
     entries: Vec<LogEntry>,
-    /// About how many bytes `entries` take.
+    /// About how many bytes those that it kept take.
     bytes: usize,
 }
 
@@ -31,6 +40,7 @@ impl Kept {
     pub(super) fn after(gone: usize, entries: Vec<LogEntry>) -> Self {
         Kept {
             gone,
+            idle: 0,
             bytes: sizes(&entries),
             entries,
         }
@@ -38,12 +48,12 @@ impl Kept {
 
     /// Where the log ends.
     pub(super) const fn end(&self) -> usize {
-        self.gone + self.entries.len()
+        self.gone + (self.entries.len() - self.idle)
     }
 
     /// All that is kept.
     pub(super) fn all(&self) -> &[LogEntry] {
-        &self.entries
+        &self.entries[self.idle..]
     }
 
     pub(super) const fn bytes(&self) -> usize {
@@ -52,14 +62,14 @@ impl Kept {
 
     /// The command that follows the first `at`.
     pub(super) fn get(&self, at: usize) -> Option<&LogEntry> {
-        self.entries.get(at.checked_sub(self.gone)?)
+        self.all().get(at.checked_sub(self.gone)?)
     }
 
     /// The commands after the first `from`, through `end`. None of them if it does not
     /// have them all.
     pub(super) fn between(&self, from: usize, end: usize) -> &[LogEntry] {
         let from = from.checked_sub(self.gone);
-        let range = from.and_then(|from| self.entries.get(from..end.checked_sub(self.gone)?));
+        let range = from.and_then(|from| self.all().get(from..end.checked_sub(self.gone)?));
         range.unwrap_or_default()
     }
 
@@ -80,23 +90,32 @@ impl Kept {
 
     /// The log ends after its first `end` commands, which are no fewer than are gone.
     pub(super) fn cut(&mut self, end: usize) {
-        let keep = end.saturating_sub(self.gone).min(self.entries.len());
-        self.bytes -= sizes(&self.entries[keep..]);
-        self.entries.truncate(keep);
+        let keep = end.saturating_sub(self.gone).min(self.all().len());
+        self.bytes -= sizes(&self.all()[keep..]);
+        self.entries.truncate(self.idle + keep);
     }
 
     /// Drops the log's first `n` commands.
     pub(super) fn drop_first(&mut self, n: usize) {
-        let more = n.saturating_sub(self.gone).min(self.entries.len());
-        self.bytes -= sizes(&self.entries[..more]);
-        self.entries.drain(..more);
+        let more = n.saturating_sub(self.gone).min(self.all().len());
+        self.bytes -= sizes(&self.all()[..more]);
+        for entry in &mut self.entries[self.idle..self.idle + more] {
+            *entry = GONE;
+        }
         self.gone += more;
+        self.idle += more;
+        if self.idle >= self.entries.len() - self.idle {
+            self.entries.drain(..self.idle);
+            self.idle = 0;
+        }
     }
 
     /// Takes all that it has, and leaves a log with nothing.
     pub(super) fn take(&mut self) -> Vec<LogEntry> {
         self.bytes = 0;
         self.gone = 0;
+        self.entries.drain(..self.idle);
+        self.idle = 0;
         core::mem::take(&mut self.entries)
     }
 }

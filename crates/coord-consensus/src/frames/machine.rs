@@ -82,8 +82,8 @@ pub struct Limits {
     /// [`MAX_OPEN`].
     pub open: usize,
     /// How many of the commands that it executed a voter keeps in memory, one at
-    /// least, for the voters behind it: [`KEEP`]. It drops older ones once it has twice
-    /// as many. The store has them.
+    /// least, for the voters behind it: [`KEEP`]. It drops older ones once it has a
+    /// sixteenth more. The store has them.
     pub keep: usize,
     /// About how many bytes of them it keeps: [`KEEP_BYTES`].
     pub keep_bytes: usize,
@@ -404,6 +404,13 @@ pub struct Machine {
     fault: Option<Fault>,
 }
 
+/// So many, and a sixteenth more. A voter drops the sixteenth in one turn, and its store
+/// moves their rows in one batch, so a command that comes then waits for that.
+const fn and_more(n: usize) -> usize {
+    let more = n / 16;
+    n.saturating_add(if more == 0 { 1 } else { more })
+}
+
 /// How many of the entries go in one frame of so many bytes: at least one.
 fn portion(entries: &[LogEntry], most: usize) -> usize {
     let mut bytes = 0;
@@ -657,7 +664,7 @@ impl Machine {
         }
         Ok(Machine {
             written: end,
-            drop_at: domain.limits.keep_bytes.saturating_mul(2),
+            drop_at: and_more(domain.limits.keep_bytes),
             domain,
             voters,
             sync_end: end,
@@ -1691,8 +1698,7 @@ impl Machine {
         let keep = keep.max(1);
         let gone = self.gone();
         let most = executed.min(self.durable_end);
-        if most.saturating_sub(gone) < keep.saturating_mul(2)
-            && self.kept_log.bytes() < self.drop_at
+        if most.saturating_sub(gone) < and_more(keep) && self.kept_log.bytes() < self.drop_at
             || !self.in_use
             || self.staged.is_some()
             || self.reported.is_some()
@@ -1730,7 +1736,7 @@ impl Machine {
             self.room(ROW, 1);
             self.write_log_row();
         }
-        self.drop_at = keep_bytes.max(self.kept_log.bytes()).saturating_mul(2);
+        self.drop_at = and_more(keep_bytes.max(self.kept_log.bytes()));
         names
     }
 
