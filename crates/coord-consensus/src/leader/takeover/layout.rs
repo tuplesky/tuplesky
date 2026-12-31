@@ -28,7 +28,7 @@ broadcast use {
 /// Why a selection has no layout. The candidate gives its ballot up.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::leader) enum NoLayout {
+pub enum NoLayout {
     /// The entry depends on a command that is neither executed here nor
     /// before it.
     Early(CommandId),
@@ -37,6 +37,8 @@ pub(in crate::leader) enum NoLayout {
     /// The command was committed here since the report was cut, and waits to
     /// be executed. What catch-up brings is executed before the layout.
     Waiting(CommandId),
+    /// So many entries name each other: no order has them all.
+    Unordered(usize),
     /// Neither the selection nor this replica has the command's admission.
     Unnamed(CommandId),
 }

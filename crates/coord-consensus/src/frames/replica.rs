@@ -329,6 +329,7 @@ impl Replica {
                 store: self.config.identity.store,
             },
             Say::Frame(message) => ProtocolMessage::FrameLog(message.clone()),
+            Say::ByCommand(message) => (**message).clone(),
         }
     }
 
@@ -352,7 +353,8 @@ impl Replica {
         }
     }
 
-    /// What another voter says. Messages of per-command ballots are passed over.
+    /// What another voter says. Messages of per-command ballots are passed over, but for
+    /// what a candidate by command asks of the voter's report.
     pub fn hear(
         &mut self,
         from: ReplicaId,
@@ -362,6 +364,12 @@ impl Replica {
         let say = match message {
             ProtocolMessage::NewLeader { ballot, .. } => Say::Campaign(ballot),
             ProtocolMessage::FrameLog(message) => Say::Frame(message),
+            ProtocolMessage::ReportPageRequest { ballot, pages } if self.boot.is_some() => {
+                return self.machine.on_page_request(from, ballot, &pages);
+            }
+            ProtocolMessage::PayloadRequest { commands } if self.boot.is_some() => {
+                return self.machine.on_payload_request(from, &commands);
+            }
             _ => return,
         };
         if self.boot.is_some() {

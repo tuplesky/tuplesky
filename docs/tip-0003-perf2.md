@@ -171,7 +171,7 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 - **A frame ballot:** it selects by rule 8 and leads a frame ballot itself, active in its store or not. Every voter supports it by then.
 - **A per-command ballot:** it selects by today's rules. From a reporter with an older label, it takes as decided:
   - if that label is a per-command ballot, its records at COMMIT, executed or not, as today's source rule takes them (task-d12). The rest of what it reports is proposed again, as now;
-  - if that label is a frame ballot, what it executed. No majority installed that ballot, so nothing else in its log was decided there.
+  - if that label is a frame ballot, what it executed. No majority installed that ballot, so nothing else in its log was decided there. The rest of its log is proposed again if the selection has it: it can have been decided before, by votes that rest on this voter's copy of the payload, and only the log still has that copy.
 
 So a per-command ballot can only follow a frame ballot that no majority installed. If a majority had, the candidate would have met one of its voters, or a later ballot that did, and led by frame. A ballot that no majority installed decided nothing, so nothing is lost by passing over it.
 
@@ -183,7 +183,7 @@ So a per-command ballot can only follow a frame ballot that no majority installe
 **Step 2 is new work.** Today neither a promise nor a report says how far the reporter executed, a voter that campaigns refuses catch-up pages, and a candidate may bind while it is behind a reporter. So:
 - the report says how far its voter executed (F2);
 - a candidate for the first frame ballot takes catch-up pages while it campaigns (F4);
-- if the reporter that is furthest ahead is lost first, the candidate drops its report and selects again from a majority that it can still hear. It waits for no single voter. The lost one compares what it executed when it returns, as below.
+- if the reporter that is furthest ahead is lost first, the candidate campaigns again, and selects from a majority that answers the new ballot. It waits for no single voter beyond one campaign. The lost one compares what it executed when it returns, as below.
 
 **The order after the start** follows the dependencies, and is not the selected entries first with the re-proposals after them:
 - **Commits that nobody executed** are in it, from any reporter that supplies them. The start covers only what was executed.

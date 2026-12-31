@@ -89,12 +89,15 @@ use crate::vote::{
 mod adoption;
 mod binding;
 mod durability;
+mod first_frame;
 mod history;
 mod install;
 mod restart;
 use adoption::{Adoptions, Arrival, Taken};
 use binding::{CampaignRefusal, holds_nothing};
 use durability::{PayloadsInFlight, RowsHere};
+pub use first_frame::FrameStep;
+use first_frame::{FrameStart, Way};
 use history::{
     History, Waiting, adopted_as_nothing, awaits_named_facts, carries_nothing, proposes_nothing,
 };
@@ -262,6 +265,9 @@ pub enum FollowerRejection {
     PayloadIdentityMismatch(CommandId),
     /// A report page was refused.
     Page(PageError),
+    /// The campaign for a first frame ballot stopped: what it selected has no
+    /// order. Its ballot can't win.
+    NoLayout(crate::leader::NoLayout),
     /// The campaign stopped: the selection failed with this evidence.
     Campaign(RecoveryError),
     /// A Sync for a ballot other than the promised one, or not from its
@@ -653,6 +659,8 @@ pub struct Follower {
     campaign_selection_reads: u64,
     learner: Learner,
     campaign: Option<Campaign>,
+    /// What it has of frame ballots while it is at a per-command one.
+    first_frame: FrameStart,
     /// The rules its campaigns select under (task-d90): the default until
     /// the runtime says the domain's voters all support more.
     selection_rules: crate::recovery::SelectionRules,
@@ -1159,6 +1167,7 @@ impl Follower {
             catch_up_reinstall: false,
             learner: Learner::new(executed_through),
             campaign: None,
+            first_frame: FrameStart::default(),
             selection_rules: crate::recovery::SelectionRules::default(),
             executed_rows: BTreeMap::new(),
             retired_wanted: BTreeSet::new(),
@@ -1379,6 +1388,7 @@ impl Follower {
             learner: state.learner,
             deferred: BTreeMap::new(),
             campaign: None,
+            first_frame: FrameStart::default(),
             selection_rules: crate::recovery::SelectionRules::default(),
             executed_rows: BTreeMap::new(),
             retired_wanted: BTreeSet::new(),
@@ -1739,6 +1749,7 @@ impl Follower {
         // selection: its fast set is the one recovery must look for fast
         // decisions of, whatever it is (task-d31).
         self.executed_rows.clear();
+        self.begin_first_frame();
         self.campaign = Some(
             Campaign::new(config)
                 .bounded(crate::recovery::MAX_REPORT_ENTRIES)
@@ -1762,10 +1773,16 @@ impl Follower {
         let (Some(campaign), Some(boot)) = (self.campaign.as_ref(), self.boot) else {
             return Vec::new();
         };
-        let asks = campaign.missing_pages();
+        let mut asks = campaign.missing_pages();
         let unpromised = campaign.unpromised();
+        for silent in self.silent_on_executed() {
+            // Asked again, it says that with its first pages.
+            if asks.iter().all(|(voter, _)| *voter != silent) {
+                asks.push((silent, Vec::new()));
+            }
+        }
         if asks.is_empty() && unpromised.is_empty() {
-            return Vec::new();
+            return self.pull_for_first_frame();
         }
         let ballot = campaign.ballot();
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
@@ -1801,7 +1818,9 @@ impl Follower {
                 frame: ProtocolMessage::ReportPageRequest { ballot, pages }.encode(),
             });
         }
-        self.release()
+        let mut effects = self.release();
+        effects.extend(self.pull_for_first_frame());
+        effects
     }
 
     /// Report pages this replica holds: its campaign's, and those of the
@@ -1860,6 +1879,9 @@ impl Follower {
             return Vec::new();
         }
         let to = served.to;
+        if asked.is_empty() {
+            self.tell_executed(to, ballot);
+        }
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
         publish_all(
             self.outbox.as_mut(),
@@ -1941,6 +1963,7 @@ impl Follower {
             }),
         );
         self.served_report = Some(served);
+        self.tell_executed(due.to, due.ballot);
         self.release()
     }
 
@@ -1950,6 +1973,14 @@ impl Follower {
         let Some(boot) = self.boot else {
             return Vec::new();
         };
+        if self
+            .campaign
+            .as_ref()
+            .is_some_and(|c| c.binding().is_none() && !c.is_durable())
+            && (self.has_frame_step() || !matches!(self.way_to_first_frame(), Way::Clear))
+        {
+            return Vec::new();
+        }
         let Some(campaign) = self.campaign.as_mut() else {
             return Vec::new();
         };
@@ -2039,6 +2070,12 @@ impl Follower {
             }
         }
         if campaign.binding().is_none() && !campaign.is_durable() {
+            if self.selected_from_a_log() {
+                return Vec::new();
+            }
+            let Some(campaign) = self.campaign.as_mut() else {
+                return Vec::new();
+            };
             let (table, payloads) = (&self.table, &self.history.payloads);
             // The whole-selection checks and what the selection lacks are
             // read once per decision, not on every payload frame (the
@@ -2189,6 +2226,12 @@ impl Follower {
                     _ => None,
                 }
             });
+            if self.lays_out() {
+                return Vec::new();
+            }
+            let Some(campaign) = self.campaign.as_mut() else {
+                return Vec::new();
+            };
             let Some(decision) = campaign.decision().cloned() else {
                 return Vec::new();
             };
@@ -4225,6 +4268,9 @@ impl Follower {
         {
             effects.extend(self.retry_sync_behind_execution());
         }
+        if self.campaign.is_some() && self.first_frame.is_on() {
+            effects.extend(self.advance_campaign());
+        }
         // What the next window or a Sync, installed above, unblocks is left
         // to the next step (`sync_examine` stays set). One comes: each has a
         // batch, and what becomes of that batch is a step.
@@ -4568,9 +4614,8 @@ impl Follower {
             "what is in hand doesn't start after this replica's frontier"
         );
         let stopped = self.halted.is_some() || self.diverged.is_some();
-        let placed = self
-            .catch_up
-            .place(after, executed, stopped, self.campaign.is_some());
+        let campaigns = self.campaigns_without_pages();
+        let placed = self.catch_up.place(after, executed, stopped, campaigns);
         let place = match placed {
             Ok(place) => place,
             Err(refusal) => {
@@ -7658,8 +7703,8 @@ impl Follower {
             | ProtocolMessage::FeaturePrepared { .. }
             | ProtocolMessage::FeatureActivated { .. }
             | ProtocolMessage::FeatureHeld { .. }
-            // Phase F3's (TIP-0003): nothing sends one yet.
-            | ProtocolMessage::FrameLog(_) => Vec::new(),
+            => Vec::new(),
+            ProtocolMessage::FrameLog(message) => self.on_frame_message(from, message),
         }
     }
 

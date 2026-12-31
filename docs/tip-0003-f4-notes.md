@@ -1,8 +1,8 @@
 # TIP-0003 notes: phase F4
 
 The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Section 7).
-**Being built.** The model, the layout and the frame machine's side of the step are
-there. Nothing calls them yet.
+**Being built.** The model, the layout, the frame machine's side of the step and the
+candidate's are there. The daemon joins the two next.
 
 ## The parts
 
@@ -112,3 +112,47 @@ one only by its own test, since voters that executed past the wrong log refuse i
 majority's disks accepted at one ballot counts as decided there, also if no machine learns
 it. A candidate that loses the selection's last command is so caught at the second seed, and
 by what machines had learned only at the 815th.
+
+## The candidate
+
+`follower/first_frame.rs` is a per-command candidate's side. It ends in a `FrameStep`,
+which whoever runs the voter takes: the first frame ballot's log and start, or the reports
+of a frame ballot that is there already. Two switches turn it on, one for what a voter's
+reports say and one for leading by frame. Nothing sets them yet.
+
+- **A voter says how far it executed in a message of its own,** beside its report's pages
+  (F2's `Report` without a log). The candidate can have a voter's pages without that
+  message, or the message without the pages. So it checks that every voter the selection
+  counted has said it, and asks the silent ones again.
+- **It executes first and selects after.** Catch-up commits what it pulls before it
+  executes it, and a selection made in between would not name those commits. The layout
+  refuses such a state (`Waiting`), so the order is not left to luck.
+- **A voter in a frame ballot reports what is in its log as only taken in,** at its label,
+  and what it executed is pulled. That holds only where the selection counts the report of
+  a newer per-command ballot. If its label is the newest, the candidate goes by its log.
+- **Its log may have the only payload.** The first version counted it as a voter that
+  reports nothing. But a vote rests on a payload, and the step into a frame ballot moves
+  the voter's payloads into its log. If the voter with the other copy is lost, no report
+  showed the payload, and today's rule then decides the command as nothing (task-d121),
+  though it was decided. `switch_sim` found it (row 4, seed 336), once it compared each
+  decision's value and not only its place. So the candidate asks for the report's pages,
+  which the voter makes from its log at its promise, and for the payloads. It keeps those
+  pages: an old leader's frontier can still bring it more of the log, and pages of two
+  reports don't go together (found in review of #507). The switch's TLA+ model can't
+  show it, since it has no payloads that can be lost.
+- **The labels it heard are not the labels it counts.** A voter's position can come without
+  its pages, or its report can be set aside. The first version took that voter's newer label
+  for its answer, then selected without it. The frame voter's report was the newest
+  that was left, and what a majority had accepted before was lost. So the source of the
+  selection is checked. If it is a frame ballot, the candidate goes by its log, and leaves
+  out the voters with newer labels.
+- **It can execute more after the log is laid out.** The log is then laid out again when the
+  step is taken. A campaign gives one step.
+- **It takes no page once it has its step.** What a page brings is compared with what the
+  donor executed, and a change of role would drop that. So a voter heard of later, or a page
+  that was on its way, opens nothing any more. A step that wasn't taken
+  ends with its campaign: the voter is a follower again then, and takes pages.
+- **It drops no reporter.** If the one furthest ahead is lost, the next campaign has a new
+  ballot, which that voter doesn't answer. So the verified set of answers stays as it was.
+- **A step is for one promise.** A higher ballot can come between the selection and the
+  step, and the step is then for nobody.
