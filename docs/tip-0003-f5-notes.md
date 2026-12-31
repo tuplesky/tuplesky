@@ -1,0 +1,88 @@
+# TIP-0003 notes: phase F5
+
+What a domain in frame ballots needs to be kept: memory and restarts that don't grow
+with its log, checkpoints, reinstalls and changes of voters
+([TIP-0003](tip-0003-perf2.md), Section 8). **Being built.** The first part is there.
+
+## The parts
+
+1. **The log's start leaves memory**
+   ([task-d194](archive/tuplesky-alpha-prs-plan.md#task-d194)). Below.
+2. **Restores and reinstalls:** a checkpoint of a domain in frame ballots, a voter that
+   starts from one, and a restored domain's first frame ballot
+   ([#512](https://github.com/tuplesky/tuplesky/issues/512)).
+3. **Trimming:** the planner knows a frame log's rows, live and executed.
+4. **A change of voters** out of a frame ballot, and the next configuration's first one.
+5. **A build that knows the feature,** in place of the measured one.
+
+`coordd` itself trims nothing yet and changes no voters, in ballots of either kind (that
+work is planned for after the beta). So F5 brings the libraries for parts 3 and 4 as far as
+they are for ballots by command.
+
+## The log's start leaves memory
+
+F3 kept the whole log of a ballot in memory, at every voter, and a restart read all of it.
+Now a voter keeps the last commands that it executed, 4,096 of them or 16 MiB, whichever is
+less, and what it didn't execute.
+
+- **It is the same log.** Positions still count from the log's start, and digests do too. A
+  log says nothing of what it dropped: not its digests, not whether it has a command. So
+  no message changed, and no rule. A first version moved every position down by what was
+  dropped. It could be proved, but every vote, report and peer's place had to move with
+  it, and each of those was a way to be wrong.
+- **What is dropped is decided, durable and executed.** Decided, so that no candidate can
+  cut the log there. Durable, so that the store has it for whoever asks. Executed, so that
+  a restart never needs it.
+- **The proof has the dropped commands as ghost state.** The view of a log is still all of
+  it, so what F1 proved holds as it was. New is that a voter's log and its last decided
+  place are never before what it dropped.
+- **A command that was dropped is known by its name.** The log can't say any more that it
+  has the command, so whoever proposes has to know. The voter keeps the names of all that
+  it executed, about 30 bytes each, as voters by command do. A client that asks again for
+  one is answered from its own node's record.
+- **Others are served from the store.** A follower that lacks frames, or a voter that asks
+  for a part of the log, may ask for what is gone. The machine notes what is owed, and the
+  node reads the rows after the turn and answers. An answer reads at most 512 rows. The voter
+  that asked compares digests, as it does with any part.
+- **Nothing is dropped before the log is in use:** until a ballot of this log has decided
+  something that was not in its Sync. Before that the voter may have to leave the log for
+  another one that starts elsewhere ([F4](tip-0003-f4-notes.md)), which takes the place of
+  every row.
+
+### Where the rows go
+
+An executed command's payload is in its entries row, which is in `protocol_v1`. That
+collection is the recovery map: it is in memory, and every local checkpoint has a copy.
+So the rows have to leave it, or nothing is gained.
+
+- **They go to `decided_v1`,** the store's executed history of what was decided. A row goes
+  as it is, for all its commands, under the position of the first. A command by command
+  has its decided record there, and one by frame the row that decided it. The two are told
+  apart by the record's kind.
+- **The log row says when.** It has a new field, `from`: the place where the live rows
+  begin. The voter writes it when it drops commands. The store then moves the rows before
+  that place, in the same durable step. The voter can't see a store that has done half of
+  it.
+- **A row moves whole.** The voter drops up to the start of a row. So it is copied, and
+  neither split nor decoded.
+- **A restart reads from `from` on.** What is before it isn't read.
+- **Three other places were considered.** A new collection: a store lists its collections in
+  its manifest, and an older build refuses one with more. The payloads one by one in
+  `payload_v1`, where a command by command has them: each execution would write 1 KB more to
+  the journal or decode its row again. The same rows under another key in `protocol_v1`:
+  they would stay in the map.
+- **Whoever reads an executed command's payload has to look in both.** `executed_entry` does.
+  It mends two things that were wrong since F3. A donor had no payload for a command that a
+  frame ballot decided. And a client that asked again for a read got no answer from the
+  record, since what it had asked could not be read there.
+
+**The log row has a new field, and its version is still 1.** No released build writes this row
+or can open a store with one. A store of an older measured build can't be read by a newer one.
+
+### What it showed
+
+- **The log row goes after the rows that it speaks of.** It says how much was accepted. The
+  first version wrote it at once when commands were dropped. A turn's commands that were not
+  given to the journal yet were then accepted by the row, and in none. If the voter crashed
+  between the two batches, it refused its own store.
+
