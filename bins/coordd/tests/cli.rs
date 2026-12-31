@@ -4060,12 +4060,10 @@ fn an_unfinished_initialization_is_finished_by_init_and_refused_by_a_start() {
     assert!(again.err.contains("already exists"), "{}", again.err);
 }
 
-/// TIP-0003: a build that decides by command opens no store that has a frame
-/// log, neither to serve it nor to back it up: a backup would have none of what is
-/// in the log.
+/// TIP-0003: a store that has a frame log, and that nothing closed to a build
+/// which can't read one, is neither served nor backed up.
 #[test]
-#[cfg(not(feature = "frame-ballots-without-activation"))]
-fn a_store_with_a_frame_log_is_neither_served_nor_backed_up() {
+fn a_frame_log_without_its_feature_is_neither_served_nor_backed_up() {
     use coord_consensus::frames::rows::{LogRowV1, log_update};
     use coord_storage::Persistence;
     use coord_types::ids::{Ballot, ClusterId, ConfigurationEpoch, DomainId, ReplicaId};
@@ -5898,6 +5896,18 @@ async fn one_backup_restores_every_voter_of_a_successor() {
     restored_pair_serves(&successor, [3, 1], 1, first).await;
 }
 
+/// The same, of a domain that decided by frame (TIP-0003). A backup carries no frame
+/// log and no activation, so the successor starts by command and goes over in its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_of_a_domain_by_frame_restores_every_voter() {
+    let successor = successor_of("restore-by-frame", &[], true).await;
+    let first = restored_pair_serves(&successor, [1, 2], 0, 1).await;
+    let MixedSuccessor { cluster, running } = &successor;
+    assert!(!running.iter().any(|node| decides_by_frame(&node.said())));
+    goes_over_to_frames(cluster, running).await;
+    restored_pair_serves(&successor, [3, 1], 1, first).await;
+}
+
 /// A successor of three voters made from one backup, with the voters
 /// numbered in `inited` brought up with `coordd init` by mistake and the
 /// others restored, all started and linked (#313 T10). The backup holds
@@ -5908,6 +5918,10 @@ struct MixedSuccessor {
 }
 
 async fn successor_with_inited(name: &str, inited: &[usize]) -> MixedSuccessor {
+    successor_of(name, inited, false).await
+}
+
+async fn successor_of(name: &str, inited: &[usize], by_frame: bool) -> MixedSuccessor {
     let dir = workspace(name);
     let old = three_voters(&dir);
     for config in &old.configs {
@@ -5921,6 +5935,9 @@ async fn successor_with_inited(name: &str, inited: &[usize]) -> MixedSuccessor {
                 "{}",
                 node.said()
             );
+        }
+        if by_frame {
+            goes_over_to_frames(&old, &running).await;
         }
         let caller = Caller::bind(&running[0], &old.ca, &old.ring, [0x59; 16]).await;
         ask(&caller.connection, &caller.put(1, b"k", b"v"))
@@ -8729,6 +8746,138 @@ async fn admin(dir: &Path, n: u8, line: &str) -> coordctl::admin::Answer {
     .expect("the node answered")
 }
 
+/// Asks every voter to activate `feature` until the one that leads does. It is refused
+/// while the one that it rests on isn't active.
+async fn activate(cluster: &Cluster, said: &dyn Fn() -> String, feature: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let mut answers = Vec::new();
+        for config in &cluster.configs {
+            let node = config.parent().expect("node dir");
+            let n = node.file_name().and_then(|n| n.to_str()).expect("n1 to n3");
+            let n = n[1..].parse().expect("a number");
+            let dir = node.parent().expect("the cluster's");
+            let answer = admin(dir, n, &format!("feature activate {feature}")).await;
+            if answer.ok {
+                return;
+            }
+            answers.push(answer.text);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{feature}: {}\n{}",
+            answers.join("\n"),
+            said()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Activates TIP-0003's frame ballots, after what they rest on.
+async fn activate_frames(cluster: &Cluster, said: &dyn Fn() -> String) {
+    for feature in ["answer-on-release", "batched-round", "frame-log"] {
+        activate(cluster, said, feature).await;
+    }
+}
+
+/// Whether the last ballot that a voter said it went over to is a frame ballot.
+fn decides_by_frame(said: &str) -> bool {
+    let last = said
+        .lines()
+        .rfind(|line| line.starts_with("this voter decides by "));
+    last.is_some_and(|line| line.starts_with("this voter decides by frame"))
+}
+
+/// Has every voter decide by frame.
+async fn goes_over_to_frames(cluster: &Cluster, running: &[Running]) {
+    activate_frames(cluster, &|| all_said(running)).await;
+    for node in running {
+        assert!(
+            node.waits_until(60, decides_by_frame),
+            "{}",
+            all_said(running)
+        );
+    }
+}
+
+/// An operator takes a running domain to frame ballots with `coordctl feature`
+/// (TIP-0003, Section 7): refused before what they rest on is active, then with no
+/// restart. What was written before is read after, and a restart of one voter and then
+/// of all goes on by frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_domain_goes_over_to_frame_ballots() {
+    let dir = workspace("frames");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let up = |config: &PathBuf| {
+        let node = start(config);
+        let linked = node.waits_to_say("voters submittable=2 of 2");
+        (node, linked)
+    };
+    let mut running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for node in &running {
+        let linked = node.waits_to_say("voters submittable=2 of 2");
+        assert!(
+            linked && node.waits_until(60, policy_fresh),
+            "{}",
+            node.said()
+        );
+    }
+    let put = async |node: &Running, session: u8, key: &[u8]| {
+        let caller = Caller::bind(node, &cluster.ca, &cluster.ring, [session; 16]).await;
+        let answer = ask(&caller.connection, &caller.put(1, key, b"v")).await;
+        assert!(answer.is_some(), "{}", node.said());
+    };
+    let has = async |node: &Running, session: u8, keys: &[&[u8]]| {
+        let caller = Caller::bind(node, &cluster.ca, &cluster.ring, [session; 16]).await;
+        for (sequence, key) in (1..).zip(keys) {
+            let read = ask(&caller.connection, &caller.range(sequence, key)).await;
+            let read = read.unwrap_or_else(|| panic!("no answer: {}", node.said()));
+            assert_eq!(read_value(&read).as_deref(), Some(&b"v"[..]));
+        }
+    };
+    put(&running[1], 0x61, b"by-command").await;
+
+    for n in 1..=3 {
+        let refused = admin(&dir, n, "feature activate frame-log").await;
+        assert!(!refused.ok, "voter {n}: {}", refused.text);
+        let why = ["only once batched-round is active", "does not lead"];
+        assert!(
+            why.iter().any(|w| refused.text.contains(w)),
+            "{}",
+            refused.text
+        );
+    }
+    goes_over_to_frames(&cluster, &running).await;
+    for (n, node) in (1..).zip(&running) {
+        let status = admin(&dir, n, "feature status").await;
+        assert!(status.text.contains("frame-log"), "{}", status.text);
+        put(node, 0x61 + n, format!("by-frame-{n}").as_bytes()).await;
+    }
+    let keys: [&[u8]; 4] = [b"by-command", b"by-frame-1", b"by-frame-2", b"by-frame-3"];
+
+    drop(running.remove(0));
+    let (node, linked) = up(&cluster.configs[0]);
+    assert!(
+        linked && node.waits_until(60, policy_fresh),
+        "{}",
+        node.said()
+    );
+    assert!(node.waits_until(20, decides_by_frame), "{}", node.said());
+    has(&node, 0x71, &keys).await;
+    drop((node, running));
+
+    let running: Vec<Running> = cluster.configs.iter().map(|c| start(c)).collect();
+    for (n, node) in (1..).zip(&running) {
+        assert!(node.waits_until(60, policy_fresh), "{}", all_said(&running));
+        assert!(node.waits_until(20, decides_by_frame), "{}", node.said());
+        has(node, 0x71 + n, &keys).await;
+        put(node, 0x81 + n, b"after").await;
+    }
+}
+
 /// An operator activates `EarlyProposal` in a running domain with
 /// `coordctl feature` (task-d99): a follower refuses and names the
 /// leader; the leader prepares every voter, activates, and every voter
@@ -9824,19 +9973,6 @@ const KILL_SITES: [(&str, u64); 4] = [
 #[cfg(debug_assertions)]
 const PUTS_PER_ROUND: usize = 200;
 
-/// TIP-0003's measured build.
-#[cfg(debug_assertions)]
-const MEASURED: bool = cfg!(feature = "frame-ballots-without-activation");
-
-/// Whether the last ballot that a voter said it went over to is a frame ballot.
-#[cfg(debug_assertions)]
-fn decides_by_frame(said: &str) -> bool {
-    let last = said
-        .lines()
-        .rfind(|line| line.starts_with("this voter decides by "));
-    last.is_some_and(|line| line.starts_with("this voter decides by frame"))
-}
-
 /// A small deterministic generator, so a failing seed runs again the
 /// same way (`KILL_SEED`).
 #[cfg(debug_assertions)]
@@ -9973,7 +10109,12 @@ fn get_op(key: &[u8]) -> coord_types::logical_v1::CanonicalOperation {
 /// and one after, under their own retry identities. A site that no seeded
 /// round's kill confirmed gets a round at its first operation, and the run
 /// fails unless every site's kill point fired: a disconnected hook would
-/// otherwise pass as plain kills. At the end:
+/// otherwise pass as plain kills.
+///
+/// Half of the rounds decide by command. The domain is asked to go over to frame
+/// ballots (TIP-0003) as the first of the other half begins, so a voter is killed
+/// around the switch, and every site fires again once the domain is by frame. At the
+/// end:
 /// - every pair of voters, alone and each pair from its own copy of the
 ///   stopped cluster, reads every answered put at its revision: each
 ///   answer is durable at every quorum, not only at the one that
@@ -10051,30 +10192,54 @@ async fn voters_killed_mid_write_keep_every_answer(
     // The seeded rounds: each site in turn, the operation the seed's.
     // After them, a round at the first operation of any site no seeded
     // round confirmed, so every run kills at every site at least once.
-    let mut plan: std::collections::VecDeque<(&str, u64)> = (0..rounds)
-        .map(|round| {
+    // First so by command, then by frame.
+    let mut seeded = |rounds: usize| -> std::collections::VecDeque<(&str, u64)> {
+        let round = |round: usize| {
             let (site, range) = KILL_SITES[round % KILL_SITES.len()];
             (site, 1 + rng.below(range))
-        })
-        .collect();
+        };
+        (0..rounds).map(round).collect()
+    };
+    let sites: std::collections::BTreeSet<&str> = KILL_SITES.iter().map(|(s, _)| *s).collect();
+    let mut plan = seeded(rounds - rounds / 2);
     let mut confirmed = std::collections::BTreeSet::new();
     let mut covering = false;
+    let mut frames = false;
     let mut put_by_frame = 0;
     let mut round = 0usize;
     loop {
+        let up = || running.iter().flatten();
+        let said = || up().map(Running::said).collect::<Vec<_>>().join("\n--\n");
+        let all_by_frame = || up().all(|node| decides_by_frame(&node.said()));
         let Some((site, at)) = plan.pop_front() else {
-            if covering {
+            if !covering {
+                covering = true;
+                plan.extend(sites.difference(&confirmed).map(|site| (*site, 1)));
+                if frames && !all_by_frame() {
+                    activate_frames(&cluster, &said).await;
+                    let over = |node: &Running| node.waits_until(60, decides_by_frame);
+                    assert!(up().all(over), "{}", said());
+                }
+                continue;
+            }
+            // A missing hook must not pass as a plain kill.
+            assert_eq!(
+                confirmed, sites,
+                "sites whose kill point never fired, by frame: {frames}"
+            );
+            if frames {
                 break;
             }
-            covering = true;
-            plan.extend(
-                KILL_SITES
-                    .iter()
-                    .filter(|(site, _)| !confirmed.contains(site))
-                    .map(|(site, _)| (*site, 1)),
-            );
+            (covering, frames) = (false, true);
+            confirmed.clear();
+            plan = seeded(rounds / 2);
             continue;
         };
+        // Not waited for: the kill may come before the switch or in it. A leader that is
+        // killed forgets what it was asked.
+        if frames && !all_by_frame() {
+            activate_frames(&cluster, &said).await;
+        }
         let victim = round % 3;
         let via = (victim + 1) % 3;
         round += 1;
@@ -10114,7 +10279,7 @@ async fn voters_killed_mid_write_keep_every_answer(
             let voter = |i: &usize| running[*i].as_ref().expect("running");
             others.iter().all(|i| decides_by_frame(&voter(i).said()))
         };
-        let by_frame = MEASURED && switched();
+        let by_frame = switched();
         let mut before = None;
         let mut died = None;
         for _ in 0..PUTS_PER_ROUND {
@@ -10127,7 +10292,7 @@ async fn voters_killed_mid_write_keep_every_answer(
             let value = format!("v{sequence}").into_bytes();
             let frame = caller.put_acking(sequence, &key, &value, floor);
             // Two voters in a frame ballot: no ballot by command decides this put.
-            let after_the_switch = MEASURED && (by_frame || switched());
+            let after_the_switch = by_frame || switched();
             if let Some(response) = recorded
                 .ask(&caller, &frame, Some(sequence), put_op(&key, &value))
                 .await
@@ -10173,8 +10338,8 @@ async fn voters_killed_mid_write_keep_every_answer(
                 "{}",
                 armed.said()
             );
-            // In the measured build a kill counts once the domain is by frame.
-            if by_frame || !MEASURED {
+            // Not one before the switch that was already asked for.
+            if by_frame == frames {
                 confirmed.insert(site);
             }
         }
@@ -10221,31 +10386,8 @@ async fn voters_killed_mid_write_keep_every_answer(
         }
     }
 
-    // TIP-0003's measured build, told to switch while this runs: it did, and answered
-    // puts of the kill rounds after that. They are among `answered`.
-    if MEASURED {
-        eprintln!("{put_by_frame} puts of the kill rounds answered by frame");
-        assert!(
-            put_by_frame > 0,
-            "the switch came after the last kill round"
-        );
-        for node in running.iter().flatten() {
-            assert!(node.waits_until(20, decides_by_frame), "{}", node.said());
-        }
-        // Without the variable a new domain is by frame from its start, and nothing
-        // switched. So whoever sets it for this test has to see it reach the voters.
-        if let Ok(after) = std::env::var("COORDD_FRAMES_AFTER") {
-            let wait = after.parse::<u64>().expect("seconds") + 10;
-            for node in running.iter().flatten() {
-                let on = |said: &str| said.contains("this voter turns frame ballots on");
-                assert!(node.waits_until(wait, on), "{}", node.said());
-            }
-        }
-    }
-
-    // A missing hook must not pass as a plain kill.
-    let sites: std::collections::BTreeSet<&str> = KILL_SITES.iter().map(|(s, _)| *s).collect();
-    assert_eq!(confirmed, sites, "sites whose kill point never fired");
+    eprintln!("{put_by_frame} puts of the kill rounds answered by frame");
+    assert!(put_by_frame > 0);
 
     // Every quorum holds every answer. Each pair starts from its own copy
     // of the stopped cluster: a pair that ran first could otherwise repair

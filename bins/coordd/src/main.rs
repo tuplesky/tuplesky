@@ -1770,41 +1770,9 @@ fn early_proposal(active: &std::collections::BTreeSet<coord_types::formats::Feat
     active.contains(&coord_types::formats::Feature::EarlyProposal)
 }
 
-/// How long after its start a voter of TIP-0003's measured build turns frame ballots
-/// on, from `COORDD_FRAMES_AFTER` in seconds, in place of a new domain that starts in
-/// them: the switch under load, for Jepsen and LazyFS. No other build reads it.
-pub(crate) fn frames_after() -> Option<std::time::Duration> {
-    if !cfg!(feature = "frame-ballots-without-activation") {
-        return None;
-    }
-    let value = std::env::var("COORDD_FRAMES_AFTER").ok()?;
-    match seconds_from_now(&value) {
-        Ok(after) => Some(after),
-        Err(e) => {
-            // A run that measures something else than it says is worse than none.
-            eprintln!("coordd: COORDD_FRAMES_AFTER={value}: {e}");
-            std::process::exit(2);
-        }
-    }
-}
-
-fn seconds_from_now(value: &str) -> Result<std::time::Duration, String> {
-    let seconds: u64 = value
-        .parse()
-        .map_err(|e: std::num::ParseIntError| e.to_string())?;
-    let after = std::time::Duration::from_secs(seconds);
-    match std::time::Instant::now().checked_add(after) {
-        Some(_) => Ok(after),
-        None => Err("too long from now".to_owned()),
-    }
-}
-
-/// The voter of a frame ballot that TIP-0003's measured build starts
-/// (`frame-ballots-without-activation`), from its rows or new. By command over a used
-/// store without a frame log: that voter starts by command and goes on by frame
-/// from the domain's next election (Section 7). By command in every other build, which
-/// refuses a store that has a frame log: its rules would count the domain's
-/// decisions another way.
+/// The voter that this store's frame log is of (TIP-0003), if it has one. Any other
+/// starts by command, in a new domain too, and goes on by frame from the ballot that
+/// the domain's leader leads once its store has `Feature::FrameLog` active.
 fn frame_replica(
     applier: &coord_storage::Applier<store::Persistence>,
     identity: coord_consensus::ConfigurationIdentity,
@@ -1814,31 +1782,22 @@ fn frame_replica(
         coord_types::ids::Ballot,
         coord_types::ids::ExecutionPosition,
     ),
-    (first, fresh): (coord_types::ids::Ballot, bool),
+    epoch: coord_types::ids::ConfigurationEpoch,
     recovered: &coord_storage::protocol::RecoveredProtocol,
 ) -> Result<coord_daemon::frame_voter::Restored, String> {
-    use coord_consensus::frames::replica::{Replica, ReplicaConfig};
+    use coord_consensus::frames::replica::ReplicaConfig;
     use coord_daemon::frame_voter::{self, Restored};
     use coord_storage::Persistence;
     let rows = {
         let gated = applier.store().reader().snapshot();
         let gated = gated.map_err(|e| format!("the frame log cannot be read: {e:?}"))?;
         let budget = coord_storage::views::ViewBudget::default();
-        coord_storage::protocol::read_frame_log(&gated.view(), first.epoch, budget)
+        coord_storage::protocol::read_frame_log(&gated.view(), epoch, budget)
             .map_err(|e| format!("the frame log cannot be read: {e:?}"))?
     };
-    if !cfg!(feature = "frame-ballots-without-activation") {
-        return match rows {
-            Some(_) => Err("this store has a frame log (TIP-0003), which this build \
-                            reads and does not vote with"
-                .into()),
-            None => Ok(Restored::ByCommand(Vec::new())),
-        };
-    }
-    eprintln!(
-        "coordd: built with frame-ballots-without-activation, TIP-0003's measured build: \
-         no activation, no trimming and no change of voters. Never for a store that is kept"
-    );
+    let Some(rows) = rows else {
+        return Ok(Restored::ByCommand(Vec::new()));
+    };
     let config = ReplicaConfig {
         identity,
         frontend,
@@ -1846,21 +1805,8 @@ fn frame_replica(
         start: executed,
         limits: coord_consensus::frames::machine::Limits::default(),
     };
-    let replica = match rows {
-        Some(rows) => {
-            let at = (promised, executed);
-            match frame_voter::restore(config, at, rows, recovered)
-                .map_err(|e| format!("the frame log is not this voter's: {e:?}"))?
-            {
-                Restored::ByFrame(replica) => *replica,
-                left => return Ok(left),
-            }
-        }
-        None if fresh && frames_after().is_none() => Replica::new(config, first, true)
-            .map_err(|e| format!("this voter cannot start in a frame ballot: {e:?}"))?,
-        None => return Ok(Restored::ByCommand(Vec::new())),
-    };
-    Ok(Restored::ByFrame(Box::new(replica)))
+    frame_voter::restore(config, (promised, executed), rows, recovered)
+        .map_err(|e| format!("the frame log is not this voter's: {e:?}"))
 }
 
 /// This node's voter, booted, over the store it will write.
@@ -2035,7 +1981,7 @@ fn voter(
         collector,
         capacity,
         (promised, executed_through),
-        (ballot, fresh),
+        ballot.epoch,
         &recovered,
     )?;
     let mut left_rows = Vec::new();
@@ -2101,15 +2047,6 @@ fn voter(
     // feature driver, which turns it on once its own activation row is
     // durable and keeps the followers known to hold it (task-d99).
     voter.node_mut().set_early_proposal(early_proposal);
-    if cfg!(feature = "frame-ballots-without-activation") {
-        voter
-            .node_mut()
-            .set_frame_rules(coord_daemon::node::FrameRules {
-                reports: true,
-                // The serving loop turns it on otherwise (`frames_after`).
-                leads: frames_after().is_none(),
-            });
-    }
     let features = {
         use coord_storage::Persistence;
         let voters = coord_consensus::quorum::EpochVoters::new(
@@ -2389,19 +2326,4 @@ follower_rss_mib={} restore_tails={} voter_ms={:.1} total_ms={:.1}",
         ms(voter),
         ms(total),
     )
-}
-
-#[cfg(test)]
-mod frames_after_tests {
-    use super::seconds_from_now;
-
-    /// A value that no clock reaches is refused like one that is no number.
-    #[test]
-    fn a_switch_time_is_a_number_of_seconds_that_the_clock_reaches() {
-        let minute = std::time::Duration::from_secs(60);
-        assert_eq!(seconds_from_now("60"), Ok(minute));
-        for bad in ["", "-1", "1.5", "18446744073709551615"] {
-            assert!(seconds_from_now(bad).is_err(), "{bad}");
-        }
-    }
 }
