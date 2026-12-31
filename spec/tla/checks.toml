@@ -2402,6 +2402,16 @@ minutes = 5
 expect = "violates:NoCarriedCommit"
 
 [[check]]
+name = "start-carried-unreported"
+set = "pr"
+tool = "tlc"
+module = "FrameStartMC"
+config = "bounds/start-carried-unreported.cfg"
+parallel = true
+minutes = 5
+expect = "holds"
+
+[[check]]
 name = "start-layouts"
 set = "pr"
 tool = "tlc"
