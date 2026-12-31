@@ -732,8 +732,8 @@ impl Follower {
 
     /// Today's selection was made from a frame ballot: that is the newest label of the
     /// voters that it counted, whatever another one said of its own. To that selection
-    /// a frame voter's report has nothing in it, so it lacks what was decided. The
-    /// candidate goes by the log instead.
+    /// a frame voter's report has the payloads of its log and nothing of what was decided
+    /// there. The candidate goes by the log instead.
     pub(super) fn selected_from_a_log(&mut self) -> bool {
         let decision = self.campaign.as_ref().and_then(Campaign::decision);
         let Some(source) = decision.map(|d| d.source_ballot) else {
