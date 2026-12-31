@@ -149,7 +149,8 @@ time, and that says when they do:
 | Jepsen `append` | 5 | 60 s | packets, three regions | 406 | 944–997 |
 
 No verdict was false or unknown, and no voter stopped. Voters that were behind were served
-from another's store in the first three, up to 421 times by one. LazyFS killed a voter in
-each of 16 rounds and dropped what it had not synced: all 636 answered puts were read back
-at every quorum. Four Jepsen runs and one of LazyFS with the first version's large steps
+from another's store in the first three, up to 421 times by one. LazyFS killed a voter
+in 28 of 32 rounds and dropped what it had not synced; the other four never came to the
+write or sync that they were to be killed at. All 1,436 answered puts were read back at
+every quorum. Four Jepsen runs and one of LazyFS with the first version's large steps
 were valid too.
