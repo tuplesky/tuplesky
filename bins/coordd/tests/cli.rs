@@ -10216,11 +10216,6 @@ async fn voters_killed_mid_write_keep_every_answer(
             if !covering {
                 covering = true;
                 plan.extend(sites.difference(&confirmed).map(|site| (*site, 1)));
-                if frames && !all_by_frame() {
-                    activate_frames(&cluster, &said).await;
-                    let over = |node: &Running| node.waits_until(60, decides_by_frame);
-                    assert!(up().all(over), "{}", said());
-                }
                 continue;
             }
             // A missing hook must not pass as a plain kill.
@@ -10236,10 +10231,15 @@ async fn voters_killed_mid_write_keep_every_answer(
             plan = seeded(rounds / 2);
             continue;
         };
-        // Not waited for: the kill may come before the switch or in it. A leader that is
-        // killed forgets what it was asked.
+        // The first of these rounds don't wait for the switch: the kill may come before it
+        // or in it. A leader that is killed forgets what it was asked. The others are by
+        // frame, however slow the machine is.
         if frames && !all_by_frame() {
             activate_frames(&cluster, &said).await;
+            if covering || plan.len() < rounds / 4 {
+                let over = |node: &Running| node.waits_until(60, decides_by_frame);
+                assert!(up().all(over), "{}", said());
+            }
         }
         let victim = round % 3;
         let via = (victim + 1) % 3;
@@ -10370,6 +10370,7 @@ async fn voters_killed_mid_write_keep_every_answer(
             .ask(&caller, &frame, Some(sequence), put_op(&key, b"after"))
             .await
             .unwrap_or_else(|| panic!("the put after round {round} was not answered"));
+        put_by_frame += usize::from(by_frame);
         answered.push((sequence, key, b"after".to_vec(), after));
         let last = answered.len() - 1;
         for i in before.into_iter().chain([last]) {
