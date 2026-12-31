@@ -291,6 +291,9 @@ feature on later. A restart reads its rows with the daemon's own code.
 - **A decision isn't an answer yet.** The simulator first held each decided command before
   every command that came later. One that waits for an undecided command can still come after
   a later one. It holds from when all that it waits for is decided too.
+- **Every voter at once is a row of its own.** All crash together, so each has only what its
+  disk has. With a voter that treats a batch as durable before it is, this row fails (three
+  voters, seed 86), and so does the one with long cut-offs (seed 28). The other seven pass.
 - **One break isn't caught:** a candidate that doesn't wait for what its reporters executed.
   Every command waits for the one before it today, so the layout has the executed commands
   in the order of their execution, and nothing differs. With narrower conflicts it would.
@@ -340,3 +343,27 @@ counts again, so with kills the voters turn it on at quite different times.
 - **The runs are from the fork,** whose Jepsen workflow builds the measured `coordd`. That
   workflow has no input left for it here. When a build knows the feature, its `features`
   input does this without a special build.
+
+## What F4 costs
+
+`main` before F4 (`a8cf2bcc`) and the whole of F4 (`40d60b4c`), one after the other on the
+same runner, five voters, `replay`: 60 rounds a load on ten runners with seven CPU models,
+Intel, AMD and arm64. In memory but for the last row. A value is F4's over the earlier one's,
+with its 95% interval:
+
+| Load | By command, ops/s | p99 | By frame, ops/s | p99 | The same build twice, ops/s |
+|---|---|---|---|---|---|
+| writes, 120 callers | 0.996 (0.991–1.001) | 1.004 | 0.995 (0.990–1.000) | 1.007 | 1.001 |
+| mixed, 120 | 0.994 (0.989–0.999) | 1.012 | 0.992 (0.989–0.996) | 1.011 | 1.000 |
+| writes, 30 | 0.992 (0.987–0.996) | 1.011 | 0.997 (0.994–0.999) | 1.001 | 1.006 |
+| mixed, 30 | 0.995 (0.992–0.998) | 1.007 | 0.991 (0.988–0.994) | 1.008 | 1.003 |
+| writes, 1 | 0.995 (0.992–0.997) | 0.995 | 0.990 (0.987–0.993) | 1.008 | 1.009 |
+| writes, 120, on disk | 1.001 (0.989–1.014) | 0.987 | 0.988 (0.969–1.007) | 0.997 | 0.994 |
+
+- **At most about 1%,** and memory is within 1% too. The same build measured twice differs by
+  up to 0.9%, and the code's layout can move a build by more, so what part of it is F4's
+  isn't known.
+- **By frame stays far ahead of by command:** 10,017 ops/s and 4,993 with 120 writers.
+- **It says nothing of etcd.** That reading is F6's.
+- **One of 1,800 starts gave no reading,** of the build before F4: the client's first
+  connection timed out.

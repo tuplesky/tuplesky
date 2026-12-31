@@ -3085,7 +3085,7 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Why.** `protocol_sim` has voters by command and `frame_sim` voters by frame. Nothing runs a domain that goes from one to the other with faults, or whose voters turn the feature on at different times.
 
-**Implement.** `coord-daemon`'s `tests/switch_sim.rs`: a voter is a leader or follower by command or a frame voter, as its store says, and changes as the daemon's node does. Eight rows of faults at three and five voters. It runs in the `checked` profile.
+**Implement.** `coord-daemon`'s `tests/switch_sim.rs`: a voter is a leader or follower by command or a frame voter, as its store says, and changes as the daemon's node does. Nine rows of faults at three and five voters. It runs in the `checked` profile.
 
 **Acceptance:** Voters execute one order, what the votes by command decided keeps its place, no promise is taken back and no voter stops. Once the faults stop, every command is answered, and all are by frame if all have the feature on. Each row's own event happens. Guards taken out of the candidate, the step and the restart are caught.
 

@@ -10231,6 +10231,15 @@ async fn voters_killed_mid_write_keep_every_answer(
         for node in running.iter().flatten() {
             assert!(node.waits_until(20, decides_by_frame), "{}", node.said());
         }
+        // Without the variable a new domain is by frame from its start, and nothing
+        // switched. So whoever sets it for this test has to see it reach the voters.
+        if let Ok(after) = std::env::var("COORDD_FRAMES_AFTER") {
+            let wait = after.parse::<u64>().expect("seconds") + 10;
+            for node in running.iter().flatten() {
+                let on = |said: &str| said.contains("this voter turns frame ballots on");
+                assert!(node.waits_until(wait, on), "{}", node.said());
+            }
+        }
     }
 
     // A missing hook must not pass as a plain kill.

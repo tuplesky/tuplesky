@@ -99,6 +99,8 @@ struct Knobs {
     /// The leader by command crashes for long while a follower with the feature on
     /// lacks the payload of a command that it has.
     holder_crash: usize,
+    /// Every voter crashes at once.
+    all_crash: usize,
     /// A Sync, or a page of a report, lost.
     sync_loss: usize,
     page_loss: usize,
@@ -124,13 +126,14 @@ const BASE: Knobs = Knobs {
     alone: 0,
     parked_crash: 0,
     holder_crash: 0,
+    all_crash: 0,
     sync_loss: 0,
     page_loss: 0,
     idle: 0,
     one_leads: false,
 };
 
-const ROWS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+const ROWS: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 const fn knobs(row: u8) -> Knobs {
     match row {
@@ -196,6 +199,13 @@ const fn knobs(row: u8) -> Knobs {
             idle: 990_000,
             campaign: 15_000,
             one_leads: true,
+            admit: 60_000,
+            ..BASE
+        },
+        // The power goes: every voter has what its disk has, and nothing else.
+        9 => Knobs {
+            all_crash: 3_000,
+            campaign: 3_000,
             admit: 60_000,
             ..BASE
         },
@@ -494,6 +504,14 @@ struct Stats {
     nothing_by_frame: usize,
     /// Crashes of the only voter that had a command's payload.
     holder_crashes: usize,
+    /// Every voter crashed at once, and some were in a frame ballot.
+    all_crashes: usize,
+    /// Voters that were cut off and then lacked ten commands or more.
+    far_behind: usize,
+    /// Syncs and pages of reports that were lost, and turns that executed nothing.
+    syncs_lost: usize,
+    pages_lost: usize,
+    idle: usize,
     /// Presentations of what was executed before the log, answered again.
     released_again: usize,
     /// Decisions by a follower's vote that landed as it crashed, and batches with votes
@@ -1608,14 +1626,18 @@ impl Sim {
             if off(from) || off(to) || self.rng.chance(self.knobs.loss) {
                 return;
             }
-            let more = match &message {
+            let mut other = 0;
+            let (more, lost) = match &message {
                 ProtocolMessage::Sync(_) | ProtocolMessage::FrameLog(FrameMessage::Sync { .. }) => {
-                    self.knobs.sync_loss
+                    (self.knobs.sync_loss, &mut self.stats.syncs_lost)
                 }
-                ProtocolMessage::ReportPage(_) => self.knobs.page_loss,
-                _ => 0,
+                ProtocolMessage::ReportPage(_) => {
+                    (self.knobs.page_loss, &mut self.stats.pages_lost)
+                }
+                _ => (0, &mut other),
             };
             if self.rng.chance(more) {
+                *lost += 1;
                 return;
             }
             if self.rng.chance(self.knobs.dup) {
@@ -1877,13 +1899,22 @@ impl Sim {
 
     fn faults(&mut self) {
         let knobs = self.knobs;
-        if self.cut_off.is_some_and(|(_, until)| until <= self.step) {
-            self.cut_off = None;
+        if let Some((v, _)) = self.cut_off.take_if(|(_, until)| *until <= self.step) {
+            let lacks = self.order.len() - self.nodes[v].past.len();
+            self.stats.far_behind += usize::from(lacks >= 10);
             self.welcome();
         }
         if self.rng.chance(knobs.crash) {
             let v = self.rng.below(self.n);
             self.crash(v);
+        }
+        if knobs.all_crash > 0 && self.rng.chance(knobs.all_crash) {
+            let up: Vec<_> = (0..self.n).filter(|v| self.up(*v).is_some()).collect();
+            let by_frame = |v: &usize| matches!(self.up(*v), Some(Voter::Frame(_)));
+            self.stats.all_crashes += usize::from(up.iter().any(by_frame));
+            for v in up {
+                self.crash(v);
+            }
         }
         if knobs.holder_crash > 0
             && let Some(leader) = self.leader()
@@ -1954,7 +1985,8 @@ impl Sim {
             let v = self.rng.below(self.n);
             match self.rng.below(16) {
                 0..=8 => self.journal(v),
-                9..=13 if !self.rng.chance(self.knobs.idle) => self.execute(v),
+                9..=13 if self.rng.chance(self.knobs.idle) => self.stats.idle += 1,
+                9..=13 => self.execute(v),
                 14 => self.tick(v),
                 _ => {}
             }
@@ -2167,7 +2199,8 @@ fn row(row: u8, fired: impl Fn(&Stats) -> Vec<usize>) {
              follow {} install, {} over {} dropped, {} crashes after one; {} alone, {} parked, \
              {} crashed, {} to command {} to frame, {} behind the store, {} left rows; {} once \
              more, {} by command after a frame, {} carried, {} nothing {} by frame \
-             after {} holders crashed, {} again; {} decided unheard, {} votes lost",
+             after {} holders crashed, {} again; {} decided unheard, {} votes lost; {} all \
+             crashed, {} far behind, {} syncs {} pages lost, {} idle",
             sum(&|s| s.executed),
             sum(&|s| s.crashes),
             sum(&|s| s.campaigns),
@@ -2193,6 +2226,11 @@ fn row(row: u8, fired: impl Fn(&Stats) -> Vec<usize>) {
             sum(&|s| s.released_again),
             sum(&|s| s.decided_unheard),
             sum(&|s| s.votes_lost),
+            sum(&|s| s.all_crashes),
+            sum(&|s| s.far_behind),
+            sum(&|s| s.syncs_lost),
+            sum(&|s| s.pages_lost),
+            sum(&|s| s.idle),
         );
         for at in 0..fired(&Stats::default()).len() {
             let times: usize = runs.iter().map(|s| fired(s)[at]).sum();
@@ -2237,7 +2275,7 @@ fn row_5_one_voter_leads_by_frame() {
 
 #[test]
 fn row_6_voters_far_behind() {
-    row(6, |s| vec![s.install]);
+    row(6, |s| vec![s.install, s.far_behind]);
 }
 
 #[test]
@@ -2251,7 +2289,15 @@ fn row_7_commands_that_few_have() {
 
 #[test]
 fn row_8_reports_in_part() {
-    row(8, |s| vec![s.first, s.follow, s.carried]);
+    row(8, |s| {
+        let faults = [s.syncs_lost, s.pages_lost, s.idle];
+        [vec![s.first, s.follow, s.carried], faults.to_vec()].concat()
+    });
+}
+
+#[test]
+fn row_9_every_voter_crashes_at_once() {
+    row(9, |s| vec![s.all_crashes, s.carried]);
 }
 
 #[test]
