@@ -14,12 +14,18 @@ represented in the model, with the checks that reproduce it with its fix off
 and hold with it on; modelled but not reached, with the search that ran with
 its fix off; or not represented, with what the model leaves out.
 
+``--set pr`` leaves out the runs that take over a minute: they are in the
+``nightly`` set. With ``--changed-from REV``, it also makes each ``nightly`` run
+that could come out differently than at REV: one whose modules, configuration
+or entry in ``checks.toml`` changed, or any if the tools or this script did.
+
 The tools come from tools/manifest.toml (``install_tools.py --models``):
 ``apalache-mc`` and ``tlc`` on PATH.
 """
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import re
@@ -390,6 +396,77 @@ def run(check: dict, workers: str) -> bool:
     return ok
 
 
+# What every run depends on besides its own files: the checkers, what installs
+# them, this script and the job that runs it.
+COMMON_INPUTS = ("tools/manifest.toml", "scripts/ci/install_tools.py", "scripts/ci/check_model.py",
+                 ".github/workflows/model.yml")
+
+
+def module_files(module: str, read) -> dict[str, str]:
+    """A module's file and those of the modules it extends or instantiates, as
+    path: text. A module with no file here is one of the checkers' own."""
+    files, todo = {}, [module]
+    while todo:
+        name = todo.pop()
+        for path in (f"spec/tla/{name}.tla", f"spec/tla/witness/{name}.tla"):
+            text = None if path in files else read(path)
+            if text is not None:
+                files[path] = text
+                code = strip_comments(text)
+                for names in re.findall(r"\bEXTENDS\s+(\w+(?:\s*,\s*\w+)*)", code):
+                    todo += re.findall(r"\w+", names)
+                todo += re.findall(r"\bINSTANCE\s+(\w+)", code)
+    return files
+
+
+def run_inputs(check: dict, read) -> dict:
+    """What decides a run's outcome: its entry but for the set it is in and its
+    measured time, its modules and its configuration."""
+    found = {"entry": {k: v for k, v in check.items() if k not in {"set", "seconds"}}}
+    found |= module_files(check["module"], read)
+    if "config" in check:
+        found["config"] = read(f"spec/tla/{check['config']}")
+    return found
+
+
+def changed_checks(checks: list[dict], read, read_base) -> set[str]:
+    """The checks whose inputs differ between two trees, each given by a
+    function from a path to its text, None for a file the tree lacks."""
+    if any(read(path) != read_base(path) for path in COMMON_INPUTS):
+        return {c["name"] for c in checks}
+    base = tomllib.loads(read_base("spec/tla/checks.toml") or "")
+    before = {c["name"]: c for c in base.get("check", [])}
+    return {c["name"] for c in checks
+            if c["name"] not in before or run_inputs(c, read) != run_inputs(before[c["name"]], read_base)}
+
+
+def read_tree(path: str) -> str | None:
+    file = ROOT / path
+    return file.read_text(encoding="utf-8") if file.is_file() else None
+
+
+def read_revision(revision: str):
+    """Reads files as they were at a git revision, which must be there."""
+    git = ["git", "-C", str(ROOT)]
+    commit = subprocess.run([*git, "rev-parse", "--verify", f"{revision}^{{commit}}"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    paths = set(subprocess.run([*git, "ls-tree", "-r", "--name-only", "--full-tree", "-z", commit],
+                               capture_output=True, text=True, check=True).stdout.split("\0"))
+
+    @functools.cache
+    def read(path: str) -> str | None:
+        if path not in paths:
+            return None
+        return subprocess.run([*git, "show", f"{commit}:{path}"], capture_output=True, encoding="utf-8", check=True).stdout
+
+    return read
+
+
+def select(checks: list[dict], chosen: str, changed: set[str] = frozenset()) -> list[dict]:
+    """The checks of a set, with the nightly ones a change could affect."""
+    return [c for c in checks if chosen in ("all", c["set"]) or c["set"] == "nightly" and c["name"] in changed]
+
+
 def weight(check: dict) -> int:
     """A run's share of a shard, in seconds: its measured time. Without one,
     a third of its limit for a bound or an Apalache run, about what the
@@ -418,7 +495,10 @@ def main() -> int:
     # still shows how far it got.
     sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--set", default="pr", help="which runs of checks.toml: pr (default), weekly or all")
+    parser.add_argument("--set", default="pr", choices=("pr", "nightly", "weekly", "all"),
+                        help="which runs of checks.toml: pr (default), nightly, weekly or all")
+    parser.add_argument("--changed-from", metavar="REV",
+                        help="also make the nightly runs whose inputs differ from this git revision's")
     parser.add_argument("--only", action="append", help="run only the named checks")
     parser.add_argument("--workers", default="auto", help="TLC workers for runs marked parallel")
     parser.add_argument("--skip-typecheck", action="store_true")
@@ -441,8 +521,13 @@ def main() -> int:
     if not args.skip_typecheck and shard == 1:
         for module in table["typecheck"]["modules"]:
             ok &= typecheck(module)
-    selected = [check for check in table["check"]
-                if (check["name"] in args.only if args.only else args.set == "all" or check["set"] == args.set)]
+    changed = set()
+    if args.changed_from:
+        changed = changed_checks([c for c in table["check"] if c["set"] == "nightly"], read_tree,
+                                 read_revision(args.changed_from))
+        print(f"nightly runs that the change since {args.changed_from} can affect: {', '.join(sorted(changed)) or 'none'}")
+    selected = ([c for c in table["check"] if c["name"] in args.only] if args.only
+                else select(table["check"], args.set, changed))
     mine = set(shards(selected, count)[shard - 1])
     for check in selected:
         if check["name"] in mine:
