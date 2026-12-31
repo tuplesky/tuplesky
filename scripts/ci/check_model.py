@@ -17,7 +17,7 @@ its fix off; or not represented, with what the model leaves out.
 ``--set pr`` leaves out the runs that take over a minute: they are in the
 ``nightly`` set. With ``--changed-from REV``, it also makes each ``nightly`` run
 that could come out differently than at REV: one whose modules, configuration
-or entry in ``checks.toml`` changed, or any if the tools or this script did.
+or entry in ``checks.toml`` changed, or any if the tools or this script did, or if REV can't be read.
 
 The tools come from tools/manifest.toml (``install_tools.py --models``):
 ``apalache-mc`` and ``tlc`` on PATH.
@@ -55,14 +55,16 @@ REQUIRED = ("FixesOff", "CommitLinkCheck", "DecideNothing")
 
 
 def strip_comments(text: str) -> str:
-    r"""TLA+ comments out: nested ``(* ... *)`` blocks and ``\*`` to the end
-    of a line."""
+    r"""TLA+ comments out: nested ``(* ... *)`` blocks, each a space since it
+    separates words, and ``\*`` to the end of a line."""
     out, depth, i = [], 0, 0
     while i < len(text):
         if text.startswith("(*", i):
             depth, i = depth + 1, i + 2
         elif depth and text.startswith("*)", i):
             depth, i = depth - 1, i + 2
+            if not depth:
+                out.append(" ")
         elif depth:
             i += 1
         elif text.startswith("\\*", i):
@@ -462,6 +464,17 @@ def read_revision(revision: str):
     return read
 
 
+def changed_since(checks: list[dict], revision: str) -> set[str]:
+    """The checks whose inputs differ between a git revision and the working
+    tree: all of them if the revision can't be read."""
+    try:
+        read_base = read_revision(revision)
+    except subprocess.CalledProcessError:
+        print(f"no revision {revision} here to compare with: every nightly run is made")
+        return {c["name"] for c in checks}
+    return changed_checks(checks, read_tree, read_base)
+
+
 def select(checks: list[dict], chosen: str, changed: set[str] = frozenset()) -> list[dict]:
     """The checks of a set, with the nightly ones a change could affect."""
     return [c for c in checks if chosen in ("all", c["set"]) or c["set"] == "nightly" and c["name"] in changed]
@@ -523,8 +536,7 @@ def main() -> int:
             ok &= typecheck(module)
     changed = set()
     if args.changed_from:
-        changed = changed_checks([c for c in table["check"] if c["set"] == "nightly"], read_tree,
-                                 read_revision(args.changed_from))
+        changed = changed_since([c for c in table["check"] if c["set"] == "nightly"], args.changed_from)
         print(f"nightly runs that the change since {args.changed_from} can affect: {', '.join(sorted(changed)) or 'none'}")
     selected = ([c for c in table["check"] if c["name"] in args.only] if args.only
                 else select(table["check"], args.set, changed))

@@ -1,10 +1,15 @@
 """Tests for check_model.py: python3 -m unittest test_check_model (from scripts/ci)."""
 
+import contextlib
+import io
 import json
 import re
 import subprocess
+import tempfile
 import tomllib
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import check_model as cm
 
@@ -471,6 +476,46 @@ expect = "holds"
                          {"spec/tla/witness/Seed507.tla", "spec/tla/Scripted.tla", "spec/tla/Recovery.tla"})
         for path in cm.COMMON_INPUTS:
             self.assertIsNotNone(cm.read_tree(path), path)
+
+    def test_a_comment_separates_a_keyword_from_its_module(self):
+        tree = self.TREE | {"spec/tla/MC.tla": "EXTENDS(* note *)Base\n", "spec/tla/Base.tla": "R == INSTANCE(* (* a *) b *)Rows\n"}
+        checks = tomllib.loads(tree["spec/tla/checks.toml"])["check"]
+        for path in ("spec/tla/Base.tla", "spec/tla/Rows.tla"):
+            with self.subTest(path=path):
+                self.assertIn("bound", cm.changed_checks(checks, (tree | {path: "changed"}).get, tree.get))
+
+    def test_a_push_is_compared_as_a_whole(self):
+        """A push of two commits, the model's edit in the first: only the
+        revision before the push shows it. One that isn't there affects all."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args):
+                return subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                       "-c", "commit.gpgsign=false", *args],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+            def commit(files):
+                for path, text in files.items():
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_text(text, encoding="utf-8")
+                git("add", "-A")
+                git("commit", "-qm", "c")
+                return git("rev-parse", "HEAD")
+            git("init", "-q")
+            before = commit(self.TREE)
+            commit({"spec/tla/MC.tla": "EXTENDS Base\n"})
+            commit({"crates/a.rs": "x"})
+            checks = tomllib.loads(self.TREE["spec/tla/checks.toml"])["check"]
+            with mock.patch.object(cm, "ROOT", root), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cm.changed_since(checks, before), {"bound"})
+                self.assertEqual(cm.changed_since(checks, "HEAD^1"), set())
+                for missing in ("0" * 40, "1" * 40, "none", ""):
+                    self.assertEqual(cm.changed_since(checks, missing), {"bound", "script", "other"})
+
+    def test_the_job_compares_with_what_each_event_started_from(self):
+        workflow = (cm.ROOT / ".github" / "workflows" / "model.yml").read_text(encoding="utf-8")
+        for event, base in (("pull_request", "'HEAD^1'"), ("push", "github.event.before"),
+                            ("merge_group", "github.event.merge_group.base_sha")):
+            self.assertIn(f"github.event_name == '{event}' && {base}\n", workflow)
 
     def test_a_revision_is_read_as_it_was_and_must_be_there(self):
         head = cm.read_revision("HEAD")

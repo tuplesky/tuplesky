@@ -158,10 +158,11 @@ be found. Each run is in one set:
 | `weekly` | In the weekly full run (`full: true`), which runs all three sets | The deeper bounds |
 
 A run's outcome depends only on what it reads: the model's modules, its
-configuration, its entry in `checks.toml`, and the tools. So a pull request
-calls `check_model.py --set pr --changed-from HEAD^1`, `HEAD^1` being `main` as
-the pull request would merge into it. That compares those files with `main`'s
-and adds each `nightly` run for which one differs. A change to `Recovery.tla`
+configuration, its entry in `checks.toml`, and the tools. So
+`check_model.py --set pr --changed-from BASE` compares those files with the
+base's and adds each `nightly` run for which one differs. The base is `main` as
+a pull request would merge into it (`HEAD^1` of its merge commit), the revision
+before a push, or a merge group's base. If it can't be read, all of them run. A change to `Recovery.tla`
 brings in all 14, and a change to `tools/manifest.toml`, `install_tools.py`,
 `check_model.py` or `model.yml` does too. A change to the Rust code alone brings in none. What it
 could break is the match between code and model, which the `traces (TLA+)` jobs
