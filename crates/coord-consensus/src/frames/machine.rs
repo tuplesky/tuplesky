@@ -1688,9 +1688,9 @@ impl Machine {
     /// lacks them ([`Machine::serve_older`]).
     ///
     /// Not before the log is in use. Until then the voter may have to leave it for one
-    /// that starts elsewhere, which takes every row's place. Nor while rows are on their
-    /// way to where the log row says that they are, or while the voter answers for a
-    /// report of what it has.
+    /// that starts elsewhere, which takes every row's place, and may answer for its
+    /// commands to a candidate by command ([`Machine::report_by_command`]). Nor while rows
+    /// are on their way to where the log row says that they are.
     pub fn drop_executed(&mut self, executed: usize) -> Vec<Entry> {
         let Limits {
             keep, keep_bytes, ..
@@ -1701,7 +1701,6 @@ impl Machine {
         if most.saturating_sub(gone) < and_more(keep) && self.kept_log.bytes() < self.drop_at
             || !self.in_use
             || self.staged.is_some()
-            || self.reported.is_some()
             || self.is_crossing()
         {
             return Vec::new();

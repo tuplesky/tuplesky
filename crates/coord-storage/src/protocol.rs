@@ -255,8 +255,16 @@ pub fn executed_entry<V: OrderedRead>(
     view: &V,
     position: ExecutionPosition,
 ) -> Result<Option<LogEntry>, EngineError> {
-    if let Some(bytes) = view.get(Collection::PayloadV1.id(), &position_key(position))? {
+    let key = position_key(position);
+    if let Some(bytes) = view.get(Collection::PayloadV1.id(), &key)? {
         return Ok(Some(LogEntry::Command(decode_payload(&bytes)?)));
+    }
+    // A voter that was alone in a frame ballot keeps its log while it executes by
+    // command, and the log can have something else there.
+    if let Some(record) = view.get(Collection::DecidedV1.id(), &key)?
+        && !is_entries(codecs::split_decided(&record)?.1)
+    {
+        return Ok(None);
     }
     let before = position.get().checked_sub(1);
     let Some(Ok(before)) = before.map(ExecutionPosition::new) else {
@@ -451,6 +459,9 @@ impl RecoveredProtocol {
 /// The keys of `decided_v1` that can have a command's own record of the epoch: all, or
 /// through where the epoch's frame log starts (TIP-0003). The rows past that are the
 /// log's, and there can be many.
+///
+/// All, while no row of the log has moved there. The voter can still leave such a log,
+/// and what it executes by command meanwhile is past the log's start.
 pub fn last_by_command<V: OrderedRead>(
     view: &V,
     epoch: ConfigurationEpoch,
@@ -459,8 +470,11 @@ pub fn last_by_command<V: OrderedRead>(
     let Some(row) = row else {
         return Ok(Bound::Unbounded);
     };
-    let start = decode_log(&row)?.start.position;
-    Ok(Bound::Included(position_key(start).to_vec()))
+    let LogRowV1 { start, from, .. } = decode_log(&row)?;
+    if from == start {
+        return Ok(Bound::Unbounded);
+    }
+    Ok(Bound::Included(position_key(start.position).to_vec()))
 }
 
 fn corrupt(what: &'static str) -> EngineError {
@@ -1242,18 +1256,20 @@ pub fn catch_up_entry_at<V: OrderedRead>(
         }
         None => None,
     };
-    let payload = match executed_entry(view, position)? {
-        Some(LogEntry::Command(payload)) => Some(payload),
+    let payload = if result_digest == crate::retry::decided_nothing_digest() {
         // A command decided as nothing executed with none (task-d121): it
         // is served without one, on its decided record and the canonical
         // refusal's digest together. Short of both, a missing payload is
         // one this donor can't serve.
-        None if decided.as_ref().is_some_and(CommandRecord::is_nothing)
-            && result_digest == crate::retry::decided_nothing_digest() =>
-        {
-            None
+        if !decided.as_ref().is_some_and(CommandRecord::is_nothing) {
+            return Ok(None);
         }
-        None | Some(LogEntry::Nothing(_)) => return Ok(None),
+        None
+    } else {
+        match executed_entry(view, position)? {
+            Some(LogEntry::Command(payload)) => Some(payload),
+            None | Some(LogEntry::Nothing(_)) => return Ok(None),
+        }
     };
     Ok(Some(CatchUpEntry {
         command: *command,

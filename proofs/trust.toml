@@ -284,6 +284,19 @@ why = "`some_log` names the log that `FrameLog::after` asks for, which `FrameLog
 some_log = "exists|log: Seq<Entry>| log.len() == gone && #[trigger] through(start, log) == base"
 
 [[trust]]
+file = "crates/coord-consensus/src/frames/tail.rs"
+kind = "precondition"
+why = "only `frames.rs`, which is proved, can call them: each asks that the dropped items are among those that the vector has, which every function that makes or changes one ensures, and for an index or a count that it has"
+
+[trust.requires]
+"Tail<T>::len" = "self.inv()"
+"Tail<T>::as_slice" = "self.inv()"
+"Tail<T>::at" = "self.inv(), i < self@.len()"
+"Tail<T>::push" = "old(self).inv()"
+"Tail<T>::cut" = "old(self).inv(), n <= old(self)@.len()"
+"Tail<T>::drop_first" = "old(self).inv(), n <= old(self)@.len()"
+
+[[trust]]
 file = "crates/coord-consensus/src/frames/voter.rs"
 kind = "precondition"
 why = "each asks for the voter's own invariant, that no position it keeps is past the one it should be within, which `new` and every step ensure"

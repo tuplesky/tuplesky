@@ -1775,6 +1775,88 @@ fn a_voter_learns_while_it_is_repaired() {
     assert_eq!(voter.decided(), 2);
 }
 
+/// A voter that keeps one command that it executed.
+fn forgetful(voter: usize) -> Machine {
+    let mut mine = domain(voter, 3);
+    mine.limits.keep = 1;
+    let mut machine = Machine::new(mine, ballot(1, 0), false).unwrap();
+    machine.finish();
+    machine
+}
+
+fn decided(ballot: Ballot, commands: &[u64]) -> FrameMessage {
+    FrameMessage::Decided {
+        start: start().position,
+        ballot,
+        through: place(commands),
+    }
+}
+
+/// The frame of command `c` alone, after those before it.
+fn one_more(ballot: Ballot, c: u64) -> FrameMessage {
+    let before: Vec<u64> = (1..c).collect();
+    FrameMessage::Frame {
+        ballot,
+        after: place(&before),
+        entries: vec![command(c)],
+    }
+}
+
+/// What a voter is being given starts where it was asked from. The voter may execute
+/// past that meanwhile, and keeps it, or it could not take the rest.
+#[test]
+fn what_is_being_fetched_is_not_dropped() {
+    let first = ballot(1, 0);
+    let mut voter = forgetful(1);
+    // Another ballot's leader has the log.
+    voter.hear(2, decided(ballot(2, 2), &[1, 2, 3, 4]));
+    voter.finish();
+    // Each in a row of its own.
+    voter.hear(0, frame(first, &[1]));
+    voter.finish();
+    voter.hear(0, one_more(first, 2));
+    voter.hear(0, decided(first, &[1, 2]));
+    voter.finish();
+    assert_eq!((voter.decided(), voter.drop_executed(2)), (2, vec![]));
+    let part = FrameMessage::Part {
+        log: place(&[1, 2, 3, 4]),
+        after: start(),
+        entries: [1, 2, 3, 4].map(command).to_vec(),
+    };
+    voter.hear(2, part);
+    voter.finish();
+    assert_eq!(voter.decided(), 4);
+    assert!(!voter.drop_executed(4).is_empty());
+}
+
+/// The acknowledgement of a Sync was lost, and the voter has dropped the Sync's end
+/// since. It installed that Sync, so it says so again.
+#[test]
+fn a_sync_is_acknowledged_after_its_end_was_dropped() {
+    let (first, next) = (ballot(1, 0), ballot(2, 2));
+    let mut voter = forgetful(1);
+    voter.hear(0, frame(first, &[1]));
+    voter.finish();
+    voter.hear(2, sync(next, first, &[1]));
+    let accepted = FrameMessage::Accepted {
+        ballot: next,
+        replica: replica(1),
+        through: place(&[1]),
+    };
+    assert_eq!(voter.finish(), std::slice::from_ref(&accepted));
+    for c in 2..=4 {
+        voter.hear(2, one_more(next, c));
+        voter.finish();
+    }
+    voter.hear(2, decided(next, &[1, 2, 3, 4]));
+    voter.finish();
+    voter.drop_executed(4);
+    assert_eq!(voter.gone(), 3);
+    voter.finish();
+    voter.hear(2, sync(next, first, &[1]));
+    assert_eq!(voter.finish(), [accepted]);
+}
+
 fn mib(c: u64) -> LogEntry {
     let mut entry = command(c);
     if let LogEntry::Command(payload) = &mut entry {

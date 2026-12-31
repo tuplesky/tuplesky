@@ -21,7 +21,7 @@ pub mod machine;
 pub mod replica;
 pub mod rows;
 pub mod select;
-pub mod tail;
+mod tail;
 pub mod voter;
 pub mod wire;
 

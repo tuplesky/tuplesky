@@ -87,6 +87,7 @@ use coord_consensus::rows::{
 };
 use coord_core::effect::StoreUpdate;
 use coord_storage::intake;
+use coord_storage::protocol::{first_frame_log, last_by_command};
 use coord_store_api::engine::{
     Direction, EngineError, ErrorClass, OrderedRead, ScanRequest, WriteTxn,
 };
@@ -616,7 +617,9 @@ impl TrimBackpressure {
 /// Count the retained protocol rows against the bound.
 ///
 /// The count stops at the bound, so the accounting itself stays bounded
-/// however far behind the missing voter is.
+/// however far behind the missing voter is. The rows of a frame log (TIP-0003) that
+/// moved to the executed history are not in it: they have its commands' payloads and
+/// stay, whoever acknowledges what.
 pub fn trim_backpressure<V: OrderedRead>(
     view: &V,
     missing: &[ReplicaId],
@@ -627,14 +630,22 @@ pub fn trim_backpressure<V: OrderedRead>(
     // An executed command's decided record, moved at its execution to
     // `decided_v1` (task-d113, step 2), is the row its dependency row was:
     // what a missing voter's acknowledgement keeps from being trimmed.
-    for collection in [Collection::ProtocolV1, Collection::DecidedV1] {
+    let decided = match first_frame_log(view)? {
+        Some(epoch) => last_by_command(view, epoch)?,
+        None => Bound::Unbounded,
+    };
+    let within = [
+        (Collection::ProtocolV1, Bound::Unbounded),
+        (Collection::DecidedV1, decided),
+    ];
+    for (collection, upper) in within {
         let mut resume: Option<Vec<u8>> = None;
         while rows < limits.max_protocol_rows {
             let page = view.scan_page(
                 collection.id(),
                 &ScanRequest {
                     lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
+                    upper: upper.clone(),
                     direction: Direction::Forward,
                     resume_after: resume.clone(),
                     max_rows: limits.page_rows(),
@@ -781,7 +792,7 @@ pub fn plan_trim<V: OrderedRead>(
     // executed after the boundary keeps reaching its dependencies below it.
     // Past the start of the epoch's frame log are the log's rows, which stay.
     let floor_epoch = floor.configuration.to_be_bytes();
-    let by_command = coord_storage::protocol::last_by_command(view, floor.configuration)?;
+    let by_command = last_by_command(view, floor.configuration)?;
     let mut resume: Option<Vec<u8>> = None;
     loop {
         let page = view.scan_page(

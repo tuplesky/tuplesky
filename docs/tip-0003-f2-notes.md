@@ -14,7 +14,7 @@ R9 asks for every decoder of each new kind, by role.
 | Voter | All of them. The only role they are sent to | Its own alone. No voter reads another's rows |
 | Collector, at a voter or a frontend | None. It decodes `ProtocolMessage`s, but gets only those about a command it submitted (`ProtocolMessage::command`), and these name none. Under `AnswerOnRelease` it answers on the leader's release | None |
 | Observer | None. It follows the log's decided part by its own stream, and a voter takes no peer message from it | None |
-| Trimming | None | Keeps them, as it keeps every row whose tag it does not know. It counts them toward `max_protocol_rows`, so until [F5](tip-0003-f5-notes.md) moved the executed ones out they added to its back pressure |
+| Trimming | None | Keeps them, as it keeps every row whose tag it does not know. It counts them toward `max_protocol_rows`, but not the executed ones that [F5](tip-0003-f5-notes.md) moved to the history |
 | Local checkpoint | None | Copies them unread |
 
 So **activation waits for the configured voters alone,** which task-d99 counts.

@@ -8,7 +8,7 @@ use vstd::prelude::*;
 /// The items after the dropped ones.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug)]
-pub struct Tail<T> {
+pub(super) struct Tail<T> {
     items: Vec<T>,
     /// How many of `items` were dropped and are still there. Never more than are kept.
     idle: usize,
@@ -41,7 +41,7 @@ impl<T: Copy> Tail<T> {
             r.inv(),
             r@ == Seq::<T>::empty(),
     ))]
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         let r = Tail {
             items: Vec::new(),
             idle: 0,
@@ -60,7 +60,7 @@ impl<T: Copy> Tail<T> {
         ensures
             r == self@.len(),
     ))]
-    pub const fn len(&self) -> usize {
+    pub(super) const fn len(&self) -> usize {
         self.items.len() - self.idle
     }
 
@@ -71,7 +71,7 @@ impl<T: Copy> Tail<T> {
         ensures
             r@ == self@,
     ))]
-    pub fn as_slice(&self) -> &[T] {
+    pub(super) fn as_slice(&self) -> &[T] {
         let r = &self.items.as_slice()[self.idle..];
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -88,7 +88,7 @@ impl<T: Copy> Tail<T> {
         ensures
             r == self@[i as int],
     ))]
-    pub fn at(&self, i: usize) -> T {
+    pub(super) fn at(&self, i: usize) -> T {
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(self.items.len() == self.items@.len());
@@ -104,7 +104,7 @@ impl<T: Copy> Tail<T> {
             final(self).inv(),
             final(self)@ == old(self)@.push(item),
     ))]
-    pub fn push(&mut self, item: T) {
+    pub(super) fn push(&mut self, item: T) {
         self.items.push(item);
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -121,7 +121,7 @@ impl<T: Copy> Tail<T> {
             final(self).inv(),
             final(self)@ == old(self)@.take(n as int),
     ))]
-    pub fn cut(&mut self, n: usize) {
+    pub(super) fn cut(&mut self, n: usize) {
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(self.items.len() == self.items@.len());
@@ -142,7 +142,7 @@ impl<T: Copy> Tail<T> {
             final(self).inv(),
             final(self)@ == old(self)@.skip(n as int),
     ))]
-    pub fn drop_first(&mut self, n: usize) {
+    pub(super) fn drop_first(&mut self, n: usize) {
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(self.items.len() == self.items@.len());

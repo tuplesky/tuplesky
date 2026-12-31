@@ -1230,11 +1230,11 @@ fn a_frame_logs_row_stays() {
         };
         let row = entries_update(of, pos(4), &row).unwrap().value.unwrap();
         let key = codecs::position_key(pos(5)).to_vec();
-        let mut updates = vec![StoreUpdate {
+        let moved = StoreUpdate {
             collection: Collection::DecidedV1.id(),
             key: key.clone(),
             value: Some(codecs::decided_value(of.to_be_bytes(), &row)),
-        }];
+        };
         if log {
             let place = |n| Place {
                 position: pos(n),
@@ -1247,9 +1247,19 @@ fn a_frame_logs_row_stays() {
                 accepted: place(6),
                 staged: None,
             };
-            updates.push(log_update(e, &row).unwrap());
+            apply(&mut engine, &[log_update(e, &row).unwrap()]);
         }
-        apply(&mut engine, &updates);
+        let counted = |engine: &ModelEngine| {
+            let view = engine.reader().snapshot().unwrap();
+            let pressure = trim_backpressure(&view, &[], &TrimLimits::default()).unwrap();
+            pressure.protocol_rows
+        };
+        let before = counted(&engine);
+        apply(&mut engine, &[moved]);
+        if log {
+            // No trim takes the row, so it doesn't hold up new work.
+            assert_eq!(counted(&engine), before);
+        }
         trim_to_completion(&mut engine, &TrimLimits::default());
         let (mut protocol, mut decided) = keys(&engine);
         assert!(
