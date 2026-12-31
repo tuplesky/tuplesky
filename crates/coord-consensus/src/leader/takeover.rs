@@ -19,6 +19,7 @@ use crate::phase::Phase;
 use crate::recovery::{SyncDecision, SyncEntry};
 use crate::rows::PayloadRecordV1;
 
+pub(super) mod layout;
 #[cfg(verus_keep_ghost)]
 pub mod proof;
 #[cfg(verus_keep_ghost)]
