@@ -18233,7 +18233,12 @@ fn the_report_with_the_log_comes_first() {
     domain.campaign(1, to);
     domain.sent.clear();
     domain.hears(1, 0, of_commands(to, 0, ballot(1, 0), 20));
-    domain.hears(1, 2, of_a_log(to, 2, ballot(3, 2), 12, 20));
+    // The log has one entry that its voter didn't execute.
+    let mut said = of_a_log(to, 2, ballot(3, 2), 12, 20);
+    if let ProtocolMessage::FrameLog(FrameMessage::Report { log: Some(log), .. }) = &mut said {
+        log.accepted.position = ExecutionPosition::new(21).unwrap();
+    }
+    domain.hears(1, 2, said);
     assert_eq!(domain.voter(1).take_frame_step(), None, "it is behind");
     domain.held.clear();
     for _ in 0..3 {
@@ -18245,6 +18250,25 @@ fn the_report_with_the_log_comes_first() {
     };
     let from: Vec<_> = reports.iter().map(|(from, _, _)| *from).collect();
     assert_eq!(from, [r(2), r(0)]);
+    // The machine takes them in this order, and is a candidate still. The other way
+    // around it would have a majority before it hears of the log, and give up.
+    for in_order in [true, false] {
+        let mut step = step.clone().unwrap();
+        if let FrameStep::Follow { reports, .. } = &mut step
+            && !in_order
+        {
+            reports.reverse();
+        }
+        let start = usize::try_from(step.start().get()).unwrap();
+        let past = domain.commands[start..20].iter();
+        let past = past.map(|(_, p)| LogEntry::Command(p.clone())).collect();
+        let mut crossing = Crossing::new(domain.voter(1), Limits::default(), step, past).unwrap();
+        let asks = !sent_to(&crossing.sends(), r(2)).is_empty();
+        assert_eq!(
+            asks, in_order,
+            "it asks the voter with the log for its entries"
+        );
+    }
 }
 
 /// A candidate that would lead by command heard of a log, and lacks how far another
