@@ -1830,7 +1830,14 @@ impl FrameLogStore {
     /// The voter executes through `n`.
     fn execute(&mut self, n: u64) {
         for n in self.executed + 1..=n {
-            self.store.application(n, vec![executed(&command_of(n), n)]);
+            let mut execution = executed(&command_of(n), n);
+            if n == 6 {
+                let at = ExecutionPosition::new(n).unwrap();
+                let digest = coord_storage::retry::decided_nothing_digest();
+                execution = coord_storage::retry::executed_update(&command_of(n), at, None, digest)
+                    .unwrap();
+            }
+            self.store.application(n, vec![execution]);
         }
         self.executed = n;
     }

@@ -1915,6 +1915,7 @@ fn what_is_being_fetched_is_not_dropped() {
     let part = FrameMessage::Part {
         log: place(&[1, 2, 3, 4]),
         after: start(),
+        decided: true,
         entries: [1, 2, 3, 4].map(command).to_vec(),
     };
     voter.hear(2, part);
