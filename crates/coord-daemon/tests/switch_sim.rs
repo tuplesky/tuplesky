@@ -1599,7 +1599,7 @@ impl Sim {
             return self.follow(to, Vec::new());
         }
         if let Some(crossing) = self.nodes[to].crossing.as_mut()
-            && Crossing::takes(&message)
+            && crossing.takes(&message)
         {
             crossing.hear(r(from), inc(), message);
             return self.follow(to, Vec::new());
