@@ -4,7 +4,9 @@
 # dropped after every kill (bins/coordd/tests/cli.rs,
 # voters_killed_mid_write_on_lazyfs_keep_every_answer_under_*).
 #
-# Builds LazyFS (github.com/dsrhaslab/lazyfs) at a pinned commit, mounts
+# Builds LazyFS (github.com/dsrhaslab/lazyfs) at a pinned commit, with a patch
+# that lets a process bind a socket on it: coordd's admin socket, through which
+# the test activates features, is beside its state. Mounts
 # three instances, keeps a reader on each one's completion FIFO, and runs
 # the two ignored tests against them. Needs FUSE 3 and sudo for apt and
 # /etc/fuse.conf (a GitHub runner has both).
@@ -80,6 +82,7 @@ trap cleanup EXIT
 
 git clone --quiet "$LAZYFS_REPO" "$work/src"
 git -C "$work/src" checkout --quiet "$LAZYFS_COMMIT"
+git -C "$work/src" apply "$repo/scripts/ci/lazyfs-sockets.patch"
 (cd "$work/src/libs/libpcache" && ./build.sh)
 (cd "$work/src/lazyfs" && ./build.sh)
 lazyfs=$work/src/lazyfs/build/lazyfs

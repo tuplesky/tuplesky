@@ -26,6 +26,7 @@ on:
     paths:
       - .github/workflows/lazyfs-kill.yml
       - scripts/ci/lazyfs_kill.sh
+      - scripts/ci/lazyfs-sockets.patch
 
 permissions:
   contents: read

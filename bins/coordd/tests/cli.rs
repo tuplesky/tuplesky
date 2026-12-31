@@ -8736,14 +8736,18 @@ async fn a_leader_that_sent_early_and_restarted_comes_back_following() {
 
 /// `coordctl`'s request to voter `n`'s admin socket (task-d99).
 async fn admin(dir: &Path, n: u8, line: &str) -> coordctl::admin::Answer {
-    let socket = dir.join(format!("n{n}")).join("admin.sock");
-    let line = line.to_owned();
+    let node = dir.join(format!("n{n}"));
+    asked(&node, line).await.expect("the node answered")
+}
+
+/// The same, of the voter in directory `node`, which may not be up yet.
+async fn asked(node: &Path, line: &str) -> std::io::Result<coordctl::admin::Answer> {
+    let (socket, line) = (node.join("admin.sock"), line.to_owned());
     tokio::task::spawn_blocking(move || {
         coordctl::admin::request(&socket, &line, std::time::Duration::from_secs(20))
     })
     .await
     .expect("the request ran")
-    .expect("the node answered")
 }
 
 /// Asks every voter to activate `feature` until the one that leads does. It is refused
@@ -8754,14 +8758,11 @@ async fn activate(cluster: &Cluster, said: &dyn Fn() -> String, feature: &str) {
         let mut answers = Vec::new();
         for config in &cluster.configs {
             let node = config.parent().expect("node dir");
-            let n = node.file_name().and_then(|n| n.to_str()).expect("n1 to n3");
-            let n = n[1..].parse().expect("a number");
-            let dir = node.parent().expect("the cluster's");
-            let answer = admin(dir, n, &format!("feature activate {feature}")).await;
-            if answer.ok {
-                return;
+            match asked(node, &format!("feature activate {feature}")).await {
+                Ok(answer) if answer.ok => return,
+                Ok(answer) => answers.push(answer.text),
+                Err(e) => answers.push(e.to_string()),
             }
-            answers.push(answer.text);
         }
         assert!(
             std::time::Instant::now() < deadline,
