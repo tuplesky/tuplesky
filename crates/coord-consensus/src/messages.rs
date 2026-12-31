@@ -125,7 +125,7 @@ impl CatchUpEntry {
     /// whole.
     pub fn admission(&self) -> Option<Digest32> {
         match &self.payload {
-            Some(payload) => Some(payload.admission_digest()),
+            Some(payload) => Some(crate::frames::wire::admission_of(payload)),
             None => self
                 .decided
                 .as_ref()

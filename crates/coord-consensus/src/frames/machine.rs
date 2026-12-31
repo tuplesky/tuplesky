@@ -775,6 +775,12 @@ impl Machine {
         self.names().get(at.checked_sub(self.gone())?)
     }
 
+    /// Whether its log has come to its configuration's end (rule 13), decided or not.
+    /// That is never dropped from memory, since what was executed last isn't.
+    pub fn is_ended(&self) -> bool {
+        self.log.is_ended()
+    }
+
     /// How many of the log's commands are decided: what it may execute.
     pub fn decided(&self) -> usize {
         self.log.decided()

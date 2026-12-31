@@ -37,6 +37,8 @@ pub enum Refusal {
     Differs,
     /// Its log has the command, under these admission facts or others.
     Known,
+    /// Its log has come to its configuration's end (rule 13).
+    Ended,
     /// Its journal does not have all of its log yet.
     NotDurable,
     /// The step is a leader's and it leads nothing, or a follower's and it
@@ -275,9 +277,25 @@ impl VoterLog {
         &self.log
     }
 
+    /// Whether its log, with the tail, has come to its configuration's end (rule 13).
+    /// The caller has to know that the log didn't drop that.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            r == super::proof::ended(self.known()),
+    ))]
+    pub fn is_ended(&self) -> bool {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self@.full() =~= self.log@);
+        }
+        self.log.is_ended()
+    }
+
     /// Rules 1 and 2: the leader of `ballot` puts a command at the end of its
-    /// log. Returns where it stands. The caller has to know that the log didn't drop
-    /// the command.
+    /// log. Returns where it stands. The caller has to know that the log dropped neither
+    /// the command nor the configuration's end.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
@@ -289,6 +307,7 @@ impl VoterLog {
                     &&& old(self)@.follows(*ballot)
                     &&& old(self)@.leads
                     &&& !super::proof::has(old(self).known(), entry.command)
+                    &&& !super::proof::ended(old(self).known())
                     &&& final(self)@ == old(self)@.proposed(entry)
                     &&& end == final(self)@.acc.len()
                 },
@@ -308,6 +327,9 @@ impl VoterLog {
         }
         if self.log.has(&entry.command) {
             return Err(Refusal::Known);
+        }
+        if self.log.is_ended() {
+            return Err(Refusal::Ended);
         }
         if self.log.len() == usize::MAX {
             return Err(Refusal::Gap);
@@ -474,8 +496,9 @@ impl VoterLog {
     }
 
     /// Rule 5: a fast-set follower of `ballot` takes a command before its
-    /// frame. The caller has to know that the log didn't drop the command. Returns its
-    /// vote: where the command stands, and the digest there.
+    /// frame. The caller has to know that the log dropped neither the command nor the
+    /// configuration's end. Returns its vote: where the command stands, and the digest
+    /// there.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
@@ -487,6 +510,7 @@ impl VoterLog {
                     &&& old(self)@.follows(*ballot)
                     &&& !old(self)@.leads
                     &&& !super::proof::has(old(self).known(), entry.command)
+                    &&& !super::proof::ended(old(self).known())
                     &&& final(self)@ == old(self)@.pre_accepted(entry)
                     &&& end == final(self)@.full().len()
                     &&& digest == super::proof::through(old(self).root(), old(self)@.full().push(entry))
@@ -511,6 +535,9 @@ impl VoterLog {
         }
         if self.log.has(&entry.command) {
             return Err(Refusal::Known);
+        }
+        if self.log.is_ended() {
+            return Err(Refusal::Ended);
         }
         if self.log.len() == usize::MAX {
             return Err(Refusal::Gap);
