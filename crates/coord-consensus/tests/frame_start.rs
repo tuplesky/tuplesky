@@ -9,16 +9,18 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use coord_consensus::CountedStore;
-use coord_consensus::frames::machine::{Batch, Domain, Limits, Machine, Say, Send, Turn};
+use coord_consensus::frames::machine::{Batch, Domain, Fault, Limits, Machine, Say, Send, Turn};
 use coord_consensus::frames::replica::start_of;
 use coord_consensus::frames::rows::{
-    ENTRIES_TAG, decode_entries, decode_log, entries_position, log_key, restore, staged_position,
+    ENTRIES_TAG, LogRowV1, Restored, decode_entries, decode_log, entries_position, log_key,
+    restore, staged_position,
 };
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, Place};
 use coord_consensus::rows::{
     PayloadRecordV1, PromiseRecordV1, decode_promise, promise_key, promise_update,
 };
 use coord_types::RetryKey;
+use coord_types::identity::Digest32;
 use coord_types::ids::{
     Ballot, ClientInstanceId, ClusterId, ConfigurationEpoch, DomainId, ExecutionPosition,
     ReplicaId, ReplicaIncarnation, RequestSequence, SessionId, StoreInstanceId,
@@ -134,6 +136,9 @@ struct Voter {
     /// It is in a frame ballot, or on its way to one.
     machine: Option<Machine>,
     batches: VecDeque<Batch>,
+    /// What its disk came to say that it accepted at a frame ballot, and isn't
+    /// counted yet.
+    voted: Vec<(Ballot, usize, Vec<LogEntry>)>,
     /// The per-command ballot that it leads, with its order.
     leads: Option<(Ballot, Vec<LogEntry>)>,
     /// A candidate that isn't in a frame ballot, with what it heard.
@@ -159,6 +164,7 @@ impl Voter {
                 None => self.disk.remove(&update.key),
             };
         }
+        self.voted.extend(accepted(&self.disk));
         Some(batch.id)
     }
 
@@ -185,6 +191,8 @@ struct Counts {
     caught_up: usize,
     refused: usize,
     restarted: usize,
+    /// Decided on disk before a machine knew.
+    unheard: usize,
 }
 
 struct Sim {
@@ -193,6 +201,9 @@ struct Sim {
     /// How much of a per-command ballot's order each voter accepted there, by its
     /// number: no two ballots here have one.
     votes: BTreeMap<u64, Vec<usize>>,
+    /// What each voter's disk had accepted at each frame ballot, and where its log
+    /// starts.
+    frame_votes: BTreeMap<u64, (usize, BTreeMap<usize, Vec<LogEntry>>)>,
     /// The order of each per-command ballot, as its leader made it.
     orders: BTreeMap<u64, Vec<LogEntry>>,
     decided: Vec<LogEntry>,
@@ -231,6 +242,7 @@ impl Sim {
                     executed: log[..rng.below(accepted.min(decided) + 1)].to_vec(),
                     machine: None,
                     batches: VecDeque::new(),
+                    voted: Vec::new(),
                     leads: (v == 0).then(|| (first, log.clone())),
                     stands: None,
                 };
@@ -242,6 +254,7 @@ impl Sim {
             voters,
             links: BTreeMap::new(),
             votes: BTreeMap::from([(first.number, votes)]),
+            frame_votes: BTreeMap::new(),
             orders: BTreeMap::from([(first.number, log)]),
             decided: Vec::new(),
             next_command: 13,
@@ -295,6 +308,38 @@ impl Sim {
         let log = self.orders[&at.number][..end].to_vec();
         self.decide(&log);
         end
+    }
+
+    /// What a majority's disks have accepted at one frame ballot is decided, whether
+    /// or not anybody learns that: an acknowledgement can be lost, and its voter with
+    /// it (rule 6).
+    fn count_votes(&mut self) {
+        for v in 0..self.voters.len() {
+            for (ballot, start, log) in std::mem::take(&mut self.voters[v].voted) {
+                let votes = self.frame_votes.entry(ballot.number);
+                let (from, votes) = votes.or_insert_with(|| (start, BTreeMap::new()));
+                assert_eq!(*from, start, "seed {}: two starts", self.seed);
+                let had = votes.entry(v).or_default();
+                if log.len() <= had.len() {
+                    continue;
+                }
+                *had = log;
+                let mut logs: Vec<_> = votes.values().collect();
+                logs.sort_unstable_by_key(|log| std::cmp::Reverse(log.len()));
+                let Some(least) = logs.get(self.voters.len() / 2) else {
+                    continue;
+                };
+                for log in &logs[..self.voters.len() / 2] {
+                    assert_eq!(log[..least.len()], least[..], "seed {}", self.seed);
+                }
+                let least = (*least).clone();
+                assert!(self.decided.len() >= start, "seed {}", self.seed);
+                let mut log = self.decided[..start].to_vec();
+                log.extend(least);
+                self.counts.unheard += usize::from(log.len() > self.decided.len());
+                self.decide(&log);
+            }
+        }
     }
 
     fn end_turn(&mut self, v: usize) {
@@ -752,6 +797,7 @@ impl Sim {
             _ if self.rng.below(2) == 0 => self.crash(v),
             _ => {}
         }
+        self.count_votes();
     }
 
     /// No store has a row of a log that its voter left.
@@ -798,22 +844,21 @@ impl Sim {
                         self.work(v);
                     }
                     self.work(v);
+                    self.count_votes();
                 }
                 self.propose(leader);
             }
             let all = self.decided.len();
-            let done = self
-                .voters
-                .iter()
-                .all(|x| x.in_frames() && x.executed.len() + 3 >= all);
-            if done
-                && self.voters[leader]
-                    .machine
-                    .as_ref()
-                    .unwrap()
-                    .leads()
-                    .is_some()
-            {
+            let machine = self.voters[leader].machine.as_ref();
+            let done = machine.and_then(Machine::leads).is_some_and(|ballot| {
+                self.voters.iter().all(|x| {
+                    let there = |m: &Machine| m.label() == ballot && m.promised() == ballot;
+                    x.in_frames()
+                        && x.machine.as_ref().is_some_and(there)
+                        && x.executed.len() + 3 >= all
+                })
+            });
+            if done {
                 let once: BTreeSet<_> = self.decided.iter().map(|e| e.entry().command).collect();
                 assert_eq!(once.len(), all, "seed {}: a command twice", self.seed);
                 self.nothing_is_left();
@@ -835,36 +880,47 @@ fn names(disk: &Rows) -> Vec<(ExecutionPosition, usize, Option<Ballot>)> {
     .collect()
 }
 
+/// The frame ballot that a store is in, where its log starts, and what it accepted
+/// there.
+fn accepted(disk: &Rows) -> Option<(Ballot, usize, Vec<LogEntry>)> {
+    let synced = decode_promise(&disk[&promise_key(epoch())]).unwrap().synced;
+    let (row, restored) = log_of(disk).filter(|(row, _)| row.label == synced)?;
+    let mut log = restored.entries;
+    log.truncate(restored.accepted);
+    let start = usize::try_from(row.start.position.get()).unwrap();
+    Some((row.label, start, log))
+}
+
+/// Its log row, and the log.
+fn log_of(disk: &Rows) -> Option<(LogRowV1, Restored)> {
+    let row = decode_log(disk.get(&log_key(epoch()))?).unwrap();
+    let rows = disk.iter().filter(|(key, _)| key[8] == ENTRIES_TAG);
+    let rows = rows.map(|(key, value)| {
+        let after = entries_position(key).unwrap();
+        (after, decode_entries(value).unwrap())
+    });
+    let parts = disk.iter().filter_map(|(key, value)| {
+        let (ballot, after) = staged_position(key)?;
+        (ballot == row.label).then(|| (after, decode_entries(value).unwrap()))
+    });
+    let restored = restore(&row, rows, parts).unwrap();
+    Some((row, restored))
+}
+
 fn staged(disk: &Rows) -> Vec<(Ballot, ExecutionPosition)> {
     disk.keys().filter_map(|key| staged_position(key)).collect()
 }
 
 fn boot(v: usize, n: usize, disk: &Rows, executed: &[LogEntry], limits: Limits) -> Option<Machine> {
     let promise = decode_promise(&disk[&promise_key(epoch())]).unwrap();
-    let row = decode_log(disk.get(&log_key(epoch()))?).unwrap();
-    if row.label != promise.synced {
-        return None;
-    }
-    let rows = {
-        disk.iter()
-            .filter(|(key, _)| key[8] == ENTRIES_TAG)
-            .map(|(key, value)| {
-                (
-                    entries_position(key).unwrap(),
-                    decode_entries(value).unwrap(),
-                )
-            })
-    };
-    let parts = disk.iter().filter_map(|(key, value)| {
-        let (ballot, after) = staged_position(key)?;
-        (ballot == row.label).then(|| (after, decode_entries(value).unwrap()))
-    });
-    let restored = restore(&row, rows, parts).unwrap();
+    let (row, restored) = log_of(disk).filter(|(row, _)| row.label == promise.synced)?;
     let domain = domain(v, n, row.start, limits);
     // On its way to another log it may have executed what this one doesn't have.
     let start = usize::try_from(row.start.position.get()).unwrap();
     let both = executed[start..].iter().zip(&restored.entries);
-    let executed = start + both.take_while(|(a, b)| a == b).count();
+    let agreed = start + both.take_while(|(a, b)| a == b).count();
+    assert!(agreed == executed.len() || above(promise.promised, row.label));
+    let executed = agreed;
     let state = format!(
         "{v}: promise {promise:?} log {row:?} executed {executed} rows {:?} staged {:?}",
         names(disk),
@@ -906,8 +962,10 @@ fn a_running_domain_goes_over_to_frames() {
         all.caught_up += of.caught_up;
         all.refused += of.refused;
         all.restarted += of.restarted;
+        all.unheard += of.unheard;
     }
     println!("{all:?}");
+    assert!(all.unheard > 0);
     assert!(all.past_the_start > 0 && all.stood > 0 && all.back > 0 && all.interrupted > 0);
 }
 
@@ -967,6 +1025,62 @@ fn on_its_way(v: usize, past: Vec<LogEntry>) -> Machine {
     Machine::cross(small(v), label, promised, past, [], []).unwrap()
 }
 
+/// Two logs that start at different positions have different digests at one position,
+/// with the same commands before it. The frontier of the ballot that a voter left can
+/// come after its step, and that of a newer one before its Sync (Astra on #506).
+#[test]
+fn a_frontier_of_a_log_that_starts_elsewhere_is_passed_over() {
+    let (old, new) = (ballot(2, 0), ballot(3, 1));
+    let place = |from: usize, last: u64| start(from).after(&[command(last)]).unwrap();
+    // It executed command 4, and is in a log that starts before it, or after.
+    for (from, past) in [(4, vec![]), (3, vec![command(4)])] {
+        let mut machine = Machine::cross(
+            domain(2, 3, start(from), Limits::default()),
+            ballot(1, 0),
+            new,
+            past,
+            [],
+            [],
+        )
+        .unwrap();
+        let sync = FrameMessage::Sync {
+            ballot: new,
+            start: start(from),
+            source: ballot(1, 0),
+            through: if from == 4 { start(4) } else { place(3, 4) },
+            counted: BTreeMap::new(),
+        };
+        machine.receive(replica(1), incarnation(), Say::Frame(sync));
+        say(&mut machine);
+        assert_eq!(machine.label(), new);
+        let (ballot, start, through) = if from == 4 {
+            (old, position(3), place(3, 4))
+        } else {
+            (ballot(4, 0), position(4), start(4))
+        };
+        let far = FrameMessage::Decided {
+            ballot,
+            start,
+            through,
+        };
+        machine.receive(replica(0), incarnation(), Say::Frame(far));
+        assert!(!say(&mut machine).iter().any(|_| true));
+        assert_eq!(machine.fault(), None, "from {from}");
+        // Of a log that starts where its own does, one that denies what it knows to
+        // be decided still stops it.
+        let denies = FrameMessage::Decided {
+            ballot,
+            start: position(from),
+            through: Place {
+                digest: Digest32([7; 32]),
+                ..machine.start()
+            },
+        };
+        machine.receive(replica(0), incarnation(), Say::Frame(denies));
+        assert_eq!(machine.fault(), Some(&Fault::Decided), "from {from}");
+    }
+}
+
 /// Only its candidate binds a first ballot, once, and with nothing executed past
 /// the start.
 #[test]
@@ -979,6 +1093,11 @@ fn a_first_ballot_is_its_candidates() {
     assert!(bind(&mut machine) && !bind(&mut machine) && !machine.is_crossing());
     say(&mut machine);
     assert_eq!(machine.leads(), Some(ballot(2, 0)));
+    // Those would be its log still.
+    let left = |of| [(of, position(3))];
+    let cross =
+        |staged| Machine::cross(small(0), ballot(1, 0), ballot(2, 0), vec![], [], staged).is_ok();
+    assert!(cross(left(ballot(0, 1))) && !cross(left(ballot(1, 0))));
     let not_above = Machine::cross(small(0), ballot(2, 0), ballot(2, 0), vec![], [], []);
     assert!(not_above.is_err());
 }

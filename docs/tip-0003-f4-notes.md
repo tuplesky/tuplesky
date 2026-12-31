@@ -96,13 +96,22 @@ installs or binds the ballot (`Machine::bind_first`), and one batch has that who
 - **A fetch begins again with each new leader.** A voter that is far behind needs one that
   stays for as long as the log takes to come. The simulator's runs end with such a leader.
 
+- **A frontier says where its log starts.** Digests of two logs that start at different
+  positions differ, whatever is in them. A `Decided` of the ballot that a voter left, or of
+  a newer one whose Sync it hasn't heard, so seemed to deny what the voter executed, and
+  stopped it (found in review of #506). It costs a few bytes at
+  most, and no released build reads this message yet.
+
 `tests/frame_start.rs` runs real frame machines beside voters in per-command ballots,
 which are the model's and not the code's: all commands conflict there, so what such a
 voter accepted is a log. Candidates of both kinds stand, links lose messages, and a voter
 crashes with any part of its batches written. 45,000 seeds held on 2026-12-31, 1,000 of
 them run with the tests. Four deliberate mistakes are caught: rows of the old log that
 stay, a past without rows, a promise on the way, and a newer label passed over. The last
-one only by its own test, since voters that executed past the wrong log refuse it.
+one only by its own test, since voters that executed past the wrong log refuse it. What a
+majority's disks accepted at one ballot counts as decided there, also if no machine learns
+it. A candidate that loses the selection's last command is so caught at the second seed, and
+by what machines had learned only at the 815th.
 
 ## The candidate
 

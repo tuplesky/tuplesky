@@ -850,6 +850,7 @@ fn a_voter_whose_decisions_differ_stops() {
     let start = w.voters[1].node().machine().executed_through();
     let message = ProtocolMessage::FrameLog(FrameMessage::Decided {
         ballot: ballot(),
+        start: log_start(&w, 1),
         through: Place {
             position: start,
             digest: Digest32([9; 32]),
@@ -862,6 +863,14 @@ fn a_voter_whose_decisions_differ_stops() {
         .and_then(|_| voter.flush());
     let error = stopped.expect_err("it stops").to_string();
     assert!(error.contains("Decided"), "{error}");
+}
+
+/// Where the voter's log starts.
+fn log_start(w: &Cluster, i: usize) -> coord_types::ids::ExecutionPosition {
+    match w.voters[i].node().machine() {
+        Machine::Frame(replica) => replica.machine().start().position,
+        _ => unreachable!(),
+    }
 }
 
 /// A voter that has to stop executes nothing more, though its turn had come.
@@ -888,9 +897,11 @@ fn a_voter_that_stops_executes_nothing() {
         w.carry(1, out);
         while w.deliver() {}
     }
+    let from_there = log_start(&w, 1);
     let voter = &mut w.voters[1];
     let bad = ProtocolMessage::FrameLog(FrameMessage::Decided {
         ballot: ballot(),
+        start: from_there,
         through: Place {
             position: start,
             digest: Digest32([9; 32]),
