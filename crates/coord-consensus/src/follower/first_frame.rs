@@ -7,11 +7,13 @@
 //! by today's rules, and lays the selection out as the log of the first frame
 //! ballot. It binds neither itself: whoever runs it takes the step
 //! ([`Follower::take_frame_step`]) and makes the frame machine.
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use coord_core::effect::{BootId, Effect, PeerId};
-use coord_core::outbox::PendingSend;
+use coord_core::effect::{BootId, Effect, PeerId, PersistBatch, StoreUpdate};
+use coord_core::outbox::{Outbox, PendingSend};
+use coord_store_api::registry::Collection;
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ExecutionPosition, LocalJournalSeq, ReplicaId, ReplicaIncarnation};
@@ -19,8 +21,9 @@ use coord_types::ids::{Ballot, ExecutionPosition, LocalJournalSeq, ReplicaId, Re
 use super::{Follower, FollowerRejection};
 use crate::campaign::Campaign;
 use crate::commands::{CommandTable, NOTHING_ADMISSION};
-use crate::frames::machine::Limits;
-use crate::frames::replica::ReplicaConfig;
+use crate::frames::machine::{BATCH_UPDATES, Limits};
+use crate::frames::replica::{Replica, ReplicaConfig};
+use crate::frames::rows::{entries_key, log_key};
 use crate::frames::voter::is_above;
 use crate::frames::wire::{FrameMessage, LogEntry, Place};
 use crate::leader::{NoLayout, first_log};
@@ -117,6 +120,12 @@ pub(super) struct FrameStart {
     /// The Sync of the frame ballot that it promised, until it has executed to that
     /// log's start.
     sync: Option<FrameStep>,
+    /// The voter that it was in the frame ballot of its label, whose log it reports
+    /// until it installs another ballot.
+    parked: Option<Box<Replica>>,
+    /// Rows of a frame log that it left before it started, in the order in which
+    /// they go.
+    left: Vec<Vec<u8>>,
 }
 
 impl FrameStart {
@@ -191,6 +200,89 @@ impl Follower {
         self.first_frame.sync.take()
     }
 
+    /// Takes the place of `replica`, a voter in a frame ballot that has to install
+    /// one by command or one whose log starts elsewhere ([`Replica::steps_aside`]).
+    /// This follower was made from that voter's store. It has its label and its
+    /// promise, reports its log and serves the log's parts until it installs another
+    /// ballot. It doesn't campaign: a voter that restarts here is that voter again,
+    /// and that one can.
+    ///
+    /// # Errors
+    ///
+    /// It gives the replica back if this is not the voter that it was.
+    pub fn take_place(&mut self, mut replica: Box<Replica>) -> Result<(), Box<Replica>> {
+        let same = self.boot.is_none()
+            && self.ballots.synced() == replica.machine().label()
+            && self.ballots.promised() == replica.promised()
+            && self.learner.executed_through() >= replica.executed_through();
+        let Some((boot, alloc)) = same.then(|| replica.hand_over()).flatten() else {
+            return Err(replica);
+        };
+        self.boot = Some(boot);
+        self.alloc = Some(alloc);
+        self.outbox = Some(Outbox::new(boot));
+        self.first_frame.parked = Some(replica);
+        Ok(())
+    }
+
+    /// Hears what the voter in whose place it is heard and couldn't take.
+    pub fn hear(&mut self, from: PeerId, message: &ProtocolMessage) -> Vec<Effect> {
+        self.on_peer(from, &message.encode())
+    }
+
+    /// The rows of a frame log that it left before it started, in the order in which
+    /// they go ([`Follower::drop_parked`]).
+    pub fn set_left_rows(&mut self, keys: Vec<Vec<u8>>) {
+        self.first_frame.left = keys;
+    }
+
+    /// Whether it still has the log of a frame ballot that it was in.
+    pub const fn is_parked(&self) -> bool {
+        self.first_frame.parked.is_some()
+    }
+
+    /// Once it installed another ballot, by command, that log goes: a batch deletes
+    /// its rows, after the one that has the new label. Its driver asks after each
+    /// step. The step into a frame ballot takes the rows with it.
+    pub fn drop_parked(&mut self) -> Vec<Effect> {
+        let synced = self.ballots.synced();
+        let parked = &mut self.first_frame.parked;
+        if let Some(parked) = parked.take_if(|p| p.machine().label() != synced) {
+            let epoch = self.config.identity.epoch;
+            // The log row goes last. While it is there a restart finds the others by
+            // it, and its label says that they are of a ballot that this voter left.
+            let rows = parked.machine().entries_rows();
+            let rows = rows.map(|(after, ..)| entries_key(epoch, after));
+            self.first_frame.left = rows.chain([log_key(epoch)]).collect();
+        }
+        let Some(alloc) = self.alloc.as_mut() else {
+            return Vec::new();
+        };
+        let keys = core::mem::take(&mut self.first_frame.left);
+        let batch = |keys: &[Vec<u8>]| {
+            Effect::Persist(PersistBatch {
+                barrier: alloc.allocate(),
+                base: None,
+                updates: keys
+                    .iter()
+                    .map(|key| StoreUpdate {
+                        collection: Collection::ProtocolV1.id(),
+                        key: key.clone(),
+                        value: None,
+                    })
+                    .collect(),
+            })
+        };
+        keys.chunks(BATCH_UPDATES).map(batch).collect()
+    }
+
+    /// The entries rows of the log that it left, which a step into another log has
+    /// to replace.
+    pub(crate) fn parked_rows(&self) -> Vec<(ExecutionPosition, usize, Option<Ballot>)> {
+        let parked = self.first_frame.parked.as_ref();
+        parked.map_or_else(Vec::new, |p| p.machine().entries_rows().collect())
+    }
+
     /// The Sync of a frame ballot that it holds until it has executed enough.
     pub const fn held_frame_sync(&self) -> Option<&FrameStep> {
         self.first_frame.sync.as_ref()
@@ -226,7 +318,10 @@ impl Follower {
             }
             let record = self.table.record(command);
             let record = record.or_else(|| self.history.ledger.record(command));
-            record.and_then(|r| r.payload)
+            let parked = self.first_frame.parked.as_ref();
+            record
+                .and_then(|r| r.payload)
+                .or_else(|| parked?.admission(command))
         };
         let commands = self.table.executed_commands();
         commands.map(|c| (*c, admission(c))).collect()
@@ -265,8 +360,18 @@ impl Follower {
 
     /// Say to the candidate `to` how far this replica executed.
     pub(super) fn tell_executed(&mut self, to: PeerId, ballot: Ballot) {
-        let Some(boot) = self.boot.filter(|_| self.first_frame.tells) else {
+        let tells = self.first_frame.tells || self.is_parked();
+        let Some(boot) = self.boot.filter(|_| tells) else {
             return;
+        };
+        let log = match self.first_frame.parked.as_ref() {
+            // Its label is a frame ballot, so without the log it would say that
+            // nothing of that ballot is here.
+            Some(parked) => match parked.machine().log_report() {
+                Some(log) => Some(log),
+                None => return,
+            },
+            None => None,
         };
         let report = FrameMessage::Report {
             ballot,
@@ -274,7 +379,7 @@ impl Follower {
             store: self.ballots.identity().store,
             label: self.ballots.synced(),
             executed: self.learner.executed_through(),
-            log: None,
+            log,
         };
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
         let send = PendingSend {
@@ -288,8 +393,12 @@ impl Follower {
 
     /// What a voter says of frame ballots: its report beside its pages, or its Sync.
     pub(super) fn on_frame_message(&mut self, from: PeerId, message: FrameMessage) -> Vec<Effect> {
-        if matches!(message, FrameMessage::Sync { .. }) {
-            return self.on_frame_sync(from, message);
+        match message {
+            FrameMessage::Sync { .. } => return self.on_frame_sync(from, message),
+            FrameMessage::PartRequest { after, log } => {
+                return self.answer_part(from, after, log);
+            }
+            _ => {}
         }
         let FrameMessage::Report {
             ballot,
@@ -337,6 +446,24 @@ impl Follower {
         let mut effects = self.advance_campaign();
         effects.extend(self.pull_for_first_frame());
         effects
+    }
+
+    /// A candidate goes by the log that this voter was in, and asks for its parts.
+    fn answer_part(&mut self, to: PeerId, after: ExecutionPosition, log: Place) -> Vec<Effect> {
+        let parked = self.first_frame.parked.as_ref();
+        let part = parked.and_then(|p| p.machine().part(after, log));
+        let (Some(part), Some(boot)) = (part, self.boot) else {
+            return Vec::new();
+        };
+        let ballot = self.ballots.promised();
+        let send = PendingSend {
+            context: self.ballots.context(boot, ballot, LocalJournalSeq::ZERO),
+            requires: Vec::new(),
+            to,
+            frame: ProtocolMessage::FrameLog(part).encode(),
+        };
+        publish_all(self.outbox.as_mut(), [send]);
+        self.release()
     }
 
     /// A frame ballot's Sync, which its leader says again until it is acknowledged.

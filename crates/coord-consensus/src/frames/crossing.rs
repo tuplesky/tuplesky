@@ -50,13 +50,14 @@ impl Crossing {
         let config = follower.as_replica(step.start(), limits);
         let (boot, config) = config.ok_or(NotAVoter::State)?;
         let incarnation = config.identity.incarnation;
-        // The store has no rows of a frame log: this voter comes from ballots without.
+        // The rows of a log that it left, if it came from another frame ballot.
+        let rows = follower.parked_rows();
         let machine = Machine::cross(
             domain(&config),
             ballots.synced(),
             step.ballot(),
             past,
-            [],
+            rows,
             [],
         )?;
         let mut replica = Box::new(Replica::over(config, machine, count)?);

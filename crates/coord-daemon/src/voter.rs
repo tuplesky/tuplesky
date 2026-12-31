@@ -495,6 +495,15 @@ impl<P: Persistence> Voter<P> {
         if self.leads() {
             return Ok(None);
         }
+        if self.node.is_parked() {
+            // It has a log that it can't campaign with as it is. Started again, it is
+            // the voter of that log, which can.
+            return Err(DriveError::Engine(
+                "a voter that left a frame ballot has no leader to follow: it has to \
+                 start again in that ballot to campaign"
+                    .into(),
+            ));
+        }
         // Above the fence as well: after a promise that did not become
         // durable the voter is back below the ballot its store is fenced
         // at, and the successor of what it holds and has promised can be

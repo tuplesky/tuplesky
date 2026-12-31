@@ -2335,6 +2335,21 @@ fn chained_voter_at(
     held: usize,
     executed: usize,
 ) -> Follower {
+    let mut f = chained_rows(phase, me, (b, b), commands, held, executed);
+    f.step(boot_event(me));
+    f
+}
+
+/// The same from its store alone, before it starts. It promised the first ballot
+/// and is in the second.
+fn chained_rows(
+    phase: Phase,
+    me: u8,
+    (promised, b): (Ballot, Ballot),
+    commands: &[(CommandId, coord_consensus::PayloadRecordV1)],
+    held: usize,
+    executed: usize,
+) -> Follower {
     let record = |i: usize| {
         let mut record = chained_record(commands, i);
         if i > executed {
@@ -2343,7 +2358,7 @@ fn chained_voter_at(
         (commands[i - 1].0, record)
     };
     let pos = |n: u64| ExecutionPosition::new(n).unwrap();
-    let mut f = Follower::recover_with_syncs(
+    Follower::recover_with_syncs(
         FollowerConfig {
             identity: identity(me),
             quorum: quorum(b),
@@ -2352,7 +2367,7 @@ fn chained_voter_at(
             capacity: 32,
         },
         Some(coord_consensus::PromiseRecordV1 {
-            promised: b,
+            promised,
             synced: b,
         }),
         None,
@@ -2374,9 +2389,7 @@ fn chained_voter_at(
     .restore_execution(
         pos(executed as u64),
         commands[..executed].iter().map(|(c, _)| *c),
-    );
-    f.step(boot_event(me));
-    f
+    )
 }
 
 fn pulled_past_the_window() -> PulledPastTheWindow {
@@ -17333,6 +17346,10 @@ struct Chained {
     /// On their way there, and there.
     crossings: Vec<Option<Crossing>>,
     frames: Vec<Option<Box<Replica>>>,
+    /// Those that no Sync reaches.
+    lost_syncs: Vec<u8>,
+    /// Catch-up requests that are not answered.
+    lost_pulls: bool,
     /// Parts of a frame log that are not answered.
     lost_parts: bool,
     /// Each voter's rows as it wrote them, a deletion as `None`.
@@ -17372,6 +17389,8 @@ impl Chained {
             goes_on: false,
             crossings: (0..3).map(|_| None).collect(),
             frames: (0..3).map(|_| None).collect(),
+            lost_syncs: Vec::new(),
+            lost_pulls: false,
             lost_parts: false,
             rows: vec![BTreeMap::new(); 3],
             barriers: [0; 3],
@@ -17445,6 +17464,10 @@ impl Chained {
             self.take(i, more);
         }
         if self.goes_on && self.frames[usize::from(i)].is_none() {
+            let left = self.voter(i).drop_parked();
+            if !left.is_empty() {
+                self.take(i, left);
+            }
             self.go_on(i);
         }
     }
@@ -17519,6 +17542,26 @@ impl Chained {
         }
     }
 
+    /// What its driver does with one that has to leave its log: it makes a voter by
+    /// command of its store, which keeps the log.
+    fn go_back(&mut self, i: u8) {
+        let at = usize::from(i);
+        let Some((from, sync)) = self.frames[at].as_mut().and_then(|f| f.steps_aside()) else {
+            return;
+        };
+        let frame = self.frames[at].take().unwrap();
+        let executed = usize::try_from(frame.executed_through().get()).unwrap();
+        let ballots = (frame.promised(), frame.machine().label());
+        let phase = Phase::Commit;
+        let mut f = chained_rows(phase, i, ballots, &self.commands, executed, executed);
+        f.set_frame_reports(true);
+        f.set_leads_by_frame(true);
+        f.take_place(frame).unwrap();
+        self.voters[at] = Some(f);
+        let effects = self.voter(i).hear(from, &sync);
+        self.take(i, effects);
+    }
+
     /// How far a voter executed, if it runs.
     fn executed(&self, i: u8) -> Option<ExecutionPosition> {
         let i = usize::from(i);
@@ -17559,7 +17602,12 @@ impl Chained {
                 message,
                 ProtocolMessage::FrameLog(FrameMessage::PartRequest { .. })
             );
+            let sync = matches!(
+                message,
+                ProtocolMessage::Sync(_) | ProtocolMessage::FrameLog(FrameMessage::Sync { .. })
+            );
             if self.executed(to).is_none()
+                || sync && self.lost_syncs.contains(&to)
                 || page && self.lost_pages.contains(&from)
                 || part && self.lost_parts
                 || self.cut_off.contains(&from)
@@ -17568,6 +17616,9 @@ impl Chained {
                 continue;
             }
             if let ProtocolMessage::CatchUpRequest { ballot, after } = message {
+                if self.lost_pulls {
+                    continue;
+                }
                 self.pages += 1;
                 let page = self.page(to, ballot, after);
                 self.sent.extend(page.map(|page| (to, from, page)));
@@ -17577,6 +17628,7 @@ impl Chained {
             if self.frames[at].is_some() {
                 let effects = self.frame(to).step(peer_event(r(from), message));
                 self.take(to, effects);
+                self.go_back(to);
             } else if let Some(crossing) = &mut self.crossings[at]
                 && Crossing::takes(&message)
             {
@@ -17936,6 +17988,156 @@ fn a_candidate_by_command_comes_to_lead_the_log() {
     domain.submit(0, 24);
     domain.tick(0);
     domain.all_follow(0, ballot(3, 0), 20, 24);
+}
+
+/// Voter 1 bound a frame ballot, whose log starts at 12, and its Sync reached
+/// nobody. Its log has command 21 too, which no other voter has.
+fn a_log_that_one_voter_has(executed: usize) -> Chained {
+    let mut domain = Chained::going_on([(20, executed), (20, 12), (20, 12)]);
+    domain.cut_off = vec![0];
+    domain.lost_syncs = vec![2];
+    domain.campaign(1, ballot(2, 1));
+    domain.run();
+    assert!(domain.frame(1).leads());
+    assert_eq!(domain.frame(1).machine().start().position.get(), 12);
+    domain.cut_off = vec![1];
+    domain.submit(1, 21);
+    domain
+}
+
+/// Voter 2 then bound another, whose log starts at 20: voter 0 had executed so far.
+/// Voter 1 alone hears of it, and nothing after that. It has left its ballot and is
+/// in no other.
+fn a_voter_that_left_its_log() -> Chained {
+    let mut domain = a_log_that_one_voter_has(20);
+    domain.lost_syncs = vec![0];
+    domain.campaign(2, ballot(3, 2));
+    domain.run();
+    for _ in 0..3 {
+        domain.tick(2);
+    }
+    assert!(domain.frame(2).leads());
+    assert_eq!(domain.frame(2).machine().start().position.get(), 20);
+    domain.cut_off = vec![0];
+    domain.frame(2).tick();
+    let effects = domain.frame(2).sends();
+    domain.take(2, effects);
+    domain.lost_pulls = true;
+    domain.run();
+    domain.lost_pulls = false;
+    domain.cut_off = vec![2];
+    assert!(domain.voter(1).is_parked());
+    assert_eq!(domain.voter(1).ballots().promised(), ballot(3, 2));
+    assert_eq!(domain.voter(1).ballots().synced(), ballot(2, 1));
+    domain
+}
+
+/// Neither of a majority is in the later ballot, so the newest label there is the one
+/// that one of them left. The candidate goes by that log, and has it from who left
+/// it. That one then comes to the new ballot from its old rows, and so does the
+/// leader of the later one, whose log starts further on.
+#[test]
+fn a_voter_that_left_its_log_still_reports_it() {
+    for lost in [false, true] {
+        let mut domain = a_voter_that_left_its_log();
+        domain.lost_syncs.clear();
+        domain.campaign(0, ballot(4, 0));
+        if lost {
+            // Its report is lost, and the candidate asks again.
+            while let Some((from, to, message)) = domain.sent.pop_front() {
+                let report = matches!(
+                    message,
+                    ProtocolMessage::FrameLog(FrameMessage::Report { .. })
+                );
+                if from == 1 && report {
+                    break;
+                }
+                let effects = match to {
+                    0..=1 => domain.voter(to).step(peer_event(r(from), message)),
+                    _ => continue,
+                };
+                domain.take(to, effects);
+            }
+        }
+        domain.run();
+        for _ in 0..4 {
+            domain.tick(0);
+        }
+        assert!(
+            domain.frames[0].is_some(),
+            "{:?}",
+            domain.voter(0).take_rejections()
+        );
+        assert!(domain.frame(0).leads());
+        domain.cut_off.clear();
+        for _ in 0..4 {
+            domain.tick(0);
+        }
+        domain.all_follow(0, ballot(4, 0), 12, 21);
+        domain.submit(0, 22);
+        domain.tick(0);
+        domain.all_follow(0, ballot(4, 0), 12, 22);
+    }
+}
+
+/// It can't campaign as it is: today's report has nothing of its log.
+#[test]
+fn a_voter_that_left_its_log_does_not_campaign() {
+    let mut domain = a_voter_that_left_its_log();
+    domain.campaign(1, ballot(4, 1));
+    assert!(domain.sent.is_empty());
+    let rejections = domain.voter(1).take_rejections();
+    let refused = |r: &_| matches!(r, coord_consensus::FollowerRejection::InFrameLog);
+    assert!(rejections.iter().any(refused), "{rejections:?}");
+}
+
+/// It pulls what comes before the other log and is in that one, and the rows of its
+/// own that are before the start go.
+#[test]
+fn a_voter_that_left_its_log_comes_to_another() {
+    let mut domain = a_voter_that_left_its_log();
+    domain.cut_off.clear();
+    domain.lost_syncs.clear();
+    for _ in 0..6 {
+        domain.tick(2);
+        domain.tick(1);
+    }
+    domain.all_follow(2, ballot(3, 2), 20, 20);
+    let after = |n| ExecutionPosition::new(n).unwrap();
+    let key = coord_consensus::frames::rows::entries_key(epoch(), after(12));
+    assert_eq!(domain.rows[1].get(&key), Some(&None));
+    domain.submit(2, 21);
+    domain.tick(2);
+    domain.all_follow(2, ballot(3, 2), 20, 21);
+}
+
+/// The others went on by command. It installs that ballot, and then the rows of its
+/// log go.
+#[test]
+fn a_voter_installs_a_ballot_by_command_after_its_log() {
+    use coord_consensus::frames::rows::{entries_key, log_key};
+    let mut domain = a_log_that_one_voter_has(12);
+    let after = ExecutionPosition::new(12).unwrap();
+    let keys = [log_key(epoch()), entries_key(epoch(), after)];
+    assert!(keys.iter().all(|key| domain.rows[1][key].is_some()));
+    domain.voter(2).set_leads_by_frame(false);
+    domain.lost_syncs.clear();
+    domain.campaign(2, ballot(3, 2));
+    domain.run();
+    let won = domain.voter(2).won().expect("it leads by command").clone();
+    domain.cut_off.clear();
+    let sync = peer_event(r(2), ProtocolMessage::Sync(won));
+    let effects = domain.frame(1).step(sync);
+    let early = domain.frame(1).steps_aside();
+    assert!(early.is_none(), "its promise is not durable");
+    domain.take(1, effects);
+    domain.go_back(1);
+    domain.run();
+    let rejections = domain.voter(1).take_rejections();
+    let synced = domain.voter(1).ballots().synced();
+    assert_eq!(synced, ballot(3, 2), "{rejections:?}");
+    assert!(!domain.voter(1).is_parked());
+    assert!(keys.iter().all(|key| domain.rows[1][key].is_none()));
 }
 
 /// It waits for the log's parts when another candidate comes. It is the voter that

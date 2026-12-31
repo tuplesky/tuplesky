@@ -1771,9 +1771,9 @@ fn early_proposal(active: &std::collections::BTreeSet<coord_types::formats::Feat
 }
 
 /// The voter of a frame ballot that TIP-0003's measured build starts
-/// (`frame-ballots-without-activation`), from its rows or new. `None` over a used
+/// (`frame-ballots-without-activation`), from its rows or new. By command over a used
 /// store without a frame log: that voter starts by command and goes on by frame
-/// from the domain's next election (Section 7). `None` in every other build, which
+/// from the domain's next election (Section 7). By command in every other build, which
 /// refuses a store that has a frame log: its rules would count the domain's
 /// decisions another way.
 fn frame_replica(
@@ -1787,8 +1787,9 @@ fn frame_replica(
     ),
     (first, fresh): (coord_types::ids::Ballot, bool),
     recovered: &coord_storage::protocol::RecoveredProtocol,
-) -> Result<Option<coord_consensus::frames::replica::Replica>, String> {
+) -> Result<coord_daemon::frame_voter::Restored, String> {
     use coord_consensus::frames::replica::{Replica, ReplicaConfig};
+    use coord_daemon::frame_voter::{self, Restored};
     use coord_storage::Persistence;
     let rows = {
         let gated = applier.store().reader().snapshot();
@@ -1802,7 +1803,7 @@ fn frame_replica(
             Some(_) => Err("this store has a frame log (TIP-0003), which this build \
                             reads and does not vote with"
                 .into()),
-            None => Ok(None),
+            None => Ok(Restored::ByCommand(Vec::new())),
         };
     }
     eprintln!(
@@ -1819,26 +1820,18 @@ fn frame_replica(
     let replica = match rows {
         Some(rows) => {
             let at = (promised, executed);
-            let (entries, staged) = (rows.entries, rows.staged);
-            let synced = recovered.promise.as_ref().map(|p| p.synced);
-            if synced != Some(rows.log.label) {
-                return Err(format!(
-                    "the frame log is of ballot {}, and this voter's promise row says {synced:?}",
-                    rows.log.label.number
-                ));
+            match frame_voter::restore(config, at, rows, recovered)
+                .map_err(|e| format!("the frame log is not this voter's: {e:?}"))?
+            {
+                Restored::ByFrame(replica) => *replica,
+                left => return Ok(left),
             }
-            let mut replica = Replica::restore(config, at, &rows.log, entries, staged)
-                .map_err(|e| format!("the frame log is not this voter's: {e:?}"))?;
-            // A crash can have come between the step to this log and these.
-            replica.drop_unexecuted(recovered.unexecuted());
-            replica.remember(recovered.executed_commands());
-            replica
         }
         None if fresh => Replica::new(config, first, true)
             .map_err(|e| format!("this voter cannot start in a frame ballot: {e:?}"))?,
-        None => return Ok(None),
+        None => return Ok(Restored::ByCommand(Vec::new())),
     };
-    Ok(Some(replica))
+    Ok(Restored::ByFrame(Box::new(replica)))
 }
 
 /// This node's voter, booted, over the store it will write.
@@ -2007,7 +2000,7 @@ fn voter(
     // Read before the records move into the follower below.
     let resumable_sync = recovered.resumable_sync(&placed.replica).is_some();
     let building = std::time::Instant::now();
-    let machine = if let Some(replica) = frame_replica(
+    let restored = frame_replica(
         &applier,
         identity.clone(),
         collector,
@@ -2015,8 +2008,13 @@ fn voter(
         (promised, executed_through),
         (ballot, fresh),
         &recovered,
-    )? {
-        coord_daemon::Machine::Frame(Box::new(replica))
+    )?;
+    let mut left_rows = Vec::new();
+    if let coord_daemon::frame_voter::Restored::ByCommand(rows) = &restored {
+        left_rows.clone_from(rows);
+    }
+    let machine = if let coord_daemon::frame_voter::Restored::ByFrame(replica) = restored {
+        coord_daemon::Machine::Frame(replica)
     } else if placed.replica == ballot.leader && promised == ballot && fresh {
         let mut leader = Leader::new_sealed(
             LeaderConfig {
@@ -2050,6 +2048,7 @@ fn voter(
             executed_through,
         );
         follower.set_learning(LearningMode::Full);
+        follower.set_left_rows(left_rows);
         coord_daemon::Machine::Follower(Box::new(follower))
     };
     phases.follower = building.elapsed();

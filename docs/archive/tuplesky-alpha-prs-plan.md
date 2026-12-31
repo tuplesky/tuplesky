@@ -3061,6 +3061,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The daemon and `coordd`'s start. The way back and activation are not in it.
 
+<a id="task-d191"></a>
+### task-d191: TIP-0003 F4: a voter leaves a frame ballot that no majority installed
+
+**Prerequisites:** task-d190.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f4-notes.md#the-way-back).
+
+**Why.** A leader can bind a frame ballot and crash before anyone installs it. The others may then go on by command, or by a log that starts further on. That voter has neither ballot's start in its log, and passed over their Syncs.
+
+**Implement.** The frame voter gives out the Sync that it can't install, and the node puts a follower by command in its place, made from its store. Until it installs another ballot that follower reports the old log, serves its parts and doesn't campaign. `frame_voter::restore` says which voter a store is of, for `coordd` and the tests alike.
+
+**Acceptance:** A voter alone in a frame ballot joins a ballot by command and a frame ballot whose log starts elsewhere, over journal-first stores, also when it restarts before, during and after. A candidate whose newest report is that voter's leads from its log. The old log's rows are gone once it is in another ballot.
+
+**Review boundary:** The way back. Mixed versions and activation are not in it.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

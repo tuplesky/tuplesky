@@ -29,10 +29,12 @@ use coord_types::{CommandId, RetryKey};
 use super::Entry;
 use super::machine::{Domain, Fault, Limits, Machine, NotAVoter, Say, Send};
 use super::rows::{EntriesRowV1, LogRowV1, NotALog, restore};
-use super::wire::{LogEntry, Place};
+use super::voter::is_above;
+use super::wire::{FrameMessage, LogEntry, Place};
 use crate::ballot::ConfigurationIdentity;
 use crate::commands::NOTHING_ADMISSION;
 use crate::digest::{self, DigestSet};
+use crate::follower::FollowerConfig;
 use crate::leader::is_service_request;
 use crate::learner::AppliedOutcome;
 use crate::messages::{ProtocolMessage, SubmissionRefusal};
@@ -126,6 +128,8 @@ pub struct Replica {
     /// What was executed before the log's first command. A client may ask for it
     /// again, and it has its place already.
     before: DigestSet<CommandId>,
+    /// The Sync of a ballot that this machine can't install.
+    elsewhere: Option<(PeerId, ProtocolMessage)>,
     /// The admission of those whose records still say it.
     admissions: BTreeMap<CommandId, Digest32>,
     rejections: Vec<FrameRejection>,
@@ -191,6 +195,7 @@ impl Replica {
             relayed: false,
             release_again: Vec::new(),
             before: digest::set(),
+            elsewhere: None,
             admissions: BTreeMap::new(),
             rejections: Vec::new(),
             failed: false,
@@ -405,6 +410,10 @@ impl Replica {
         incarnation: ReplicaIncarnation,
         message: ProtocolMessage,
     ) {
+        let message = match self.meet_elsewhere(from, incarnation, message) {
+            Some(message) => message,
+            None => return,
+        };
         let say = match message {
             ProtocolMessage::NewLeader { ballot, .. } => Say::Campaign(ballot),
             ProtocolMessage::FrameLog(message) => Say::Frame(message),
@@ -414,6 +423,86 @@ impl Replica {
             self.machine.receive(from, incarnation, say);
             self.follow_label();
         }
+    }
+
+    /// The Sync of a ballot above its label whose log starts elsewhere, or that is a
+    /// ballot by command. So no majority installed this voter's own ballot. It is
+    /// promised first, as after its candidate's campaign, and kept for whom this
+    /// voter steps aside for ([`Replica::steps_aside`]). Anything else is given back.
+    fn meet_elsewhere(
+        &mut self,
+        from: ReplicaId,
+        incarnation: ReplicaIncarnation,
+        message: ProtocolMessage,
+    ) -> Option<ProtocolMessage> {
+        let ballot = match &message {
+            ProtocolMessage::Sync(decision) => decision.ballot,
+            ProtocolMessage::FrameLog(FrameMessage::Sync { ballot, start, .. })
+                if *start != self.machine.start() && !self.machine.is_crossing() =>
+            {
+                *ballot
+            }
+            _ => return Some(message),
+        };
+        if self.boot.is_none() || ballot.leader != from || !is_above(&ballot, &self.machine.label())
+        {
+            return None;
+        }
+        if is_above(&ballot, &self.machine.promised()) {
+            self.machine
+                .receive(from, incarnation, Say::Campaign(ballot));
+        }
+        if self.machine.promised() == ballot {
+            let from = PeerId {
+                replica: from,
+                incarnation,
+            };
+            self.elsewhere = Some((from, message));
+        }
+        None
+    }
+
+    /// The Sync that this voter can only install as a voter by command, once its
+    /// store has all that it wrote. Whoever runs it then makes that voter from the
+    /// store, which takes this one along ([`Follower::take_place`]).
+    pub fn steps_aside(&mut self) -> Option<(PeerId, ProtocolMessage)> {
+        let ballot = match &self.elsewhere.as_ref()?.1 {
+            ProtocolMessage::Sync(decision) => decision.ballot,
+            ProtocolMessage::FrameLog(FrameMessage::Sync { ballot, .. }) => *ballot,
+            _ => return None,
+        };
+        if ballot != self.machine.promised() {
+            self.elsewhere = None;
+            return None;
+        }
+        if !self.machine.is_settled() || !self.batches.is_empty() || self.stopped().is_some() {
+            return None;
+        }
+        self.elsewhere.clone()
+    }
+
+    /// The configuration of a voter by command in its place.
+    pub fn follower_config(&self) -> FollowerConfig {
+        FollowerConfig {
+            identity: self.config.identity.clone(),
+            quorum: self.quorum.clone(),
+            genesis: self.machine.label(),
+            frontend: self.config.frontend,
+            capacity: self.config.capacity,
+        }
+    }
+
+    /// The boot of the voter that takes its place.
+    pub(crate) fn hand_over(&mut self) -> Option<(BootId, BarrierAllocator)> {
+        self.boot.take()
+    }
+
+    /// The admission that a command of its log, or from before it, has.
+    pub(crate) fn admission(&self, command: &CommandId) -> Option<Digest32> {
+        let at = self.machine.position_of(command);
+        let name = at.and_then(|at| self.machine.names().get(at));
+        name.map(|name| name.admission)
+            .or_else(|| self.admissions.get(command).copied())
     }
 
     /// Says again what seems lost.

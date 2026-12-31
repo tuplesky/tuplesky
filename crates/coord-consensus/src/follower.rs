@@ -281,6 +281,9 @@ pub enum FollowerRejection {
     },
     /// A campaign was requested for a ballot this replica cannot lead.
     CannotLead,
+    /// It has the log of a frame ballot that it was in, which it doesn't lead from
+    /// (TIP-0003).
+    InFrameLog,
     /// This replica is further behind than recovery carries anyone: a
     /// selection it was about to bind depends on `missing`, which the
     /// selection does not carry and this replica has not committed. The
@@ -1655,6 +1658,10 @@ impl Follower {
             self.rejections.push(FollowerRejection::CannotLead);
             return Vec::new();
         }
+        if self.is_parked() {
+            self.rejections.push(FollowerRejection::InFrameLog);
+            return Vec::new();
+        }
         if let Some(missing) = self.behind {
             self.rejections.push(FollowerRejection::Behind { missing });
             return Vec::new();
@@ -1925,6 +1932,11 @@ impl Follower {
             if let Some(outbox) = self.outbox.as_mut() {
                 outbox.publish(reply);
             }
+            return self.release();
+        }
+        if self.is_parked() {
+            // What it has is that log. It executed and has no record of the rest.
+            self.tell_executed(due.to, due.ballot);
             return self.release();
         }
         let report = self.report(due.ballot);
@@ -7613,6 +7625,16 @@ impl Follower {
                     c.promise_from(from, store);
                 }
                 self.advance_campaign()
+            }
+            // It has no pages. Its report is the log that it left.
+            ProtocolMessage::ReportPageRequest { ballot, .. } if self.is_parked() => {
+                if ballot == self.ballots.promised()
+                    && ballot.leader == from.replica
+                    && self.report_due.is_none()
+                {
+                    self.tell_executed(from, ballot);
+                }
+                self.release()
             }
             ProtocolMessage::ReportPageRequest { ballot, pages } => {
                 self.answer_report_pages(from.replica, ballot, &pages)

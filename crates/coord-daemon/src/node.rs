@@ -1378,6 +1378,81 @@ impl<P: Persistence> Node<P> {
         }
     }
 
+    /// Whether this voter left a frame ballot that no majority installed, and has
+    /// not installed another. It can't campaign as it is.
+    pub fn is_parked(&self) -> bool {
+        matches!(self.machine.as_ref(), Some(Machine::Follower(f)) if f.is_parked())
+    }
+
+    /// A voter in a frame ballot has to install a ballot by command, or one whose
+    /// log starts elsewhere. It becomes a follower, made from its store, that keeps
+    /// the log until then. And a follower that has installed one lets the log go.
+    fn leave_the_log(&mut self, at: &Ballot) -> Result<Option<Outbound>, DriveError> {
+        if let Some(Machine::Follower(follower)) = self.machine.as_mut() {
+            let left = follower.drop_parked();
+            return if left.is_empty() {
+                Ok(None)
+            } else {
+                self.carry_out(left, at).map(Some)
+            };
+        }
+        let Some(Machine::Frame(replica)) = self.machine.as_mut() else {
+            return Ok(None);
+        };
+        let Some((from, sync)) = replica.steps_aside() else {
+            return Ok(None);
+        };
+        let epoch = replica.identity().epoch;
+        let label = replica.machine().label();
+        let recovered = self
+            .applier
+            .store()
+            .recovered(epoch, coord_storage::views::ViewBudget::default())
+            .map_err(|e| DriveError::Engine(format!("{e:?}")))?;
+        let promise = coord_consensus::PromiseRecordV1 {
+            promised: replica.promised(),
+            synced: label,
+        };
+        // It may have executed more than this voter says, which then is what its log
+        // lacks: it stopped on its way to another one ([`crate::frame_voter`]).
+        let executed = recovered.frontier;
+        if recovered.promise != Some(promise)
+            || executed < replica.executed_through()
+            || recovered
+                .identities
+                .last()
+                .is_some_and(|last| last.1 != executed)
+        {
+            // The store doesn't show all of it yet.
+            return Ok(None);
+        }
+        let config = replica.follower_config();
+        let mode = coord_consensus::LearningMode::Full;
+        let mut follower = coord_storage::protocol::recover_follower(config, recovered, executed);
+        follower.set_learning(mode);
+        follower.set_selection_rules(self.selection_rules());
+        follower.set_frame_reports(self.frames.reports);
+        follower.set_leads_by_frame(self.frames.leads);
+        self.leave_role();
+        let Some(Machine::Frame(replica)) = self.machine.take() else {
+            unreachable!("checked above");
+        };
+        match follower.take_place(replica) {
+            Ok(()) => self.machine = Some(Machine::Follower(Box::new(follower))),
+            Err(replica) => {
+                self.machine = Some(Machine::Frame(replica));
+                return Ok(None);
+            }
+        }
+        self.machine_mut().observe_learning();
+        self.machine_mut().track_execution_durability();
+        let effects = match self.machine_mut() {
+            Machine::Follower(follower) => follower.hear(from, &sync),
+            _ => Vec::new(),
+        };
+        self.carry_out(effects, at).map(Some)
+    }
+
     /// Takes a follower toward the frame ballot that it can step into, and over to
     /// the frame machine once that has taken the step. The turn's end has the
     /// step's batch.
@@ -1883,6 +1958,9 @@ impl<P: Persistence> Node<P> {
     /// that already holds the new leader's Sync replays it into the
     /// follower it becomes, so the selection is adopted rather than lost.
     pub fn change_role(&mut self, at: &Ballot) -> Result<Option<Outbound>, DriveError> {
+        if let Some(out) = self.leave_the_log(at)? {
+            return Ok(Some(out));
+        }
         if let Some(out) = self.go_on_by_frame(at)? {
             return Ok(Some(out));
         }

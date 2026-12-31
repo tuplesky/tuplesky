@@ -166,3 +166,29 @@ command and goes on by frame from the next election.
   alone, and this log starts after the domain's first commands. A client that asked again for
   one of those had it proposed again, and every voter stopped at its execution. A frame voter
   now knows what was executed before its log, at the step and after a restart.
+
+## The way back
+
+A leader that crashes right after it binds a frame ballot is in it alone. The others may go
+on by command, or by a frame log that starts further on. `Machine::on_sync` passed over such
+a Sync, so that voter would have been out of its domain for good.
+
+- **One way for both cases.** `Replica::steps_aside` gives out the Sync it can't install,
+  and the node makes a follower by command from the voter's store. The follower keeps the
+  old frame voter inside it (`Follower::take_place`) for its log and its boot. It then
+  installs the Sync as any follower does, or crosses into the other log.
+- **It waits for its own writes.** The follower is read from the store, so the frame voter
+  steps aside only when its promise and its log are durable, and the node only when the
+  store shows them.
+- **The report comes from the log, not from the last message.** A voter that restarted has
+  no message to repeat. The first version then said its label without a log, and a candidate
+  would have waited for report pages that no one had.
+- **It doesn't campaign.** Today's report has nothing of its log. If it hears no leader, it
+  stops with an error, and the restarted process is a frame voter again, which can.
+- **A store can have executed more than its voter says.** It pulled what the other log
+  starts after, and crashed. On restart `frame_voter::restore` finds where the two agree
+  and gives the frame voter that position. The store stays ahead, so the follower that it
+  becomes next starts from the store's position. The first version compared the two for
+  equality, and that voter never came back.
+- **The log row goes last.** A restart finds the other rows by it, and its label shows that
+  they are of a ballot that the voter left.

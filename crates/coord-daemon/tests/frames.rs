@@ -18,6 +18,7 @@ use coord_consensus::{
 use coord_core::effect::{BootId, PeerId};
 use coord_core::event::PeerProvenance;
 use coord_core::outbox::BarrierAllocator;
+use coord_daemon::frame_voter::{self, Restored};
 use coord_daemon::mailbox::{Ingress, IngressBudget};
 use coord_daemon::node::{FrameRules, Machine, Node, Outbound};
 use coord_daemon::peer_store::PeerStores;
@@ -29,9 +30,7 @@ use coord_membership::membership::Membership;
 use coord_state::policy::{Action as PolicyAction, KeyInterval, PolicyRule};
 use coord_storage::journaled::{JournalLimits, JournaledStore, Submission, TransitionKind};
 use coord_storage::policy::{bootstrap_session, rule_update};
-use coord_storage::protocol::{
-    FrameLogRows, executed_between, read_frame_log, read_promise, recover_follower,
-};
+use coord_storage::protocol::{FrameLogRows, executed_between, read_frame_log, recover_follower};
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, JournaledDomain, Persistence};
 use coord_store_testkit::journal::{AppendScript, ModelJournal};
@@ -291,40 +290,42 @@ fn read(sequence: u64, ballot: Ballot) -> Frame {
     frame(&read_frame(&ReadV1 { ballot, request }).expect("a read frame"))
 }
 
-/// Voter `me` over what its store has: a new one's, or a crashed one's.
-fn voter_over(me: u8, boot: BootId, applier: Applier<Journaled>) -> Voter<Journaled> {
-    let executed = applier.store().application_base().execution_position;
+/// The rows of the store's frame log, if it has one.
+fn frame_log(applier: &Applier<Journaled>) -> Option<FrameLogRows> {
     let gated = applier.store().reader().snapshot().expect("a snapshot");
-    let budget = ViewBudget::default();
-    let rows = read_frame_log(gated.view(), epoch(), budget).expect("the log's rows");
-    let promise = read_promise(gated.view(), epoch()).expect("the promise's row");
-    drop(gated);
-    let config = ReplicaConfig {
+    read_frame_log(gated.view(), epoch(), ViewBudget::default()).expect("the log's rows")
+}
+
+fn replica_config(me: u8, start: coord_types::ids::ExecutionPosition) -> ReplicaConfig {
+    ReplicaConfig {
         identity: identity(me),
         frontend: FRONTEND,
         capacity: 256,
-        start: executed,
+        start,
         limits: Limits::default(),
-    };
-    let replica = match (rows, promise) {
-        (
-            Some(FrameLogRows {
-                log,
-                entries,
-                staged,
-            }),
-            Some(promise),
-        ) => {
-            assert_eq!(promise.synced, log.label, "it is in a frame ballot");
-            let at = (promise.promised, executed);
-            let mut replica =
-                Replica::restore(config, at, &log, entries, staged).expect("its own rows");
-            let recovered = applier.store().recovered(epoch(), budget).expect("rows");
-            replica.drop_unexecuted(recovered.unexecuted());
-            replica.remember(recovered.executed_commands());
-            replica
+    }
+}
+
+/// Voter `me` over what its store has: a new one's, or a crashed one's.
+fn voter_over(me: u8, boot: BootId, applier: Applier<Journaled>) -> Voter<Journaled> {
+    let executed = applier.store().application_base().execution_position;
+    let budget = ViewBudget::default();
+    let config = replica_config(me, executed);
+    let replica = match (
+        frame_log(&applier),
+        applier.store().recovered(epoch(), budget),
+    ) {
+        (Some(rows), Ok(recovered)) => {
+            let promised = recovered.promise.as_ref().expect("half of a log").promised;
+            let at = (promised, executed);
+            match frame_voter::restore(config, at, rows, &recovered).expect("its own rows") {
+                Restored::ByFrame(replica) => *replica,
+                left => panic!("{left:?}"),
+            }
         }
-        (None, None) => Replica::new(config, ballot(), true).expect("a voter"),
+        (None, Ok(recovered)) if recovered.promise.is_none() => {
+            Replica::new(config, ballot(), true).expect("a voter")
+        }
         other => panic!("half of a log: {other:?}"),
     };
     let promised = replica.promised();
@@ -340,16 +341,19 @@ fn voter_by_command(
     applier: Applier<Journaled>,
     leads: bool,
 ) -> Voter<Journaled> {
-    let budget = ViewBudget::default();
-    let gated = applier.store().reader().snapshot().expect("a snapshot");
-    let log = read_frame_log(gated.view(), epoch(), budget).expect("the log's rows");
-    drop(gated);
-    if log.is_some() {
-        return voter_over(me, boot, applier);
-    }
-    let recovered = applier.store().recovered(epoch(), budget).expect("rows");
+    let recovered = applier.store().recovered(epoch(), ViewBudget::default());
+    let recovered = recovered.expect("rows");
     let executed = applier.store().application_base().execution_position;
     let promise = recovered.promise.clone();
+    let mut left = Vec::new();
+    if let Some(rows) = frame_log(&applier) {
+        let at = (promise.as_ref().expect("a promise").promised, executed);
+        let config = replica_config(me, executed);
+        match frame_voter::restore(config, at, rows, &recovered).expect("its own rows") {
+            Restored::ByFrame(_) => return voter_over(me, boot, applier),
+            Restored::ByCommand(rows) => left = rows,
+        }
+    }
     let at = |b: Ballot| BallotConfiguration::c2_default(epoch(), b, (0..3).map(r).collect());
     let machine = if me == 0 && promise.is_none() && recovered.records.is_empty() {
         let config = LeaderConfig {
@@ -372,6 +376,7 @@ fn voter_by_command(
         };
         let mut follower = recover_follower(config, recovered, executed);
         follower.set_learning(LearningMode::Full);
+        follower.set_left_rows(left);
         Machine::Follower(Box::new(follower))
     };
     let promised = promise.map_or(ballot(), |p| p.promised);
@@ -540,17 +545,21 @@ impl Cluster {
     /// What seems lost is said again, until all is quiet.
     fn repair(&mut self) {
         for _ in 0..12 {
-            for i in 0..3 {
-                let out = self.voters[i].resend_proposals().expect("resent");
-                self.carry(i, out);
-                if self.by_command.is_some() {
-                    let out = self.voters[i].request_report_pages().expect("asked");
-                    self.carry(i, out);
-                    let out = self.voters[i].follow_machine().expect("followed");
-                    self.carry(i, out);
-                }
-            }
+            self.says_again();
             self.settle();
+        }
+    }
+
+    fn says_again(&mut self) {
+        for i in 0..3 {
+            let out = self.voters[i].resend_proposals().expect("resent");
+            self.carry(i, out);
+            if self.by_command.is_some() {
+                let out = self.voters[i].request_report_pages().expect("asked");
+                self.carry(i, out);
+                let out = self.voters[i].follow_machine().expect("followed");
+                self.carry(i, out);
+            }
         }
     }
 
@@ -1454,4 +1463,211 @@ fn asks_again(w: &mut Cluster, sequence: u64) {
         assert_eq!(w.executed(i), executed, "voter {i}");
     }
     assert_eq!(w.released[&command(sequence)].1, times + 1);
+}
+
+fn leads_by_frame(w: &mut Cluster, i: usize, leads: bool) {
+    let rules = FrameRules {
+        reports: true,
+        leads,
+    };
+    w.voters[i].node_mut().set_frame_rules(rules);
+}
+
+/// Voter 1 bound the domain's first frame ballot, and nobody else heard of that.
+/// Voter 2 went on by command with voter 0, and voter 1 is away still.
+fn bound_alone() -> Cluster {
+    let mut w = Cluster::new_by_command();
+    leads_by_frame(&mut w, 0, false);
+    leads_by_frame(&mut w, 2, false);
+    for sequence in 1..=3 {
+        w.submit(sequence, &ALL, false);
+    }
+    w.settle();
+    w.campaign(1);
+    for _ in 0..500 {
+        for i in ALL {
+            w.flush(i);
+        }
+        if w.voters[1].node().by_frame() {
+            break;
+        }
+        if !w.deliver() {
+            w.says_again();
+        }
+    }
+    assert!(w.voters[1].node().by_frame());
+    w.flush(1);
+    w.peers.clear();
+    assert!(w.voters[1].leads());
+    // Its own frame has this one, which is never decided there.
+    w.submit(4, &[1], false);
+    w.flush(1);
+    w.peers.clear();
+    w.down = Some(1);
+    w.campaign(2);
+    w.repair();
+    assert!(w.voters[2].leads() && !w.voters[2].node().by_frame());
+    for sequence in 5..=8 {
+        w.submit(sequence, &[0, 2], false);
+    }
+    w.settle();
+    assert_eq!(w.executed(2).len(), 7);
+    w
+}
+
+/// The way back: a voter in a frame ballot that no majority installed goes on by
+/// command with the others. Its log goes, and it is that voter when it restarts.
+#[test]
+fn a_voter_comes_back_from_a_frame_ballot() {
+    for restarts in [false, true] {
+        let mut w = bound_alone();
+        if restarts {
+            w.restart(1);
+            assert!(w.voters[1].node().by_frame());
+        }
+        w.down = None;
+        let sent = w.voters[2].welcome(r(1));
+        w.carry(2, sent);
+        w.repair();
+        for _ in 0..2 {
+            assert!(!w.voters[1].node().by_frame() && !w.voters[1].node().is_parked());
+            assert_eq!(w.voters[1].ballot(), w.voters[2].ballot());
+            assert!(frame_log(w.voters[1].node().applier()).is_none());
+            w.restart(1);
+            w.repair();
+        }
+        w.submit(9, &ALL, false);
+        w.settle();
+        w.repair();
+        catch_up(&mut w, 1, 2);
+        for i in ALL {
+            assert_eq!(w.executed(i), w.executed(2), "voter {i}");
+        }
+        assert_eq!(w.executed(1).len(), 8);
+        // And on by frame again, with voter 1 among them.
+        leads_by_frame(&mut w, 0, true);
+        w.campaign(0);
+        w.repair();
+        all_by_frame(&w, 0);
+    }
+}
+
+/// It stopped after its promise row said that it is by command, and before the rows of
+/// its log went. The rows are found again, and go once it starts.
+#[test]
+fn a_voter_that_stopped_as_it_left_its_log_drops_the_rest() {
+    let mut w = bound_alone();
+    let rows = frame_log(w.voters[1].node().applier()).expect("its log");
+    let entries = rows.entries.len();
+    w.down = None;
+    let sent = w.voters[2].welcome(r(1));
+    w.carry(2, sent);
+    w.repair();
+    let applier = w.voters[1].node().applier();
+    let recovered = applier.store().recovered(epoch(), ViewBudget::default());
+    let recovered = recovered.expect("rows");
+    let executed = applier.store().application_base().execution_position;
+    let promised = recovered.promise.as_ref().expect("a promise").promised;
+    let config = replica_config(1, executed);
+    let restored = frame_voter::restore(config, (promised, executed), rows, &recovered);
+    let Ok(Restored::ByCommand(keys)) = restored else {
+        panic!("{restored:?}");
+    };
+    let log = coord_consensus::frames::rows::log_key(epoch());
+    assert_eq!(keys.last(), Some(&log), "it finds the others by that row");
+    assert_eq!(keys.len(), entries + 1);
+    let voters = (0..3).map(r).collect();
+    let config = FollowerConfig {
+        identity: identity(1),
+        quorum: BallotConfiguration::c2_default(epoch(), promised, voters).unwrap(),
+        genesis: ballot(),
+        frontend: FRONTEND,
+        capacity: 256,
+    };
+    let mut follower = recover_follower(config, recovered, executed);
+    follower.set_left_rows(keys.clone());
+    let deleted = |effects: Vec<coord_core::effect::Effect>| -> Vec<Vec<u8>> {
+        let batches = effects.into_iter().filter_map(|e| match e {
+            coord_core::effect::Effect::Persist(batch) => Some(batch.updates),
+            _ => None,
+        });
+        batches
+            .flatten()
+            .map(|u| {
+                assert!(u.value.is_none());
+                u.key
+            })
+            .collect()
+    };
+    assert_eq!(deleted(follower.drop_parked()), Vec::<Vec<u8>>::new());
+    let boot = coord_core::event::Event::Boot {
+        incarnation: inc(),
+        boot_id: BootId([9; 16]),
+    };
+    coord_core::machine::DeterministicMachine::step(&mut follower, boot);
+    assert_eq!(deleted(follower.drop_parked()), keys);
+    assert_eq!(deleted(follower.drop_parked()), Vec::<Vec<u8>>::new());
+}
+
+/// The same voter meets another frame ballot, whose log starts after more commands.
+/// It pulls those and joins, also if it stops on its way.
+#[test]
+fn a_voter_goes_from_one_first_frame_ballot_to_another() {
+    for restarts in [false, true] {
+        let mut w = bound_alone();
+        leads_by_frame(&mut w, 0, true);
+        w.campaign(0);
+        w.repair();
+        w.submit(9, &[0, 2], false);
+        w.settle();
+        w.down = None;
+        if restarts {
+            // It has pulled what comes before the log, and has not joined it.
+            for _ in 0..500 {
+                w.flush(0);
+                w.flush(2);
+                if w.voters[1].owes_flush() {
+                    let out = w.voters[1].flush().expect("flushed");
+                    w.carry(1, out);
+                    let out = w.voters[1].finish().expect("finished");
+                    w.carry(1, out);
+                    if w.executed(1).len() > 3 {
+                        break;
+                    }
+                    let out = w.voters[1].follow_machine().expect("followed");
+                    w.carry(1, out);
+                } else if !w.deliver() {
+                    w.says_again();
+                }
+            }
+            assert!(w.voters[1].node().is_parked());
+            assert!(w.executed(1).len() > 3);
+            w.restart(1);
+            assert!(w.voters[1].node().by_frame());
+        }
+        w.repair();
+        all_by_frame(&w, 0);
+        assert_eq!(w.executed(1), w.executed(0));
+        assert_eq!(w.executed(1).len(), 8);
+        w.restart(1);
+        w.submit(10, &ALL, false);
+        w.repair();
+        all_by_frame(&w, 0);
+        assert_eq!(w.executed(1), w.executed(0));
+    }
+}
+
+/// Voter `i` asks `donor` for what it lacks, as `coordd`'s pacer has it do.
+fn catch_up(w: &mut Cluster, i: usize, donor: usize) {
+    let mut pacer = coord_daemon::catch_up::Pacer::default();
+    let mut now = std::time::Instant::now();
+    for _ in 0..20 {
+        if w.executed(i) == w.executed(donor) {
+            return;
+        }
+        now += std::time::Duration::from_secs(2);
+        let out = w.voters[i].catch_up(&mut pacer, now).expect("asked");
+        w.carry(i, out);
+        w.settle();
+    }
 }

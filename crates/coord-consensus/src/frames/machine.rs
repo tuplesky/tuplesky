@@ -1520,23 +1520,54 @@ impl Machine {
     }
 
     fn on_part_request(&mut self, from: ReplicaId, after: ExecutionPosition, log: Place) {
-        let (Some(after), Some(end)) = (self.index(after), self.index(log.position)) else {
-            return;
-        };
-        if self.log.log().digest_at(end) != Some(log.digest) {
-            return;
+        if let Some(part) = self.part(after, log) {
+            self.say(from, part);
         }
-        let Some(place) = self.place(after) else {
-            return;
-        };
-        let rest = &self.bytes[after..end];
+    }
+
+    /// The next part of the log that ends at `log`, if this one has it.
+    pub(crate) fn part(&self, after: ExecutionPosition, log: Place) -> Option<FrameMessage> {
+        let (after, end) = (self.index(after)?, self.index(log.position)?);
+        if self.log.log().digest_at(end) != Some(log.digest) {
+            return None;
+        }
+        let place = self.place(after)?;
+        let rest = self.bytes.get(after..end)?;
         let entries = rest[..portion(rest, self.domain.limits.frame)].to_vec();
-        let part = FrameMessage::Part {
+        Some(FrameMessage::Part {
             log,
             after: place,
             entries,
-        };
-        self.say(from, part);
+        })
+    }
+
+    /// What a report says of its log, once all of that is durable.
+    pub(crate) fn log_report(&self) -> Option<LogReport> {
+        let report = self.log.report().ok()?;
+        Some(LogReport {
+            start: self.domain.start,
+            accepted: self.place(report.accepted)?,
+            tail: report.tail,
+        })
+    }
+
+    /// Whether its promise is durable, and its log is in entries rows, as it is.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.kept == Some(self.log.promised())
+            && self.wanted.is_none()
+            && self.staged.is_none()
+            && self.written == self.bytes.len()
+            && self.waiting.is_empty()
+            && !self.has_turn()
+    }
+
+    /// Its entries rows: what each follows, how many commands it has, and the ballot
+    /// that it was accepted at.
+    pub(crate) fn entries_rows(
+        &self,
+    ) -> impl Iterator<Item = (ExecutionPosition, usize, Option<Ballot>)> + '_ {
+        let rows = self.rows.iter();
+        rows.filter_map(|(from, (count, ballot))| Some((self.position(*from)?, *count, *ballot)))
     }
 
     fn on_part(&mut self, from: ReplicaId, log: Place, after: Place, entries: Vec<LogEntry>) {
