@@ -18271,6 +18271,35 @@ fn the_report_with_the_log_comes_first() {
     }
 }
 
+/// A candidate is on its way to a log when its campaign ends, and takes a page as a
+/// follower. The crossing doesn't stand then.
+#[test]
+fn a_voter_that_takes_pages_drops_its_crossing() {
+    let to = ballot(5, 1);
+    let mut domain = Chained::new([(20, 12), (20, 12), (20, 12)]);
+    domain.held = vec![0, 1, 2];
+    domain.campaign(1, to);
+    domain.sent.clear();
+    domain.hears(1, 2, of_a_log(to, 2, ballot(3, 2), 12, 12));
+    let step = domain.voter(1).take_frame_step().unwrap();
+    assert!(matches!(step, FrameStep::Follow { .. }));
+    let begin = |f: &Follower| Crossing::new(f, Limits::default(), step.clone(), Vec::new());
+    let crossing = begin(domain.voter(1)).unwrap();
+    let superseded = ProtocolMessage::Committed {
+        ballot: ballot(6, 0),
+        through: 1,
+    };
+    domain.hears(1, 0, superseded);
+    assert!(crossing.stands(domain.voter(1)));
+    let after = ExecutionPosition::new(12).unwrap();
+    let page = Chained::new([(20, 20); 3]);
+    let page = page.page(2, ballot(1, 0), after).unwrap();
+    domain.hears(1, 2, page);
+    assert!(domain.voter(1).catching_up());
+    assert!(!crossing.stands(domain.voter(1)));
+    assert!(begin(domain.voter(1)).is_err());
+}
+
 /// A candidate that would lead by command heard of a log, and lacks how far another
 /// voter executed: it asks that voter again too.
 #[test]
@@ -18363,9 +18392,13 @@ fn a_candidate_with_its_step_takes_no_more_pages() {
                 assert_eq!(domain.pages, 0);
             }
             let after = ExecutionPosition::new(12).unwrap();
-            let late = Chained::new([(20, 20); 3]).page(2, to, after).unwrap();
+            let at = domain.voter(1).quorum().ballot();
+            let late = Chained::new([(20, 20); 3]).page(2, at, after).unwrap();
+            let ignored = domain.voter(1).catch_up_paths().ignored_campaign;
             domain.hears(1, 2, late);
             assert!(!domain.voter(1).catching_up());
+            let now = domain.voter(1).catch_up_paths().ignored_campaign;
+            assert_eq!(now, ignored + 1);
             if leads && !taken {
                 let step = domain.voter(1).take_frame_step();
                 assert!(
@@ -18374,6 +18407,38 @@ fn a_candidate_with_its_step_takes_no_more_pages() {
                 );
             }
         }
+    }
+}
+
+/// A campaign that ends before its step is taken takes the step with it, and the voter
+/// takes pages as a follower again.
+#[test]
+fn a_step_ends_with_its_campaign() {
+    let to = ballot(2, 1);
+    let superseded = ProtocolMessage::Committed {
+        ballot: ballot(3, 2),
+        through: 1,
+    };
+    let refused = ProtocolMessage::PromiseRefused {
+        ballot: to,
+        replica: r(2),
+        executed: ExecutionPosition::new(20).unwrap(),
+    };
+    for ends in [superseded, refused] {
+        let mut domain = Chained::new([(20, 12), (20, 12), (20, 20)]);
+        domain.held = vec![0, 1, 2];
+        domain.campaign(1, to);
+        domain.sent.retain(|(_, to, _)| *to == 0);
+        domain.run();
+        domain.hears(1, 2, ends);
+        assert!(domain.voter(1).campaign_state().is_none());
+        assert_eq!(domain.voter(1).ballots().promised(), to);
+        let after = ExecutionPosition::new(12).unwrap();
+        let page = Chained::new([(20, 20); 3]);
+        let page = page.page(2, ballot(1, 0), after).unwrap();
+        domain.hears(1, 2, page);
+        assert!(domain.voter(1).catching_up());
+        assert_eq!(domain.voter(1).take_frame_step(), None);
     }
 }
 
