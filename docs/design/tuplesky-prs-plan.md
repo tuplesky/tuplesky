@@ -2,7 +2,7 @@
 
 **Status:** Index of the plan. The task specifications are in two files, one for open work and one for finished work.  
 **Companion:** [TupleSky implementation design](tuplesky-design.md).  
-**Scope:** 290 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
+**Scope:** 293 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
 
 | File | What it holds |
 |---|---|
