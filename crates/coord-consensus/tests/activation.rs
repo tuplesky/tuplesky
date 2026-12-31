@@ -18284,6 +18284,34 @@ fn a_voter_on_its_way_compares_a_page_before_the_step() {
     domain.all_follow(1, ballot(2, 1), 12, 20);
 }
 
+/// Nobody gives it what a voter that it counts executed. Of the campaigns that are due
+/// here after that, each second one is held back, so another voter gets to stand.
+#[test]
+fn a_candidate_that_cannot_catch_up_lets_another_stand() {
+    let mut domain = Chained::going_on([(20, 20), (20, 12), (20, 20)]);
+    domain.lost_pulls = true;
+    let mut number = 2;
+    for _ in 0..2 {
+        domain.campaign(1, ballot(number, 1));
+        domain.run();
+        domain.campaign(1, ballot(number + 1, 1));
+        domain.run();
+        let campaign = domain.voter(1).campaign_state().unwrap();
+        assert_eq!(campaign.ballot(), ballot(number, 1));
+        assert_eq!(domain.voter(2).ballots().promised(), ballot(number, 1));
+        let held = |r: &FollowerRejection| matches!(r, FollowerRejection::BehindVoters { needed, .. } if needed.get() == 20);
+        assert!(domain.voter(1).take_rejections().iter().any(held));
+        number += 1;
+    }
+    domain.campaign(2, ballot(number, 2));
+    for _ in 0..4 {
+        domain.run();
+        domain.tick(2);
+    }
+    assert!(domain.frame(2).leads());
+    assert_eq!(domain.frame(0).quorum().ballot(), ballot(number, 2));
+}
+
 /// What a per-command voter says beside its pages.
 fn of_commands(to: Ballot, from: u8, label: Ballot, executed: u64) -> ProtocolMessage {
     ProtocolMessage::FrameLog(FrameMessage::Report {

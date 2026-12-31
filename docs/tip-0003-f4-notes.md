@@ -142,6 +142,11 @@ reports say and one for leading by frame. Nothing sets them yet.
   donor executed, and a change of role would drop that. So a voter heard of later, or a page
   that was on its way, opens nothing any more. A step that wasn't taken
   ends with its campaign: the voter is a follower again then, and takes pages.
+- **It lets another voter stand if nobody can bring it that far.** A restored voter has
+  executed what it can't serve. The first version waited for that and campaigned anew each
+  time that its timer fired, before the others' did, so the domain had no leader. `coordd`'s
+  test of a successor with one empty voter found it, once its voters turned frame ballots
+  on. Now each second campaign is held back, as today's are after a refusal.
 - **It drops no reporter.** If the one furthest ahead is lost, the next campaign has a new
   ballot, which that voter doesn't answer. So the verified set of answers stays as it was.
 - **A step is for one promise.** A higher ballot can come between the selection and the
