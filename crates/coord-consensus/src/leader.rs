@@ -3591,9 +3591,13 @@ impl Leader {
             | ProtocolMessage::CatchUpPage { .. }
             | ProtocolMessage::PayloadResponse { .. } => Vec::new(),
             // The promise of a voter that is alone in a frame ballot (TIP-0003,
-            // Section 7). Only this ballot's Sync brings it back.
+            // Section 7). Only this ballot's Sync brings it back. A report without a
+            // log goes beside a `Promise`, which is answered.
             ProtocolMessage::FrameLog(FrameMessage::Report {
-                ballot, replica, ..
+                ballot,
+                replica,
+                log: Some(_),
+                ..
             }) => self.on_late_promise(from.replica, ballot, replica),
             // A frame ballot above this leader's was bound, and its campaign was
             // lost. The follower that this leader becomes installs it.
