@@ -1712,7 +1712,8 @@ fn a_voter_that_loses_a_batch_as_it_leaves_its_log_stops() {
 }
 
 /// It promised the ballot of the others, and the one Sync to it was lost. Its leader
-/// asks again, and sends the Sync again for the report.
+/// asks again, and sends the Sync again for the report. After a restart the voter has no
+/// report for that ballot, since a new one could differ. The next election ends that.
 #[test]
 fn a_voter_alone_in_a_frame_ballot_gets_a_lost_sync_again() {
     for restarts in [false, true] {
@@ -1730,9 +1731,19 @@ fn a_voter_alone_in_a_frame_ballot_gets_a_lost_sync_again() {
             assert_eq!(w.voters[1].ballot(), w.voters[2].ballot());
         }
         w.repair();
-        assert!(!w.voters[1].node().by_frame());
+        assert_eq!(w.voters[1].node().by_frame(), restarts);
+        if restarts {
+            // It can't win, as the others have a newer log. So one of those stands.
+            w.campaign(1);
+            w.repair();
+            assert!(!w.voters[1].leads() && !w.voters[2].leads());
+            w.campaign(2);
+            w.repair();
+            assert!(w.voters[2].leads() && !w.voters[1].node().by_frame());
+        }
         catch_up(&mut w, 1, 2);
         assert_eq!(w.executed(1), w.executed(2));
+        assert_eq!(w.executed(1).len(), 7);
     }
 }
 
