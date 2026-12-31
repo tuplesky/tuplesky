@@ -226,7 +226,7 @@ pub struct Restored {
     pub entries: Vec<LogEntry>,
 }
 
-/// Put a voter's log together from its rows: the entries rows, and the rows
+/// Put a voter's log together from its rows: the entries rows from its start on, and the rows
 /// staged at the log row's label. Both are given with the position each follows,
 /// in key order.
 pub fn restore(
@@ -242,6 +242,10 @@ pub fn restore(
         accepted: 0,
     };
     for (after, part) in rows {
+        // Of the log that the voter had before this one.
+        if after < row.start.position {
+            continue;
+        }
         // What the log's place in the staged rows leaves behind.
         if row.staged.is_some_and(|from| after >= from.position) {
             break;

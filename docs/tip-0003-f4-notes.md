@@ -1,7 +1,8 @@
 # TIP-0003 notes: phase F4
 
 The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Section 7).
-**Being built.** The model and the layout are there. Nothing calls the layout yet.
+**Being built.** The model, the layout and the frame machine's side of the step are
+there. Nothing calls them yet.
 
 ## The parts
 
@@ -69,3 +70,36 @@ executed.
   15,923 takeovers of `protocol_sim`'s 52 tests, had a log for every one, 10,069 of them
   not empty. A campaigning voter takes no catch-up pages there yet, so the late candidate
   isn't among them.
+
+## The step into the ballot
+
+`frames/machine.rs` has the frame machine's side. `Machine::cross` makes a machine for a
+voter whose log doesn't start where the ballot's does: it comes from per-command ballots,
+or from a frame ballot that no majority installed. It is the voter that it was until it
+installs or binds the ballot (`Machine::bind_first`), and one batch has that whole step.
+
+- **It takes the ballot's Sync, the Sync's parts and the reports, and nothing else.** Until
+  the step the store is the old voter's, so only that voter promises. Whoever holds the
+  machine drops it when a higher ballot comes. The first version still took campaigns and
+  promised them, which a test found.
+- **A voter can have executed what its own log lacks.** It is in a frame ballot that no
+  majority installed, catches up to the start of another, and crashes before the step. It
+  restarts as the old voter, whose log may end before what it executed, or have other
+  commands there. So a restart resumes that log only as far as both agree. The old log
+  itself has to stay as it was: its label still says what it is, and it may be the only
+  report of what was decided before it. The simulator met the first case about once in
+  20,000 runs, and `Machine::resume` refused the store.
+- **A candidate gives up if the newest label is a ballot whose log isn't its own.** What was
+  decided may be in that reporter's records only. Another voter, which can read them, has
+  to stand. If the newest label is a frame ballot's and the candidate comes from
+  per-command ballots, it goes by the log from there on (`Machine::stand`).
+- **A fetch begins again with each new leader.** A voter that is far behind needs one that
+  stays for as long as the log takes to come. The simulator's runs end with such a leader.
+
+`tests/frame_start.rs` runs real frame machines beside voters in per-command ballots,
+which are the model's and not the code's: all commands conflict there, so what such a
+voter accepted is a log. Candidates of both kinds stand, links lose messages, and a voter
+crashes with any part of its batches written. 45,000 seeds held on 2026-12-31, 1,000 of
+them run with the tests. Four deliberate mistakes are caught: rows of the old log that
+stay, a past without rows, a promise on the way, and a newer label passed over. The last
+one only by its own test, since voters that executed past the wrong log refuse it.
