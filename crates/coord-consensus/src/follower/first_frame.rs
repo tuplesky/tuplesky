@@ -273,15 +273,19 @@ impl Follower {
         parked.is_some_and(|p| p.machine().label() == ballot)
     }
 
-    /// The pages of its report for a candidate by command, from the log that it left.
+    /// The pages of its report for a candidate by command: those that it gave before it
+    /// left the log, or else from the log, which grows no more.
     pub(super) fn answer_pages_from_log(&mut self, to: PeerId, ballot: Ballot, asked: &[u32]) {
         let (Some(parked), Some(boot)) = (self.first_frame.parked.as_ref(), self.boot) else {
             return;
         };
-        let report = parked
-            .machine()
-            .report_by_command(ballot, parked.executed_through());
-        let served = ServedReport::new(to, &report, self.ballots.identity().store);
+        let machine = parked.machine();
+        let gave = machine.reported_pages(to.replica, ballot, asked);
+        let pages = gave.unwrap_or_else(|| {
+            let report = machine.report_by_command(ballot, parked.executed_through());
+            let served = ServedReport::new(to, &report, self.ballots.identity().store);
+            served.answer(to.replica, ballot, asked)
+        });
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
         let send = |page| PendingSend {
             context,
@@ -289,7 +293,6 @@ impl Follower {
             to,
             frame: ProtocolMessage::ReportPage(page).encode(),
         };
-        let pages = served.answer(to.replica, ballot, asked);
         publish_all(self.outbox.as_mut(), pages.into_iter().map(send));
     }
 

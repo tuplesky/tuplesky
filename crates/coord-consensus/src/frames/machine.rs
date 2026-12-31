@@ -50,7 +50,7 @@ use crate::recovery::{CountedStore, RecoveryReport, ReportEntry};
 use crate::rows::{
     PayloadRecordV1, PromiseRecordV1, dependency_key, payload_delete, promise_update,
 };
-use crate::summary::ServedReport;
+use crate::summary::{ReportPage, ServedReport};
 
 /// The most that one batch's keys and values take, so that it fits one record of
 /// the journal. `coord-storage` holds its records to it.
@@ -1678,12 +1678,20 @@ impl Machine {
     /// promise, though the voter can learn more of its log since: pages of two reports
     /// don't go together.
     pub(crate) fn on_page_request(&mut self, from: ReplicaId, ballot: Ballot, asked: &[u32]) {
-        let Some(reported) = &self.reported else {
-            return;
-        };
-        for page in reported.pages.answer(from, ballot, asked) {
+        for page in self.reported_pages(from, ballot, asked).unwrap_or_default() {
             self.say_by_command(from, ProtocolMessage::ReportPage(page));
         }
+    }
+
+    /// The pages of the report that it gave for `ballot`, if it gave one.
+    pub(crate) fn reported_pages(
+        &self,
+        from: ReplicaId,
+        ballot: Ballot,
+        asked: &[u32],
+    ) -> Option<Vec<ReportPage>> {
+        let reported = self.reported.as_ref().filter(|r| r.ballot == ballot)?;
+        Some(reported.pages.answer(from, ballot, asked))
     }
 
     /// It asks for payloads that the report has.

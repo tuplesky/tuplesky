@@ -116,8 +116,8 @@ mod tests {
     use super::*;
     use coord_consensus::frames::rows::{EntriesRowV1, LogRowV1};
     use coord_consensus::frames::wire::Place;
-    use coord_types::ids::{ConfigurationEpoch, ReplicaId};
     use coord_types::Digest32;
+    use coord_types::ids::{ConfigurationEpoch, ReplicaId};
 
     fn at(n: u64) -> ExecutionPosition {
         ExecutionPosition::new(n).unwrap()
