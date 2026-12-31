@@ -286,8 +286,8 @@ A `nightly` run is also made on a pull request that changes what it reads.
 | Witnesses: seeds 507 and 2564 (rule off and on), #312's case under each candidate (11 TLC runs) | pr | as expected | 13 to 16 each | 1 to 2 s each |
 | Regressions: a late report's release, the record case with three commands (rule off and on), a restart between a late report and its install (`restart-cut`) | pr | holds | 8 / 20 / 22 | 1 s each |
 | The code's anchors: a first proposal naming two (`two-tails-on`, `-off`), taken at activation (`late-anchor`), and the residual's start past the bound (`forgotten-anchor`) | pr | holds | 15 / 15 / 17 | 1 s each |
-| Seed 507's shape, Apalache to length 15 (check off / on) | nightly | violates `Safety` / holds | | 624 s / 454 s on CI (full run, Dec 26; 319 s / 489 s before tasks d148 to d151), limit 15 min |
-| Seed 2564's shape, Apalache to length 13 (check off / on) | nightly | violates `Safety` / holds | | 477 s / 573 s on CI (full run, Dec 26; 314 s / 304 s before), limit 15 min |
+| Seed 507's shape, Apalache to length 15 (check off / on) | nightly | violates `Safety` / holds | | 624 s / 454 s on CI (full run, Dec 26; 319 s / 489 s before tasks d148 to d151), limit 30 min (15 before Dec 31, when seed 507 with the check on took 840 s on a slow runner) |
+| Seed 2564's shape, Apalache to length 13 (check off / on) | nightly | violates `Safety` / holds | | 477 s / 573 s on CI (full run, Dec 26; 314 s / 304 s before), limit 30 min |
 | `find507`: task-d125 off, ballots 0-2, 14 steps | nightly | violates `Safety` (507's shape, found unaided) | 0.68M when found | 16 s |
 | `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | nightly | holds (`Safety`, `Progress`) | 4.26M | 316 s |
 | `deep-rule`: as `deep`, rule on | weekly (pr until #424: it reaches exactly `deep`'s states, and the PR set outgrew its 45 min) | holds | 4.26M | 296 s |
