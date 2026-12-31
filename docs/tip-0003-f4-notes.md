@@ -298,10 +298,17 @@ counts again, so with kills the voters turn it on at quite different times.
   fail). Twelve runs before these, on the code as it was before the reviews of #509 and
   between them, were valid too, with every voter gone over.
 
-- **`coordd`'s own tests** pass in the measured build with the switch after 5 s. Without
-  `COORDD_FRAMES_AFTER` five of them don't: a new domain is by frame from its start there.
-  Three look for what only a ballot by command does. Two have restored voters, which begin by
-  command, beside one that begins by frame, and no domain that is activated has both.
+- **`coordd`'s own tests** in the measured build, with the switch after 5 s: two of 88 fail.
+  - One waits for a voter to lead ballot 1, a number that the switch has used by then.
+  - One, in one of four runs, has a restored voter beside two that were `init`ed by mistake.
+    The two can't execute to where its log starts, and elect one of themselves. Today's
+    protocol lets them once the restored voter is gone. Restores are F5's
+    ([#512](https://github.com/tuplesky/tuplesky/issues/512)).
+
+  Without `COORDD_FRAMES_AFTER` a new domain is by frame from its start in that build, and
+  five fail. Three look for what only a ballot by command does. Two have restored voters,
+  which begin by command, beside one that begins by frame, and no domain that is activated
+  has both.
 - **What none of them reached:** the way back to a ballot by command. No voter was alone in a
   frame ballot that the others then passed over. The simulator and the daemon's tests have it.
 - **The runs are from the fork,** whose Jepsen workflow builds the measured `coordd`. That
