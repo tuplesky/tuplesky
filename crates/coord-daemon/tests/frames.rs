@@ -428,6 +428,8 @@ struct Cluster {
     reads: Vec<ReadOutcomeV1>,
     /// A voter that nothing reaches.
     down: Option<usize>,
+    /// No voter serves what it executed, as one that was restored can't.
+    serves_nothing: bool,
     /// The domain began by command, and whether its candidates lead by frame.
     by_command: Option<bool>,
 }
@@ -460,6 +462,7 @@ impl Cluster {
             refused: Vec::new(),
             reads: Vec::new(),
             down: None,
+            serves_nothing: false,
             by_command,
         };
         cluster.settle();
@@ -498,6 +501,10 @@ impl Cluster {
         let provenance = self.voters[from].provenance();
         for (to, frame) in out.peer {
             let to = usize::from(to.replica.0[0]);
+            let page = |m| matches!(m, ProtocolMessage::CatchUpPage { .. });
+            if self.serves_nothing && ProtocolMessage::decode(&frame).is_ok_and(page) {
+                continue;
+            }
             self.peers.push_back((to, provenance, frame));
         }
     }
@@ -1552,6 +1559,56 @@ fn a_voter_that_executed_past_the_logs_start_has_the_same_state() {
         assert!(w.dropped(i) > 2, "voter {i}");
         w.restart(i);
         w.same_state();
+    }
+}
+
+/// Two of three voters have empty stores: they were set up by mistake beside a restored
+/// one, say. That one leads the first frame ballot, and nobody can serve what comes before
+/// its log. The two have its Sync, so they have a leader and stand against nobody. Nor do
+/// they come to a ballot of their own once it is gone. They know of a voter that executed
+/// more than they two know of, so they are no majority of this domain (#512).
+#[test]
+fn empty_voters_do_not_go_on_without_what_another_executed() {
+    let mut w = Cluster::new_by_command();
+    for sequence in 1..=3 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+    }
+    for me in [1u8, 2] {
+        w.boots += 1;
+        let boot = BootId([w.boots; 16]);
+        let applier = journaled_applier(boot, r(me));
+        w.voters[usize::from(me)] = voter_by_command(me, boot, applier, true);
+    }
+    w.peers.clear();
+    w.serves_nothing = true;
+    leads_by_frame(&mut w, 0, true);
+    w.repair();
+    assert!(w.voters[0].leads() && w.voters[0].node().by_frame());
+    let led = w.voters[0].ballot();
+    for i in [1, 2] {
+        assert!(!w.voters[i].node().by_frame(), "voter {i}");
+        assert_ne!(w.voters[i].node().machine().active(), led);
+        assert_eq!(w.voters[i].node().synchronized(), led, "voter {i}");
+    }
+    w.down = Some(0);
+    for round in 0..6 {
+        let i = 1 + round % 2;
+        w.campaign(i);
+        w.repair();
+        assert!(!w.voters[1].leads() && !w.voters[2].leads());
+        assert!(w.executed(i).is_empty());
+    }
+    // It comes back, promises the ballot of one that stands again, and stands itself.
+    w.down = None;
+    w.campaign(1);
+    w.repair();
+    assert_eq!(w.leader(), None);
+    w.campaign(0);
+    w.repair();
+    assert_eq!(w.leader(), Some(0));
+    for i in [1, 2] {
+        assert_eq!(w.voters[i].node().synchronized(), w.voters[0].ballot());
     }
 }
 

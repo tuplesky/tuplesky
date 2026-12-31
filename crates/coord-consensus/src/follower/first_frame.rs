@@ -598,6 +598,12 @@ impl Follower {
         {
             return Vec::new();
         }
+        // Its leader executed that far.
+        let start_at = start.position;
+        if start_at > self.learner.executed_through() {
+            let ahead = self.behind_voters.map_or(start_at, |at| at.max(start_at));
+            self.behind_voters = Some(ahead);
+        }
         self.first_frame.sync = Some(FrameStep::Install {
             ballot,
             start,
@@ -770,10 +776,20 @@ impl Follower {
         }
         match log_of(decision, &self.table, &self.history.payloads) {
             Ok(entries) => {
+                let start = self.learner.executed_through();
+                let end = start.get().saturating_add(entries.len() as u64);
+                if let Ok(known) = ExecutionPosition::new(end)
+                    && let Some(executed) = self.behind_voters.filter(|at| *at > known)
+                {
+                    self.rejections
+                        .push(FollowerRejection::LacksExecuted { known, executed });
+                    self.campaign = None;
+                    return true;
+                }
                 self.first_frame.step = Some(FrameStep::First {
                     ballot: decision.ballot,
                     source: decision.source_ballot,
-                    start: self.learner.executed_through(),
+                    start,
                     entries,
                     counted: decision.counted.clone(),
                 });

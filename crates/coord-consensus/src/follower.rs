@@ -269,6 +269,16 @@ pub enum FollowerRejection {
     /// The campaign for a first frame ballot stopped: what it selected has no
     /// order. Its ballot can't win.
     NoLayout(crate::leader::NoLayout),
+    /// The campaign for a first frame ballot stopped: the voters that it counted know
+    /// of commands through `known`, and another voter executed through `executed`. What
+    /// one executed was decided, so any majority knows of it, unless some of these lost
+    /// their stores or never had the domain's. They must not go on without it.
+    LacksExecuted {
+        /// The last position that a voter it counted knows of.
+        known: ExecutionPosition,
+        /// How far another voter executed.
+        executed: ExecutionPosition,
+    },
     /// The campaign stopped: the selection failed with this evidence.
     Campaign(RecoveryError),
     /// A Sync for a ballot other than the promised one, or not from its

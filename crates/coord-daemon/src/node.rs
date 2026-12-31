@@ -1351,6 +1351,31 @@ impl<P: Persistence> Node<P> {
         node
     }
 
+    /// The ballot whose Sync this voter has. That is the one it is in, or the frame ballot
+    /// that it promised, whose Sync it can't install yet: it still executes to where that
+    /// log starts, or fetches what the log has (TIP-0003). By command a voter is in a
+    /// ballot once it has the Sync, and executes later. Either way the ballot has a leader,
+    /// and this voter needs no other.
+    pub fn synchronized(&self) -> Ballot {
+        let promised = self.machine().promised();
+        let holds = match self.machine() {
+            Machine::Leader(_) => false,
+            Machine::Follower(follower) => {
+                let steps = follower.held_frame_sync().into_iter();
+                let mut steps = steps.chain(self.frame_step.as_ref());
+                let crossing = self.crossing.as_ref().and_then(|c| c.held_sync());
+                steps.any(|s| s.ballot() == promised && s.sync_counted().is_some())
+                    || crossing.is_some_and(|(ballot, _)| ballot == promised)
+            }
+            Machine::Frame(m) => m.held_sync().is_some_and(|(b, _)| b == promised),
+        };
+        if holds {
+            promised
+        } else {
+            self.machine().active()
+        }
+    }
+
     /// Whether the domain decides by frame (TIP-0003).
     pub fn by_frame(&self) -> bool {
         matches!(self.machine.as_ref(), Some(Machine::Frame(_)))
