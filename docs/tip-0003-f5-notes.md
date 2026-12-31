@@ -349,4 +349,28 @@ switch that every other feature has. The measured build and its variable are gon
   command. Now there is one way in, and it costs a new domain one election.
 - **The kill test does both.** It kills by command for half of its rounds, then asks for the
   switch and kills through it. So CI has the switch with real processes in every run, and the
-  weekly LazyFS run has it too.
+  weekly LazyFS run has it too. LazyFS makes no sockets, and `coordd` takes the request on
+  one beside its state, so the run's script patches it.
+- **An activation needs a moment with every voter up.** The leader keeps what it was asked in
+  memory, as for every feature. If it is killed first, somebody has to ask again. Under kills,
+  pauses and partitions every few seconds that moment may not come in five minutes.
+
+### Runs with the feature
+
+`coordd` as it is built for a release, but for keeping 64 commands in memory and saying when
+it moves rows. No verdict was false or unknown, and no voter stopped:
+
+| Jepsen run | Voters | Activated | Valid verdicts |
+|---|---|---|---|
+| `append` | 5 | under load, between kills, pauses and partitions | 328 |
+| `append`, three regions | 5 | under load | 400 |
+| `wr` | 5 | before the faults | 328 |
+| `register` | 3 | before the faults | 474 |
+| `wr`, twice | 5 | never: asked for between the faults | 656 |
+| `register`, twice | 3 | never: asked for between the faults | 624 |
+
+In the last four the domain stayed by command, with some of its voters prepared and others
+not. The run is there for that state only.
+
+LazyFS killed a voter in 28 of 34 rounds, and all 2,017 answered puts were read back at every
+quorum. 649 of those that were answered between kills were decided by frame.
