@@ -691,6 +691,11 @@ pub struct Leader {
     /// The commands committed since the driver last took them, while it
     /// asked for them (task-d62).
     learned: Option<Vec<CommandId>>,
+    /// The commands at ACCEPT that a learning pass has to look at: those
+    /// it would commit but for a dependency. `None` until a pass looked
+    /// at every accepted command, and again whenever this leader can't
+    /// say ([`Leader::learn`]).
+    to_learn: Option<Vec<CommandId>>,
     /// Whether this leader sends a fresh proposal before its batch is
     /// durable, to each follower that cannot make a fast quorum from it
     /// (task-d98, design Sections 4.3 and 4.8). The driver sets it from
@@ -810,6 +815,7 @@ impl Leader {
             counts: ResendCounts::default(),
             missed: MissedLog::default(),
             learned: None,
+            to_learn: None,
             early: false,
             early_ready: false,
             early_holders: None,
@@ -980,6 +986,7 @@ impl Leader {
             counts: ResendCounts::default(),
             missed: MissedLog::default(),
             learned: None,
+            to_learn: None,
             early: false,
             early_ready: false,
             early_holders: None,
@@ -1248,6 +1255,9 @@ impl Leader {
         if !self.is_leading() || per_voter == 0 {
             return Vec::new();
         }
+        // Nothing is lost for good to a command the list missed: the next
+        // pass looks at every accepted one ([`Leader::learn`]).
+        self.to_learn = None;
         let call = self.resend_calls;
         self.resend_calls += 1;
         {
@@ -1910,15 +1920,74 @@ impl Leader {
         Ok(effects)
     }
 
+    /// Commit what the votes counted here have learned
+    /// ([`voting::learn`]).
+    ///
+    /// Every acknowledgement, storage event and execution ends in a pass,
+    /// so a pass that looks at every accepted command costs, a command,
+    /// what is in flight. It looks at `to_learn` instead: the commands at
+    /// ACCEPT whose votes decide them and whose proposal is durable, so
+    /// that only a dependency holds them back. A command joins them where
+    /// one of those three comes true ([`Leader::may_have_learned`]): a
+    /// vote is counted, its proposal's batch is durable, it reaches
+    /// ACCEPT. None of them stops being true while it is at ACCEPT, and
+    /// it leaves the list when a pass commits it.
+    ///
+    /// What is committed doesn't rest on the list: the pass checks each
+    /// command's votes, proposal and dependencies. A command missing from
+    /// it would only wait for the next pass over all of them, which each
+    /// re-send makes the next one ([`Leader::resend_unvoted`]). Debug
+    /// builds check at every pass that none is missing.
     fn learn(&mut self) {
-        let committed = voting::learn(
-            &mut self.learner,
-            &mut self.table,
-            &self.history.votes,
-            &self.history.proposals,
+        if self.to_learn.as_ref().is_none_or(|c| !c.is_empty()) {
+            let committed = voting::learn(
+                &mut self.learner,
+                &mut self.table,
+                &self.history.votes,
+                &self.history.proposals,
+                self.to_learn.as_deref(),
+            );
+            let mut waiting = match self.to_learn.take() {
+                Some(listed) => listed,
+                None => self.table.in_accept(),
+            };
+            waiting.retain(|c| self.is_learned(c));
+            self.to_learn = Some(waiting);
+            if let Some(learned) = self.learned.as_mut() {
+                learned.extend(committed);
+            }
+        }
+        debug_assert!(
+            self.table.in_accept().iter().all(|c| {
+                !self.is_learned(c) || self.to_learn.as_ref().is_some_and(|w| w.contains(c))
+            }),
+            "a learning pass did not look at a command it could have committed"
         );
-        if let Some(learned) = self.learned.as_mut() {
-            learned.extend(committed);
+    }
+
+    /// Whether `command` is at ACCEPT here with its proposal durable and
+    /// its votes deciding it: what a learning pass commits once its
+    /// dependencies are committed.
+    fn is_learned(&self, command: &CommandId) -> bool {
+        self.table.phase_of(command) == Some(Phase::Accept)
+            && self
+                .history
+                .proposals
+                .get(command)
+                .is_none_or(|p| p.durable)
+            && self.learner.has_learned(&self.history.votes, command)
+    }
+
+    /// `command` was given a vote, reached ACCEPT or had its proposal made
+    /// durable: list it for the next learning pass if that makes it one to
+    /// commit ([`Leader::learn`]).
+    fn may_have_learned(&mut self, command: CommandId) {
+        let listed = self.to_learn.as_ref().is_none_or(|w| w.contains(&command));
+        if !listed
+            && self.is_learned(&command)
+            && let Some(waiting) = self.to_learn.as_mut()
+        {
+            waiting.push(command);
         }
     }
 
@@ -2271,8 +2340,9 @@ impl Leader {
 
     /// Choose the learning predicates (full, or the forced slow path for
     /// comparison runs); carried across role changes and restarts.
-    pub const fn set_learning(&mut self, mode: LearningMode) {
+    pub fn set_learning(&mut self, mode: LearningMode) {
         self.learner.set_mode(mode);
+        self.to_learn = None;
     }
 
     /// The learning mode in effect.
@@ -2878,9 +2948,11 @@ impl Leader {
             && let Some(own) = self.own_adoptions.remove(&barrier)
             && matches!(event, StorageEvent::JournalDurable { .. })
             && let Some(set) = self.history.votes.get_mut(&own.command)
-            && let Err(e) = set.add(own.vote)
         {
-            self.rejections.push(Rejection::Vote(e));
+            if let Err(e) = set.add(own.vote) {
+                self.rejections.push(Rejection::Vote(e));
+            }
+            self.may_have_learned(own.command);
         }
         if let Some(barrier) = event.barrier() {
             match event {
@@ -2920,6 +2992,7 @@ impl Leader {
                 StorageEvent::JournalDurable { .. } => {
                     let calls = self.resend_calls;
                     self.history.proposals.written(command, calls);
+                    self.may_have_learned(command);
                     if let Some(p) = self.history.proposals.get(&command) {
                         // Its payload row is durable here now, if the
                         // batch wrote it (task-d90).
@@ -3310,6 +3383,7 @@ impl Leader {
                 let deps = proposal.deps.clone();
                 if self.table.accept(command, deps).is_ok() {
                     progressed = true;
+                    self.may_have_learned(command);
                     // The acceptance happened: record it durably now, not
                     // when the command was merely proposed. A row claiming
                     // ACCEPT before the guard passed would let recovery
@@ -3759,6 +3833,7 @@ impl Leader {
             self.rejections.push(Rejection::Vote(e));
             return Vec::new();
         }
+        self.may_have_learned(command);
         if slow {
             if let Some(p) = self.history.proposals.get(&command)
                 && p.durable

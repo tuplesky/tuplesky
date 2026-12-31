@@ -1481,9 +1481,12 @@ fn main() -> ExitCode {
     // Under the replay-backed profile, the time bound on a working
     // projection commit (task-j06); the store keeps the other two.
     let mut domain = if config.journal.replays_projection() {
-        domain.with_durable_projection_every(std::time::Duration::from_millis(
-            config.journal.projection_durable_ms,
-        ))
+        let voters = || placed.membership.voters().map(|v| v.node);
+        let turn = voters().position(|v| v == placed.replica).unwrap_or(0);
+        domain.with_durable_projection_every(
+            std::time::Duration::from_millis(config.journal.projection_durable_ms),
+            (turn as u32, voters().count() as u32),
+        )
     } else {
         domain
     };
@@ -1523,11 +1526,17 @@ fn main() -> ExitCode {
     let api_socket = listeners.take_api();
     let peer_socket = listeners.take_peer();
     // The runtime's worker count is the configuration's if it sets one,
-    // and tokio's (a worker a core) otherwise (task-d91).
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    if let Some(workers) = config.runtime.worker_threads {
-        builder.worker_threads(workers.get());
-    }
+    // and tokio's (a worker a core) otherwise (task-d91). With none, this
+    // thread runs the network and the timers beside the domain loop.
+    let mut builder = match config.runtime.worker_threads {
+        Some(0) => tokio::runtime::Builder::new_current_thread(),
+        Some(workers) => {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(workers);
+            builder
+        }
+        None => tokio::runtime::Builder::new_multi_thread(),
+    };
     let runtime = match builder.enable_all().build() {
         Ok(r) => r,
         Err(e) => {

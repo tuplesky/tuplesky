@@ -2877,6 +2877,59 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** Benchmarks, a workflow and documentation. No change to what a voter runs.
 
+<a id="task-d198"></a>
+### task-d198: TIP-0003 F6: less CPU in a voter's loop and network
+
+**Prerequisites:** task-d115, task-d91.  
+**Design:** [The batching rule](../design/tuplesky-batching-rule.md), Section 9.4 (amended). The readings are in [milestone 2's notes](../tip-0003-m2-notes.md).
+
+**Why.** At 120 callers the voters' CPU decides the comparison with etcd, and part of what the loop did grew with the commands in flight.
+
+**Implement.**
+- **A pass takes up to 32 ready events** before the next turn, within the bounds of a flush, and stops wherever the loop has a check to make before it answers more.
+- **A voter learns from what changed.** Leader and follower list the commands at ACCEPT whose votes decide them, and a pass looks at those. It still checks each one's votes, proposal and dependencies, so the list decides nothing. Debug builds check that it lacks none.
+- **`worker_threads = 0`** runs the network and the timers on the domain's thread, for a voter with about one core.
+- **A stream's read buffer has the size of its frame,** not 16 KiB, and the allocator asks for no huge pages.
+- **Connection IDs are 64 random bits** ([#517](https://github.com/tuplesky/tuplesky/issues/517)). With 24, a connection attempt could come back under an ID in use, and nobody answered it.
+
+**Acceptance:** Verus proves of a pass over the list what it proved of one over every accepted command, and a mutant of it is rejected. `coordd` serves with no workers. 20,000 Retries name 20,000 IDs. The simulators' runs are unchanged.
+
+**Review boundary:** The loop, the learner and the transport. No change to what decides a command, to a message or to a row.
+
+<a id="task-d200"></a>
+### task-d200: TIP-0003 F6: fewer and larger writes to the journal and the projection
+
+**Prerequisites:** task-d198, task-d86, task-j05.  
+**Design:** Sections 6.3, 17.3.3, 17.3.4 and 17.4 (amended).
+
+**Why** ([milestone 2's notes](../tip-0003-m2-notes.md#the-projections-share-of-the-disk) have the readings). A command cost the disk 50 KiB where etcd's costs 11, most of it the projection's durable commits. And at low load a write waited for two journal syncs, one after the other.
+
+**Implement.**
+- **An execution's record shares the next acceptance's sync,** and a read no longer waits for its commit: it reads the snapshot with the groups in flight over it. Only where results are released at execution.
+- **A group takes 256 records or 1 MiB,** what was queued while the last one synced. The journal writes zeroes ahead of its data, so that a sync changes no metadata and costs one device write.
+- **A projection commit takes 128 records or waits 20 ms,** and is made durable every 2 s, not every 100 ms. Execution waits once 4,096 records or 32 MiB are owed.
+- **The journals keep the disk.** A projection's sync goes out in pieces in file order (`coord-writeback`), voters on one machine take turns, a local image is written at a pace, and an idle projection is made durable off the domain's thread.
+
+**Acceptance:** The fault kit crashes the journal at every operation with the zeroes among them. No vote waits longer for the hold. A result that waits for the journal keeps its group from reads. After `kill -9` under load a voter replays at most 2 s of its journal and serves as soon as before. The disaster recovery runbook says what a stopped voter's own store can lack.
+
+**Review boundary:** When records are journaled, committed and made durable. What is journaled doesn't change, nor what a barrier reports, nor when a vote is durable.
+
+<a id="task-d201"></a>
+### task-d201: TIP-0003 F6: executed history in files of its own
+
+**Prerequisites:** task-d200, task-d117, task-d194.  
+**Design:** [Section 17.17](../design/tuplesky-design.md#s17-17), point 3 (amended).
+
+**Why.** Three rows of every executed command, and the event log, were most of what a voter wrote to its projection, and each local image copied all of it again. Only a peer that catches up, a read at an older revision or a late watch reads them.
+
+**Implement.** Task-d117's step 4, without the history digest in the floor's root, which changes every node's root at once. The recovery map holds history until 4,096 positions or 8 MiB have gathered. A thread of its own then writes them once, to a segment that never changes, and a row leaves the map only when a durable segment has the same value. Reads lay the map over the segments. A local image names the segments below its boundary. What a frame ballot decided is moved to the history by its log's rows (task-d194), so a segment ends where those have been moved to, and nothing is written twice.
+
+**Acceptance:** Verus proves the layers' reads: a row is the newest layer's, and a tombstone hides those below. Crashes at every operation of a segment's and a pointer's publication leave a store that opens with all it had. A missing or damaged segment is refused, by name. The kill test compacts while it kills, and every version kept is read back. A test for each part of the rule for frame rows fails without it.
+
+**Compatibility.** Store format 7 and local image format 3. A store of an earlier build is refused at start.
+
+**Review boundary:** Where executed history and events are kept. Shared checkpoints, state roots and the wire don't change.
+
 <a id="task-d178"></a>
 ### task-d178: Write a carried row as the Sync marker in flight leaves it
 
@@ -4184,6 +4237,7 @@ The change, in two steps:
     - **A wider hold** (64 records, 10 ms; two runs a side) took followers to 99.7 and 100.6 µs a command (24 and 32 commands a commit). It isn't the default, because at 120 callers neither `ok`/s nor p99 was better in two runs. The runner's pair can read it by configuration.
     - **Review's pairs (#234):** −4.9% and −6.4% of the servers at 30 callers on the bar's mix, from 4 commands a commit; nothing measurable at 120, or with writes only, from 7 or more. The gain follows the commit size it starts from, as #233's model does (77.6 µs a command at 3 a commit, 67.4 at 8, 61.2 at 30). No get waited longer, and #229's acceptance held with the hold on.
     - **The default stays 32 records and 5 ms.** Under load the count lends, and the time is rarely reached; a wider hold starts from commits already large. Look again after task-d113: by order a commit's own cost is a larger share of a command (#233's model: 51.9 µs at 3 a commit, 35.5 at 8, 29.8 at 30), so the hold and its width are worth more then. Review's reading on #238 checked the width again with the hold's ends counted: 64 records and 10 ms saved nothing, and cost 5 to 11% of completions.
+    - **128 records and 20 ms since reads at execution.** A leader's reads no longer ask for its commits (Section 6.3), which is what kept a wider hold from paying. Section 17.3 has the reading.
   - **What each ask is pinned by (#234 review's controls, closed in the follow-up):** each call site has a test that fails with it taken out.
     - **A read held at the barrier** (`pump_reads`): `a_read_held_at_the_barrier_asks_for_the_held_commit` (`coord-daemon` `reads.rs`).
     - **A release published again:** `a_release_waiting_to_be_published_again_asks_for_the_held_commit` (`repair.rs`).

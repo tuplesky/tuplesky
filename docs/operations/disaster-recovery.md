@@ -61,6 +61,21 @@ from:
 coordd --config <node.toml> backup --out <backup/>
 ```
 
+The node must be stopped: the backup reads its store. What the store
+holds can be behind what the node answered. A domain with
+`release-at-execution` active answers a write once a quorum has it, and
+each voter writes that it executed the write a little later, up to
+`append_hold_ms` (20 ms by default) on an idle voter. The cluster loses
+nothing by that, since a voter that restarts gets the write from the
+quorum. A backup is one voter's store, and has only what that voter had
+written. So before you stop a voter to back it up, ask it what it holds,
+and stop it once the revision is at or past the last write that the
+backup must have:
+
+```text
+coordctl state --socket <state_directory>/admin.sock digest
+```
+
 It holds `backup.json` (the backup manifest, which you will read), the
 artifact's own manifest and its chunks, and it is never written over an
 existing one. Every `coordd` invocation names its configuration with

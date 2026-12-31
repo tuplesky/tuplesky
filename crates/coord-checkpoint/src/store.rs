@@ -46,7 +46,9 @@ use std::time::{Duration, Instant};
 
 use coord_journal_api::frontier::{CheckpointPointerV1, LOCAL_CHECKPOINT_FORMAT_V1};
 use coord_journal_api::record::RecordOrigin;
-use coord_types::identity::Digest32;
+use coord_storage::history::{HistoryImageV1, SEGMENT_POSITIONS, SegmentFiles, SegmentStore};
+use coord_types::identity::{Digest32, HashDomain};
+use coord_types::ids::{ClusterId, DomainId, ReplicaId};
 
 use crate::fs::{ImageFs, RealFs};
 use crate::local::{
@@ -205,7 +207,7 @@ struct ToFiles<'a, F> {
     write: Duration,
 }
 
-impl<F: FnMut() -> Result<(), LocalError>> ChunkSink for ToFiles<'_, F> {
+impl<F: FnMut(usize) -> Result<(), LocalError>> ChunkSink for ToFiles<'_, F> {
     type Error = StreamedError;
 
     fn sealed(&mut self, chunk: ChunkV1, encoded: &[u8]) -> Result<(), StreamedError> {
@@ -216,7 +218,7 @@ impl<F: FnMut() -> Result<(), LocalError>> ChunkSink for ToFiles<'_, F> {
         self.fs
             .write_synced(&self.pending.join(chunk_name(chunk.ordinal)), encoded)?;
         self.write += started.elapsed();
-        (self.after)()?;
+        (self.after)(encoded.len())?;
         Ok(())
     }
 }
@@ -330,6 +332,8 @@ fn chunk_name(ordinal: u32) -> String {
 pub struct LocalCheckpointStore {
     root: PathBuf,
     fs: Arc<dyn ImageFs>,
+    /// The most positions a segment of executed history holds.
+    segment_positions: u64,
 }
 
 impl LocalCheckpointStore {
@@ -345,7 +349,17 @@ impl LocalCheckpointStore {
         Ok(LocalCheckpointStore {
             root: root.to_path_buf(),
             fs,
+            segment_positions: SEGMENT_POSITIONS,
         })
+    }
+
+    /// With executed history cut into segments of `positions` positions
+    /// rather than [`SEGMENT_POSITIONS`]: tests cut them small.
+    pub fn cutting_history_at(self, positions: u64) -> Self {
+        LocalCheckpointStore {
+            segment_positions: positions,
+            ..self
+        }
     }
 
     /// Where the images live.
@@ -417,9 +431,10 @@ impl LocalCheckpointStore {
         origin: RecordOrigin,
         represented: LocalJournalSeq,
         limits: &LocalLimits,
-        after: impl FnMut() -> Result<(), LocalError>,
+        after: impl FnMut(usize) -> Result<(), LocalError>,
     ) -> Result<StreamedImage, StreamedError> {
-        let chunks = self.stream_chunks(view, origin, represented, limits, after);
+        let history = HistoryImageV1::default();
+        let chunks = self.stream_chunks(view, &history, origin, represented, limits, after);
         chunks.seal()
     }
 
@@ -429,8 +444,8 @@ impl LocalCheckpointStore {
     /// returns, and nothing about it is kept, so the caller can release
     /// its snapshot before the manifest's and the directories' syncs.
     ///
-    /// `after` runs after each chunk is written; an error from it
-    /// abandons the export (the caller's deadline). A failure is carried
+    /// `after` runs after each chunk is written, with its bytes; an error
+    /// from it abandons the export (the caller's deadline). A failure is carried
     /// in the result, and [`StreamedChunks::seal`] removes
     /// the pending directory for it.
     ///
@@ -439,10 +454,11 @@ impl LocalCheckpointStore {
     pub fn stream_chunks<V: OrderedRead>(
         &self,
         view: &V,
+        history: &HistoryImageV1,
         origin: RecordOrigin,
         represented: LocalJournalSeq,
         limits: &LocalLimits,
-        after: impl FnMut() -> Result<(), LocalError>,
+        after: impl FnMut(usize) -> Result<(), LocalError>,
     ) -> StreamedChunks {
         let started = Instant::now();
         let pending = match self.create_pending(represented) {
@@ -465,13 +481,14 @@ impl LocalCheckpointStore {
             write: Duration::ZERO,
         };
         let mut write = created;
-        let exported =
-            export_into(view, origin, represented, limits, sink).and_then(|(manifest, sink)| {
+        let exported = export_into(view, history, origin, represented, limits, sink).and_then(
+            |(manifest, sink)| {
                 write += sink.write;
                 check_manifest(&manifest, manifest.chunks.len())?;
                 sink.checks.finish(&manifest)?;
                 Ok(manifest)
-            });
+            },
+        );
         StreamedChunks {
             store: self.clone(),
             pending: Some(pending),
@@ -662,6 +679,35 @@ impl LocalCheckpointStore {
         Ok(removed)
     }
 
+    /// Where `domain` of this replica keeps the segments of its executed
+    /// history (task-d117, step 4): a directory beside the images, which
+    /// name them, created if it isn't there. Reclaiming images leaves it
+    /// alone.
+    ///
+    /// Marked by the cluster, the domain and the replica, not the
+    /// incarnation: a replaced key carries its store forward (task-58).
+    pub fn segments(
+        &self,
+        (cluster, replica): (ClusterId, ReplicaId),
+        domain: DomainId,
+    ) -> Result<Arc<SegmentStore>, StoreError> {
+        let mark = HashDomain::HistorySegment.digest(&[&cluster.0, &domain.0, &replica.0]);
+        let dir = self.root.join(format!("{SEGMENTS}{}", hex(&mark)));
+        if !self.fs.is_dir(&dir) {
+            self.fs.create_dir(&dir)?;
+            self.fs.sync_dir(&self.root)?;
+        }
+        let files = SegmentDir {
+            fs: self.fs.clone(),
+            dir,
+        };
+        Ok(SegmentStore::cut_at(
+            Arc::new(files),
+            mark,
+            self.segment_positions,
+        ))
+    }
+
     /// Image identities present on disk, for diagnostics.
     ///
     /// Never an input to recovery: the durable pointer selects, and a
@@ -680,6 +726,48 @@ impl LocalCheckpointStore {
         }
         out.sort_by_key(|d| d.0);
         Ok(out)
+    }
+}
+
+/// The start of a segment directory's name.
+const SEGMENTS: &str = "history-";
+
+/// A segment written and not yet whole under its name.
+const UNNAMED: &str = ".pending";
+
+/// A directory of segments (task-d117, step 4).
+#[derive(Debug)]
+struct SegmentDir {
+    fs: Arc<dyn ImageFs>,
+    dir: PathBuf,
+}
+
+impl SegmentFiles for SegmentDir {
+    /// Written whole under another name and synced, then renamed, and the
+    /// directory synced: a crash leaves the segment or a file no reader
+    /// takes for one, which the next attach removes.
+    fn store(&self, name: &str, bytes: &[u8], over: Duration) -> io::Result<()> {
+        let pending = self.dir.join(format!("{name}{UNNAMED}"));
+        self.fs.write_synced_over(&pending, bytes, over)?;
+        self.fs.rename(&pending, &self.dir.join(name))?;
+        self.fs.sync_dir(&self.dir)
+    }
+
+    fn len(&self, name: &str) -> io::Result<u64> {
+        self.fs.file_len(&self.dir.join(name))
+    }
+
+    fn read(&self, name: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.fs.read_range(&self.dir.join(name), offset, len)
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        let files = self.fs.read_dir(&self.dir)?;
+        Ok(files.into_iter().map(|entry| entry.name).collect())
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.fs.remove_file(&self.dir.join(name))
     }
 }
 

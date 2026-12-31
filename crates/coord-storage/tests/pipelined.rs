@@ -290,6 +290,42 @@ fn a_commit_refused_gives_its_records_back_ahead_of_those_journaled_behind_it() 
     assert_eq!(world.engine().durable_rows(), reference(5));
 }
 
+/// Waiting for the one commit out reports what it took and nothing
+/// journaled behind it; of a refused one it reports nothing taken, which
+/// is how a caller knows that waiting again gets no further.
+#[test]
+fn waiting_for_the_commit_out_takes_back_that_commit_and_no_more() {
+    let (mut world, handle) = World::pipelined();
+    let first = world.journal(3);
+    world.store.hand_off().unwrap();
+    let second = world.journal(2);
+    let report = world.store.finish_commit().unwrap();
+    assert_eq!(materialized(&report.events), first);
+    assert_eq!(report.materialized, 3);
+    assert_eq!(world.store.unmaterialized(A), 2);
+    assert_eq!(handle.waiting(), 0, "what is behind waits for a hand-off");
+
+    // Nothing is out now, so there is nothing to wait for.
+    assert_eq!(world.store.finish_commit().unwrap().materialized, 0);
+
+    world
+        .engine()
+        .script_commit(CommitScript::DefinitelyNotCommitted);
+    world.store.hand_off().unwrap();
+    let report = world.store.finish_commit().unwrap();
+    assert!(materialized(&report.events).is_empty());
+    assert_eq!(report.materialized, 0);
+    assert_eq!(world.store.unmaterialized(A), 2, "given back");
+
+    let report = world.store.drain().unwrap();
+    assert!(materialized(&report.events).is_empty(), "nothing was lent");
+    world.store.hand_off().unwrap();
+    let report = world.store.drain().unwrap();
+    assert_eq!(materialized(&report.events), second);
+    assert_eq!(world.store.unmaterialized_bytes(A), 0);
+    assert_eq!(world.engine().durable_rows(), reference(5));
+}
+
 /// An indeterminate commit is settled from the projection's own stamp,
 /// and only the records it took are settled with it: the ones journaled
 /// behind it are still owed.

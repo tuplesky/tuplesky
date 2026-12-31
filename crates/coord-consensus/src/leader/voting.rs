@@ -159,6 +159,9 @@ pub(super) fn proposal_sends(
 /// adoptions an early proposal brings back before the batch is
 /// durable (task-d98): they are counted, and nothing is committed
 /// over them until the batch is.
+///
+/// It looks at the commands of `among`, or at every accepted one
+/// ([`Learner::commit_learned_where`]).
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires
         old(learner).inv(),
@@ -174,13 +177,14 @@ pub(super) fn proposal_sends(
             ==> stands(proposals@, #[trigger] r@[i])
                 && learned_as(old(learner)@.mode, votes@, r@[i]) is Some,
         forall|c: CommandId| #[trigger] final(table)@.committable(c) && stands(proposals@, c)
-            ==> learned_as(old(learner)@.mode, votes@, c) is None,
+            && looked_at(among, c) ==> learned_as(old(learner)@.mode, votes@, c) is None,
 ))]
 pub(super) fn learn(
     learner: &mut Learner,
     table: &mut CommandTable,
     votes: &CommandMap<VoteSet>,
     proposals: &Proposals,
+    among: Option<&[CommandId]>,
 ) -> Vec<CommandId> {
     learner.commit_learned_where(
         table,
@@ -190,5 +194,6 @@ pub(super) fn learn(
             Some(proposal) => proposal.durable,
             None => true,
         },
+        among,
     )
 }

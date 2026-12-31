@@ -552,6 +552,68 @@ fn an_idle_sync_leaves_a_lent_engine_to_the_commit_it_has_out() {
     assert_eq!(world.projection_durable(), world.materialized());
 }
 
+/// A pipelined store's idle sync is the materializer's: this thread's
+/// votes don't wait for the pages it writes. What is journaled meanwhile
+/// waits for the engine as it would behind a commit, and a sync that
+/// failed is told by the next call, which asks for another.
+#[test]
+fn a_pipelined_idle_sync_runs_on_the_materializer() {
+    let mut world = World::new(ProjectionProfile::Replay(never()));
+    world.store.sync_projections().unwrap();
+    let (materializer, handle) = ManualMaterializer::new();
+    world.store.pipeline(Box::new(materializer)).unwrap();
+    let commit = |world: &mut World| {
+        world.queue(1);
+        world.store.append().unwrap();
+        world.store.hand_off().unwrap();
+        assert!(handle.run());
+        world.store.hand_off().unwrap();
+    };
+    commit(&mut world);
+    // Nothing asked for: nothing lent.
+    world.store.sync_idle_projections().unwrap();
+    assert!(!world.store.lent(A));
+
+    // Asked for and met by no commit, but the disk refuses it.
+    world.engine().inject_sync_error();
+    world.store.request_durable_projection();
+    world.store.sync_idle_projections().unwrap();
+    assert!(world.store.lent(A), "the sync left this thread");
+    assert!(handle.run());
+    world.store.hand_off().unwrap();
+    assert!(!world.store.lent(A));
+    assert!(world.store.projection_volatile(A), "nothing became durable");
+    let failed = world.store.sync_idle_projections();
+    assert!(
+        matches!(failed, Err(JournaledError::Engine(_))),
+        "{failed:?}"
+    );
+
+    // That call asked again. A record journaled while it is out is
+    // committed after it, and is not what it made durable.
+    assert!(world.store.lent(A));
+    world.queue(1);
+    world.store.append().unwrap();
+    world.store.hand_off().unwrap();
+    assert_eq!(handle.waiting(), 1);
+    assert!(handle.run());
+    world.store.hand_off().unwrap();
+    assert_eq!(world.projection_durable(), world.materialized());
+    assert!(handle.run(), "the record's commit follows");
+    world.store.hand_off().unwrap();
+    assert!(world.store.projection_volatile(A));
+    assert_eq!(world.engine().working_commits(), 1);
+    world.store.sync_idle_projections().unwrap();
+    assert!(!world.store.lent(A), "the request was spent on the sync");
+    let next = crash_and_attach(
+        world,
+        ProjectionProfile::Replay(never()),
+        RecoveryImage::initial(),
+    )
+    .unwrap();
+    assert_recovered(&next, 2);
+}
+
 /// The strict profile has nothing volatile and nothing to sync.
 #[test]
 fn the_strict_profile_has_no_volatile_projection() {

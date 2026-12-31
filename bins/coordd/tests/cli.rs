@@ -599,6 +599,10 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
 /// least time between publications (`checkpoint_after_seconds = 0`),
 /// which is 30 s under the replay profile, so the trigger is by records
 /// alone under either profile.
+///
+/// It cuts executed history into small segments too (task-d117, step 4),
+/// so that a node of a few commands writes some, and one killed often is
+/// killed while it does.
 fn checkpoint_after(config: &Path, after: u64) {
     let mut text = std::fs::read_to_string(config).expect("read config");
     text.push_str(&format!(
@@ -608,7 +612,8 @@ fn checkpoint_after(config: &Path, after: u64) {
          max_outstanding_per_session = 256\n\
          max_live_subscriptions = 4096\n\
          checkpoint_after_records = {after}\n\
-         checkpoint_after_seconds = 0\n"
+         checkpoint_after_seconds = 0\n\
+         history_segment_positions = 8\n"
     ));
     std::fs::write(config, text).expect("write config");
 }
@@ -1977,6 +1982,24 @@ impl Caller {
         )
         .encode()
         .expect("bounded")
+    }
+
+    /// One `op`, which acknowledges every result through `ack_through`.
+    #[cfg(debug_assertions)]
+    fn frame(
+        &self,
+        sequence: u64,
+        op: &coord_types::logical_v1::CanonicalOperation,
+        ack_through: u64,
+    ) -> Vec<u8> {
+        let namespace = coord_types::ids::NamespaceId([0x5e; 16]);
+        let mut logical = coord_types::logical_v1::LogicalRequest::new(namespace, op.clone());
+        logical.canonicalize();
+        let invocation = self.invocation(sequence);
+        let request = coord_types::wire_v1::RequestV1::new(invocation, &logical, 0, ack_through);
+        coord_types::wire_v1::MessageV1::Request(request.expect("bounded"))
+            .encode()
+            .expect("bounded")
     }
 
     /// One `Range` of exactly `key`, as a client would send it.
@@ -5100,11 +5123,13 @@ async fn a_node_publishes_its_own_baseline_and_comes_back_on_it(name: &str, prof
     //
     // Images only. A `.pending-` directory is a write that was
     // interrupted, and it is not an image: nothing selects it, and the
-    // next publication reclaims it along with the superseded images.
+    // next publication reclaims it along with the superseded images. A
+    // `history-` directory is a segment of executed history that images
+    // name, not an image either.
     let images: Vec<_> = std::fs::read_dir(dir.join("checkpoints"))
         .expect("the daemon created its checkpoint directory")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .filter(|name| !name.starts_with(".pending-"))
+        .filter(|name| !name.starts_with(".pending-") && !name.starts_with("history-"))
         .collect();
     assert!(
         (1..=2).contains(&images.len()),
@@ -9656,10 +9681,10 @@ async fn the_last_recovered_voter_takes_the_lead_and_every_state_digest_agrees()
         put(n, format!("k{n}").as_bytes(), b"while it was down").await;
     }
     running.push(start(&cluster.configs[2]));
-    // Its admin socket is the last run's until it opens its own, which it
-    // does before it links to its peers.
+    // Its loop says so, and the admin socket the digest is asked over is
+    // open before the loop runs; its listeners open earlier than either.
     assert!(
-        running[2].waits_to_say("voters submittable=2 of 2"),
+        running[2].waits_to_say("voters submittable="),
         "{}",
         running[2].said()
     );
@@ -9935,6 +9960,45 @@ async fn the_runtime_runs_the_configured_number_of_workers() {
     assert_eq!(workers(&running[2]), default);
 }
 
+/// A node configured for no workers runs its network on the main thread:
+/// it has no tokio worker, and it links with peers that have some.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_no_workers_serves_with_its_peers() {
+    let dir = workspace("no-workers");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs[..2] {
+        let mut text = std::fs::read_to_string(config).expect("read config");
+        text.push_str("\n[runtime]\nworker_threads = 0\n");
+        std::fs::write(config, text).expect("write config");
+    }
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let running: Vec<Running> = cluster
+        .configs
+        .iter()
+        .map(|c| start_with(c, &[("TOKIO_WORKER_THREADS", "2")]))
+        .collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    let workers = |node: &Running| -> usize {
+        std::fs::read_dir(format!("/proc/{}/task", node.child.id()))
+            .expect("the daemon's threads")
+            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+            .filter(|name| name.trim() == "tokio-rt-worker")
+            .count()
+    };
+    assert_eq!(workers(&running[0]), 0);
+    assert_eq!(workers(&running[1]), 0);
+    assert_eq!(workers(&running[2]), 2);
+}
+
 // ---------------------------------------------------------------------
 // Subprocess death under the oracles (task-j05 step 6).
 // ---------------------------------------------------------------------
@@ -10022,6 +10086,7 @@ fn observed(answer: &coord_types::wire_v1::Frame) -> Option<coord_oracle::ModelR
             count,
             more,
         },
+        coord_state::Outcome::Compacted => coord_oracle::Outcome::Compacted,
         other => panic!("answered with {other:?}"),
     };
     Some(coord_oracle::ModelResponse {
@@ -10088,15 +10153,38 @@ fn put_op(key: &[u8], value: &[u8]) -> coord_types::logical_v1::CanonicalOperati
     })
 }
 
+/// A read of `key`, as it was at `revision` or as it is.
 #[cfg(debug_assertions)]
-fn get_op(key: &[u8]) -> coord_types::logical_v1::CanonicalOperation {
+fn get_op(key: &[u8], revision: Option<u64>) -> coord_types::logical_v1::CanonicalOperation {
+    let revision = revision.map(|at| coord_types::ids::KvRevision::new(at).expect("bounded"));
     coord_types::logical_v1::CanonicalOperation::Range(coord_types::logical_v1::RangeOp {
         range: coord_types::logical_v1::KeyRange::exact(key.to_vec()),
-        revision: None,
+        revision,
         limit: 0,
         keys_only: false,
         count_only: false,
     })
+}
+
+/// The names of the event log's segments under a node's checkpoints.
+#[cfg(debug_assertions)]
+fn event_segments(checkpoints: &Path) -> Vec<String> {
+    let entries = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).expect("a directory");
+        entries.map(|entry| entry.expect("entry").path())
+    };
+    let name = |path: &Path| {
+        path.file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned()
+    };
+    entries(checkpoints)
+        .filter(|path| name(path).starts_with("history-"))
+        .flat_map(|dir| entries(&dir))
+        .map(|path| name(&path))
+        .filter(|name| name.starts_with("events-"))
+        .collect()
 }
 
 /// Voters killed with `SIGKILL` at seeded points among the journal's and
@@ -10110,7 +10198,11 @@ fn get_op(key: &[u8]) -> coord_types::logical_v1::CanonicalOperation {
 /// and one after, under their own retry identities. A site that no seeded
 /// round's kill confirmed gets a round at its first operation, and the run
 /// fails unless every site's kill point fired: a disconnected hook would
-/// otherwise pass as plain kills.
+/// otherwise pass as plain kills. Every few puts are of the same key, and
+/// each round begins with a compaction, whose batches ride the commits of
+/// the round's puts: a kill falls while event rows are deleted, and while
+/// those still read go from the event log's segments to the projection
+/// (task-d117, step 4).
 ///
 /// Half of the rounds decide by command. The domain is asked to go over to frame
 /// ballots (TIP-0003) as the first of the other half begins, so a voter is killed
@@ -10119,7 +10211,8 @@ fn get_op(key: &[u8]) -> coord_types::logical_v1::CanonicalOperation {
 /// - every pair of voters, alone and each pair from its own copy of the
 ///   stopped cluster, reads every answered put at its revision: each
 ///   answer is durable at every quorum, not only at the one that
-///   answered;
+///   answered. Of the key put often, it reads the version of every put
+///   since the last compaction, and of the others the one compaction kept;
 /// - `coord-oracle` checks the whole history, which includes the
 ///   retries: each retry must be answered as the first answer was, and
 ///   the reads must find each put at its revision.
@@ -10188,6 +10281,9 @@ async fn voters_killed_mid_write_keep_every_answer(
     // Every put answered: sequence, key, value, the answer.
     let mut answered: Vec<(u64, Vec<u8>, Vec<u8>, coord_oracle::ModelResponse)> = Vec::new();
     let mut sequence = 0u64;
+    // The revision compacted last, whether or not that was answered.
+    let mut compacted = 0u64;
+    const OFTEN: &[u8] = b"often";
     let session = [0x6a; 16];
 
     // The seeded rounds: each site in turn, the operation the seed's.
@@ -10207,6 +10303,7 @@ async fn voters_killed_mid_write_keep_every_answer(
     let mut covering = false;
     let mut frames = false;
     let mut put_by_frame = 0;
+    let mut compactions = 0;
     let mut round = 0usize;
     loop {
         let up = || running.iter().flatten();
@@ -10281,6 +10378,16 @@ async fn voters_killed_mid_write_keep_every_answer(
             others.iter().all(|i| decides_by_frame(&voter(i).said()))
         };
         let by_frame = switched();
+        let newest = answered.last().map_or(0, |(.., put)| put.revision);
+        if newest > compacted + 10 {
+            compacted = newest - 10;
+            let revision = coord_types::ids::KvRevision::new(compacted).expect("bounded");
+            let compact = coord_types::logical_v1::CanonicalOperation::Compact { revision };
+            sequence += 1;
+            let frame = caller.frame(sequence, &compact, floor);
+            let answer = recorded.ask(&caller, &frame, Some(sequence), compact).await;
+            compactions += usize::from(answer.is_some());
+        }
         let mut before = None;
         let mut died = None;
         for _ in 0..PUTS_PER_ROUND {
@@ -10289,7 +10396,10 @@ async fn voters_killed_mid_write_keep_every_answer(
                 break;
             }
             sequence += 1;
-            let key = format!("r{round}-k{sequence}").into_bytes();
+            let key = match sequence % 4 {
+                0 => OFTEN.to_vec(),
+                _ => format!("r{round}-k{sequence}").into_bytes(),
+            };
             let value = format!("v{sequence}").into_bytes();
             let frame = caller.put_acking(sequence, &key, &value, floor);
             // Two voters in a frame ballot: no ballot by command decides this put.
@@ -10390,6 +10500,7 @@ async fn voters_killed_mid_write_keep_every_answer(
 
     eprintln!("{put_by_frame} puts of the kill rounds answered by frame");
     assert!(put_by_frame > 0);
+    assert!(compactions > 2, "{compactions} compactions answered");
 
     // Every quorum holds every answer. Each pair starts from its own copy
     // of the stopped cluster: a pair that ran first could otherwise repair
@@ -10406,6 +10517,17 @@ async fn voters_killed_mid_write_keep_every_answer(
     let stopped = dir.join("stopped");
     for i in 0..3 {
         copy_contents(&node_dir(i), &stopped.join(format!("n{}", i + 1)));
+        // The compactions were carried out, not only answered: each voter's
+        // event log has let go of its first segment.
+        let mut logs = event_segments(&node_dir(i).join("checkpoints"));
+        logs.sort();
+        let first = logs
+            .first()
+            .unwrap_or_else(|| panic!("voter {}: no segment", i + 1));
+        assert!(
+            !first.starts_with(&format!("events-{:020}-", 1)),
+            "{logs:?}"
+        );
     }
     for (pair_index, (a, b)) in [(0usize, 1usize), (1, 2), (0, 2)].into_iter().enumerate() {
         for i in [a, b] {
@@ -10438,11 +10560,23 @@ async fn voters_killed_mid_write_keep_every_answer(
         let session = [0x6b + u8::try_from(pair_index).expect("three pairs"); 16];
         let reader = Caller::bind(&pair[0], &cluster.ca, &cluster.ring, session).await;
         let mut read_sequence = 0u64;
+        let mut reads = Vec::new();
         for (_, key, value, put) in &answered {
+            let superseded = key == OFTEN;
+            if !superseded {
+                reads.push((get_op(key, None), key, value, put));
+            }
+            if superseded && put.revision >= compacted {
+                reads.push((get_op(key, Some(put.revision)), key, value, put));
+            } else if !superseded && put.revision < compacted {
+                reads.push((get_op(key, Some(compacted)), key, value, put));
+            }
+        }
+        for (read, key, value, put) in reads {
             read_sequence += 1;
-            let frame = reader.range_acking(read_sequence, key, read_sequence - 1);
+            let frame = reader.frame(read_sequence, &read, read_sequence - 1);
             let read = recorded
-                .ask(&reader, &frame, None, get_op(key))
+                .ask(&reader, &frame, None, read)
                 .await
                 .unwrap_or_else(|| panic!("voters {} and {} did not answer a read", a + 1, b + 1));
             let coord_oracle::Outcome::Range { items, .. } = &read.outcome else {

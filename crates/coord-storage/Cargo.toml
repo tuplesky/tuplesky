@@ -36,6 +36,7 @@ negative-control-late-completion-after-reconcile = [
 ]
 negative-control-pointer-before-durable-stamp = []
 negative-control-skip-replay-validation = []
+negative-control-forget-an-images-segments = []
 
 [dev-dependencies]
 coord-journal-api.workspace = true

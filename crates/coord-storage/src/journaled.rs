@@ -119,6 +119,9 @@ use coord_types::ids::{
 };
 
 use crate::cut::{CutOverlay, RecoveryCut};
+use crate::history::{
+    HistoryImageV1, HistoryJob, HistoryWritten, ImageSegments, Imaged, SegmentStore, Segments,
+};
 use crate::intake::{Assigner, IndexDelta, IntakeIndex};
 use crate::lowering::{DurableMeta, ExecutionFrontier, Lowered, batch_bytes};
 use crate::recovery_map::{RecoveryMap, WithRecovery};
@@ -243,6 +246,36 @@ pub struct CommitHold {
     /// The longest a pending record waits for its commit to go out.
     pub wait: Duration,
 }
+
+/// How long an append that would carry nothing but executed commands'
+/// records waits for one that something waits on.
+///
+/// A voter journals a command twice: its acceptance, which its vote waits
+/// for, and its execution, which nothing on the command's own path does
+/// once results are released at execution (task-d90). The appender writes
+/// one group at a time, so an execution's sync of its own is one the next
+/// command's acceptance queues behind: with one caller, every command
+/// waited for two. Held, the execution's record goes in the next
+/// acceptance's group, under its sync.
+///
+/// It changes when the append goes out and nothing else: the records, their
+/// order and what each barrier reports are as they were. Only a queue of
+/// executions waits. One protocol transition or a checkpoint pointer in it
+/// sends the group at once, and so does an ask ([`JournaledStore::request_append`],
+/// or one for a projection commit), since a record is journaled before it
+/// is projected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppendHold {
+    /// Queued executions at which the append goes out whatever the time.
+    pub records: NonZeroU32,
+    /// The longest a queued execution waits for its append to go out.
+    pub wait: Duration,
+}
+
+/// The bytes of queued executions past which an append is not held
+/// ([`AppendHold`]): well below any queue's bound, so a hold is never what
+/// fills one.
+const APPEND_HOLD_BYTES: usize = 256 * 1024;
 
 /// What a replay-backed projection has committed since it was last
 /// durable (task-j06).
@@ -747,6 +780,70 @@ struct Durable {
     record: JournalRecordV1,
 }
 
+/// Durable records waiting for the projection, in journal order, with the
+/// bytes they encode to. The two change together, so the records change
+/// only through the methods here.
+#[derive(Default)]
+struct Owed {
+    records: Vec<Durable>,
+    bytes: usize,
+}
+
+impl Owed {
+    fn push(&mut self, item: Durable) {
+        self.bytes += Self::cost(&item);
+        self.records.push(item);
+    }
+
+    /// Put `records` back in front.
+    fn give_back(&mut self, mut records: Vec<Durable>) {
+        self.bytes += records.iter().map(Self::cost).sum::<usize>();
+        records.append(&mut self.records);
+        self.records = records;
+    }
+
+    /// The first `count` records, taken out.
+    fn take_front(&mut self, count: usize) -> Vec<Durable> {
+        let taken: Vec<Durable> = self.records.drain(..count).collect();
+        self.bytes -= taken.iter().map(Self::cost).sum::<usize>();
+        taken
+    }
+
+    /// Every record, taken out, and their bytes.
+    fn take(&mut self) -> (Vec<Durable>, usize) {
+        let taken = std::mem::take(self);
+        (taken.records, taken.bytes)
+    }
+
+    fn cost(item: &Durable) -> usize {
+        item.record
+            .encoded_len()
+            .expect("counted when the record was sealed or decoded")
+    }
+}
+
+impl From<Vec<Durable>> for Owed {
+    fn from(records: Vec<Durable>) -> Self {
+        let mut owed = Owed::default();
+        owed.give_back(records);
+        owed
+    }
+}
+
+impl std::ops::Deref for Owed {
+    type Target = [Durable];
+    fn deref(&self) -> &[Durable] {
+        &self.records
+    }
+}
+
+/// What a [`Materializer`] was lent for one projection commit.
+#[derive(Clone, Copy)]
+struct Lent {
+    records: usize,
+    bytes: usize,
+}
+
 /// One domain: its stream, its accepted durable head, its frontiers and the
 /// durable projection it materializes into.
 struct Domain<E: LocalEngine> {
@@ -769,11 +866,14 @@ struct Domain<E: LocalEngine> {
     gate: Arc<Frontier>,
     queue: VecDeque<Transition>,
     queued_bytes: usize,
+    /// Since when the queue has held something: what an [`AppendHold`]'s
+    /// `wait` is counted from.
+    queued_since: Option<Instant>,
     /// The sealed records of the outstanding batch, kept so an uncertain
     /// outcome can be reconciled without re-sealing anything.
     inflight: Vec<Durable>,
     /// Durable records waiting for the projection, in journal order.
-    pending: Vec<Durable>,
+    pending: Owed,
     /// Projection metadata an uncertain materialization would have
     /// produced, how many of the front `pending` records it took, and its
     /// changes to the index by command, published only if it landed
@@ -783,7 +883,7 @@ struct Domain<E: LocalEngine> {
     /// projection with the lent engine (task-d52). They come before
     /// `pending` in journal order, and the job carries them: its outcome
     /// gives them back unless they were committed.
-    lent: Option<usize>,
+    lent: Option<Lent>,
     status: DomainStatus,
     fence: Option<Ballot>,
     /// The projection's last durable commit (task-j06): what a crash
@@ -792,6 +892,9 @@ struct Domain<E: LocalEngine> {
     projection_durable: LocalJournalSeq,
     /// Working commits since the last durable one.
     working: Working,
+    /// Why the materializer's last idle sync failed, until it is told
+    /// ([`JournaledStore::sync_idle_projections`]).
+    idle_sync_failed: Option<JournaledError>,
     /// What the attach replayed into the projection.
     replayed: Replayed,
     /// A checkpoint pointer published on the journal worker (task-d66),
@@ -820,6 +923,9 @@ struct Domain<E: LocalEngine> {
     /// Whether the commit lent now carries a GC batch: its outcome,
     /// whatever it is, ends the batch.
     maintenance_lent: bool,
+    /// The segments of executed history (task-d117, step 4) under each
+    /// local image a crash now may boot from.
+    imaged: Imaged,
 }
 
 /// The ask and the hold's start a lent commit spent (#238 review).
@@ -959,7 +1065,8 @@ pub struct RecoveryImage {
     pub stamp: AppliedStamp,
     /// The execution frontier at `C`.
     pub frontier: ExecutionFrontier,
-    /// The recovery map at `C`.
+    /// The recovery map at `C`, executed history over its segments with
+    /// it ([`Self::keep_history_in`]).
     pub map: RecoveryMap,
 }
 
@@ -988,6 +1095,30 @@ impl RecoveryImage {
             frontier: meta.frontier,
             map: RecoveryMap::from_rows(meta.stamp.journal_seq().get(), rows)?,
         })
+    }
+
+    /// The image with its executed history and its event log over the
+    /// segments `history` names in `store` (task-d117, step 4), where the
+    /// attached domain keeps those it writes. A segment missing or damaged is
+    /// refused: its rows are in no journal.
+    ///
+    /// Every other file there is removed: a crash left it, of a segment no
+    /// image names, whose rows the image or the journal above it holds.
+    pub fn keep_history_in(
+        mut self,
+        store: Arc<SegmentStore>,
+        history: &HistoryImageV1,
+    ) -> Result<Self, EngineError> {
+        let events = store.of_events();
+        store.remove_others(&history.segments)?;
+        events.remove_others(&history.events.over.segments)?;
+        let segments = Segments::open(store, &history.segments)?;
+        let events = Segments::open(events, &history.events.over.segments)?;
+        self.map = self
+            .map
+            .over_history(segments, &history.deleted)?
+            .over_events(events, &history.events);
+        Ok(self)
     }
 
     /// `C`: the sequence the image represents.
@@ -1112,6 +1243,9 @@ impl<E: LocalEngine> Domain<E> {
     fn dequeue(&mut self) {
         if let Some(submission) = self.queue.pop_front() {
             self.queued_bytes = self.queued_bytes.saturating_sub(submission.bytes);
+            if self.queue.is_empty() {
+                self.queued_since = None;
+            }
             // Sealed now: the head has reserved its sequences (each seal
             // reserves before it dequeues), so the ask that named it
             // reaches the group's last.
@@ -1171,6 +1305,7 @@ impl<E: LocalEngine> Domain<E> {
             .collect();
         self.queue.clear();
         self.queued_bytes = 0;
+        self.queued_since = None;
         self.queued_frontier = self.journaled_frontier;
         events
     }
@@ -1223,6 +1358,14 @@ pub struct JournaledStore<J: JournalEngine, E: LocalEngine> {
     /// Hand-offs that held a domain's records rather than lend them
     /// (task-d86; diagnostic).
     holds: u64,
+    /// How long an append of executions alone waits for another.
+    append_hold: Option<AppendHold>,
+    /// Whether results are released at execution, so that nothing waits
+    /// for an execution's record as such and [`AppendHold`] applies.
+    executions_wait: bool,
+    /// Something waits for what is queued now to be journaled: the next
+    /// append goes out whatever the hold says.
+    append_asked: bool,
     /// What times a publication's steps on the calling thread (task-d66).
     thread_clock: Option<ThreadClock>,
 }
@@ -1428,6 +1571,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             profile: ProjectionProfile::Strict,
             hold: None,
             holds: 0,
+            append_hold: None,
+            executions_wait: false,
+            append_asked: false,
             thread_clock: None,
             journal: Some(journal),
             appender: None,
@@ -1659,24 +1805,26 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         // published, they are the map at the initial stamp, and the
         // journal above it is their redo; once an image is, the image's
         // map holds them, and the projection's copies are read by nothing.
+        // Its executed history likewise (step 4), to segments as it is read.
         if baseline.get() == 0 {
-            let restored = restored_window(&snapshot)?;
-            if !restored.is_empty() {
-                image.map = RecoveryMap::from_rows(0, restored)?;
-            }
+            image.map.restore(&snapshot)?;
         }
-        // The index by command of the intake-keyed rows (task-d113), at the
-        // image's stamp: its intake part from the image's rows, its
-        // executed part from the projection's executed rows through the
-        // image's frontier. The replay of `(C, M]` below brings both to
-        // the projection's stamp. A store of another layout is refused
+        // The image's segments stay while it is the one to boot from, those
+        // the event log lets go of next with them.
+        let imaged = Imaged::from(baseline, image.map.segments());
+        // Compaction went on in the projection after the image: the event
+        // log begins where it does there.
+        if !image.map.begin_events(&snapshot)? {
+            return Err(JournaledError::ProjectionInvalid(
+                "the projection holds fewer event rows than the image left to it",
+            ));
+        }
+        // The index by command of the intake-keyed rows (task-d113) and of
+        // the executed ones, from the map at the image's stamp. The replay
+        // of `(C, M]` below brings both to the projection's. A store of another layout is refused
         // here, before anything is replayed into it.
         let building = Instant::now();
-        let intake = IntakeIndex::build_through(
-            &WithRecovery::new(&snapshot, &image.map),
-            baseline.get(),
-            Some(image.frontier.execution_position),
-        )?;
+        let intake = IntakeIndex::build(&WithRecovery::new(&snapshot, &image.map), baseline.get())?;
         // The projection holds no protocol row or pending payload under
         // this layout (task-d117, step 2): one that does was written
         // before it, and is refused before anything is replayed into it.
@@ -1685,13 +1833,6 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let intake_entries = intake.len();
         gate.install_index(intake);
         let intake_index = building.elapsed();
-        // The key index of the retained event rows (task-d105), from the
-        // same snapshot, before the replay lowers into it.
-        let building = Instant::now();
-        let keys = crate::kv_index::KvIndex::build(&snapshot)?;
-        let key_versions = keys.versions();
-        gate.install_kv_index(keys);
-        let key_index = building.elapsed();
         drop(snapshot);
         gate.set_completed(meta.stamp.store_seq());
         let mut state = Domain {
@@ -1707,8 +1848,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             gate,
             queue: VecDeque::new(),
             queued_bytes: 0,
+            queued_since: None,
             inflight: Vec::new(),
-            pending: Vec::new(),
+            pending: Owed::default(),
             pending_meta: None,
             lent: None,
             status: DomainStatus::Ready,
@@ -1716,14 +1858,15 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             // What a crash left is durable, whichever profile wrote it.
             projection_durable: applied.materialized,
             working: Working::default(),
+            idle_sync_failed: None,
             replayed: Replayed {
                 from: applied.materialized,
                 through: applied.materialized,
                 took: Duration::ZERO,
                 intake_index,
                 intake_entries,
-                key_index,
-                key_versions,
+                key_index: Duration::ZERO,
+                key_versions: 0,
                 recovery_from: baseline,
                 recovery_replay: Duration::ZERO,
                 recovery_rows: 0,
@@ -1736,6 +1879,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             lent_spent: None,
             maintenance: Vec::new(),
             maintenance_lent: false,
+            imaged,
             ask_cause: AskCause::Other,
         };
         // Whether the image's tails and the projection's stale records are
@@ -1756,6 +1900,17 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             self.limits,
         )?;
         state.replayed.recovery_replay = started.elapsed();
+        // The key index of the retained event rows (task-d105), as they are
+        // at the projection's stamp, before the replay lowers into it.
+        let started = Instant::now();
+        let keys = {
+            let snapshot = state.reader.snapshot()?;
+            let map = state.gate.recovery().clone();
+            crate::kv_index::KvIndex::build(&WithRecovery::new(&snapshot, &map))?
+        };
+        state.replayed.key_versions = keys.versions();
+        state.gate.install_kv_index(keys);
+        state.replayed.key_index = started.elapsed();
         let started = Instant::now();
         Self::replay(
             self.journal.as_ref().expect(HELD),
@@ -1877,7 +2032,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let past = crate::tails::stale_at(&snapshot)?
             .unwrap_or(0)
             .max(gap.unwrap_or(0));
-        let fold = crate::tails::Fold::of_view(&snapshot)?;
+        let fold = crate::tails::Fold::of_view(&WithRecovery::new(&snapshot, &map))?;
         let rows = fold.rows().len();
         domain.gate.amend_recovery(fold.into_delta(&map, past));
         Ok(Some(rows))
@@ -1889,11 +2044,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// already. The map and the index start at `C` and end at `M`, where
     /// the replay of `(M, J]` takes them on.
     ///
-    /// The records are lowered over the projection at `M`. The assignment
-    /// reads it only for executed rows, at positions its executed part
-    /// names, which the replay brings from the image's frontier to the
-    /// projection's: so those rows are there, and a row the lowering would
-    /// write to it is dropped, not read back.
+    /// Every row the assignment reads is the map's, as it was when each
+    /// record was first lowered. A row the lowering would write to the
+    /// projection is dropped, not read back. The segments that come due on
+    /// the way are written here, so that what the map holds stays bounded
+    /// however long the replay is.
     ///
     /// Returns the replay as it stands at `M`, for the records after it to go
     /// on from, or nothing if there was no record to read.
@@ -1951,10 +2106,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 last = record.digest();
             }
             let mut delta = assigner.into_delta();
-            delta.recovery = lowered.take_recovery();
+            delta.recovery = lowered.take_recovery(&recovery, recovery.events().from())?;
             drop(recovery);
             drop(index);
             domain.gate.publish_index(delta, StoreSeq::from_journal(at));
+            domain.gate.write_history()?;
         }
         // The records from the image lead to the projection's stamp, or
         // the two are not one history: the stamp names a record the
@@ -2026,13 +2182,14 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 }
             }
             let last = batch.last().expect("nonempty page").record.digest();
-            domain.pending = batch;
+            domain.pending = batch.into();
             domain.pending_meta = None;
             let report = Self::materialize_domain(domain, profile)?;
             if report.materialized == 0 {
                 return Err(domain.quarantine("replay made no progress"));
             }
             domain.head_digest = last;
+            domain.gate.write_history()?;
         }
         Ok(())
     }
@@ -2096,7 +2253,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                         barrier: None,
                         record,
                     })
-                    .collect();
+                    .collect::<Vec<_>>()
+                    .into();
                 Self::materialize_domain(state, self.profile)?;
                 Ok(())
             }
@@ -2260,6 +2418,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     .frontiers
                     .publish_checkpoint(pointer.represented)
                     .map_err(JournaledError::Frontier)?;
+                state.imaged.published(pointer.represented);
             }
             Err(failure) => {
                 let state = self.domains.get_mut(&domain).expect("attached");
@@ -2694,6 +2853,62 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         })
     }
 
+    /// Segments of `domain`'s executed history or event log that are due to be
+    /// written (task-d117, step 4), if any are and none is being: a job for a
+    /// thread other than this one. [`Self::take_history`] takes what it wrote.
+    pub fn history_job(&mut self, domain: DomainId) -> Option<HistoryJob> {
+        let state = self.domains.get_mut(&domain)?;
+        if state.status != DomainStatus::Ready {
+            return None;
+        }
+        state.gate.due_history()
+    }
+
+    /// Take what a [`HistoryJob`] of `domain` wrote. If it failed, its rows
+    /// stay in memory and in what the journal and the images hold, and the
+    /// next [`Self::history_job`] writes them.
+    pub fn take_history(
+        &mut self,
+        domain: DomainId,
+        written: Result<HistoryWritten, EngineError>,
+    ) -> Result<(), JournaledError> {
+        let state = self
+            .domains
+            .get_mut(&domain)
+            .ok_or(JournaledError::UnknownDomain)?;
+        match written {
+            Ok(written) => state.gate.install_history(written)?,
+            Err(e) => {
+                state.gate.give_up_history();
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the files of `segments`, which a local image at `represented`
+    /// names, from before its pointer may be in the journal until a later
+    /// image is published. An image never published costs their room till
+    /// then.
+    pub fn hold_history(
+        &mut self,
+        domain: DomainId,
+        represented: LocalJournalSeq,
+        segments: ImageSegments,
+    ) -> Result<(), JournaledError> {
+        let state = self
+            .domains
+            .get_mut(&domain)
+            .ok_or(JournaledError::UnknownDomain)?;
+        state.imaged.hold(represented, segments);
+        Ok(())
+    }
+
+    /// The cluster and the replica this store is of.
+    pub const fn identity(&self) -> (ClusterId, ReplicaId) {
+        (self.cluster, self.replica)
+    }
+
     /// Streams attached, in domain order.
     pub fn attached(&self) -> Vec<(DomainId, StorageStreamId)> {
         self.domains
@@ -2778,7 +2993,15 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     pub fn unmaterialized(&self, domain: DomainId) -> usize {
         self.domains
             .get(&domain)
-            .map_or(0, |d| d.pending.len() + d.lent.unwrap_or(0))
+            .map_or(0, |d| d.pending.len() + d.lent.map_or(0, |l| l.records))
+    }
+
+    /// The bytes those records encode to: what holding them costs, to
+    /// within the rows built from them.
+    pub fn unmaterialized_bytes(&self, domain: DomainId) -> usize {
+        self.domains
+            .get(&domain)
+            .map_or(0, |d| d.pending.bytes + d.lent.map_or(0, |l| l.bytes))
     }
 
     /// Validate and queue one transition. Nothing is journaled here: the
@@ -2846,6 +3069,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         state.queued_bytes += bytes;
         state.queued_frontier = advanced;
         state.queue.push_back(transition);
+        if self.append_hold.is_some() {
+            state.queued_since.get_or_insert_with(Instant::now);
+        }
         Ok(())
     }
 
@@ -2932,6 +3158,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         }
         state.queue = kept;
         state.queued_bytes = state.queue.iter().map(|s| s.bytes).sum();
+        if state.queue.is_empty() {
+            state.queued_since = None;
+        }
         state.queued_frontier = frontier;
         Ok(refused)
     }
@@ -3246,6 +3475,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         if sealed.is_empty() {
             return Ok(None);
         }
+        // What did not fit is asked for still.
+        self.append_asked &= self.domains.values().any(|d| !d.queue.is_empty());
         Ok(Some((group, sealed, retires)))
     }
 
@@ -3302,6 +3533,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                             queued: queued.since.elapsed(),
                             ..PublishPhases::default()
                         };
+                        state.imaged.published(represented);
                         let outcome = state
                             .frontiers
                             .publish_checkpoint(represented)
@@ -3539,6 +3771,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             };
             report.absorb(self.take_append(done)?);
         }
+        if self.append_held() {
+            return Ok(report);
+        }
         let sealed = match self.seal_group() {
             Ok(sealed) => sealed,
             Err(e) => {
@@ -3630,6 +3865,82 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// out and its outcome has not been taken (task-d54).
     pub fn appending(&self) -> bool {
         self.appending.is_some()
+    }
+
+    /// Hold an append of executions alone as `hold` says ([`AppendHold`]).
+    /// It applies where appends leave the caller's thread
+    /// ([`JournaledStore::pipeline_journal`]) and to
+    /// [`JournaledStore::append`] alone: a caller that journals on its own
+    /// thread waits for what it queued.
+    ///
+    /// And only while results are released at execution
+    /// ([`JournaledStore::hold_executions`]): without that a command's
+    /// result waits for its execution's record.
+    pub fn hold_appends(&mut self, hold: AppendHold) {
+        self.append_hold = Some(hold);
+    }
+
+    /// Whether results are released at execution (task-d90), so that an
+    /// [`AppendHold`] applies. Off until told.
+    pub fn hold_executions(&mut self, on: bool) {
+        self.executions_wait = on;
+    }
+
+    /// Have what is queued now go out with the next append, whatever a
+    /// hold says ([`AppendHold`]): for a caller about to act on what the
+    /// journal holds, or that needs the room. It waits for nothing.
+    pub fn request_append(&mut self) {
+        self.append_asked = self.domains.values().any(|d| !d.queue.is_empty());
+    }
+
+    /// When an append held for a larger group goes out ([`AppendHold`]):
+    /// `None` when nothing is held, because nothing is queued or because
+    /// the next [`JournaledStore::append`] takes it. A caller that appends
+    /// on events alone calls it at this time too, since nothing arrives to
+    /// say a hold has run out.
+    pub fn append_due(&self) -> Option<Instant> {
+        let hold = self.append_hold?;
+        if !self.executions_wait
+            || self.append_asked
+            || self.appender.is_none()
+            || self.appending.is_some()
+        {
+            return None;
+        }
+        let mut due: Option<Instant> = None;
+        for state in self.domains.values() {
+            if state
+                .checkpoint
+                .as_ref()
+                .is_some_and(|q| matches!(q.stage, QueuedStage::Waiting))
+            {
+                return None;
+            }
+            // One with nothing queued has no time.
+            let Some(since) = state.queued_since else {
+                if state.queue.is_empty() {
+                    continue;
+                }
+                return None;
+            };
+            if state.queue.len() >= hold.records.get() as usize
+                || state.queued_bytes > APPEND_HOLD_BYTES
+                || state
+                    .queue
+                    .iter()
+                    .any(|s| !matches!(s.kind, TransitionKind::Application { .. }))
+            {
+                return None;
+            }
+            let at = since + hold.wait;
+            due = Some(due.map_or(at, |d| d.min(at)));
+        }
+        due
+    }
+
+    /// Whether [`JournaledStore::append`] would hold what is queued.
+    pub fn append_held(&self) -> bool {
+        self.append_due().is_some_and(|due| due > Instant::now())
     }
 
     /// Whether journal appends leave the caller's thread
@@ -3765,7 +4076,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     // pipelined store journaled more behind them while it
                     // ran, and those are still owed.
                     let taken = taken.min(state.pending.len());
-                    let applied: Vec<Durable> = state.pending.drain(..taken).collect();
+                    let applied = state.pending.take_front(taken);
                     if state.pending.is_empty() {
                         state.held_since = None;
                     }
@@ -3961,7 +4272,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 "a projection commit while the engine is lent",
             ));
         };
-        let pending = std::mem::take(&mut state.pending);
+        let (pending, _) = state.pending.take();
         // The batch ends with this commit, whatever its outcome: one that
         // did not land is planned again from the cursors it left.
         let maintenance = std::mem::take(&mut state.maintenance);
@@ -3988,12 +4299,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         ) {
             Ok(commit) => commit,
             Err(e) => {
-                state.pending = pending;
+                state.pending.give_back(pending);
                 return Err(e);
             }
         };
         let Some(commit) = commit else {
-            state.pending = pending;
+            state.pending.give_back(pending);
             let what = failure.expect("failure set");
             return Err(state.quarantine(what));
         };
@@ -4033,12 +4344,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 // The journal record stays authoritative: the projection
                 // simply has not caught up, so the records are held and
                 // applied again rather than reported as a failed batch.
-                state.pending = pending;
+                state.pending.give_back(pending);
                 state.status = DomainStatus::MaterializationDeferred;
             }
             Err(CommitFailure::Indeterminate(_)) => {
                 let taken = pending.len();
-                state.pending = pending;
+                state.pending.give_back(pending);
                 state.pending_meta = Some((meta, taken, held.unwrap_or_default()));
                 state.status = DomainStatus::MaterializationUncertain;
                 report.indeterminate = true;
@@ -4129,6 +4440,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// [`JournaledStore::request_projection_commit`], saying who asks, for
     /// the count of what ended each hold (task-d86).
     pub fn request_projection_commit_for(&mut self, cause: AskCause) {
+        // A record is journaled before it is projected.
+        self.request_append();
         if self.hold.is_none() {
             return;
         }
@@ -4251,22 +4564,50 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// commits would otherwise stay volatile until the next command, the
     /// next checkpoint or the stop. A domain whose engine is lent is
     /// left: the commit out there, or the one after it, takes the
-    /// request. One empty durable commit per such domain, on the
-    /// caller's thread.
+    /// request. One empty durable commit per such domain: on the
+    /// materializer's thread for a pipelined store, because it writes what
+    /// the commits since the last durable one changed and this thread's
+    /// votes would wait for it, and on the caller's otherwise. A
+    /// materializer's failure is returned by the next call, and the request
+    /// stands.
     pub fn sync_idle_projections(&mut self) -> Result<(), JournaledError> {
         if matches!(self.profile, ProjectionProfile::Strict) {
             return Ok(());
         }
-        for state in self.domains.values_mut() {
-            if state.status == DomainStatus::Quarantined
-                || !state.working.requested
-                || state.engine.is_none()
+        let mut failed = None;
+        for (id, state) in &mut self.domains {
+            failed = failed.or(state.idle_sync_failed.take());
+            if state.status == DomainStatus::Quarantined || !state.working.requested {
+                continue;
+            }
+            let Some(materializer) = &mut self.materializer else {
+                state.sync_projection()?;
+                continue;
+            };
+            if state.status == DomainStatus::MaterializationUncertain
+                || state.projection_durable >= state.frontiers.materialized()
             {
                 continue;
             }
-            state.sync_projection()?;
+            let Some(engine) = state.engine.take() else {
+                continue;
+            };
+            state.lent = Some(Lent {
+                records: 0,
+                bytes: 0,
+            });
+            materializer.submit(MaterializeJob {
+                domain: *id,
+                engine,
+                records: Vec::new(),
+                maintenance: Vec::new(),
+                meta: state.meta,
+                next: None,
+                gate: state.gate.clone(),
+                durable: true,
+            });
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// What the attach replayed into `domain`'s projection, or `None`
@@ -4440,8 +4781,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 ask: spent_ask,
                 held_since: state.held_since.take(),
             });
-            let records = std::mem::take(&mut state.pending);
-            state.lent = Some(records.len());
+            let (records, bytes) = state.pending.take();
+            state.lent = Some(Lent {
+                records: records.len(),
+                bytes,
+            });
             let maintenance = std::mem::take(&mut state.maintenance);
             state.maintenance_lent = !maintenance.is_empty();
             materializer.submit(MaterializeJob {
@@ -4488,6 +4832,31 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(())
     }
 
+    /// Wait for the one commit the materializer has out, if any, and take
+    /// it back. Nothing else is waited for: an append out stays out, and
+    /// what was journaled meanwhile is lent by the next hand-off.
+    pub fn finish_commit(&mut self) -> Result<FlushReport, JournaledError> {
+        let mut report = FlushReport::default();
+        report.events.append(&mut self.deferred_events);
+        report.indeterminate |= std::mem::take(&mut self.deferred_uncertain);
+        let done = self.materializer.as_mut().and_then(|m| m.take());
+        let taken = done.map_or(Ok(FlushReport::default()), |done| {
+            take_back(&mut self.domains, done)
+        });
+        match taken {
+            Ok(taken) => {
+                report.absorb(taken);
+                self.cost.charge(&report);
+                Ok(report)
+            }
+            Err(e) => {
+                self.deferred_events.append(&mut report.events);
+                self.deferred_uncertain |= report.indeterminate;
+                Err(e)
+            }
+        }
+    }
+
     /// Wait for every commit the materializer has out and take each back
     /// (task-d52). Afterwards no engine is lent, and what was journaled
     /// meanwhile is still pending. An append the [`Appender`] has out is
@@ -4525,9 +4894,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
 
 /// Refuse a projection that holds a protocol row or a pending payload: one
 /// written before task-d117's step 2 kept them there, where this layout
-/// keeps them in the recovery map. Its retry rows are not refused: a
-/// restore writes them, and [`restored_window`] reads them. A store that records its format is
-/// refused by it first ([`IntakeIndex::build_through`] runs before this);
+/// keeps them in the recovery map. Its retry rows and executed history are
+/// not refused: a restore writes them, and [`RecoveryMap::restore`] reads
+/// them. A store that records its format is
+/// refused by it first ([`IntakeIndex::build`] runs before this);
 /// this catches the in-memory model, which records none.
 fn refuse_protocol_rows<V: OrderedRead>(view: &V) -> Result<(), JournaledError> {
     for collection in [Collection::ProtocolV1, Collection::PendingPayloadV1] {
@@ -4546,33 +4916,6 @@ fn refuse_protocol_rows<V: OrderedRead>(view: &V) -> Result<(), JournaledError> 
     Ok(())
 }
 
-/// A row of the recovery map: its collection, key and value.
-type MapRow = (CollectionId, Vec<u8>, Vec<u8>);
-
-/// The projection's rows of the retry window: what a restore wrote into
-/// it at the initial stamp (task-d117, step 3). Bounded by the backup's
-/// retained results, task-d26's.
-fn restored_window<V: OrderedRead>(view: &V) -> Result<Vec<MapRow>, JournaledError> {
-    let mut rows = Vec::new();
-    for collection in [Collection::RetryV1, Collection::RetryFloorV1] {
-        let mut request = ScanRequest::all(1024, 1 << 24);
-        loop {
-            let page = view.scan_page(collection.id(), &request)?;
-            let last = page.rows.last().map(|row| row.key.clone());
-            rows.extend(
-                page.rows
-                    .into_iter()
-                    .map(|row| (collection.id(), row.key, row.value)),
-            );
-            match last {
-                Some(last) if !page.exhausted => request.resume_after = Some(last),
-                _ => break,
-            }
-        }
-    }
-    Ok(rows)
-}
-
 /// Take a lent engine back with its commit's outcome (task-d52).
 fn take_back<E: LocalEngine>(
     domains: &mut BTreeMap<DomainId, Domain<E>>,
@@ -4582,7 +4925,7 @@ fn take_back<E: LocalEngine>(
     let MaterializeDone {
         domain,
         engine,
-        mut records,
+        records,
         outcome,
         durable,
     } = done;
@@ -4595,10 +4938,9 @@ fn take_back<E: LocalEngine>(
     // The records go back in front of what was journaled meanwhile,
     // unless the projection conclusively took them.
     let spent = state.lent_spent.take();
-    let give_back = |state: &mut Domain<E>, records: &mut Vec<Durable>| {
+    let give_back = |state: &mut Domain<E>, records: Vec<Durable>| {
         let taken = records.len();
-        records.append(&mut state.pending);
-        state.pending = std::mem::take(records);
+        state.pending.give_back(records);
         // Not committed, so what the lend spent is put back (#238
         // review): the records' wait from when they were first held, and
         // the ask, unless a later one, which reaches further, stands.
@@ -4637,8 +4979,15 @@ fn take_back<E: LocalEngine>(
                 }
             }
         }
+        // Nothing was committed while the engine was out, so what is
+        // materialized now is what the sync covered.
+        Outcome::Synced(Ok(())) => {
+            state.projection_durable = state.frontiers.materialized();
+            state.working = Working::default();
+        }
+        Outcome::Synced(Err(e)) => state.idle_sync_failed = Some(e),
         Outcome::NotCommitted => {
-            give_back(state, &mut records);
+            give_back(state, records);
             // A journal append in doubt meanwhile keeps its own status:
             // it is what has to be reconciled first.
             if state.status == DomainStatus::Ready {
@@ -4646,7 +4995,7 @@ fn take_back<E: LocalEngine>(
             }
         }
         Outcome::Indeterminate(meta, delta) => {
-            let taken = give_back(state, &mut records);
+            let taken = give_back(state, records);
             if !matches!(
                 state.status,
                 DomainStatus::Ready | DomainStatus::MaterializationDeferred
@@ -4659,11 +5008,11 @@ fn take_back<E: LocalEngine>(
             report.indeterminate = true;
         }
         Outcome::Refused(what) => {
-            give_back(state, &mut records);
+            give_back(state, records);
             return Err(state.quarantine(what));
         }
         Outcome::Failed(e) => {
-            give_back(state, &mut records);
+            give_back(state, records);
             return Err(e);
         }
     }
@@ -4707,10 +5056,13 @@ fn project<E: LocalEngine>(
     let index = gate.index();
     let mut assigner = Assigner::new(&index);
     // The protocol rows and pending payloads go to the recovery map, read
-    // and staged under the gate's lock as the index is (task-d117, step 2):
-    // only this thread publishes either, after the commit.
-    let recovery = gate.recovery();
+    // and staged as the index is (task-d117, step 2): only this thread
+    // publishes either, after the commit. The version read is a copy, since
+    // the domain's thread writes the map too, to have history's segments
+    // written, and would wait out this lowering for the gate's lock.
+    let recovery = gate.recovery().clone();
     let mut lowered = Lowered::diverting(recovery.stamp());
+    let mut events_from = recovery.events().from();
     // Guards read the durable accepted state inside this very
     // transaction, never a cached copy.
     match DurableMeta::read(&tx) {
@@ -4746,7 +5098,7 @@ fn project<E: LocalEngine>(
             // Intake order is the record's journal sequence, the one the
             // stamp takes below.
             lowered.lower_record(
-                &WithRecovery::new(&tx, &*recovery),
+                &WithRecovery::new(&tx, &recovery),
                 &mut assigner,
                 record.seq().get(),
                 record.body().updates(),
@@ -4764,19 +5116,29 @@ fn project<E: LocalEngine>(
             tx.apply_updates(lowered.updates())?;
             // A GC batch rides after the records (task-d114). Its rows
             // are event rows below the floor and the GC's own meta keys,
-            // which no record writes, so each is read as the transaction
-            // holds it, and the key index takes the batch's removals with
+            // which no record writes, so each is read as the commit
+            // leaves it, and the key index takes the batch's removals with
             // the records' changes.
             if !pending.is_empty() && !maintenance.is_empty() {
                 for update in maintenance {
-                    assigner.observe_kv(update, |key| tx.get(update.collection, key))?;
+                    assigner.observe_kv(update, |key| {
+                        match lowered.recovery_row(update.collection, key) {
+                            Some(row) => Ok(row),
+                            None => WithRecovery::new(&tx, &recovery).get(update.collection, key),
+                        }
+                    })?;
                 }
-                tx.apply_updates(maintenance)?;
+                let collected = recovery.events().collect(maintenance)?;
+                tx.apply_updates(&collected.projection)?;
+                for update in collected.log {
+                    lowered.keep(update);
+                }
+                events_from = collected.from;
             }
         }
     }
     let mut delta = assigner.into_delta();
-    delta.recovery = lowered.take_recovery();
+    delta.recovery = lowered.take_recovery(&recovery, events_from)?;
     drop(recovery);
     drop(index);
     if failure.is_some() {
@@ -4946,7 +5308,8 @@ impl<E: LocalEngine> MaterializeJob<E> {
         self.domain
     }
 
-    /// Records the commit takes.
+    /// Records the commit takes; none for an idle domain's sync
+    /// ([`JournaledStore::sync_idle_projections`]).
     pub fn records(&self) -> usize {
         self.records.len()
     }
@@ -4966,6 +5329,20 @@ impl<E: LocalEngine> MaterializeJob<E> {
             gate,
             durable,
         } = self;
+        if records.is_empty() {
+            let outcome = Outcome::Synced(
+                engine
+                    .sync_working()
+                    .map_err(|e| JournaledError::Engine(e.error().clone())),
+            );
+            return MaterializeDone {
+                domain,
+                engine,
+                records,
+                outcome,
+                durable,
+            };
+        }
         let mut failure = None;
         let mut held = None;
         let outcome = match project(
@@ -5031,6 +5408,8 @@ impl<E: LocalEngine> MaterializeDone<E> {
 /// How a lent commit ended.
 enum Outcome {
     Committed(DurableMeta),
+    /// An idle domain's working commits made durable, or not.
+    Synced(Result<(), JournaledError>),
     NotCommitted,
     /// The metadata the commit wrote, and its changes to the index.
     Indeterminate(DurableMeta, Box<IndexDelta>),

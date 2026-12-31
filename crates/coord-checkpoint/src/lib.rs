@@ -84,7 +84,7 @@ pub use export::{
 };
 pub use local::{
     InstallLocalError, InstallLocalLimits, LocalCheckpointV1, LocalError, LocalLimits,
-    LocalManifestV1, LocalPin, export_local, install_local, verify_local,
+    LocalManifestV1, LocalPin, export_local, export_local_over, install_local, verify_local,
 };
 
 pub use feature::{
@@ -105,7 +105,7 @@ pub use handoff::{
     published_certificate, read_installs, record_install, record_local_install, select_certificate,
 };
 pub use maintain::{
-    BaselineError, LocalBaseline, Phases, Pinned, Publication, QueuedPointer, Written,
+    BaselineError, ImagePace, LocalBaseline, Phases, Pinned, Publication, QueuedPointer, Written,
     attach_at_baseline, reclaim_local,
 };
 pub use store::{
