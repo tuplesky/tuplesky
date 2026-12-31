@@ -1700,6 +1700,7 @@ fn a_voter_that_executed_past_the_logs_start_has_the_same_state() {
 fn empty_voters_do_not_go_on_without_what_another_executed() {
     let mut w = empties_beside_a_restored_one();
     leads_by_frame(&mut w, 0, true);
+    w.campaign(0);
     w.repair();
     assert!(w.voters[0].leads() && w.voters[0].node().by_frame());
     let led = w.voters[0].ballot();
