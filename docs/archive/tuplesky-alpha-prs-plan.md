@@ -3133,6 +3133,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** Exports, the two election rules and how a log is fetched. Not in it: a way for `coordd` to install a peer's checkpoint into a voter.
 
+<a id="task-d196"></a>
+### task-d196: TIP-0003 F5: the end of a configuration in a frame ballot
+
+**Prerequisites:** task-d195, task-56, task-57.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), rule 13. What building it found is in [its notes](../tip-0003-f5-notes.md#a-change-of-voters).
+
+**Why.** The libraries for a change of voters fence the old ones and select what may have been decided from their per-command reports. A frame ballot has no such reports. And a voter in one goes on after any seal, since nothing in its rules knows of it.
+
+**Implement.** One of the service's own commands ends a configuration, and nothing goes after it in the log: a leader proposes nothing, a follower takes nothing ahead, and a leader answers no reads. Its entry shows that it is the end by an admission that no other has. A store tells the end that it executed, and from it the stance and the terminal state that the certificate, the installs and the activation of a change by command take. The store's index forgets where a frame log started once its row is gone ([#520](https://github.com/tuplesky/tuplesky/issues/520)).
+
+**Acceptance:** Verus proves for any number of voters and ballots that nothing is decided after a decided end, and that no read which comes after it is answered. The code refines that, and mutants that drop the rule for a leader or a follower are rejected. The model holds, and fails without each part of the rule. A simulator's row ends the configuration while leaders crash or are cut off, and the model accepts its traces. In the daemon's tests a configuration ends with one voter down, three new voters start from the certified state, go on by command and then by frame, and end in turn. A per-command ballot refuses the end.
+
+**Review boundary:** The rule, its evidence and the libraries. Not in it: who asks for the end, how a checkpoint gets to the next voters, and who starts them, which `coordd` has for neither kind of ballot.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 
