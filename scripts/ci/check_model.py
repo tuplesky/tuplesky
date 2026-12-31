@@ -503,6 +503,17 @@ def shards(checks: list[dict], count: int) -> list[list[str]]:
     return names
 
 
+def split(checks: list[dict], chosen: str, count: int) -> list[list[str]]:
+    """A set's runs over the jobs. A pull request's jobs each find the nightly
+    runs to add on their own, and one that can't read the base adds them all.
+    So a run's job must not depend on which are added: the split is of every
+    nightly run, apart from the pr set's so that each is balanced alone."""
+    if chosen != "pr":
+        return shards(select(checks, chosen), count)
+    each = [shards(select(checks, part), count) for part in ("pr", "nightly")]
+    return [a + b for a, b in zip(*each)]
+
+
 def main() -> int:
     # One line a run, as it finishes: a job stopped at its time limit then
     # still shows how far it got.
@@ -540,7 +551,8 @@ def main() -> int:
         print(f"nightly runs that the change since {args.changed_from} can affect: {', '.join(sorted(changed)) or 'none'}")
     selected = ([c for c in table["check"] if c["name"] in args.only] if args.only
                 else select(table["check"], args.set, changed))
-    mine = set(shards(selected, count)[shard - 1])
+    jobs = shards(selected, count) if args.only else split(table["check"], args.set, count)
+    mine = set(jobs[shard - 1])
     for check in selected:
         if check["name"] in mine:
             ok &= run(check, args.workers)

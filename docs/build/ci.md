@@ -171,7 +171,8 @@ comparison doesn't see, such as a new runner image.
 
 The runs are split over four jobs (`model (TLA+) K/4`, `check_model.py --shard
 K/4`), each with 75 minutes, and the weekly full run's over seven, each with
-360. Each job takes the runs `shards()` gives it,
+360. Each job takes the runs `split()` gives it, the same ones whichever
+`nightly` runs a change brings in,
 balanced by `seconds` in `checks.toml`, and the type check runs in the first.
 `seconds` is a run's median time on CI's runners. Give it to a new bound or
 Apalache run once CI has timed it; until then the split counts a third of the

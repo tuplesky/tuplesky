@@ -371,14 +371,12 @@ class ShardTests(unittest.TestCase):
         deep = r"""contains\(fromJSON\('\["weekly", "all"\]'\), inputs\.set\)"""
         minutes = re.search(rf"timeout-minutes: \$\{{\{{ {deep} && (\d+) \|\| (\d+) \}}\}}", workflow)
         split = re.search(rf"shard: \$\{{\{{ fromJSON\({deep} && '(\[.*?\])' \|\| '(\[.*?\])'\) \}}\}}", workflow)
-        every = {c["name"] for c in checks}
-        for selected, limit, jobs in ((cm.select(checks, "all"), minutes[1], split[1]),
-                                      (cm.select(checks, "pr", every), minutes[2], split[2]),
-                                      (cm.select(checks, "nightly"), minutes[2], split[2])):
+        seconds = {c["name"]: cm.weight(c) for c in checks}
+        for chosen, limit, jobs in (("all", minutes[1], split[1]), ("pr", minutes[2], split[2]),
+                                    ("nightly", minutes[2], split[2])):
             jobs = json.loads(jobs)
             self.assertEqual(jobs, list(range(1, len(jobs) + 1)))
-            seconds = {c["name"]: cm.weight(c) for c in selected}
-            for names in cm.shards(selected, len(jobs)):
+            for names in cm.split(checks, chosen, len(jobs)):
                 self.assertLessEqual(sum(seconds[n] for n in names), int(limit) * 60 * 2 // 3)
 
 
@@ -397,6 +395,27 @@ class SetTests(unittest.TestCase):
 
     def test_a_pull_request_adds_the_nightly_runs_it_changes(self):
         self.assertEqual(self.names("pr", {"c", "d"}), ["a", "c"])
+
+    def test_jobs_that_add_different_nightly_runs_leave_none_out(self):
+        """One job can't read the base and adds every nightly run, the others
+        add `deep` alone: each pr run and `deep` still run exactly once."""
+        checks = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]
+        every = {c["name"] for c in checks}
+        needed = sorted(c["name"] for c in cm.select(checks, "pr", {"deep"}))
+        for blind in range(4):
+            made = []
+            for job, names in enumerate(cm.split(checks, "pr", 4)):
+                selected = cm.select(checks, "pr", every if job == blind else {"deep"})
+                made += [c["name"] for c in selected if c["name"] in names]
+            with self.subTest(blind=blind):
+                self.assertEqual(sorted(n for n in made if n in needed), needed)
+
+    def test_a_set_is_split_whole(self):
+        checks = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]
+        for chosen, parts in (("pr", {"pr", "nightly"}), ("nightly", {"nightly"}), ("weekly", {"weekly"}),
+                              ("all", {"pr", "nightly", "weekly"})):
+            names = [n for job in cm.split(checks, chosen, 4) for n in job]
+            self.assertEqual(sorted(names), sorted(c["name"] for c in checks if c["set"] in parts))
 
     def test_a_pull_request_makes_no_run_of_over_a_minute(self):
         for check in tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]:
