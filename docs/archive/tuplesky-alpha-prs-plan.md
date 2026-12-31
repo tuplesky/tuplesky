@@ -3089,6 +3089,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The simulator and what runs it. Jepsen and LazyFS are not in it.
 
+<a id="task-d193"></a>
+### task-d193: TIP-0003 F4: a domain switches to frame ballots under Jepsen and on LazyFS
+
+**Prerequisites:** task-d192.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Sections 7 and 8. What the runs gave is in [its notes](../tip-0003-f4-notes.md#jepsen-and-lazyfs).
+
+**Why.** F4 asks for the activation under load with real processes, disks and faults. No build has an activation yet, since none may know the feature before F5 is complete.
+
+**Implement.** `coordd`'s measured build takes `COORDD_FRAMES_AFTER`: a new domain starts by command, and each voter turns frame ballots on so many seconds after its own start. It says when it decides by frame. The kill test asks every voter for that line, and the LazyFS workflow takes the time as an input.
+
+**Acceptance:** Jepsen finds no anomaly at three and five voters with kills, pauses and partitions, and over three regions with packet faults. The kill rounds pass on LazyFS under both journal profiles. Every voter of every run went from command to frame while the domain served.
+
+**Review boundary:** The measured build, its test and the workflow. No other build changes.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

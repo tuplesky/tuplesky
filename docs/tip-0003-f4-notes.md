@@ -1,8 +1,8 @@
 # TIP-0003 notes: phase F4
 
 The first frame ballot of a running domain ([TIP-0003](tip-0003-perf2.md), Section 7).
-**Being built.** The model, the layout, both sides of the step and what joins them are
-there. The daemon drives them next.
+**Built, in review.** The model, the layout, the machines, the daemon, and a simulator
+with voters of both kinds. Jepsen and LazyFS switched running domains.
 
 ## The parts
 
@@ -241,3 +241,22 @@ feature on later. A restart reads its rows with the daemon's own code.
 - **One seed of 5,000 fails a debug check before any voter goes by frame:** row 5, three
   voters, seed 2033. A voter that led keeps the history of an executed command that is not
   queued to be forgotten. That is memory only, and a later sweep takes it.
+
+## Jepsen and LazyFS
+
+`coordd`'s measured build takes `COORDD_FRAMES_AFTER`: a new domain starts by command, and
+each voter turns frame ballots on that many seconds after its own start. A restarted voter
+counts again, so with kills the voters turn it on at quite different times.
+
+- **LazyFS:** the kill test of task-j05 with the switch after 10 s and 16 rounds, under both
+  profiles. Every answered put (752 and 659) was read back at every quorum.
+- **Jepsen,** 300 s at 20 operations a second, valid in every run. What each voter logs shows
+  that all of them went over while the domain served:
+
+@@TABLE@@
+
+- **What none of them reached:** the way back to a ballot by command. No voter was alone in a
+  frame ballot that the others then passed over. The simulator and the daemon's tests have it.
+- **The runs are from the fork,** whose Jepsen workflow builds the measured `coordd`. That
+  workflow has no input left for it here. When a build knows the feature, its `features`
+  input does this without a special build.
