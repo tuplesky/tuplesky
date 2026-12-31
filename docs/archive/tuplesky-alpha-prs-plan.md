@@ -2896,6 +2896,20 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** The loop, the learner and the transport. No change to what decides a command, to a message or to a row.
 
+<a id="task-d199"></a>
+### task-d199: TIP-0003 F6: a lab that compares builds with TLS etcd
+
+**Prerequisites:** task-d174.  
+**Design:** Section 22.3 (no change).
+
+**Why.** The milestone's comparison takes 40 minutes, has one disk, and says little of why a build is faster. An optimization needs a short answer, and one for each kind of limit.
+
+**Implement.** `scripts/bench/lab.py` runs any number of builds and etcd in turn, five members each, with CPUs of their own for the client, and with a limit on CPU, storage (a delay on every sync) or the network (a delay each way). It reports throughput, p50, p99, CPU an operation, memory and device writes, each as a ratio of the same round. A workflow runs it on several runners at once. `scripts/build/pgo.sh` builds `coordd` with a profile of itself under load. `etcd-parity` can take that build and a worker count, and says so beside the reading.
+
+**Acceptance:** A dispatched run of a build against itself reads ratios around 1. The reducer's tests cover the settings beside a reading.
+
+**Review boundary:** Benchmarks, workflows and documentation. No change to what a voter runs.
+
 <a id="task-d200"></a>
 ### task-d200: TIP-0003 F6: fewer and larger writes to the journal and the projection
 

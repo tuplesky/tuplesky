@@ -28,6 +28,13 @@ on:
         type: choice
         options: [replay, strict]
         default: replay
+      worker-threads:
+        description: "Tokio workers a voter; empty for the daemon's default, a worker a core. The five voters share three CPUs here, so 0 (the main thread alone) costs least"
+        default: ""
+      pgo:
+        description: "Build coordd with scripts/build/pgo.sh, a profile of itself under load"
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/etcd-parity.yml
@@ -74,6 +81,9 @@ jobs:
         run: |
           cargo build --locked --release -p coordd -p coord-harness -p coord-wan-bench
           (cd adapters/kine && go build -o ../../target/release/kine-bench ./cmd/kine-bench)
+      - name: Build the daemon again with a profile of itself
+        if: inputs.pgo
+        run: scripts/build/pgo.sh "$RUNNER_TEMP/pgo" && cp "$RUNNER_TEMP/pgo/coordd" target/release/coordd
       - name: Fetch the pinned etcd
         run: |
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/etcd.tgz" \
@@ -92,11 +102,14 @@ jobs:
           CALLERS: ${{ inputs.callers || '1,30,120' }}
           LOADS: ${{ inputs.loads || 'mixed,writes' }}
           PROFILE: ${{ inputs.profile || 'replay' }}
+          WORKER_THREADS: ${{ inputs.worker-threads }}
+          BUILD: ${{ inputs.pgo && 'built by `scripts/build/pgo.sh`' || '' }}
         run: |
           python3 scripts/ci/etcd_parity.py run "$RUNNER_TEMP/etcd-parity" \
             --etcd-bin "$RUNNER_TEMP/etcd" --state "$RUNNER_TEMP/etcd-parity-state" \
             --pairs "$PAIRS" --seconds "$SECONDS_A_RUN" --callers "$CALLERS" \
-            --loads "$LOADS" --profile "$PROFILE"
+            --loads "$LOADS" --profile "$PROFILE" --build "$BUILD" \
+            ${WORKER_THREADS:+--worker-threads "$WORKER_THREADS"}
       - name: Keep the readings and the servers' logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

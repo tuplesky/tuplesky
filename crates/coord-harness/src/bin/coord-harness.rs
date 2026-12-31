@@ -104,6 +104,12 @@ struct Provisioning {
     /// one.
     #[arg(long)]
     max_admitted_per_second: Option<u32>,
+    /// Tokio worker threads of each voter, where not the daemon's
+    /// default, one a core (`COORD_HARNESS_WORKER_THREADS`): voters that
+    /// share a host want fewer, and zero runs a voter's network on its
+    /// main thread.
+    #[arg(long)]
+    worker_threads: Option<u32>,
     /// Bytes of each voter's projection page cache, where not the
     /// daemon's default (task-d127; `COORD_HARNESS_STATE_CACHE_BYTES`); at
     /// least one.
@@ -199,6 +205,14 @@ impl Provisioning {
             return Err("max_admitted_per_second must be at least 1".into());
         }
         Ok(rate)
+    }
+
+    /// `worker_threads` from its flag, or from its variable.
+    fn worker_threads(&self) -> Result<Option<u32>, String> {
+        match self.worker_threads {
+            Some(n) => Ok(Some(n)),
+            None => from_env("COORD_HARNESS_WORKER_THREADS"),
+        }
     }
 
     /// `state_cache_bytes` from its flag, or from its variable. Zero is
@@ -370,6 +384,7 @@ fn provision(
     let checkpoint_after_records = provisioning.checkpoint_after_records()?;
     let max_admitted_per_second = provisioning.max_admitted_per_second()?;
     let state_cache_bytes = provisioning.state_cache_bytes()?;
+    let worker_threads = provisioning.worker_threads()?;
     let featureless_genesis = provisioning.featureless_genesis()?;
     Ok(coord_harness::provision(&Plan {
         hosts,
@@ -377,6 +392,7 @@ fn provision(
         checkpoint_after_records,
         max_admitted_per_second,
         state_cache_bytes,
+        worker_threads,
         featureless_genesis,
         restores: provisioning.restores,
         listen_any: provisioning.listen_any,

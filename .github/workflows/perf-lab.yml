@@ -1,0 +1,191 @@
+# TupleSky builds against etcd with mutual TLS on every runner class, under
+# each limit: CPU, storage, network (docs/operations/etcd-lab.md; TIP-0001).
+#
+# A diagnosis beside etcd-parity.yml (task-d174), which takes milestone 2's
+# readings (#481): this one compares builds with each other, so a pair of
+# minutes a condition is enough, and it covers arm64, a slow disk and a wide
+# area. Never a gate and not part of CI: a push to a perf-lab branch that
+# changes this file runs it, and so does a dispatch.
+name: perf-lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "The build to compare the head with"
+        default: "57c51187ddb082cf9a6c979652a7ce8a885e8ab8" # v0.1.0-alpha.2
+      rounds:
+        description: "Rounds of every side at each condition"
+        default: "3"
+  push:
+    branches: ["claude/youthful-hawking-ewpc68"]
+    paths: [".github/workflows/perf-lab.yml"]
+
+permissions:
+  contents: read
+  # The measuring jobs fetch the building jobs' artifacts.
+  actions: read
+
+concurrency:
+  group: perf-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  ETCD_VERSION: "3.7.5"
+  # v0.1.0-alpha.2, by its commit: a fork has no tags.
+  BASE: ${{ inputs.base || '57c51187ddb082cf9a6c979652a7ce8a885e8ab8' }}
+  ROUNDS: ${{ inputs.rounds || '3' }}
+
+jobs:
+  build:
+    name: build ${{ matrix.side }} (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        side: [base, head, head-pgo]
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.side == 'base' && env.BASE || github.sha }}
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: perf-lab-${{ matrix.side }}-${{ matrix.arch }}
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          if [ ${{ matrix.side }} = head-pgo ]; then
+            scripts/build/pgo.sh "$RUNNER_TEMP/bin"
+          else
+            cargo build --locked --release -p coordd
+            cp target/release/coordd "$RUNNER_TEMP/bin/"
+          fi
+          cargo build --locked --release -p coord-harness -p coord-wan-bench
+          cp target/release/{coord-harness,coord-wan-bench} "$RUNNER_TEMP/bin/"
+          strip --strip-debug "$RUNNER_TEMP"/bin/coord*[!a]
+          ls -l "$RUNNER_TEMP/bin"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: perf-lab-bin-${{ matrix.side }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/bin
+          retention-days: 7
+
+  measure:
+    name: ${{ matrix.limit }} (${{ matrix.arch }} ${{ matrix.shard }})
+    needs: build
+    strategy:
+      fail-fast: false
+      # GitHub gives an x86_64 job an Intel or an AMD machine, and does not
+      # say which: several shards, each naming its own, cover both.
+      matrix:
+        arch: [x86_64]
+        limit: [cpu, storage, network]
+        shard: [1, 2, 3]
+        include:
+          - { arch: aarch64, limit: cpu, shard: 1 }
+          - { arch: aarch64, limit: storage, shard: 1 }
+          - { arch: aarch64, limit: network, shard: 1 }
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: adapters/kine/go.mod
+          cache-dependency-path: adapters/kine/go.sum
+      - name: Fetch the builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'perf-lab-bin-*-${{ matrix.arch }}' --dir "$RUNNER_TEMP/bin"
+      - name: Fetch etcd and build its client
+        run: |
+          cd "$RUNNER_TEMP/bin"
+          for side in base head head-pgo; do mv perf-lab-bin-$side-${{ matrix.arch }} $side; done
+          chmod +x */coord*
+          release=https://github.com/etcd-io/etcd/releases/download/v$ETCD_VERSION
+          file=etcd-v$ETCD_VERSION-linux-${{ matrix.arch == 'x86_64' && 'amd64' || 'arm64' }}.tar.gz
+          curl -fsSLO --retry 5 "$release/$file"
+          curl -fsSL --retry 5 "$release/SHA256SUMS" | grep " $file\$" | sha256sum --check
+          mkdir etcd && tar -xzf "$file" -C etcd --strip-components=1
+          cd "$GITHUB_WORKSPACE/adapters/kine" && go build -o "$RUNNER_TEMP/bin/etcd/etcd-bench" ./cmd/etcd-bench
+      - name: The runner
+        run: |
+          model=$(lscpu | sed -n 's/^Model name: *//p' | head -n 1)
+          echo "MODEL=$model" >> "$GITHUB_ENV"
+          lscpu | head -n 30
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+          if [ ${{ matrix.limit }} != cpu ]; then
+            sudo modprobe sch_netem && sudo modprobe dm-delay || {
+              sudo apt-get update -q
+              sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+              sudo modprobe sch_netem && sudo modprobe dm-delay
+            }
+          fi
+          python3 scripts/ci/disk_probe.py "$RUNNER_TEMP" || true
+      - name: Measure
+        run: |
+          bin=$RUNNER_TEMP/bin
+          lab() { # NAME, then lab.py's arguments
+            name=$1; shift
+            echo "== ${{ matrix.limit }} $name ($MODEL)"
+            python3 scripts/bench/lab.py --out "$RUNNER_TEMP/lab/$name" --rounds "$ROUNDS" \
+              --server-cpus 0-2 --client-cpus 3 \
+              --side "alpha2=$bin/base" --side "head@runtime.worker_threads=0=$bin/head" \
+              --side "head-pgo@runtime.worker_threads=0=$bin/head-pgo" --side "etcd=$bin/etcd" "$@" \
+              || { echo "$name has a round without a reading"; failed=1; }
+            { echo "### ${{ matrix.limit }}: $name — $MODEL"; echo; cat "$RUNNER_TEMP/lab/$name/table.md" || true; echo; } \
+              | tee -a "$RUNNER_TEMP/lab/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          }
+          failed=0
+          mkdir -p "$RUNNER_TEMP/lab"
+          case ${{ matrix.limit }} in
+            cpu)
+              lab mixed-30 --callers 30 --ops 40000
+              lab mixed-120 --callers 120 --ops 50000
+              lab writes-30 --callers 30 --ops 40000 --mix put=100
+              lab writes-120 --callers 120 --ops 50000 --mix put=100
+              lab mixed-1 --callers 1 --ops 3000 --warmup 200
+              ;;
+            storage)
+              disk="$RUNNER_TEMP/state"
+              lab mixed-30-disk --callers 30 --ops 30000 --state "$disk"
+              lab writes-120-disk --callers 120 --ops 40000 --mix put=100 --state "$disk"
+              lab mixed-1-disk --callers 1 --ops 2000 --warmup 200 --state "$disk"
+              # A disk of its own for each server, as on separate hosts: on one
+              # they would share, a server's flush would wait for the others'.
+              for i in 1 2 3 4 5; do scripts/bench/slow-disk.sh up "$RUNNER_TEMP/slow/$i" 5 1G; done
+              slow="--disks $RUNNER_TEMP/slow"
+              lab mixed-30-flush5 --callers 30 --ops 15000 $slow
+              lab mixed-120-flush5 --callers 120 --ops 40000 $slow
+              lab writes-120-flush5 --callers 120 --ops 30000 --mix put=100 $slow
+              lab mixed-1-flush5 --callers 1 --ops 500 --warmup 50 $slow
+              ;;
+            network)
+              lab mixed-30-rtt40 --callers 30 --ops 6000 --warmup 500 --rtt-ms 40
+              lab mixed-120-rtt40 --callers 120 --ops 20000 --rtt-ms 40
+              lab writes-120-rtt40 --callers 120 --ops 15000 --mix put=100 --rtt-ms 40
+              lab mixed-120-rtt5 --callers 120 --ops 40000 --rtt-ms 5
+              lab mixed-120-rtt40-loss --callers 120 --ops 15000 --rtt-ms 40 --loss 0.1%
+              ;;
+          esac
+          cat "$RUNNER_TEMP/lab/summary.md"
+          exit $failed
+      - name: Keep the readings and the servers' logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: perf-lab-${{ matrix.limit }}-${{ matrix.arch }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/lab
+          if-no-files-found: warn
