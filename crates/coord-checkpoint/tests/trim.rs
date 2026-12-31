@@ -1201,6 +1201,45 @@ fn a_command_executed_above_the_boundary_pins_its_dependencies_below_it() {
     assert!(protocol_keys(&engine).contains(&dependency_key(e, &command(8))));
 }
 
+/// The row of a frame log (TIP-0003) in the executed history has the payloads of all
+/// its commands, and goes once all of them are at or below the boundary.
+#[test]
+fn a_frame_logs_row_goes_when_all_its_commands_are_below_the_boundary() {
+    use coord_consensus::frames::rows::{EntriesRowV1, entries_update};
+    use coord_consensus::frames::wire::LogEntry;
+    let e = epoch(EPOCH);
+    // The row's first command is the one at position 5, and the boundary is 6.
+    for (count, of, goes) in [
+        (1, e, true),
+        (2, e, true),
+        (3, e, false),
+        (2, epoch(EPOCH + 1), false),
+    ] {
+        let mut engine = trimmable_store();
+        let row = EntriesRowV1 {
+            before: Digest32([1; 32]),
+            accepted: None,
+            entries: (0..count)
+                .map(|n| LogEntry::Command(payload_of(30 + n)))
+                .collect(),
+        };
+        let row = entries_update(of, pos(4), &row).unwrap().value.unwrap();
+        let key = codecs::position_key(pos(5)).to_vec();
+        apply(
+            &mut engine,
+            &[StoreUpdate {
+                collection: Collection::DecidedV1.id(),
+                key: key.clone(),
+                value: Some(codecs::decided_value(of.to_be_bytes(), &row)),
+            }],
+        );
+        trim_to_completion(&mut engine, &TrimLimits::default());
+        let left = rows_of(&engine, Collection::DecidedV1);
+        let left = left.iter().any(|(k, _)| *k == key);
+        assert_eq!(left, !goes, "{count} commands of epoch {of:?}");
+    }
+}
+
 /// An executed command's record of a later epoch replaces its earlier one
 /// in `decided_v1` (task-d113, step 2): below the boundary, but of an epoch
 /// above the floor's, it is outside the acknowledged history and stays, as

@@ -1751,3 +1751,228 @@ fn a_store_opened_again_knows_its_frame_log() {
         }
     }
 }
+
+/// What a store has of a frame log that starts at 2, whose rows after 2, 5 and 7 have
+/// the commands of [`log_entries`].
+struct FrameLogStore {
+    store: Store,
+    start: coord_consensus::frames::wire::Place,
+    log: coord_consensus::frames::rows::LogRowV1,
+    /// Where each row starts, and where the log ends.
+    places: Vec<coord_consensus::frames::wire::Place>,
+}
+
+/// Commands 3 to 9. The sixth was decided as nothing.
+fn log_entries() -> Vec<coord_consensus::frames::wire::LogEntry> {
+    use coord_consensus::frames::wire::LogEntry;
+    let entry = |n| match n {
+        6 => LogEntry::Nothing(command_of(n)),
+        n => LogEntry::Command(payload_of(n)),
+    };
+    (3..=9).map(entry).collect()
+}
+
+impl FrameLogStore {
+    /// Two commands went by command, and seven are in the log.
+    fn new(mut store: Store, materialize: bool) -> Self {
+        use coord_consensus::frames::rows::{EntriesRowV1, LogRowV1, entries_update, log_update};
+        use coord_consensus::frames::wire::Place;
+        for n in 1..=2 {
+            let command = command_of(n);
+            store.protocol(vec![
+                dependency_update(epoch(), &command, &record(Phase::Commit, &[])).unwrap(),
+                payload_update(&command, &payload_of(n)).unwrap(),
+            ]);
+            store.application(n, vec![executed(&command, n)]);
+        }
+        let start = Place {
+            position: ExecutionPosition::new(2).unwrap(),
+            digest: Digest32([1; 32]),
+        };
+        let entries = log_entries();
+        let place = |n: usize| start.after(&entries[..n]).unwrap();
+        let places = vec![start, place(3), place(5), place(7)];
+        let log = LogRowV1 {
+            label: ballot(1),
+            start,
+            from: start,
+            accepted: places[3],
+            staged: None,
+        };
+        let mut updates = vec![log_update(epoch(), &log).unwrap()];
+        for (at, (from, to)) in places.iter().zip([(0, 3), (3, 5), (5, 7)]) {
+            let row = EntriesRowV1 {
+                before: at.digest,
+                accepted: Some(ballot(1)),
+                entries: entries[from..to].to_vec(),
+            };
+            updates.push(entries_update(epoch(), at.position, &row).unwrap());
+        }
+        store.protocol(updates);
+        if materialize {
+            store.materialize();
+        }
+        FrameLogStore {
+            store,
+            start,
+            log,
+            places,
+        }
+    }
+
+    /// The voter dropped what is before the row that `from` names.
+    fn move_to(&mut self, from: usize) {
+        self.log.from = self.places[from];
+        let update = coord_consensus::frames::rows::log_update(epoch(), &self.log).unwrap();
+        self.store.protocol(vec![update]);
+    }
+
+    /// With the first `moved` rows in the history: what the store finds of each command,
+    /// and what a restarted voter reads.
+    fn check(&self, moved: usize) {
+        match &self.store {
+            Store::Journaled { store, .. } => {
+                let cut = store.as_ref().unwrap().recovery_cut(A).unwrap();
+                self.check_view(&cut, moved);
+            }
+            Store::Worker { worker, .. } => {
+                let gated = worker.as_ref().unwrap().reader().snapshot().unwrap();
+                self.check_view(gated.view(), moved);
+            }
+        }
+    }
+
+    fn check_view<V: OrderedRead>(&self, view: &V, moved: usize) {
+        use coord_consensus::frames::rows::{
+            ENTRIES_TAG, decode_entries, entries_position, is_entries, restore,
+        };
+        use coord_consensus::frames::wire::LogEntry;
+        use coord_storage::protocol::{
+            executed_entry, first_frame_log, frame_log_row, read_frame_log,
+        };
+        let entries = log_entries();
+        assert_eq!(first_frame_log(view).unwrap(), Some(epoch()));
+        // Each row is in one place, whole.
+        let live = rows(view, Collection::ProtocolV1).into_iter();
+        let live = live.filter(|(key, _)| key.get(8) == Some(&ENTRIES_TAG));
+        let live: Vec<_> = live.map(|(k, _)| entries_position(&k).unwrap()).collect();
+        let starts: Vec<_> = self.places[..3].iter().map(|p| p.position).collect();
+        assert_eq!(live, starts[moved..]);
+        let history = rows(view, Collection::DecidedV1).into_iter();
+        let history = history.filter_map(|(key, value)| {
+            let (of, row) = coord_storage::codecs::split_decided(&value).unwrap();
+            assert_eq!(of, epoch().to_be_bytes());
+            is_entries(row).then(|| (key, decode_entries(row).unwrap()))
+        });
+        let history: Vec<_> = history.collect();
+        assert_eq!(history.len(), moved);
+        for ((key, row), after) in history.iter().zip(&starts) {
+            let first = coord_storage::codecs::position_key(after.checked_next().unwrap());
+            assert_eq!(key[..], first[..]);
+            let at = usize::try_from(after.get() - 2).unwrap();
+            assert_eq!(row.entries[..], entries[at..at + row.entries.len()]);
+        }
+        // Who asks for what follows a position gets the row that has it.
+        for position in 0..=10u64 {
+            let at = ExecutionPosition::new(position).unwrap();
+            let found = frame_log_row(view, epoch(), at).unwrap();
+            let expected = starts.iter().rev().find(|s| **s <= at);
+            let expected = expected.filter(|_| position < 9).copied();
+            assert_eq!(found.as_ref().map(|(after, _)| *after), expected);
+            if let Some((after, row)) = found {
+                let nth = usize::try_from(position - after.get()).unwrap();
+                let entry = &entries[usize::try_from(position - 2).unwrap()];
+                assert_eq!(&row.entries[nth], entry);
+            }
+            let other = ConfigurationEpoch::new(2).unwrap();
+            assert_eq!(frame_log_row(view, other, at).unwrap(), None);
+        }
+        for n in 1..=9 {
+            let found = executed_entry(view, ExecutionPosition::new(n).unwrap()).unwrap();
+            let expected = match n {
+                1 | 2 => LogEntry::Command(payload_of(n)),
+                n => entries[usize::try_from(n - 3).unwrap()].clone(),
+            };
+            assert_eq!(found, Some(expected), "at {n}");
+        }
+        // Recovery by command has the two that went by command.
+        let recovered = read_protocol(view, epoch(), ViewBudget::default()).unwrap();
+        let of: BTreeSet<_> = recovered.records.iter().map(|(c, _)| *c).collect();
+        assert_eq!(of, BTreeSet::from([command_of(1), command_of(2)]));
+        // A restarted voter reads the log from where the log row says that it begins.
+        let read = read_frame_log(view, epoch(), ViewBudget::default()).unwrap();
+        let read = read.unwrap();
+        assert_eq!(read.log, self.log);
+        assert_eq!(read.entries.len(), 3 - moved);
+        let restored = restore(&read.log, read.entries, []).unwrap();
+        let gone = usize::try_from(self.places[moved].position.get() - 2).unwrap();
+        assert_eq!((restored.start, restored.log.gone()), (self.start, gone));
+        assert_eq!(restored.entries, entries[gone..]);
+        assert_eq!(restored.accepted, 7);
+    }
+}
+
+/// The entries rows that a voter dropped from memory go to the executed history when
+/// the store has its log row, whole and once. What they have is found there: by a
+/// voter behind, by a donor and by who asks what a position executed. A restarted voter
+/// reads none of them.
+#[test]
+fn the_rows_that_a_frame_voter_dropped_move_to_the_history() {
+    for materialize in [true, false] {
+        for store in [Store::journaled(), Store::worker()] {
+            let mut log = FrameLogStore::new(store, materialize);
+            log.check(0);
+            for n in 3..=8 {
+                log.store.application(n, vec![executed(&command_of(n), n)]);
+            }
+            log.check(0);
+            // Not the last row, which has a command that did not execute.
+            log.move_to(2);
+            log.check(2);
+            if materialize {
+                log.store.materialize();
+                log.store.assert_index_is_the_rows("moved");
+            }
+            log.store.restart();
+            log.check(2);
+            // The same log row again moves nothing.
+            log.move_to(2);
+            log.store.application(9, vec![executed(&command_of(9), 9)]);
+            log.check(2);
+            log.move_to(3);
+            log.check(3);
+            log.store.restart();
+            log.store.materialize();
+            log.store.assert_index_is_the_rows("all moved");
+            log.check(3);
+        }
+    }
+}
+
+/// A donor serves a command that a frame ballot decided, from the log's row, wherever
+/// it is. One decided as nothing has no record that says so, and it does not.
+#[test]
+fn a_donor_serves_what_a_frame_ballot_decided() {
+    for store in [Store::journaled(), Store::worker()] {
+        let mut log = FrameLogStore::new(store, true);
+        for n in 3..=9 {
+            log.store.application(n, vec![executed(&command_of(n), n)]);
+        }
+        for moved in [0, 2, 3] {
+            log.move_to(moved);
+            log.store.materialize();
+            let gated = log.store.reader().snapshot().unwrap();
+            for n in 1..=9 {
+                let served = catch_up_entry(&gated, epoch(), &command_of(n)).unwrap();
+                if n == 6 {
+                    assert_eq!(served, None);
+                    continue;
+                }
+                let served = served.unwrap();
+                assert_eq!(served.payload, Some(payload_of(n)), "command {n}");
+                assert_eq!(served.position.get(), n);
+                assert_eq!(served.decided.is_some(), n <= 2, "command {n}");
+            }
+        }
+    }
+}

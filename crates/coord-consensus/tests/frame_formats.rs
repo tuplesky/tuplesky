@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use coord_consensus::frames::rows::{
     ENTRIES_TAG, EntriesRowV1, LOG_TAG, LogRowV1, NotALog, Restored, STAGED_TAG, decode_entries,
-    decode_log, entries_key, entries_position, entries_update, log_update, restore, staged_key,
-    staged_position, staged_update,
+    decode_log, entries_count, entries_key, entries_position, entries_update, executed_rows,
+    is_entries, log_update, restore, staged_key, staged_position, staged_update,
 };
 use coord_consensus::frames::voter::VoterLog;
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, LogReport, MAX_TAIL, Place};
@@ -936,4 +936,127 @@ fn a_log_has_an_end_and_its_tail_a_length() {
     let more = row(next, Some(label), most + 2..=most + 2);
     let ok = restore(&log(start()), [long, more], []).unwrap();
     assert_eq!(ok.accepted, MAX_TAIL + 2);
+}
+
+/// What goes to the store's history when a log row is written: the rows from where the
+/// last one had the log begin to where this one does, whole.
+#[test]
+fn the_executed_rows_are_those_that_the_log_row_passes() {
+    let entries: Vec<LogEntry> = (1..=5).map(command).collect();
+    let place = |n: usize| start().after(&entries[..n]).unwrap();
+    let mut disk = BTreeMap::new();
+    for (from, to) in [(0, 2), (2, 3), (3, 5)] {
+        let row = EntriesRowV1 {
+            before: place(from).digest,
+            accepted: None,
+            entries: entries[from..to].to_vec(),
+        };
+        let update = entries_update(epoch(), place(from).position, &row).unwrap();
+        disk.insert(update.key, update.value.unwrap());
+    }
+    let log = |start: Place, from: Place| LogRowV1 {
+        label: ballot(3, 1),
+        start,
+        from,
+        accepted: place(5),
+        staged: None,
+    };
+    let moved = |disk: &BTreeMap<Vec<u8>, Vec<u8>>, before: &LogRowV1, now: &LogRowV1| {
+        let read = |key: &[u8]| Ok(disk.get(key).cloned());
+        let rows = executed_rows(before, now, read).map_err(|e| e.diagnostic)?;
+        for (after, row) in &rows {
+            let key = entries_key(epoch(), *after);
+            assert_eq!(disk.get(&key), Some(row), "its bytes");
+            let count = decode_entries(row).unwrap().entries.len() as u64;
+            assert_eq!(entries_count(row), Ok(count));
+            assert!(is_entries(row));
+        }
+        Ok::<_, String>(
+            rows.iter()
+                .map(|(after, _)| after.get())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let from = |n| log(start(), place(n));
+    assert_eq!(moved(&disk, &from(0), &from(0)), Ok(vec![]));
+    assert_eq!(moved(&disk, &from(0), &from(3)), Ok(vec![40, 42]));
+    assert_eq!(moved(&disk, &from(2), &from(5)), Ok(vec![42, 43]));
+    // Never back, and nothing of a log that starts elsewhere.
+    assert_eq!(moved(&disk, &from(3), &from(2)), Ok(vec![]));
+    assert_eq!(moved(&disk, &from(0), &log(place(2), place(3))), Ok(vec![]));
+    let refused = |disk: &_, to: usize| moved(disk, &from(0), &from(to)).unwrap_err();
+    assert!(refused(&disk, 4).contains("in part"));
+    let mut missing = disk.clone();
+    missing.remove(&entries_key(epoch(), at(42)));
+    assert!(refused(&missing, 3).contains("missing"));
+    assert_eq!(moved(&missing, &from(0), &from(2)), Ok(vec![40]));
+    // A row with no command doesn't go on for ever.
+    let empty = EntriesRowV1 {
+        before: start().digest,
+        accepted: None,
+        entries: Vec::new(),
+    };
+    let update = entries_update(epoch(), at(40), &empty).unwrap();
+    disk.insert(update.key, update.value.unwrap());
+    assert!(refused(&disk, 3).contains("missing"));
+    // Another kind of row has no commands to count.
+    let other = log_update(epoch(), &from(0)).unwrap().value.unwrap();
+    assert!(!is_entries(&other) && entries_count(&other).is_err());
+}
+
+/// A log whose first rows went to the history starts where its log row says that it
+/// begins, and no row before that is of it, whatever it has.
+#[test]
+fn a_log_begins_where_its_row_says() {
+    let entries: Vec<LogEntry> = (1..=5).map(command).collect();
+    let place = |n: usize| start().after(&entries[..n]).unwrap();
+    let row = |from: usize, to: usize| {
+        let row = EntriesRowV1 {
+            before: place(from).digest,
+            accepted: None,
+            entries: entries[from..to].to_vec(),
+        };
+        (place(from).position, row)
+    };
+    let log = |from: Place, accepted: usize| LogRowV1 {
+        label: ballot(3, 1),
+        start: start(),
+        from,
+        accepted: place(accepted),
+        staged: None,
+    };
+    let whole = restore(&log(start(), 4), [row(0, 2), row(2, 5)], []).unwrap();
+    for rows in [vec![row(2, 5)], vec![row(0, 2), row(2, 5)]] {
+        let read = restore(&log(place(2), 4), rows, []).unwrap();
+        assert_eq!(read.start, start());
+        assert_eq!((read.log.gone(), read.log.len()), (2, 5));
+        assert_eq!((read.accepted, &read.entries[..]), (4, &entries[2..]));
+        for n in 2..=5 {
+            assert_eq!(read.log.digest_at(n), whole.log.digest_at(n));
+        }
+        assert_eq!(read.log.digest_at(1), None);
+    }
+    let refused = |log: &LogRowV1, rows: Vec<_>| restore(log, rows, []).map(|_| ()).unwrap_err();
+    assert_eq!(
+        refused(&log(place(2), 4), vec![row(3, 5)]),
+        NotALog::Gap(at(43))
+    );
+    let other = Place {
+        digest: Digest32([1; 32]),
+        ..place(2)
+    };
+    assert_eq!(
+        refused(&log(other, 4), vec![row(2, 5)]),
+        NotALog::Differs(at(42))
+    );
+    // What it dropped it had accepted.
+    assert_eq!(
+        refused(&log(place(2), 1), vec![row(2, 5)]),
+        NotALog::NotAccepted
+    );
+    let before = Place {
+        position: at(39),
+        ..start()
+    };
+    assert!(restore(&log(before, 4), [row(0, 5)], []).is_err());
 }
