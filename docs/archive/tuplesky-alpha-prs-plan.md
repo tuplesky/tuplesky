@@ -3007,6 +3007,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** One function, its proofs and its tests. Nothing calls it yet.
 
+<a id="task-d187"></a>
+### task-d187: TIP-0003 F4: the frame machine's step into a first ballot
+
+**Prerequisites:** task-d182, task-d186.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f4-notes.md#the-step-into-the-ballot).
+
+**Why.** A voter comes to a first frame ballot with a log that starts elsewhere, or with none, and may have executed past the ballot's start.
+
+**Implement.** `frames/machine.rs`: a machine for a voter on its way, which takes the Sync or binds the ballot in one batch, reports from voters that have nothing of its log, and a restart from either side of the step. `tests/frame_start.rs`: frame machines and voters in per-command ballots in one domain.
+
+**Acceptance:** With candidates of both kinds, lost messages and crashes between any two batches, one order is decided and executed, no command stands twice, every voter comes to follow one frame ballot, and no store keeps a row of a log that its voter left. A voter on its way promises nothing. A candidate whose log isn't the newest label's gives up.
+
+**Review boundary:** The frame machine and its tests. No per-command voter calls it yet.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

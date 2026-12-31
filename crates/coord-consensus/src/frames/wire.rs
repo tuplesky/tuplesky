@@ -142,6 +142,9 @@ pub enum FrameMessage {
     Decided {
         /// The ballot; its leader is the sender.
         ballot: Ballot,
+        /// The position before the log's first command. The digests of two logs that
+        /// start at different positions differ, whatever is in them.
+        start: ExecutionPosition,
         /// The end of what is decided.
         through: Place,
     },
@@ -239,7 +242,8 @@ impl FrameMessage {
                     && u64::try_from(entries.len())
                         .is_ok_and(|n| n <= log.position.get() - after.position.get())
             }
-            FrameMessage::Accepted { .. } | FrameMessage::Decided { .. } => true,
+            FrameMessage::Accepted { .. } => true,
+            FrameMessage::Decided { start, through, .. } => *start <= through.position,
             FrameMessage::Ahead { first, digests, .. } => {
                 *first != ExecutionPosition::ZERO
                     && !digests.is_empty()

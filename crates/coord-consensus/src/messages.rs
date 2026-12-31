@@ -792,6 +792,7 @@ mod tests {
         assert_eq!(FRAME_LOG_INDEX, held[0] + 3);
         let mut past = ProtocolMessage::FrameLog(FrameMessage::Decided {
             ballot: vote.ballot,
+            start: ExecutionPosition::ZERO,
             through: crate::frames::wire::Place {
                 position: ExecutionPosition::ZERO,
                 digest: Digest32([0; 32]),

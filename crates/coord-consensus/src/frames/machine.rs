@@ -32,7 +32,6 @@ use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ExecutionPosition, ReplicaId, ReplicaIncarnation, StoreInstanceId};
 
-use super::Entry;
 use super::count::VoteCount;
 use super::rows::{
     EntriesRowV1, LogRowV1, Restored, entries_key, entries_update, log_update, staged_key,
@@ -41,6 +40,7 @@ use super::rows::{
 use super::select::{Said, select, top};
 use super::voter::{Refusal, Report, VoterLog, is_above};
 use super::wire::{FrameMessage, LogEntry, LogReport, MAX_FRAME_BYTES, MAX_TAIL, Place};
+use super::{Entry, FrameLog};
 use crate::quorum::BallotConfiguration;
 use crate::recovery::CountedStore;
 use crate::rows::{PromiseRecordV1, promise_update};
@@ -242,6 +242,8 @@ enum Purpose {
 struct Candidacy {
     ballot: Ballot,
     said: Vec<Said>,
+    /// Those voters among them that have nothing of this log.
+    elsewhere: BTreeSet<usize>,
     counted: BTreeMap<ReplicaId, CountedStore>,
     /// The stores of the majority that it selected from. Reports still come in
     /// after that, in case who holds the selection is lost.
@@ -312,6 +314,9 @@ pub struct Machine {
     staged: Option<usize>,
     /// The stores that an installed Sync counted.
     counted: BTreeMap<ReplicaId, CountedStore>,
+    /// It is on its way to its ballot ([`Machine::cross`]), and no row is of its log
+    /// yet. These follow a position before the start, and go once it is there.
+    crossing: Option<Vec<ExecutionPosition>>,
 
     // This turn.
     sealed: Vec<Sealed>,
@@ -384,6 +389,17 @@ impl Machine {
     /// Rule 11: a voter from its rows, with the ballot it promised and the
     /// position it had executed through. It leads nothing.
     ///
+    /// A voter on its way to a log that starts elsewhere ([`Machine::cross`]) may
+    /// have executed what its own log doesn't have, or has otherwise. If it crashed
+    /// on that way, `executed` is the position through which the two agree. No
+    /// majority installed the ballot of such a log, and its label says so to
+    /// whoever hears a newer one. Its reports then say that it executed less than it
+    /// did. A voter that accepted the rest reports that under a newer label.
+    ///
+    /// Such a voter promised a ballot above its label, since [`Machine::cross`] asks
+    /// for that. If `promised` is the label and the two don't agree, the store is
+    /// damaged. This can't tell, so whoever finds where they agree has to refuse.
+    ///
     /// `rows` are all its entries rows: what each follows, how many commands it
     /// has, and the ballot that it was accepted at. `staged` are the keys of all
     /// its staged rows. Those that are not of the log go with the first batch.
@@ -408,6 +424,9 @@ impl Machine {
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or(NotAVoter::State)
         };
+        // A crash can leave rows of the log that it had before this one.
+        let (before, rows): (Vec<_>, Vec<_>) =
+            rows.into_iter().partition(|(after, ..)| *after < start);
         let rows = rows
             .into_iter()
             .map(|(after, count, ballot)| Ok((index(after)?, (count, ballot))))
@@ -445,7 +464,108 @@ impl Machine {
             let ends = ends.chain([machine.bytes.len()]).collect::<Vec<_>>();
             machine.move_staged(stale, live.into_iter().zip(ends).collect());
         }
+        machine.forget(before.into_iter().map(|(after, ..)| after).collect());
         Ok(machine)
+    }
+
+    /// A voter on its way to a frame ballot whose log starts elsewhere than its own
+    /// (Section 7): it comes from per-command ballots, or from a frame ballot that no
+    /// majority installed. `label` is the ballot that it installed last, and
+    /// `promised` the frame ballot that it promised durably. `past` is what it
+    /// executed after the start, which it has to have reached. `rows` are its
+    /// entries rows as in [`Machine::resume`], and `staged` the keys of its staged
+    /// rows, whatever ballots left them. The store has to have every batch of the old
+    /// voter: until its staged rows at `label` are moved, they are its log, and are
+    /// refused here.
+    ///
+    /// Until it installs or binds that ballot it is the voter that it was, whose
+    /// store says so, and this machine takes the Sync alone. Whoever holds it drops
+    /// it if the voter promises another ballot. The step into the ballot writes the
+    /// whole log. Its promise row says the new label, in the batch that has the log
+    /// row, so a restart finds the one voter or the other.
+    pub fn cross(
+        domain: Domain,
+        label: Ballot,
+        promised: Ballot,
+        past: Vec<LogEntry>,
+        rows: impl IntoIterator<Item = (ExecutionPosition, usize, Option<Ballot>)>,
+        staged: impl IntoIterator<Item = (Ballot, ExecutionPosition)>,
+    ) -> Result<Self, NotAVoter> {
+        if !is_above(&promised, &label) {
+            return Err(NotAVoter::State);
+        }
+        let mut log = FrameLog::new(domain.start.digest);
+        log.append(&names(&past), 0);
+        let count = past.len();
+        let log = VoterLog::resume(promised, label, log, count, count).ok_or(NotAVoter::State)?;
+        let mut machine = Self::with(domain, log, past, BTreeMap::new())?;
+        machine.kept = Some(promised);
+        machine.durable_end = 0;
+        // They may be its log until it is there.
+        let mut before = Vec::new();
+        for (after, count, ballot) in rows {
+            match machine.index(after) {
+                Some(index) => {
+                    machine.rows.insert(index, (count, ballot));
+                }
+                None => before.push(after),
+            }
+        }
+        machine.crossing = Some(before);
+        // These are not: a Sync that is staged was not installed.
+        for (ballot, after) in staged {
+            if ballot == label {
+                return Err(NotAVoter::State);
+            }
+            machine.delete(staged_key(&ballot, after));
+        }
+        Ok(machine)
+    }
+
+    /// The candidate for a domain's first frame ballot binds it, and leads. It
+    /// executed to the start and no further. `entries` are its selection laid out
+    /// (`leader/takeover/layout.rs`), `source` is the newest label among the reports
+    /// that it selected from, and `counted` the stores of who gave them. Whether it
+    /// did.
+    pub fn bind_first(
+        &mut self,
+        source: Ballot,
+        entries: Vec<LogEntry>,
+        counted: BTreeMap<ReplicaId, CountedStore>,
+    ) -> bool {
+        let ballot = self.log.promised();
+        if self.crossing.is_none() || ballot.leader != self.domain.me || !self.bytes.is_empty() {
+            return false;
+        }
+        let before = self.domain.start.digest;
+        self.bind_with(ballot, counted, source, 0, &before, entries);
+        self.log.leads()
+    }
+
+    /// The candidate for the ballot that it promised found that the newest label is a
+    /// frame ballot's, so it goes by the log, though its own label is a per-command
+    /// ballot. It is given the reports next, as they came.
+    pub fn stand(&mut self) {
+        let ballot = self.log.promised();
+        if self.crossing.is_none() || ballot.leader != self.domain.me || self.candidacy.is_some() {
+            return;
+        }
+        self.start_candidacy(ballot);
+        let counted = CountedStore {
+            incarnation: self.domain.incarnation,
+            store: self.domain.store,
+        };
+        self.on_report_from_elsewhere(ballot, self.domain.me, counted, self.log.label());
+    }
+
+    /// Where its log starts.
+    pub const fn start(&self) -> Place {
+        self.domain.start
+    }
+
+    /// Whether it is on its way still, and is the voter that it was.
+    pub const fn is_crossing(&self) -> bool {
+        self.crossing.is_some()
     }
 
     fn with(
@@ -482,6 +602,7 @@ impl Machine {
             further: None,
             staged: None,
             counted: BTreeMap::new(),
+            crossing: None,
             sealed: Vec::new(),
             updates: Updates::new(),
             pending: 0,
@@ -678,8 +799,11 @@ impl Machine {
     }
 
     /// Asks for the voters' promises of a ballot of its own, above any that it
-    /// promised.
+    /// promised. Not while it is on its way: that is the voter's that it was.
     pub fn campaign(&mut self, ballot: Ballot) {
+        if self.is_crossing() {
+            return;
+        }
         if ballot.leader == self.domain.me && is_above(&ballot, &self.log.promised()) {
             self.promise(ballot, true);
         }
@@ -693,14 +817,16 @@ impl Machine {
         }
         let message = match say {
             Say::Campaign(ballot) => {
-                if ballot.leader == from {
+                // While it is on its way its store is not this machine's to
+                // promise with.
+                if ballot.leader == from && !self.is_crossing() {
                     self.on_campaign(ballot);
                 }
                 return;
             }
             Say::Frame(message) => message,
         };
-        if !message.is_well_formed() {
+        if !message.is_well_formed() || self.is_crossing() && !self.is_of_the_crossing(&message) {
             return;
         }
         match message {
@@ -720,8 +846,16 @@ impl Machine {
                 first,
                 digests,
             } if replica == from => self.on_ahead(ballot, from, first, &digests),
-            FrameMessage::Decided { ballot, through }
-                if ballot.leader == from && ballot.epoch == self.log.label().epoch =>
+            // The frontier of a log that starts elsewhere says nothing of this one. It
+            // comes from a ballot before this voter's step into its own, or from one
+            // whose Sync it hasn't heard.
+            FrameMessage::Decided {
+                ballot,
+                start,
+                through,
+            } if ballot.leader == from
+                && ballot.epoch == self.log.label().epoch
+                && start == self.domain.start.position =>
             {
                 self.on_decided(ballot, through);
             }
@@ -730,11 +864,14 @@ impl Machine {
                 replica,
                 store,
                 label,
-                log: Some(log),
+                log,
                 ..
             } if replica == from => {
                 let counted = CountedStore { incarnation, store };
-                self.on_report(ballot, from, counted, label, log);
+                match log {
+                    Some(log) => self.on_report(ballot, from, counted, label, log),
+                    None => self.on_report_from_elsewhere(ballot, from, counted, label),
+                }
             }
             FrameMessage::Sync {
                 ballot,
@@ -751,9 +888,20 @@ impl Machine {
                 after,
                 entries,
             } => self.on_part(from, log, after, entries),
-            // Of somebody else's ballot or in another's name; or a report from
-            // before the log, which F4 reads.
+            // Of somebody else's ballot, or in another's name.
             _ => {}
+        }
+    }
+
+    /// Whether a voter that is on its way takes the message: only what brings it to
+    /// the ballot that it promised. What is decided there it learns after that.
+    fn is_of_the_crossing(&self, message: &FrameMessage) -> bool {
+        match message {
+            FrameMessage::Sync { ballot, .. } | FrameMessage::Report { ballot, .. } => {
+                *ballot == self.log.promised()
+            }
+            FrameMessage::Part { .. } => true,
+            _ => false,
         }
     }
 
@@ -981,12 +1129,7 @@ impl Machine {
                 self.then.push(Then::Promised(ballot));
                 self.reported = None;
                 if ballot.leader == self.domain.me {
-                    self.candidacy = Some(Candidacy {
-                        ballot,
-                        said: Vec::new(),
-                        counted: BTreeMap::new(),
-                        selected: None,
-                    });
+                    self.start_candidacy(ballot);
                     self.then.push(Then::Heard(ballot, report));
                     for to in self.others() {
                         let say = Say::Campaign(ballot);
@@ -1006,6 +1149,16 @@ impl Machine {
             }
             Err(_) => {}
         }
+    }
+
+    fn start_candidacy(&mut self, ballot: Ballot) {
+        self.candidacy = Some(Candidacy {
+            ballot,
+            said: Vec::new(),
+            elsewhere: BTreeSet::new(),
+            counted: BTreeMap::new(),
+            selected: None,
+        });
     }
 
     fn keep_report(&mut self, ballot: Ballot, report: &Report) {
@@ -1037,7 +1190,7 @@ impl Machine {
         log: LogReport,
     ) {
         if log.start != self.domain.start {
-            return;
+            return self.on_report_from_elsewhere(ballot, from, counted, label);
         }
         let Some(accepted) = self.index(log.accepted.position) else {
             return;
@@ -1048,6 +1201,28 @@ impl Machine {
             digest: log.accepted.digest,
             tail: log.tail,
         };
+        self.hear(ballot, from, counted, report);
+    }
+
+    /// The report of a voter that has nothing of this log: its label is a per-command
+    /// ballot, or a frame ballot whose log starts elsewhere.
+    fn on_report_from_elsewhere(
+        &mut self,
+        ballot: Ballot,
+        from: ReplicaId,
+        counted: CountedStore,
+        label: Ballot,
+    ) {
+        let report = Report {
+            label,
+            accepted: 0,
+            digest: self.domain.start.digest,
+            tail: Vec::new(),
+        };
+        let voter = self.number(&from);
+        if let Some(candidacy) = self.candidacy.as_mut().filter(|c| c.ballot == ballot) {
+            candidacy.elsewhere.insert(voter);
+        }
         self.hear(ballot, from, counted, report);
     }
 
@@ -1072,6 +1247,13 @@ impl Machine {
         let Some(best) = top(&candidacy.said, self.voters.len()) else {
             return false;
         };
+        if candidacy.elsewhere.contains(&candidacy.said[best].voter) {
+            // The newest label is a ballot that this log is not of. So no majority
+            // installed the frame ballots before it, and nothing was decided in them.
+            // What was, this voter does not read here: one that can has to stand.
+            self.candidacy = None;
+            return false;
+        }
         let label = candidacy.said[best].report.label;
         let Some(of) = self.domain.configuration(&label) else {
             return false;
@@ -1130,8 +1312,19 @@ impl Machine {
         let Some(candidacy) = self.candidacy.take() else {
             return;
         };
-        let ballot = candidacy.ballot;
         let counted = candidacy.selected.unwrap_or_default();
+        self.bind_with(candidacy.ballot, counted, label, from, before, entries);
+    }
+
+    fn bind_with(
+        &mut self,
+        ballot: Ballot,
+        counted: BTreeMap<ReplicaId, CountedStore>,
+        label: Ballot,
+        from: usize,
+        before: &Digest32,
+        entries: Vec<LogEntry>,
+    ) {
         self.flush();
         let list = names(&entries);
         let same = self.shared(from, &list);
@@ -1217,13 +1410,23 @@ impl Machine {
         } else {
             self.log.log().len()
         };
-        let more = entries.split_off(same);
+        let mut more = entries.split_off(same);
+        let mut keep = keep;
+        let before = self.crossing.take();
+        if before.is_some() {
+            // None of the log is in a row yet.
+            self.bytes.truncate(keep);
+            self.bytes.append(&mut more);
+            more = core::mem::take(&mut self.bytes);
+            keep = 0;
+        }
         let (bytes, updates) = self.cost(keep, &more);
         if bytes <= self.domain.limits.batch && updates <= BATCH_UPDATES {
             self.room(bytes, updates);
             self.replace(keep, more, None);
             self.write_log_row();
             self.write_promise();
+            self.forget(before.unwrap_or_default());
             return;
         }
         let ballot = self.log.label();
@@ -1250,6 +1453,16 @@ impl Machine {
         self.write_log_row();
         self.write_promise();
         self.move_staged(stale, staged);
+        self.forget(before.unwrap_or_default());
+    }
+
+    /// Deletes the entries rows of another log, which follow positions before the
+    /// start of this one.
+    fn forget(&mut self, before: Vec<ExecutionPosition>) {
+        let epoch = self.log.label().epoch;
+        for after in before {
+            self.delete(entries_key(epoch, after));
+        }
     }
 
     /// Deletes the entries rows that a staged log left behind, and moves the
@@ -1575,8 +1788,14 @@ impl Machine {
         };
         reign.announced = end;
         let ballot = reign.ballot;
+        let start = self.domain.start.position;
         for to in self.synced() {
-            self.say(to, FrameMessage::Decided { ballot, through });
+            let decided = FrameMessage::Decided {
+                ballot,
+                start,
+                through,
+            };
+            self.say(to, decided);
         }
     }
 
