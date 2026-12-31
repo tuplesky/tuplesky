@@ -1204,13 +1204,6 @@ impl<'a> Assigner<'a> {
             return self.assign_executed(seq, update, &mut read);
         }
         if update.collection == Collection::DecidedV1.id() {
-            // A frame log's row (TIP-0003): its commands are no key's tail.
-            let old = read(update.collection, &update.key)?;
-            if let Some(old) = old
-                && is_entries(split_decided(&old)?.1)
-            {
-                return Ok(Assigned::AsIs);
-            }
             // A decided row written by position (a trim step's delete):
             // each key's tails can't follow it (task-d116).
             return Ok(Assigned::Writes(vec![

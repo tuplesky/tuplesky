@@ -11,7 +11,8 @@ with its log, checkpoints, reinstalls and changes of voters
 2. **Restores and reinstalls:** a checkpoint of a domain in frame ballots, a voter that
    starts from one, and a restored domain's first frame ballot
    ([#512](https://github.com/tuplesky/tuplesky/issues/512)).
-3. **Trimming:** the planner knows a frame log's rows, live and executed.
+3. **Trimming:** what of a frame ballot can go below a floor. Its log's rows stay, as
+   every other payload does.
 4. **A change of voters** out of a frame ballot, and the next configuration's first one.
 5. **A build that knows the feature,** in place of the measured one.
 
@@ -86,6 +87,9 @@ or can open a store with one. A store of an older measured build can't be read b
   first version wrote it at once when commands were dropped. A turn's commands that were not
   given to the journal yet were then accepted by the row, and in none. If the voter crashed
   between the two batches, it refused its own store.
+- **A trim keeps the log's rows.** They have the payloads of their commands, and payloads
+  are common state, which a trim never touches: a trimmed voter still exports what the
+  others do. The first version let a row go once the floor was past it.
 - **A row can have by-command records after it in the history.** A voter may have executed
   past the log's start by command before it had the log. Those commands have a decided
   record each, at positions that the log's row covers too. The first lookup took the last

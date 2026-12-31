@@ -448,10 +448,10 @@ impl RecoveredProtocol {
     }
 }
 
-/// How far a decided record can be one of the epoch's: as far as it goes, or where the
-/// epoch's frame log starts (TIP-0003). The rows past that are the log's, and there can
-/// be many.
-fn last_by_command<V: OrderedRead>(
+/// The keys of `decided_v1` that can have a command's own record of the epoch: all, or
+/// through where the epoch's frame log starts (TIP-0003). The rows past that are the
+/// log's, and there can be many.
+pub fn last_by_command<V: OrderedRead>(
     view: &V,
     epoch: ConfigurationEpoch,
 ) -> Result<Bound<Vec<u8>>, EngineError> {

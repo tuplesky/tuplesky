@@ -1201,42 +1201,64 @@ fn a_command_executed_above_the_boundary_pins_its_dependencies_below_it() {
     assert!(protocol_keys(&engine).contains(&dependency_key(e, &command(8))));
 }
 
-/// The row of a frame log (TIP-0003) in the executed history has the payloads of all
-/// its commands, and goes once all of them are at or below the boundary.
+/// The row of a frame log (TIP-0003) in the executed history has its commands'
+/// payloads, which are common state: it stays, whatever the boundary, as `payload_v1`
+/// does. The records of the commands before the log go as ever.
 #[test]
-fn a_frame_logs_row_goes_when_all_its_commands_are_below_the_boundary() {
-    use coord_consensus::frames::rows::{EntriesRowV1, entries_update};
-    use coord_consensus::frames::wire::LogEntry;
+fn a_frame_logs_row_stays() {
+    use coord_consensus::frames::rows::{
+        EntriesRowV1, LogRowV1, entries_update, log_key, log_update,
+    };
+    use coord_consensus::frames::wire::{LogEntry, Place};
     let e = epoch(EPOCH);
-    // The row's first command is the one at position 5, and the boundary is 6.
-    for (count, of, goes) in [
-        (1, e, true),
-        (2, e, true),
-        (3, e, false),
-        (2, epoch(EPOCH + 1), false),
-    ] {
+    let keys = |engine: &ModelEngine| {
+        let of = |collection| rows_of(engine, collection).into_iter().map(|(k, _)| k);
+        let protocol: Vec<_> = of(Collection::ProtocolV1).collect();
+        (protocol, of(Collection::DecidedV1).collect::<Vec<_>>())
+    };
+    let mut plain = trimmable_store();
+    trim_to_completion(&mut plain, &TrimLimits::default());
+    let trimmed = keys(&plain);
+    assert_ne!(trimmed, keys(&trimmable_store()));
+    // The row's commands are those at positions 5 and 6, and the boundary is 6.
+    for (of, log) in [(e, false), (e, true), (epoch(EPOCH + 1), false)] {
         let mut engine = trimmable_store();
         let row = EntriesRowV1 {
             before: Digest32([1; 32]),
             accepted: None,
-            entries: (0..count)
-                .map(|n| LogEntry::Command(payload_of(30 + n)))
-                .collect(),
+            entries: (30..32).map(|n| LogEntry::Command(payload_of(n))).collect(),
         };
         let row = entries_update(of, pos(4), &row).unwrap().value.unwrap();
         let key = codecs::position_key(pos(5)).to_vec();
-        apply(
-            &mut engine,
-            &[StoreUpdate {
-                collection: Collection::DecidedV1.id(),
-                key: key.clone(),
-                value: Some(codecs::decided_value(of.to_be_bytes(), &row)),
-            }],
-        );
+        let mut updates = vec![StoreUpdate {
+            collection: Collection::DecidedV1.id(),
+            key: key.clone(),
+            value: Some(codecs::decided_value(of.to_be_bytes(), &row)),
+        }];
+        if log {
+            let place = |n| Place {
+                position: pos(n),
+                digest: Digest32([1; 32]),
+            };
+            let row = LogRowV1 {
+                label: ballot(1),
+                start: place(4),
+                from: place(6),
+                accepted: place(6),
+                staged: None,
+            };
+            updates.push(log_update(e, &row).unwrap());
+        }
+        apply(&mut engine, &updates);
         trim_to_completion(&mut engine, &TrimLimits::default());
-        let left = rows_of(&engine, Collection::DecidedV1);
-        let left = left.iter().any(|(k, _)| *k == key);
-        assert_eq!(left, !goes, "{count} commands of epoch {of:?}");
+        let (mut protocol, mut decided) = keys(&engine);
+        assert!(
+            decided.contains(&key),
+            "epoch {of:?}, with its log row: {log}"
+        );
+        decided.retain(|k| *k != key);
+        protocol.retain(|k| *k != log_key(e));
+        assert_eq!((protocol, decided), trimmed, "epoch {of:?}");
     }
 }
 
