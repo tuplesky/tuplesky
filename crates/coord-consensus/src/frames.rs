@@ -1,6 +1,6 @@
 //! The frame log as code (TIP-0003 phase F1, `docs/tip-0003-perf2.md`): what
 //! the rules' steps do to a voter's log, how votes for it are counted, and what
-//! a candidate selects. Pure, and nothing calls it yet.
+//! a candidate selects. Pure: [`machine`] calls it.
 //!
 //! A log's digest at a position chains the entries through it, so a vote is a
 //! position and a digest. Two logs with one digest are the same, or a collision

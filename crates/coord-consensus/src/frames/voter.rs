@@ -474,7 +474,8 @@ impl VoterLog {
     }
 
     /// Rule 5: a fast-set follower of `ballot` takes a command before its
-    /// frame. The caller has to know that the log didn't drop the command. Returns its vote: where the command stands, and the digest there.
+    /// frame. The caller has to know that the log didn't drop the command. Returns its
+    /// vote: where the command stands, and the digest there.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
