@@ -302,22 +302,24 @@ each voter turns frame ballots on that many seconds after its own start. A resta
 counts again, so with kills the voters turn it on at quite different times.
 
 - **LazyFS:** the kill test of task-j05 with the switch after 10 s and 16 rounds, under both
-  profiles. Every answered put (1,090 and 866) was read back at every quorum.
+  profiles. Every answered put (1,015 and 843) was read back at every quorum, and 998 and 826
+  of them were answered after the switch.
 - **Jepsen,** 300 s at 20 operations a second, valid in every run. What each voter logs shows
   that all of them went over while the domain served:
 
 | Workload | Voters | On after | Faults | CPU | ok | fail | info |
 |---|---|---|---|---|---|---|---|
-| append | 5 | 60 s | kill, pause, partition | Xeon 6973P-C | 2,024 | 213 | 0 |
-| wr | 5 | 30 s | kill, pause, partition | EPYC 9V74 | 2,852 | 237 | 1 |
-| register | 3 | 30 s | kill, pause, partition | EPYC 9V45 | 1,682 | 684 | 19 |
-| append | 5 | 60 s | packets, three regions | Xeon 6975P-C | 3,093 | 2,260 | 0 |
+| append | 5 | 60 s | kill, pause, partition | EPYC 7763 | 2,350 | 234 | 0 |
+| wr | 5 | 30 s | kill, pause, partition | Xeon 8573C | 3,468 | 215 | 0 |
+| register | 3 | 30 s | kill, pause, partition | Xeon 6975P-C | 1,207 | 557 | 15 |
+| append | 5 | 60 s | packets, three regions | EPYC 7763 | 3,565 | 2,488 | 0 |
 
   An operation that failed did not happen. Under kills most of those of `append` and `wr`
   are clients that got no connection. With `register` and over the regions they are compares
   that didn't match, and today's protocol over the regions has as many (3,658 ok, 2,573
-  fail). Twelve runs before these, on the code as it was before the reviews of #509 and
-  between them, were valid too, with every voter gone over.
+  fail). Sixteen runs before these, on the code as it was before the reviews of #509 and
+  between them, were valid too, with every voter gone over. Those had the two faults that
+  lose a payload, and none of them met one.
 
 - **`coordd`'s own tests** in the measured build, with the switch after 5 s: two of 88 fail.
   - One waits for a voter to lead ballot 1, a number that the switch has used by then.
