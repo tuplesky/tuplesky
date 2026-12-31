@@ -86,6 +86,12 @@ or can open a store with one. A store of an older measured build can't be read b
   first version wrote it at once when commands were dropped. A turn's commands that were not
   given to the journal yet were then accepted by the row, and in none. If the voter crashed
   between the two batches, it refused its own store.
+- **A row can have by-command records after it in the history.** A voter may have executed
+  past the log's start by command before it had the log. Those commands have a decided
+  record each, at positions that the log's row covers too. The first lookup took the last
+  record at or before a position, met one of these and found nothing. A peer that lacked
+  the log from there on would not have got it from this voter. It now goes back to the row,
+  no further than the log's start.
 - **The leader doesn't answer for what it dropped.** Asked again for a command that it
   executed, it used to send the release again, for as long as it ran. For a dropped one it
   says nothing, as a leader by command that forgot one. The collector looks at its own

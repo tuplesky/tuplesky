@@ -144,7 +144,7 @@ pub fn frame_log_row<V: OrderedRead>(
     if let Some(row) = entries_row(view, epoch, position)? {
         return Ok(Some(row));
     }
-    let row = executed_log_row(view, position)?;
+    let row = executed_log_row(view, epoch, position)?;
     Ok(row.and_then(|(of, row)| (of == epoch.to_be_bytes()).then_some(row)))
 }
 
@@ -167,28 +167,56 @@ fn entries_row<V: OrderedRead>(
 }
 
 /// The row of a frame log in the store's executed history that has the command after
-/// `position`, and its epoch.
+/// `position`, and its epoch. `first` is the epoch of a frame log that starts no later.
 fn executed_log_row<V: OrderedRead>(
     view: &V,
+    first: ConfigurationEpoch,
     position: ExecutionPosition,
 ) -> Result<Option<([u8; 8], LogRow)>, EngineError> {
-    let Ok(command) = position.checked_next() else {
+    let Some(log) = view.get(Collection::ProtocolV1.id(), &log_key(first))? else {
         return Ok(None);
     };
-    let upper = position_key(command).to_vec();
-    let Some(row) = last_row(view, Collection::DecidedV1, Vec::new(), upper)? else {
+    let start = decode_log(&log)?.start.position;
+    let (Ok(lower), Ok(upper)) = (start.checked_next(), position.checked_next()) else {
         return Ok(None);
     };
-    let (epoch, record) = codecs::split_decided(&row.value)?;
-    if !is_entries(record) {
+    let (lower, upper) = (position_key(lower), position_key(upper));
+    if lower > upper {
         return Ok(None);
     }
-    let first = codecs::position_of(&row.key)?.get().checked_sub(1);
-    let after = first.and_then(|after| ExecutionPosition::new(after).ok());
-    let after = after.ok_or_else(|| corrupt("an executed entries row's key"))?;
-    let row = covers((after, decode_entries(record)?), position);
-    Ok(row.map(|row| (epoch, row)))
+    let mut request = ScanRequest {
+        lower: Bound::Included(lower.to_vec()),
+        upper: Bound::Included(upper.to_vec()),
+        direction: Direction::Reverse,
+        resume_after: None,
+        max_rows: core::num::NonZeroU32::MIN,
+        max_bytes: core::num::NonZeroU32::MAX,
+    };
+    // A voter that executed past the log's start by command, before it had the log, has
+    // a record for each of those commands there. The log's row is before them.
+    loop {
+        let page = view.scan_page(Collection::DecidedV1.id(), &request)?;
+        for row in &page.rows {
+            let (epoch, record) = codecs::split_decided(&row.value)?;
+            if !is_entries(record) {
+                continue;
+            }
+            let first = codecs::position_of(&row.key)?.get().checked_sub(1);
+            let after = first.and_then(|after| ExecutionPosition::new(after).ok());
+            let after = after.ok_or_else(|| corrupt("an executed entries row's key"))?;
+            let row = covers((after, decode_entries(record)?), position);
+            return Ok(row.map(|row| (epoch, row)));
+        }
+        match page.rows.last() {
+            Some(last) if !page.exhausted => request.resume_after = Some(last.key.clone()),
+            _ => return Ok(None),
+        }
+        request.max_rows = RECORDS;
+    }
 }
+
+/// How many rows are looked through at once for a log's.
+const RECORDS: core::num::NonZeroU32 = core::num::NonZeroU32::new(64).unwrap();
 
 /// The row, if it has the command after `position`.
 fn covers(row: LogRow, position: ExecutionPosition) -> Option<LogRow> {
@@ -234,15 +262,15 @@ pub fn executed_entry<V: OrderedRead>(
     let Some(Ok(before)) = before.map(ExecutionPosition::new) else {
         return Ok(None);
     };
-    let mut found = executed_log_row(view, before)?.map(|(_, row)| row);
-    let mut lower = Bound::Unbounded;
-    while found.is_none() {
-        let Some(epoch) = frame_log_from(view, lower)? else {
-            return Ok(None);
-        };
+    let Some(first) = first_frame_log(view)? else {
+        return Ok(None);
+    };
+    let mut found = executed_log_row(view, first, before)?.map(|(_, row)| row);
+    let mut log = Some(first);
+    while let (None, Some(epoch)) = (&found, log) {
         found = entries_row(view, epoch, before)?;
-        let next = epoch.get().saturating_add(1);
-        lower = Bound::Included(next.to_be_bytes().to_vec());
+        let next = epoch.get().saturating_add(1).to_be_bytes().to_vec();
+        log = frame_log_from(view, Bound::Included(next))?;
     }
     let entry = found.and_then(|(after, mut row)| {
         let at = usize::try_from(before.get() - after.get()).ok()?;
