@@ -27,7 +27,9 @@ later on `PATH`, since Apalache 0.63.0's classes are built for Java 21):
 ```sh
 python3 scripts/ci/install_tools.py --models   # apalache-mc and tlc into ~/.cargo/bin
 cargo xtask check-tools --models
-python3 scripts/ci/check_model.py               # the PR set: typecheck, witnesses, short bound
+python3 scripts/ci/check_model.py               # the PR set: typecheck, witnesses, bounds of up to a minute
+python3 scripts/ci/check_model.py --changed-from origin/main  # the same, with the nightly runs that your commits can affect
+python3 scripts/ci/check_model.py --set nightly # the bounds and Apalache runs of some minutes
 python3 scripts/ci/check_model.py --set weekly  # the deeper bounds
 python3 scripts/ci/check_model.py --set all --shard 2/7  # one of the weekly run's seven jobs
 ```
@@ -276,25 +278,27 @@ leaves it out and a witness keeps it to count refusals.
 Measured on a 4-core x86_64 host (TLC 2.19 from tla2tools 1.7.4, 4 workers
 for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 
+A `nightly` run is also made on a pull request that changes what it reads.
+
 | Run | Set | Outcome | States | Time |
 | --- | --- | --- | --- | --- |
 | Apalache type check of `Recovery.tla` | pr | OK | | 3 s |
 | Witnesses: seeds 507 and 2564 (rule off and on), #312's case under each candidate (11 TLC runs) | pr | as expected | 13 to 16 each | 1 to 2 s each |
 | Regressions: a late report's release, the record case with three commands (rule off and on), a restart between a late report and its install (`restart-cut`) | pr | holds | 8 / 20 / 22 | 1 s each |
 | The code's anchors: a first proposal naming two (`two-tails-on`, `-off`), taken at activation (`late-anchor`), and the residual's start past the bound (`forgotten-anchor`) | pr | holds | 15 / 15 / 17 | 1 s each |
-| Seed 507's shape, Apalache to length 15 (check off / on) | pr | violates `Safety` / holds | | 624 s / 454 s on CI (full run, Dec 26; 319 s / 489 s before tasks d148 to d151), limit 15 min |
-| Seed 2564's shape, Apalache to length 13 (check off / on) | pr | violates `Safety` / holds | | 477 s / 573 s on CI (full run, Dec 26; 314 s / 304 s before), limit 15 min |
-| `find507`: task-d125 off, ballots 0-2, 14 steps | pr | violates `Safety` (507's shape, found unaided) | 0.68M when found | 16 s |
-| `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | pr | holds (`Safety`, `Progress`) | 4.26M | 316 s |
+| Seed 507's shape, Apalache to length 15 (check off / on) | nightly | violates `Safety` / holds | | 624 s / 454 s on CI (full run, Dec 26; 319 s / 489 s before tasks d148 to d151), limit 15 min |
+| Seed 2564's shape, Apalache to length 13 (check off / on) | nightly | violates `Safety` / holds | | 477 s / 573 s on CI (full run, Dec 26; 314 s / 304 s before), limit 15 min |
+| `find507`: task-d125 off, ballots 0-2, 14 steps | nightly | violates `Safety` (507's shape, found unaided) | 0.68M when found | 16 s |
+| `deep`: task-d125 on, rule off, ballots 0-2, 14 steps | nightly | holds (`Safety`, `Progress`) | 4.26M | 316 s |
 | `deep-rule`: as `deep`, rule on | weekly (pr until #424: it reaches exactly `deep`'s states, and the PR set outgrew its 45 min) | holds | 4.26M | 296 s |
-| `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | pr | holds | 4.51M | 346 s |
-| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | pr | holds | 3.87M | 1,012 s on CI (full run, Dec 25) |
+| `deep-tails`: as `deep`, with the code's anchors (`CodeTails`) | nightly | holds | 4.51M | 346 s |
+| `storage`: `Env` {storage, early}, task-d125 on, a crash, ballots 0-2, 12 steps | nightly | holds | 3.87M | 1,012 s on CI (full run, Dec 25) |
 | `find-hold`: `storage` with task-d98's commit hold off | pr | violates `ExecutedDecided` (found unaided) | 0.01M when found | 2 s |
-| `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | pr | holds | 2.20M | 171 s |
+| `bag`: `Env` {bag}, task-d125 on, ballots 0-2, 14 steps (a campaign takes a step for each promise and one to select) | nightly | holds | 2.20M | 171 s |
 | Bag scripts: a selection reading a report older than its reporter (`stale-report`) or as sent where its reporter's live record differs (`saved-report`), a promise whose report it never reads (`lost-report`), a candidate's crash before its selection (`crashed-candidate`), also owing its own report, with the fast path, storage and reports owed (`crashed-candidate-owing`), a page its donor never served because a crash took the undurable execution (`stale-page`) and one it served after a durable execution and a crash (`durable-page`), and a candidate carrying as committed a command it holds at COMMIT without having executed it (task-d77's carry, `committed-carry`), but keeping an eligible ACCEPT entry at the source as one (`committed-at-source`) | pr | holds | 4 to 19 | 1 to 2 s each |
-| `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety`, `Progress`) | 0.79M (0.74M before task-d148's client retry and a re-proposal's wait for its leader's activation) | 255 s |
-| `fast-bag`: `Env` {fast, bag}, task-d125 on, 2 commands, ballots 0-2, 12 steps | pr | holds | 0.80M | 218 s |
-| `fast-catchup`: as `fast`, with catch-up | pr | holds | 0.87M | 303 s |
+| `fast`: `Env` {fast}, task-d125 on, 2 commands, ballots 0-2, 11 steps | nightly | holds (`Safety`, `Progress`) | 0.79M (0.74M before task-d148's client retry and a re-proposal's wait for its leader's activation) | 255 s |
+| `fast-bag`: `Env` {fast, bag}, task-d125 on, 2 commands, ballots 0-2, 12 steps | nightly | holds | 0.80M | 218 s |
+| `fast-catchup`: as `fast`, with catch-up | nightly | holds | 0.87M | 303 s |
 | Fast-path scripts for task-d135: a fast decision recovered from reports as sent (`fast-bag-kept`), a follower's and the leader's restart after it (`fast-restarted`), a voter that never saw it catching it up (`fast-caught-up`), and that catch-up crashed before its window batch was durable (`fast-caught-lost`) or after, with its execution lost twice (`fast-caught-kept`), and a window of two commands durable as one batch (`fast-window-shared`), with no second window before the first has run (`fast-window-split`), and with a COMMIT held in memory (`fast-window-live`); a Sync COMMIT entry installed and a crash before it runs (`sync-commit-kept`), with a second Sync between (`sync-commit-kept-twice`), and one over the voter's own commit whose execution a crash lost (`sync-commit-requeued`), and one over a commit held in memory, its row written before a crash (`sync-commit-written`) or not (`sync-commit-unwritten`), and executed after the install, the execution lost (`sync-commit-executed`), and written because a later campaign counted the voter's report (`sync-commit-reported`); a report that waits for the acceptance it names to be durable (`reported-unacked`, which stops before the campaign, and `reported-acked`, whose crash keeps it), and the leader's proposal batch durable at PRE-ACCEPT over a lagging prerequisite (`proposal-durable`) but not on an empty key, where it carries the acceptance (`proposal-guarded`, which stops there); a batch durable only after its dependency's (`batch-order`, which stops there, and `batch-order-acked`, whose crash keeps both), and a proposal batch durable at PRE-ACCEPT behind the Sync row queued before it, at once (`immediate-row`) or completed later (`pending-row`); a fast decision waiting for the leader's proposal batch (`fast-own-held`, which stops there, and `fast-own-durable`); an execution group, a window and an acceptance in one journal (`exec-durable-waits`, `window-waits-other` and `adoption-waits-window`, which stop there, `exec-keeps-adoption`, `exec-then-adoption` and `adoption-after-window`) and a report waiting for an open window (`report-waits-window`, which stops there, and `report-after-window`); a sealed window (`window-sealed`, which stops there), an acceptance under a lost window kept (`lost-window-keeps-adoption`), and batches written at once waiting for an execution before them (`immediate-waits`, which stops there, and `immediate-after-durable`); and a later acceptance of a dependency waiting for the proposal batch submitted before it (`fifo-later`, which stops there, `fifo-first` and `fifo-both`); a lagging proposal's acceptance waiting for its proposal batch (`lag-accept-early`, which stops there, and `lag-accept`); and an acceptance pending under a catch-up window ahead of a later one (`caught-fifo-waits`, which stops there, `caught-fifo-lost` and `caught-fifo-kept`); the leader's proposal batch carrying its acceptance where the guard passed, under a catch-up window (`caught-proposal`) and before a kept execution (`held-accept-kept`), and only the proposal where the guard failed (`caught-lagging`); and an install waiting for the batches pending when the voter promised under "payload" (`install-flushed`, which stops there with the batch able to complete), and no promise between the leader's proposal and its acceptance (`promise-waits`, which stops there) | pr | run to their end (`reported-unacked`, `proposal-guarded`, `batch-order`, `fifo-later`, `lag-accept-early`, `caught-fifo-waits`, `fast-own-held`, `exec-durable-waits`, `window-waits-other`, `adoption-waits-window`, `report-waits-window`, `window-sealed`, `immediate-waits`, `install-flushed` and `promise-waits` stop where they wait) | 4 to 22 | 1 s each |
 | A new leader's first re-proposal and an entry waiting for it, on the selections themselves: one entry alone, and `activation.rs`'s four commands (`waiting-anchor`) | pr | holds | 0 | 1 s |
 | `find-pf`: `fast`'s bound with the possible-fast rule off (`FixesOff` {"pf"}) | pr | violates `Safety` (a fast decision re-proposed, found unaided) | 494 when found | 2 s |
@@ -309,11 +313,11 @@ for the bounds; Apalache 0.63.0). CI's runner has 4 cores too.
 | `d71-cases-on`, `d71-cases-off`: the order check on seeds 5/3/822's and 14/3/11's report shapes (four commands, the rule alone) with task-d71's exceptions on and off | pr | holds (the candidate kept on, dropped off; 14/3/11 executed the other way dropped either way) | 1 | 1 s each |
 | `find-wipe`: `deep`'s bound with `Env` {wipe} and the peer store on | pr | violates `Safety` (a voter wiped before any peer recorded its store: first contact, found unaided in 7 steps) | 0.02M when found | 3 s |
 | Wipe scripts: a wiped reporter (`wipe-reporter-on`, `-off`) and candidate (`wipe-candidate-on`, `-off`) whose store a peer recorded, a wiped reporter on first contact (`wipe-first-contact`), a late install after a refused reply (`late-install`), a wiped leader's bound ballot (`wiped-leader`) and the genesis leader wiped (`genesis-wipe`) | pr | holds, refused / violates `Safety` (both); violates `Safety`; the last three hold | 5 to 21 | 1 s each |
-| `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | pr | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 148 s |
+| `reads`: `Env` {reads}, task-d125 on, 2 commands, ballots 0-2, 11 steps | nightly | holds (`Safety` with `ReadsSeeAnswered`, `Progress`) | 1.18M | 148 s |
 | `find-index`: `deep`'s bound with `Env` {reads} and the read barrier's wait for its index off (`FixesOff` {"index"}) | pr | violates `Safety` (a leader answers before executing a command a follower executed, found unaided in 9 steps) | 0.04M when found | 7 s |
 | Read scripts: a read at a deposed leader, with the confirmation round (`stale-read-on`, never confirmed) and without it (`stale-read-off`), and at the current leader (`current-read`); Astra's round 1 on #436: no index before the leader proposes (`read-index`), a confirming voter synchronized (`confirm-synced`), no answer after the ballot is lost (`answer-deposed`); round 2: a re-proposal's index (`read-reproposed`) | pr | holds; violates `Safety`; holds otherwise | 6 to 20 | 1 s each |
 | Storage scripts: the early send at three voters (`early-three`) and five with the leader's crash after the third adoption (`early-five`), the hold off and on (`hold-off`, `hold-on`), an execution lost ahead of its durability (`behind`), a crash losing a caught-up execution under a Sync row's commit (`caught-crash`), and a reloaded caught-up row crashed again (`caught-twice`) or pulled again first (`caught-repulled`), a crash after installing a Sync (`behind-late`, `commit-late`, and the ACCEPT entry's row over the in-memory commit written first, `commit-late-written`), a takeover's re-proposal (`takeover-early`, `takeover-executed`) and a crash before its COMMIT entry runs, the entry's row written or not (`takeover-crash-written`, `takeover-crash-unwritten`) or written because a late report or an acceptance followed it (`takeover-reported`, `takeover-accepted`), a COMMIT record a restart keeps not queued for a later ACCEPT entry (`kept-not-queued`, five voters) | pr | holds; violates `ExecutedDecidedAtEnd` / holds; `commit-late` runs to its end; each `takeover-crash` outcome is reached; `takeover-reported` and `takeover-accepted` hold on every outcome; holds otherwise | 10 to 16 | 1 s each |
-| `find-d77`: `deep` with task-d77's carry off | pr | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
+| `find-d77`: `deep` with task-d77's carry off | nightly | violates `NoReproposalOfDecided` (task-d77's shape, found unaided) | 0.91M when found | 21 s |
 | Calibration scripts: task-d77 (`d77-off`, `-on`), task-d80 pending (`d80-off`, `-on`, `-off-check`) and held (`d80-held-off`, `-on`, and with storage, a later Sync and a crash, `-row`), task-d33 (`d33-off`, `-on`) | pr | violates `NoReproposalOfDecided` / holds; violates `NoReproposalOfDecided` / holds / holds, refused; holds / holds / holds; violates `NoIncompatible` / holds | 14 to 27 | 1 to 2 s each |
 | `short`: task-d125 on, ballots 0-3, 12 steps | weekly | holds | 5.21M | 415 s |
 | `short-rule`: as `short`, rule on | weekly | holds | 5.21M | 860 s on CI (full run, Dec 22) |
@@ -622,7 +626,7 @@ The scripts check that they run to their end by `NotDone`,
 which each must violate after its other invariants held: TLC spent minutes
 on `ENABLED` over a campaign step with the rule.
 
-The bounded runs hold: `fast` (0.74M states to 11 steps, pull requests)
+The bounded runs hold: `fast` (0.74M states to 11 steps, nightly)
 and `fast-deep` (1.73M to 12, weekly). The rule is TLC's heaviest
 operator: its inputs (the member's records, the entries, their paths and
 dependencies) are evaluated once a selection (`PFCtx`, `TLCEval`) and each
@@ -1035,7 +1039,7 @@ command 2: no majority holds b0 any longer, and the round never confirms
 confirmed by nodes 1 and 2 and answered with both commands
 (`current-read`). With the wait for the index off, `find-index` finds a
 leader answering before it executed a command a follower had executed,
-unaided in 9 steps. `reads` (1.18M states to 11 steps, pull requests)
+unaided in 9 steps. `reads` (1.18M states to 11 steps, nightly)
 and `reads-deep` (6.72M to 13, weekly) hold.
 
 The barrier follows the code in three more places (Astra's round 1 on

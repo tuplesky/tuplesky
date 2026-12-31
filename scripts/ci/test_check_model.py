@@ -1,9 +1,15 @@
 """Tests for check_model.py: python3 -m unittest test_check_model (from scripts/ci)."""
 
+import contextlib
+import io
 import json
 import re
+import subprocess
+import tempfile
 import tomllib
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import check_model as cm
 
@@ -52,7 +58,7 @@ class TableTests(unittest.TestCase):
             with self.subTest(check=check["name"]):
                 self.assertNotIn(check["name"], names)
                 names.add(check["name"])
-                self.assertIn(check["set"], {"pr", "weekly"})
+                self.assertIn(check["set"], {"pr", "nightly", "weekly"})
                 self.assertRegex(check["expect"], r"^(holds|violates:\w+)$")
 
     def test_every_configuration_is_run(self):
@@ -357,20 +363,185 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(cm.weight({"name": "a", "tool": "tlc"}), 2)
 
     def test_every_job_has_room_for_a_slow_runner(self):
-        """The jobs build-test.yml splits the runs over: none is expected to
-        take over two thirds of its limit."""
+        """The jobs model.yml splits the runs over: none is expected to take
+        over two thirds of its limit. A pull request makes the pr set and at
+        most every nightly run."""
         checks = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]
-        workflow = (cm.ROOT / ".github" / "workflows" / "build-test.yml").read_text(encoding="utf-8")
-        job = workflow[workflow.index("name: model (TLA+)"):workflow.index("scripts/ci/check_model.py --set")]
-        minutes = re.search(r"timeout-minutes: \$\{\{ inputs\.full && (\d+) \|\| (\d+) \}\}", job)
-        split = re.search(r"shard: \$\{\{ fromJSON\(inputs\.full && '(\[.*?\])' \|\| '(\[.*?\])'\) \}\}", job)
-        for selected, limit, jobs in ((checks, minutes[1], split[1]),
-                                      ([c for c in checks if c["set"] == "pr"], minutes[2], split[2])):
+        workflow = (cm.ROOT / ".github" / "workflows" / "model.yml").read_text(encoding="utf-8")
+        deep = r"""contains\(fromJSON\('\["weekly", "all"\]'\), inputs\.set\)"""
+        minutes = re.search(rf"timeout-minutes: \$\{{\{{ {deep} && (\d+) \|\| (\d+) \}}\}}", workflow)
+        split = re.search(rf"shard: \$\{{\{{ fromJSON\({deep} && '(\[.*?\])' \|\| '(\[.*?\])'\) \}}\}}", workflow)
+        seconds = {c["name"]: cm.weight(c) for c in checks}
+        for chosen, limit, jobs in (("all", minutes[1], split[1]), ("pr", minutes[2], split[2]),
+                                    ("nightly", minutes[2], split[2])):
             jobs = json.loads(jobs)
             self.assertEqual(jobs, list(range(1, len(jobs) + 1)))
-            seconds = {c["name"]: cm.weight(c) for c in selected}
-            for names in cm.shards(selected, len(jobs)):
+            for names in cm.split(checks, chosen, len(jobs)):
                 self.assertLessEqual(sum(seconds[n] for n in names), int(limit) * 60 * 2 // 3)
+
+
+class SetTests(unittest.TestCase):
+    CHECKS = [{"name": "a", "set": "pr"}, {"name": "b", "set": "nightly"},
+              {"name": "c", "set": "nightly"}, {"name": "d", "set": "weekly"}]
+
+    def names(self, *args):
+        return [c["name"] for c in cm.select(self.CHECKS, *args)]
+
+    def test_a_set_is_its_own_runs(self):
+        self.assertEqual(self.names("pr"), ["a"])
+        self.assertEqual(self.names("nightly"), ["b", "c"])
+        self.assertEqual(self.names("weekly"), ["d"])
+        self.assertEqual(self.names("all"), ["a", "b", "c", "d"])
+
+    def test_a_pull_request_adds_the_nightly_runs_it_changes(self):
+        self.assertEqual(self.names("pr", {"c", "d"}), ["a", "c"])
+
+    def test_jobs_that_add_different_nightly_runs_leave_none_out(self):
+        """One job can't read the base and adds every nightly run, the others
+        add `deep` alone: each pr run and `deep` still run exactly once."""
+        checks = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]
+        every = {c["name"] for c in checks}
+        needed = sorted(c["name"] for c in cm.select(checks, "pr", {"deep"}))
+        for blind in range(4):
+            made = []
+            for job, names in enumerate(cm.split(checks, "pr", 4)):
+                selected = cm.select(checks, "pr", every if job == blind else {"deep"})
+                made += [c["name"] for c in selected if c["name"] in names]
+            with self.subTest(blind=blind):
+                self.assertEqual(sorted(n for n in made if n in needed), needed)
+
+    def test_a_set_is_split_whole(self):
+        checks = tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]
+        for chosen, parts in (("pr", {"pr", "nightly"}), ("nightly", {"nightly"}), ("weekly", {"weekly"}),
+                              ("all", {"pr", "nightly", "weekly"})):
+            names = [n for job in cm.split(checks, chosen, 4) for n in job]
+            self.assertEqual(sorted(names), sorted(c["name"] for c in checks if c["set"] in parts))
+
+    def test_a_pull_request_makes_no_run_of_over_a_minute(self):
+        for check in tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]:
+            if check["set"] == "pr":
+                with self.subTest(check=check["name"]):
+                    self.assertLessEqual(check.get("seconds", 0), 60)
+
+
+class ChangedTests(unittest.TestCase):
+    """Which nightly runs a change can affect."""
+
+    TREE = {
+        "spec/tla/checks.toml": """
+[[check]]
+name = "bound"
+set = "nightly"
+module = "MC"
+config = "bounds/bound.cfg"
+expect = "holds"
+[[check]]
+name = "script"
+set = "nightly"
+module = "Seed"
+expect = "holds"
+[[check]]
+name = "other"
+set = "nightly"
+module = "Other"
+config = "bounds/other.cfg"
+expect = "holds"
+""",
+        "spec/tla/MC.tla": "EXTENDS Base,\n  TLC\n",
+        "spec/tla/Base.tla": "EXTENDS Integers \\* not Other\nR == INSTANCE Rows\n",
+        "spec/tla/Rows.tla": "Row == 1\n",
+        "spec/tla/witness/Seed.tla": "EXTENDS Base\n",
+        "spec/tla/Other.tla": "EXTENDS Integers\n",
+        "spec/tla/bounds/bound.cfg": "INVARIANT Safety\n",
+        "spec/tla/bounds/other.cfg": "INVARIANT Safety\n",
+        "tools/manifest.toml": "tlc 1\n",
+    }
+
+    def changed(self, **edits):
+        head = dict(self.TREE)
+        for path, text in edits.pop("files", {}).items():
+            head[path] = text
+        checks = tomllib.loads(head["spec/tla/checks.toml"])["check"]
+        return cm.changed_checks(checks, head.get, self.TREE.get)
+
+    def test_nothing_changed_adds_nothing(self):
+        self.assertEqual(self.changed(files={"crates/a.rs": "x", "spec/tla/README.md": "x"}), set())
+
+    def test_a_module_affects_the_runs_that_reach_it(self):
+        self.assertEqual(self.changed(files={"spec/tla/MC.tla": "EXTENDS Base\n"}), {"bound"})
+        self.assertEqual(self.changed(files={"spec/tla/Rows.tla": "Row == 2\n"}), {"bound", "script"})
+        self.assertEqual(self.changed(files={"spec/tla/Other.tla": "x\n"}), {"other"})
+
+    def test_a_configuration_affects_its_run(self):
+        self.assertEqual(self.changed(files={"spec/tla/bounds/other.cfg": "INVARIANT Other\n"}), {"other"})
+
+    def test_an_entry_affects_its_run_but_not_by_its_set_or_time(self):
+        table = self.TREE["spec/tla/checks.toml"]
+        self.assertEqual(self.changed(files={"spec/tla/checks.toml": table.replace('"holds"', '"violates:Safety"', 1)}), {"bound"})
+        self.assertEqual(self.changed(files={"spec/tla/checks.toml": table.replace('set = "nightly"', 'set = "nightly"\nseconds = 9')}), set())
+        added = table + '[[check]]\nname = "new"\nset = "nightly"\nmodule = "Other"\nexpect = "holds"\n'
+        self.assertEqual(self.changed(files={"spec/tla/checks.toml": added}), {"new"})
+
+    def test_the_tools_and_the_script_affect_every_run(self):
+        for path in cm.COMMON_INPUTS:
+            with self.subTest(path=path):
+                self.assertEqual(self.changed(files={path: "changed"}), {"bound", "script", "other"})
+
+    def test_the_real_runs_reach_the_modules_they_are_built_on(self):
+        checks = {c["name"]: c for c in tomllib.loads((cm.SPEC / "checks.toml").read_text(encoding="utf-8"))["check"]}
+        self.assertEqual(set(cm.module_files(checks["deep"]["module"], cm.read_tree)),
+                         {"spec/tla/MC.tla", "spec/tla/Recovery.tla"})
+        self.assertEqual(set(cm.module_files(checks["seed507-on-apalache"]["module"], cm.read_tree)),
+                         {"spec/tla/witness/Seed507.tla", "spec/tla/Scripted.tla", "spec/tla/Recovery.tla"})
+        for path in cm.COMMON_INPUTS:
+            self.assertIsNotNone(cm.read_tree(path), path)
+
+    def test_a_comment_separates_a_keyword_from_its_module(self):
+        tree = self.TREE | {"spec/tla/MC.tla": "EXTENDS(* note *)Base\n", "spec/tla/Base.tla": "R == INSTANCE(* (* a *) b *)Rows\n"}
+        checks = tomllib.loads(tree["spec/tla/checks.toml"])["check"]
+        for path in ("spec/tla/Base.tla", "spec/tla/Rows.tla"):
+            with self.subTest(path=path):
+                self.assertIn("bound", cm.changed_checks(checks, (tree | {path: "changed"}).get, tree.get))
+
+    def test_a_push_is_compared_as_a_whole(self):
+        """A push of two commits, the model's edit in the first: only the
+        revision before the push shows it. One that isn't there affects all."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args):
+                return subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                       "-c", "commit.gpgsign=false", *args],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+            def commit(files):
+                for path, text in files.items():
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_text(text, encoding="utf-8")
+                git("add", "-A")
+                git("commit", "-qm", "c")
+                return git("rev-parse", "HEAD")
+            git("init", "-q")
+            before = commit(self.TREE)
+            commit({"spec/tla/MC.tla": "EXTENDS Base\n"})
+            commit({"crates/a.rs": "x"})
+            checks = tomllib.loads(self.TREE["spec/tla/checks.toml"])["check"]
+            with mock.patch.object(cm, "ROOT", root), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cm.changed_since(checks, before), {"bound"})
+                self.assertEqual(cm.changed_since(checks, "HEAD^1"), set())
+                for missing in ("0" * 40, "1" * 40, "none", ""):
+                    self.assertEqual(cm.changed_since(checks, missing), {"bound", "script", "other"})
+
+    def test_the_job_compares_with_what_each_event_started_from(self):
+        workflow = (cm.ROOT / ".github" / "workflows" / "model.yml").read_text(encoding="utf-8")
+        for event, base in (("pull_request", "'HEAD^1'"), ("push", "github.event.before"),
+                            ("merge_group", "github.event.merge_group.base_sha")):
+            self.assertIn(f"github.event_name == '{event}' && {base}\n", workflow)
+
+    def test_a_revision_is_read_as_it_was_and_must_be_there(self):
+        head = cm.read_revision("HEAD")
+        self.assertIn("MODULE Recovery", head("spec/tla/Recovery.tla"))
+        self.assertIsNone(head("spec/tla/NoSuch.tla"))
+        with self.assertRaises(subprocess.CalledProcessError):
+            cm.read_revision("no-such-revision")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,10 @@
 # Every run of the recovery model that CI makes (task-d134), with the outcome
 # it must have: "holds" (no error), or "violates:<Invariant>" for a witness,
 # whose history must still be found. scripts/ci/check_model.py runs them:
-# `--set pr` on every pull request, `--set all` in the weekly full run.
+# `--set pr` on every pull request and push to main, `--set nightly` every
+# night, `--set all` in the weekly full run. A run that takes over a minute is
+# not in the `pr` set. A pull request also makes each `nightly` run whose
+# inputs it changes (`--changed-from`).
 # `minutes` is the run's limit; README.md records each run's time. `seconds` is
 # its median time on CI's runners, by which check_model.py splits the runs over
 # jobs. A slow runner takes half as long again or more, so a limit leaves room.
@@ -255,7 +258,7 @@ expect = "holds"
 name = "find-d77"
 case = "d77"
 role = "search"
-set = "pr"
+set = "nightly"
 tool = "tlc"
 module = "MC"
 config = "bounds/find-d77.cfg"
@@ -881,7 +884,7 @@ case = "d125"
 role = "off"
 variant = "seed507-apalache"
 seeds = ["19/3/507"]
-set = "pr"
+set = "nightly"
 tool = "apalache"
 minutes = 15
 seconds = 450
@@ -897,7 +900,7 @@ case = "d125"
 role = "on"
 variant = "seed507-apalache"
 seeds = ["19/3/507"]
-set = "pr"
+set = "nightly"
 tool = "apalache"
 minutes = 15
 seconds = 500
@@ -913,7 +916,7 @@ case = "d125"
 role = "off"
 variant = "seed2564-apalache"
 seeds = ["19/3/2564"]
-set = "pr"
+set = "nightly"
 tool = "apalache"
 minutes = 15
 seconds = 310
@@ -929,7 +932,7 @@ case = "d125"
 role = "on"
 variant = "seed2564-apalache"
 seeds = ["19/3/2564"]
-set = "pr"
+set = "nightly"
 tool = "apalache"
 minutes = 15
 seconds = 480
@@ -944,7 +947,7 @@ expect = "holds"
 name = "find507"
 case = "d125"
 role = "search"
-set = "pr"
+set = "nightly"
 tool = "tlc"
 module = "MC"
 config = "bounds/find507.cfg"
@@ -977,7 +980,7 @@ expect = "holds"
 
 [[check]]
 name = "deep"
-set = "pr"
+set = "nightly"
 tool = "tlc"
 module = "MC"
 config = "bounds/deep.cfg"
@@ -999,7 +1002,7 @@ expect = "holds"
 
 [[check]]
 name = "deep-tails"
-set = "pr"
+set = "nightly"
 tool = "tlc"
 module = "MC"
 config = "bounds/deep-tails.cfg"
@@ -1011,7 +1014,7 @@ expect = "holds"
 # Storage and the early send (Env), task-d125's check on.
 [[check]]
 name = "storage"
-set = "pr"
+set = "nightly"
 tool = "tlc"
 module = "MC"
 config = "bounds/storage.cfg"
@@ -1022,7 +1025,7 @@ expect = "holds"
 
 [[check]]
 name = "bag"
-set = "pr"
+set = "nightly"
 tool = "tlc"
 module = "MC"
 config = "bounds/bag.cfg"
@@ -1199,7 +1202,7 @@ expect = "holds"
 
 [[check]]
 name = "fast"
-set = "pr"
+set = "nightly"
 tool = "tlc"
 module = "MC"
 config = "bounds/fast.cfg"
@@ -1210,7 +1213,7 @@ expect = "holds"
 
 [[check]]
 name = "fast-bag"
-set = "pr"
+set = "nightly"
 tool = "tlc"
 module = "MC"
 config = "bounds/fast-bag.cfg"
@@ -1232,7 +1235,7 @@ expect = "holds"
 
 [[check]]
 name = "fast-catchup"
-set = "pr"
+set = "nightly"
 tool = "tlc"
 module = "MC"
 config = "bounds/fast-catchup.cfg"
@@ -1670,7 +1673,7 @@ expect = "holds"
 
 [[check]]
 name = "reads"
-set = "pr"
+set = "nightly"
 tool = "tlc"
 module = "MC"
 config = "bounds/reads.cfg"
