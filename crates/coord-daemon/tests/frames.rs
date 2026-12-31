@@ -1510,9 +1510,73 @@ fn leads_by_frame(w: &mut Cluster, i: usize, leads: bool) {
     w.voters[i].node_mut().set_frame_rules(rules);
 }
 
+/// Voter `me` hears that voter 2 has another store than it has.
+fn hears_of_another_store(w: &mut Cluster, me: usize, number: u64) {
+    let machine = w.voters[2].node().machine();
+    let report = ProtocolMessage::FrameLog(FrameMessage::Report {
+        ballot: Ballot {
+            epoch: epoch(),
+            number,
+            leader: r(me as u8),
+        },
+        replica: r(2),
+        store: StoreInstanceId([0x77; 16]),
+        label: ballot(),
+        executed: machine.executed_through(),
+        log: None,
+    });
+    let from = PeerProvenance::from_local_voter(r(2), inc());
+    let out = w.voters[me].on_peer(from, report.encode()).expect("driven");
+    w.carry(me, out);
+}
+
+/// A voter by command steps into a frame ballot, whose Sync counted a store that it
+/// did not know. It knows it before it hears its owner again.
+#[test]
+fn a_counted_store_is_known_at_the_step() {
+    let mut w = Cluster::new_by_command();
+    w.submit(1, &ALL, false);
+    w.settle();
+    w.down = Some(0);
+    w.campaign(1);
+    w.repair();
+    assert!(w.voters[1].node().by_frame() && w.voters[1].leads());
+    w.down = Some(2);
+    assert_eq!(known(&w), None);
+    let counted = w.voters[2].node().machine().identity().store;
+    for _ in 0..500 {
+        for i in [1, 2] {
+            w.flush(i);
+        }
+        if w.voters[0].owes_flush() {
+            let out = w.voters[0].flush().expect("flushed");
+            w.carry(0, out);
+            let out = w.voters[0].finish().expect("finished");
+            w.carry(0, out);
+            let out = w.voters[0].follow_machine().expect("followed");
+            w.carry(0, out);
+        } else if !w.deliver() {
+            w.says_again();
+        }
+        if w.voters[0].node().by_frame() {
+            break;
+        }
+    }
+    assert!(w.voters[0].node().by_frame());
+    let number = w.voters[1].ballot().number + 1;
+    hears_of_another_store(&mut w, 0, number);
+    w.flush(0);
+    assert_eq!(known(&w), Some(counted));
+}
+
 /// Voter 1 bound the domain's first frame ballot, and nobody else heard of that.
 /// Voter 2 went on by command with voter 0, and voter 1 is away still.
 fn bound_alone() -> Cluster {
+    bound_alone_without(None)
+}
+
+/// The same where voter 1 heard nothing of `away` as it campaigned.
+fn bound_alone_without(away: Option<usize>) -> Cluster {
     let mut w = Cluster::new_by_command();
     leads_by_frame(&mut w, 0, false);
     leads_by_frame(&mut w, 2, false);
@@ -1520,6 +1584,7 @@ fn bound_alone() -> Cluster {
         w.submit(sequence, &ALL, false);
     }
     w.settle();
+    w.down = away;
     w.campaign(1);
     for _ in 0..500 {
         for i in ALL {
@@ -1587,6 +1652,34 @@ fn a_voter_comes_back_from_a_frame_ballot() {
         w.repair();
         all_by_frame(&w, 0);
     }
+}
+
+/// The Sync that it leaves its log for waits until its promise is durable. Meanwhile
+/// that leader turns out to have another store than it counted for itself: the voter
+/// stays where it is (task-d121, C4).
+#[test]
+fn a_voter_does_not_leave_its_log_for_another_store() {
+    let mut w = bound_alone_without(Some(2));
+    w.down = None;
+    let label = label_of(&w, 1);
+    let number = w.voters[2].ballot().number + 1;
+    let sync = w.voters[2].node().won().expect("its selection").clone();
+    let sync = ProtocolMessage::Sync(sync);
+    // It hears that in the middle of a turn: the promise is not durable yet.
+    let at = w.voters[1].ballot();
+    let node = w.voters[1].node_mut();
+    let out = node.hear_frame(r(2), inc(), sync, &at).expect("driven");
+    w.carry(1, out);
+    let promised = w.voters[1].node().machine().promised();
+    assert_eq!(promised, w.voters[2].ballot());
+    let refused = |w: &Cluster| w.voters[1].node().peer_stores().unwrap().counts;
+    let before = refused(&w).refused_syncs;
+    hears_of_another_store(&mut w, 1, number);
+    w.peers.clear();
+    w.flush(1);
+    assert!(w.voters[1].node().by_frame());
+    assert_eq!(label_of(&w, 1), label);
+    assert_eq!(refused(&w).refused_syncs, before + 1);
 }
 
 /// It stopped after its promise row said that it is by command, and before the rows of

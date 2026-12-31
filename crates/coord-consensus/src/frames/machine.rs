@@ -909,7 +909,7 @@ impl Machine {
 
     /// Whether a voter that is on its way takes the message: only what brings it to
     /// the ballot that it promised. What is decided there it learns after that.
-    fn is_of_the_crossing(&self, message: &FrameMessage) -> bool {
+    pub(super) fn is_of_the_crossing(&self, message: &FrameMessage) -> bool {
         match message {
             FrameMessage::Sync { ballot, .. } | FrameMessage::Report { ballot, .. } => {
                 *ballot == self.log.promised()
