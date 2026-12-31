@@ -393,7 +393,12 @@ impl Machine {
     /// have executed what its own log doesn't have, or has otherwise. If it crashed
     /// on that way, `executed` is the position through which the two agree. No
     /// majority installed the ballot of such a log, and its label says so to
-    /// whoever hears a newer one.
+    /// whoever hears a newer one. Its reports then say that it executed less than it
+    /// did. A voter that accepted the rest reports that under a newer label.
+    ///
+    /// Such a voter promised a ballot above its label, since [`Machine::cross`] asks
+    /// for that. If `promised` is the label and the two don't agree, the store is
+    /// damaged. This can't tell, so whoever finds where they agree has to refuse.
     ///
     /// `rows` are all its entries rows: what each follows, how many commands it
     /// has, and the ballot that it was accepted at. `staged` are the keys of all
@@ -469,7 +474,9 @@ impl Machine {
     /// `promised` the frame ballot that it promised durably. `past` is what it
     /// executed after the start, which it has to have reached. `rows` are its
     /// entries rows as in [`Machine::resume`], and `staged` the keys of its staged
-    /// rows, whatever ballots left them.
+    /// rows, whatever ballots left them. The store has to have every batch of the old
+    /// voter: until its staged rows at `label` are moved, they are its log, and are
+    /// refused here.
     ///
     /// Until it installs or binds that ballot it is the voter that it was, whose
     /// store says so, and this machine takes the Sync alone. Whoever holds it drops
@@ -507,6 +514,9 @@ impl Machine {
         machine.crossing = Some(before);
         // These are not: a Sync that is staged was not installed.
         for (ballot, after) in staged {
+            if ballot == label {
+                return Err(NotAVoter::State);
+            }
             machine.delete(staged_key(&ballot, after));
         }
         Ok(machine)

@@ -918,7 +918,9 @@ fn boot(v: usize, n: usize, disk: &Rows, executed: &[LogEntry], limits: Limits) 
     // On its way to another log it may have executed what this one doesn't have.
     let start = usize::try_from(row.start.position.get()).unwrap();
     let both = executed[start..].iter().zip(&restored.entries);
-    let executed = start + both.take_while(|(a, b)| a == b).count();
+    let agreed = start + both.take_while(|(a, b)| a == b).count();
+    assert!(agreed == executed.len() || above(promise.promised, row.label));
+    let executed = agreed;
     let state = format!(
         "{v}: promise {promise:?} log {row:?} executed {executed} rows {:?} staged {:?}",
         names(disk),
@@ -1091,6 +1093,11 @@ fn a_first_ballot_is_its_candidates() {
     assert!(bind(&mut machine) && !bind(&mut machine) && !machine.is_crossing());
     say(&mut machine);
     assert_eq!(machine.leads(), Some(ballot(2, 0)));
+    // Those would be its log still.
+    let left = |of| [(of, position(3))];
+    let cross =
+        |staged| Machine::cross(small(0), ballot(1, 0), ballot(2, 0), vec![], [], staged).is_ok();
+    assert!(cross(left(ballot(0, 1))) && !cross(left(ballot(1, 0))));
     let not_above = Machine::cross(small(0), ballot(2, 0), ballot(2, 0), vec![], [], []);
     assert!(not_above.is_err());
 }
