@@ -1653,6 +1653,19 @@ fn a_voter_goes_from_one_first_frame_ballot_to_another() {
             }
             assert!(w.voters[1].node().is_parked());
             assert!(w.executed(1).len() > 3);
+            // It promised the other ballot. If not, its store would be damaged.
+            let applier = w.voters[1].node().applier();
+            let recovered = applier.store().recovered(epoch(), ViewBudget::default());
+            let recovered = recovered.expect("rows");
+            let promise = recovered.promise.clone().expect("a promise");
+            let executed = applier.store().application_base().execution_position;
+            for (promised, stands) in [(promise.promised, true), (promise.synced, false)] {
+                let rows = frame_log(applier).expect("its log");
+                let at = (promised, executed);
+                let config = replica_config(1, executed);
+                let voter = frame_voter::restore(config, at, rows, &recovered);
+                assert_eq!(voter.is_ok(), stands);
+            }
             w.restart(1);
             assert!(w.voters[1].node().by_frame());
         }

@@ -7,6 +7,7 @@
 //! row's label it is in that frame ballot, and otherwise it is by command and what is
 //! left of the log goes.
 
+use coord_consensus::frames::machine::NotAVoter;
 use coord_consensus::frames::replica::{NotRestored, Replica, ReplicaConfig};
 use coord_consensus::frames::rows::{entries_key, log_key, staged_key};
 use coord_consensus::frames::wire::LogEntry;
@@ -25,6 +26,11 @@ pub enum Restored {
 
 /// The voter that `rows` and `recovered`, both of one store, are of. It promised
 /// `promised`, and its store executed through `executed`.
+///
+/// # Errors
+///
+/// The rows are no log, or not this voter's, or the store executed what the log denies
+/// though the voter promised nothing after it.
 pub fn restore(
     config: ReplicaConfig,
     (promised, executed): (Ballot, ExecutionPosition),
@@ -43,6 +49,10 @@ pub fn restore(
         return Ok(Restored::ByCommand(keys.collect()));
     }
     let agreed = agreed(&rows, recovered, executed);
+    if agreed < executed && promised == rows.log.label {
+        // It was on its way to no other log, so the store is damaged.
+        return Err(NotRestored::Voter(NotAVoter::State));
+    }
     let at = (promised, agreed);
     let mut replica = Replica::restore(config, at, &rows.log, rows.entries, rows.staged)?;
     replica.remember(recovered.executed_commands());
