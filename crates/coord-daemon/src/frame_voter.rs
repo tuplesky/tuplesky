@@ -79,7 +79,9 @@ fn agreed(
         }
     };
     let of_log = |after: &ExecutionPosition| staged.is_none_or(|staged| *after < staged);
-    for (after, row) in rows.entries.iter().filter(|(after, _)| of_log(after)) {
+    // A crash can leave rows of the log before, which start before this one's start.
+    let of_rows = |after: &ExecutionPosition| *after >= start && of_log(after);
+    for (after, row) in rows.entries.iter().filter(|(after, _)| of_rows(after)) {
         lay(*after, &row.entries);
     }
     for (_, after, row) in rows
@@ -107,4 +109,59 @@ fn agreed(
     differs
         .and_then(|at| ExecutionPosition::new(at - 1).ok())
         .unwrap_or(executed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coord_consensus::frames::rows::{EntriesRowV1, LogRowV1};
+    use coord_consensus::frames::wire::Place;
+    use coord_types::ids::{ConfigurationEpoch, ReplicaId};
+    use coord_types::Digest32;
+
+    fn at(n: u64) -> ExecutionPosition {
+        ExecutionPosition::new(n).unwrap()
+    }
+
+    fn command(n: u8) -> CommandId {
+        CommandId(Digest32([n; 32]))
+    }
+
+    /// The step into a log that starts at 12 deletes the rows of the log before in a
+    /// batch of its own, and a crash came between. Such a row reaches past the end of
+    /// this log, with what the store then executed. That is not of this log.
+    #[test]
+    fn a_row_of_the_log_before_is_not_of_this_one() {
+        let ballot = Ballot {
+            epoch: ConfigurationEpoch::new(1).unwrap(),
+            number: 3,
+            leader: ReplicaId([1; 16]),
+        };
+        let place = |n| Place {
+            position: at(n),
+            digest: Digest32([0; 32]),
+        };
+        let row = |commands: std::ops::RangeInclusive<u8>| EntriesRowV1 {
+            before: Digest32([0; 32]),
+            accepted: Some(ballot),
+            entries: commands.map(|n| LogEntry::Nothing(command(n))).collect(),
+        };
+        let rows = FrameLogRows {
+            log: LogRowV1 {
+                label: ballot,
+                start: place(12),
+                accepted: place(14),
+                staged: None,
+            },
+            // The log before had 11 to 16, and this one has 13 and 14.
+            entries: vec![(at(10), row(11..=16)), (at(12), row(13..=14))],
+            staged: Vec::new(),
+        };
+        let recovered = RecoveredProtocol {
+            identities: (1..=16).map(|n| (command(n), at(n.into()))).collect(),
+            frontier: at(16),
+            ..Default::default()
+        };
+        assert_eq!(agreed(&rows, &recovered, at(16)), at(14));
+    }
 }

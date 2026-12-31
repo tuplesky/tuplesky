@@ -647,3 +647,50 @@ fn a_follower_below_its_fence_journals_nothing_over_the_rows_it_was_refused() {
         "nor holds it ready over a row it was refused"
     );
 }
+
+/// The store of a voter whose promise failed stays fenced at it, above the voter's
+/// ballot. The Sync of a frame ballot that it heard no question of is that question too:
+/// the promise goes under the new ballot, and the store takes it.
+#[test]
+fn a_frame_sync_that_was_not_asked_about_is_promised_above_the_fence() {
+    let mut cluster = warmed();
+    let candidate = |number| Ballot {
+        epoch: epoch(),
+        number,
+        leader: r(2),
+    };
+    let executed = cluster.c.node().machine().executed_through();
+    let store = StoreInstanceId(r(2).0);
+    cluster.script_b(AppendScript::DefinitelyNotCommitted);
+    let asks = ProtocolMessage::NewLeader {
+        ballot: candidate(1),
+        executed,
+        store,
+    };
+    let from = Cluster::provenance(2);
+    cluster.b.on_peer(from, asks.encode()).expect("heard");
+    cluster.b.follow_machine().expect("followed");
+    assert_eq!(cluster.b.ballot(), ballot());
+
+    let refused = cluster.b.node().fenced;
+    let start = coord_consensus::frames::replica::start_of(&DOMAIN, executed);
+    let counted = [1u8, 2].map(|i| {
+        let counted = coord_consensus::CountedStore {
+            incarnation: ReplicaIncarnation::ZERO,
+            store: StoreInstanceId(r(i).0),
+        };
+        (r(i), counted)
+    });
+    let sync = ProtocolMessage::FrameLog(coord_consensus::frames::wire::FrameMessage::Sync {
+        ballot: candidate(2),
+        source: ballot(),
+        start,
+        through: start,
+        counted: counted.into(),
+    });
+    let from = Cluster::provenance(2);
+    cluster.b.on_peer(from, sync.encode()).expect("heard");
+    cluster.settle().expect("it goes on");
+    assert_eq!(cluster.b.node().fenced, refused, "a row was refused");
+    assert_eq!(cluster.b.ballot(), candidate(2));
+}
