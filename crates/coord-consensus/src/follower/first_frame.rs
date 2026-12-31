@@ -109,9 +109,9 @@ impl FrameStep {
 /// What a follower has of frame ballots.
 #[derive(Debug, Default)]
 pub(super) struct FrameStart {
-    /// Every voter reads a frame ballot's messages, so its reports say how far it
-    /// executed.
-    tells: bool,
+    /// It takes part in frame ballots: its reports say how far it executed, and it
+    /// takes a frame ballot's Sync.
+    takes_part: bool,
     /// It leads by frame.
     leads: bool,
     /// What the others reported to its campaign beside their pages.
@@ -171,10 +171,16 @@ const fn said(report: &FrameMessage) -> Option<(ExecutionPosition, Ballot, Optio
 }
 
 impl Follower {
-    /// Whether every configured voter reads a frame ballot's messages. Then this
-    /// replica's reports say how far it executed.
-    pub const fn set_frame_reports(&mut self, on: bool) {
-        self.first_frame.tells = on;
+    /// Whether it takes part in frame ballots, which it does once its own store is
+    /// closed to a build that can't. Its reports say how far it executed, and it takes a
+    /// frame ballot's Sync. Until then it is as a voter of such a build.
+    pub const fn set_takes_part_by_frame(&mut self, on: bool) {
+        self.first_frame.takes_part = on;
+    }
+
+    /// The same. One with a frame log of its own does whatever it was told.
+    const fn takes_part_by_frame(&self) -> bool {
+        self.first_frame.takes_part || self.first_frame.parked.is_some()
     }
 
     /// Whether its campaigns lead by frame.
@@ -472,8 +478,8 @@ impl Follower {
 
     /// Say to the candidate `to` how far this replica executed.
     pub(super) fn tell_executed(&mut self, to: PeerId, ballot: Ballot) {
-        let tells = self.first_frame.tells || self.is_parked();
-        let Some(boot) = self.boot.filter(|_| tells) else {
+        let takes_part = self.takes_part_by_frame();
+        let Some(boot) = self.boot.filter(|_| takes_part) else {
             return;
         };
         let (label, log) = match self.first_frame.parked.as_ref() {
@@ -582,6 +588,11 @@ impl Follower {
 
     /// A frame ballot's Sync, which its leader says again until it is acknowledged.
     fn on_frame_sync(&mut self, from: PeerId, sync: FrameMessage) -> Vec<Effect> {
+        if !self.takes_part_by_frame() {
+            // It writes no row of a frame log. The leader sends the Sync again.
+            self.rejections.push(FollowerRejection::NotPrepared);
+            return Vec::new();
+        }
         if let Some(campaign) = unheard_campaign(from.replica, &sync, &self.ballots.promised()) {
             // It heard nothing of the candidate. It promises first, and takes the
             // Sync when that comes again.

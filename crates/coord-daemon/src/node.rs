@@ -1237,10 +1237,10 @@ pub(crate) fn own_store(
 /// Section 7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameRules {
-    /// Every configured voter reads a frame ballot's messages, so its reports say
-    /// how far it executed.
-    pub reports: bool,
-    /// Its campaigns lead by frame.
+    /// It takes part in them: its reports say how far it executed, and it takes
+    /// their Syncs. So its store has `Feature::FrameLogPrepared` or the feature.
+    pub takes_part: bool,
+    /// Its campaigns lead by frame: its store has `Feature::FrameLog` active.
     pub leads: bool,
 }
 
@@ -1395,7 +1395,7 @@ impl<P: Persistence> Node<P> {
     pub fn set_frame_rules(&mut self, rules: FrameRules) {
         self.frames = rules;
         if let Machine::Follower(f) = self.machine_mut() {
-            f.set_frame_reports(rules.reports);
+            f.set_takes_part_by_frame(rules.takes_part);
             f.set_leads_by_frame(rules.leads);
         }
     }
@@ -1505,7 +1505,7 @@ impl<P: Persistence> Node<P> {
         let mut follower = coord_storage::protocol::recover_follower(config, recovered, executed);
         follower.set_learning(mode);
         follower.set_selection_rules(self.selection_rules());
-        follower.set_frame_reports(self.frames.reports);
+        follower.set_takes_part_by_frame(self.frames.takes_part);
         follower.set_leads_by_frame(self.frames.leads);
         self.leave_role();
         let Some(Machine::Frame(replica)) = self.machine.take() else {
@@ -2125,7 +2125,7 @@ impl<P: Persistence> Node<P> {
                 let pending = l.pending_sync().cloned().filter(|_| !refuse_pending);
                 let mut follower = Follower::from_recovered(l.into_recovered(), quorum);
                 follower.set_selection_rules(self.selection_rules());
-                follower.set_frame_reports(self.frames.reports);
+                follower.set_takes_part_by_frame(self.frames.takes_part);
                 follower.set_leads_by_frame(self.frames.leads);
                 self.won = None;
                 let effects = match pending {
@@ -2336,7 +2336,7 @@ impl<P: Persistence> Node<P> {
         let quorum = l.config_quorum();
         let mut follower = Follower::from_recovered(l.into_recovered(), quorum);
         follower.set_selection_rules(self.selection_rules());
-        follower.set_frame_reports(self.frames.reports);
+        follower.set_takes_part_by_frame(self.frames.takes_part);
         follower.set_leads_by_frame(self.frames.leads);
         self.won = None;
         self.machine = Some(Machine::Follower(Box::new(follower)));
@@ -2435,7 +2435,14 @@ impl<P: Persistence> Node<P> {
         let decided_nothing = features
             .active()
             .contains(&coord_types::formats::Feature::DecidedNothing);
+        let frames = FrameRules {
+            takes_part: features.is_prepared(coord_types::formats::Feature::FrameLog),
+            leads: features
+                .active()
+                .contains(&coord_types::formats::Feature::FrameLog),
+        };
         self.set_early_holders(Some(holders));
+        self.set_frame_rules(frames);
         if on != self.early_proposal {
             self.set_early_proposal(on);
         }

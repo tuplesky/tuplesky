@@ -1024,7 +1024,7 @@ impl Sim {
     fn fit(&self, v: usize, follower: &mut Follower) {
         follower.set_learning(LearningMode::Full);
         follower.set_selection_rules(self.selection_rules());
-        follower.set_frame_reports(self.reports(v));
+        follower.set_takes_part_by_frame(self.reports(v));
         follower.set_leads_by_frame(self.feature(v));
         follower.track_execution_durability();
     }
@@ -1830,7 +1830,7 @@ impl Sim {
                 effects
             }
             Some(Voter::Follower(f)) => {
-                f.set_frame_reports(reports);
+                f.set_takes_part_by_frame(reports);
                 f.set_leads_by_frame(leads);
                 let mut effects = f.request_report_pages();
                 if f.report_wait().is_some() {

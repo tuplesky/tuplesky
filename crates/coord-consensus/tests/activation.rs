@@ -13824,7 +13824,17 @@ fn a_sync_over_an_unexecuted_omitted_dependency_waits_for_catch_up() {
         through: place,
         counted: [(r(0), counted(0)), (r(1), counted(1))].into(),
     };
-    let ask = f.step(peer_event(r(0), ProtocolMessage::FrameLog(by_frame)));
+    // Not before its store is closed to a build that reads no frame log.
+    let by_frame = peer_event(r(0), ProtocolMessage::FrameLog(by_frame));
+    f.take_rejections();
+    let nothing = f.step(by_frame.clone());
+    assert_eq!(sent_to(&nothing, r(0)), []);
+    assert!(
+        f.take_rejections()
+            .contains(&FollowerRejection::NotPrepared)
+    );
+    f.set_takes_part_by_frame(true);
+    let ask = f.step(by_frame);
     assert_eq!(
         sent_to(&ask, r(0)),
         vec![ProtocolMessage::CatchUpRequest {
@@ -17472,7 +17482,7 @@ impl Chained {
         let voter = |(me, (held, executed)): (usize, (usize, usize))| {
             let me = u8::try_from(me).unwrap();
             let mut f = chained_voter_at(phase, me, ballot(1, 0), &commands, held, executed);
-            f.set_frame_reports(true);
+            f.set_takes_part_by_frame(true);
             f.set_leads_by_frame(true);
             Some(f)
         };
@@ -17650,7 +17660,7 @@ impl Chained {
         let ballots = (frame.promised(), frame.machine().label());
         let phase = Phase::Commit;
         let mut f = chained_rows(phase, i, ballots, &self.commands, executed, executed);
-        f.set_frame_reports(true);
+        f.set_takes_part_by_frame(true);
         f.set_leads_by_frame(true);
         let mut effects = f.take_place(frame).unwrap();
         self.voters[at] = Some(f);
@@ -17831,11 +17841,11 @@ fn a_candidate_that_is_behind_waits_and_asks_again() {
 fn a_candidate_waits_for_how_far_a_reporter_executed() {
     let mut domain = Chained::new([(20, 12), (20, 12), (20, 12)]);
     domain.voters[0] = None;
-    domain.voter(2).set_frame_reports(false);
+    domain.voter(2).set_takes_part_by_frame(false);
     domain.campaign(1, ballot(2, 1));
     domain.run();
     assert_eq!(domain.voter(1).take_frame_step(), None);
-    domain.voter(2).set_frame_reports(true);
+    domain.voter(2).set_takes_part_by_frame(true);
     domain.tick(1);
     assert!(domain.voter(1).take_frame_step().is_some());
 }
@@ -17846,13 +17856,13 @@ fn a_candidate_waits_for_how_far_a_reporter_executed() {
 fn a_position_from_a_voter_that_is_not_counted_is_no_answer() {
     let mut domain = Chained::new([(30, 30), (30, 15), (30, 15)]);
     domain.held = vec![1];
-    domain.voter(0).set_frame_reports(false);
+    domain.voter(0).set_takes_part_by_frame(false);
     domain.lost_pages = vec![2];
     domain.campaign(1, ballot(2, 1));
     domain.run();
     assert!(domain.voter(1).campaign_state().is_some());
     assert_eq!(domain.voter(1).take_frame_step(), None);
-    domain.voter(0).set_frame_reports(true);
+    domain.voter(0).set_takes_part_by_frame(true);
     domain.held.clear();
     for _ in 0..3 {
         domain.tick(1);
@@ -18557,7 +18567,7 @@ fn a_candidate_that_heard_of_a_log_asks_for_a_lost_position() {
     let mut domain = Chained::new([(20, 12), (20, 9), (20, 20)]);
     domain.held = vec![0, 1];
     domain.voter(1).set_leads_by_frame(false);
-    domain.voter(0).set_frame_reports(false);
+    domain.voter(0).set_takes_part_by_frame(false);
     domain.voters[2] = None;
     domain.campaign(1, to);
     domain.sent.retain(|(_, to, _)| *to == 0);
@@ -18805,7 +18815,7 @@ fn a_payload_in_the_log_of_a_frame_voter_counts() {
         ExecutionPosition::new(12).unwrap(),
         commands[..12].iter().map(|(c, _)| *c),
     );
-    candidate.set_frame_reports(true);
+    candidate.set_takes_part_by_frame(true);
     candidate.set_selection_rules(DECIDE_NOTHING);
     candidate.step(boot_event(1));
 
@@ -18952,7 +18962,7 @@ fn the_pages_of_a_frame_voters_report_stay_as_they_were() {
     // It leaves the log, and still gives those.
     let commands = chained_commands();
     let mut left = chained_rows(Phase::Commit, 0, (to, old), &commands, 12, 12);
-    left.set_frame_reports(true);
+    left.set_takes_part_by_frame(true);
     left.take_place(Box::new(voters.swap_remove(0))).unwrap();
     assert!(left.is_parked());
     let ask = ProtocolMessage::ReportPageRequest {

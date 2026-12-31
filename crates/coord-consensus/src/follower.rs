@@ -279,6 +279,9 @@ pub enum FollowerRejection {
         /// How far another voter executed.
         executed: ExecutionPosition,
     },
+    /// A frame ballot's Sync, and this voter's store isn't closed yet to a build that
+    /// can't read a frame log.
+    NotPrepared,
     /// The campaign stopped: the selection failed with this evidence.
     Campaign(RecoveryError),
     /// A Sync for a ballot other than the promised one, or not from its

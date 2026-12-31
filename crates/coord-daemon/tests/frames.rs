@@ -489,7 +489,7 @@ fn voter_by_command(
     let promised = promise.map_or(ballot(), |p| p.promised);
     let mut voter = voter_with(me, boot, applier, machine, promised);
     let rules = FrameRules {
-        reports: true,
+        takes_part: true,
         leads,
     };
     voter.node_mut().set_frame_rules(rules);
@@ -1850,7 +1850,7 @@ fn asks_again(w: &mut Cluster, sequence: u64) {
 
 fn leads_by_frame(w: &mut Cluster, i: usize, leads: bool) {
     let rules = FrameRules {
-        reports: true,
+        takes_part: true,
         leads,
     };
     w.voters[i].node_mut().set_frame_rules(rules);
