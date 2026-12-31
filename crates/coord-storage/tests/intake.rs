@@ -1760,8 +1760,6 @@ struct FrameLogStore {
     log: coord_consensus::frames::rows::LogRowV1,
     /// Where each row starts, and where the log ends.
     places: Vec<coord_consensus::frames::wire::Place>,
-    /// The first so many commands were executed by command.
-    by_command: u64,
 }
 
 /// Commands 3 to 9. The sixth was decided as nothing.
@@ -1820,7 +1818,6 @@ impl FrameLogStore {
             start,
             log,
             places,
-            by_command,
         }
     }
 
