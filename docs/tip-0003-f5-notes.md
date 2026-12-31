@@ -117,6 +117,44 @@ or can open a store with one. A store of an older measured build can't be read b
 - **Still in memory:** the names. What a voter that is behind fetches was too, until
   [task-d195](#a-voter-that-lacks-much-of-the-log).
 
+### What it costs and saves
+
+The voter before this change and after it, five voters on one GitHub runner with their
+clients, only writes and half reads, in 60 pairs of short runs on ten runners. The long
+runs have 360,000 commands each, 20 pairs. In brackets is the 95% range of the ratio.
+
+| Workload | Throughput | p99 | Memory of a voter |
+|---|---|---|---|
+| Writes, 120 callers | 0.982 (0.974–0.990) | 1.019 (1.010–1.029) | 0.873 |
+| Half reads, 120 callers | 0.990 (0.982–0.998) | 1.007 (0.998–1.016) | 0.975 |
+| Writes, 30 callers | 0.984 (0.977–0.991) | 1.020 (1.013–1.028) | 0.964 |
+| Half reads, 30 callers | 0.992 (0.984–1.001) | 1.009 (0.997–1.022) | 0.954 |
+| Writes, 120 callers, long | 0.980 (0.962–0.998) | 1.032 (1.005–1.060) | **0.372** (410 to 152 MiB) |
+
+The same code beside itself read 1.002 to 1.010 in throughput and 0.990 to 1.001 in p99.
+So it costs 1 to 2%. That is the writing: each payload now goes into the projection too,
+as it does by command. Steps of an eighth cost the same, and of a sixty-fourth a little
+more. With the first version's large steps, p99 was 1.06 to 1.16.
+
+### Under faults
+
+On the fork, with a build whose voters keep only 64 commands, so that rows move all the
+time, and that says when they do:
+
+| Run | Voters | On after | Faults | Valid verdicts | Moves of rows at a voter |
+|---|---|---|---|---|---|
+| Jepsen `append` | 5 | 60 s | kill, pause, partition | 328 | 542–823 |
+| Jepsen `wr` | 5 | 30 s | kill, pause, partition | 328 | 453–561 |
+| Jepsen `register` | 3 | 30 s | kill, pause, partition | 348 | 70–215 |
+| Jepsen `append` | 5 | 60 s | packets, three regions | 406 | 944–997 |
+
+No verdict was false or unknown, and no voter stopped. Voters that were behind were served
+from another's store in the first three, up to 421 times by one. LazyFS killed a voter
+in 28 of 32 rounds and dropped what it had not synced; the other four never came to the
+write or sync that they were to be killed at. All 1,436 answered puts were read back at
+every quorum. Four Jepsen runs and one of LazyFS with the first version's large steps
+were valid too.
+
 ## Restores and voters that come back
 
 ### A checkpoint has every payload
@@ -188,41 +226,3 @@ log's end was known to be right. An hour at 10,000 commands a second, of 300 byt
 - **What it learned is durable.** A restart goes on from there, not from the beginning.
 - **The message has a new field,** and its version is the same. No released build takes part
   in frame ballots.
-
-### What it costs and saves
-
-The voter before this change and after it, five voters on one GitHub runner with their
-clients, only writes and half reads, in 60 pairs of short runs on ten runners. The long
-runs have 360,000 commands each, 20 pairs. In brackets is the 95% range of the ratio.
-
-| Workload | Throughput | p99 | Memory of a voter |
-|---|---|---|---|
-| Writes, 120 callers | 0.982 (0.974–0.990) | 1.019 (1.010–1.029) | 0.873 |
-| Half reads, 120 callers | 0.990 (0.982–0.998) | 1.007 (0.998–1.016) | 0.975 |
-| Writes, 30 callers | 0.984 (0.977–0.991) | 1.020 (1.013–1.028) | 0.964 |
-| Half reads, 30 callers | 0.992 (0.984–1.001) | 1.009 (0.997–1.022) | 0.954 |
-| Writes, 120 callers, long | 0.980 (0.962–0.998) | 1.032 (1.005–1.060) | **0.372** (410 to 152 MiB) |
-
-The same code beside itself read 1.002 to 1.010 in throughput and 0.990 to 1.001 in p99.
-So it costs 1 to 2%. That is the writing: each payload now goes into the projection too,
-as it does by command. Steps of an eighth cost the same, and of a sixty-fourth a little
-more. With the first version's large steps, p99 was 1.06 to 1.16.
-
-### Under faults
-
-On the fork, with a build whose voters keep only 64 commands, so that rows move all the
-time, and that says when they do:
-
-| Run | Voters | On after | Faults | Valid verdicts | Moves of rows at a voter |
-|---|---|---|---|---|---|
-| Jepsen `append` | 5 | 60 s | kill, pause, partition | 328 | 542–823 |
-| Jepsen `wr` | 5 | 30 s | kill, pause, partition | 328 | 453–561 |
-| Jepsen `register` | 3 | 30 s | kill, pause, partition | 348 | 70–215 |
-| Jepsen `append` | 5 | 60 s | packets, three regions | 406 | 944–997 |
-
-No verdict was false or unknown, and no voter stopped. Voters that were behind were served
-from another's store in the first three, up to 421 times by one. LazyFS killed a voter
-in 28 of 32 rounds and dropped what it had not synced; the other four never came to the
-write or sync that they were to be killed at. All 1,436 answered puts were read back at
-every quorum. Four Jepsen runs and one of LazyFS with the first version's large steps
-were valid too.
