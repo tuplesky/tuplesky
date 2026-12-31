@@ -12,7 +12,8 @@ use coord_consensus::frames::rows::{
     ENTRIES_TAG, EntriesRowV1, LogRowV1, STAGED_TAG, decode_entries, decode_log, entries_key,
     entries_position, is_entries, log_key, staged_key, staged_position,
 };
-use coord_consensus::frames::wire::LogEntry;
+use coord_consensus::frames::wire::{LogEntry, Place, transition_of};
+use coord_consensus::handoff::Transition;
 use coord_consensus::rows::{
     DEPENDENCY_TAG, PromiseRecordV1, SYNC_TAG, SealRecordV1, decode_dependency, decode_payload,
     decode_promise, decode_seal, decode_sync, promise_key, seal_key,
@@ -27,6 +28,7 @@ use coord_types::{CommandId, RetryKey};
 use self::payloads::{Broken, Handed};
 use crate::codecs::{self, ExecutedRecordV1, ExecutionRecordV1, position_key};
 use crate::intake::ProtocolKey;
+use crate::lowering::DurableMeta;
 use crate::view::GatedView;
 use crate::views::ViewBudget;
 
@@ -358,6 +360,39 @@ pub fn executed_entry<V: OrderedRead>(
     };
     let found = FrameLogs::read(view)?.executed(view, before, position)?;
     Ok(found.into_iter().next().and_then(|(_, entry)| entry))
+}
+
+/// The change of voters that the epoch's frame log ended for, and the place where it
+/// ended, if the store executed that end (TIP-0003, rule 13). Only what was decided is
+/// executed, and nothing is decided after the end, so every store that has one has this
+/// one, and executed the same commands.
+pub fn executed_end<V: OrderedRead>(
+    view: &V,
+    epoch: ConfigurationEpoch,
+) -> Result<Option<(Transition, Place)>, EngineError> {
+    let last = DurableMeta::read(view)?.frontier.execution_position;
+    let Some(LogEntry::Command(payload)) = executed_entry(view, last)? else {
+        return Ok(None);
+    };
+    let Some(transition) = transition_of(&payload).filter(|t| t.from == epoch) else {
+        return Ok(None);
+    };
+    let before = last.get().checked_sub(1).map(ExecutionPosition::new);
+    let Some(Ok(before)) = before else {
+        return Ok(None);
+    };
+    let Some((after, mut row)) = frame_log_row(view, epoch, before)? else {
+        return Ok(None);
+    };
+    let through = usize::try_from(last.get() - after.get()).unwrap_or(usize::MAX);
+    row.entries.truncate(through);
+    let start = Place {
+        position: after,
+        digest: row.before,
+    };
+    let end = start.after(&row.entries);
+    let end = end.ok_or_else(|| corrupt("a frame log past the last position"))?;
+    Ok(Some((transition, end)))
 }
 
 /// Everything a restarted replica recovers its consensus role from

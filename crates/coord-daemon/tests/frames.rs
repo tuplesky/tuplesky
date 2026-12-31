@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use coord_checkpoint::{CheckpointOrigin, LogEnd, SharedCheckpointV1};
 use coord_collector::wire::{
     ReadV1, SubmitV1, decode_evidence, decode_read_answer, decode_release, read_frame, submit_frame,
 };
@@ -11,6 +12,7 @@ use coord_consensus::frames::machine::Limits;
 use coord_consensus::frames::replica::{Replica, ReplicaConfig, start_of};
 use coord_consensus::frames::rows::{EntriesRowV1, LogRowV1};
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, Place};
+use coord_consensus::handoff::Transition;
 use coord_consensus::{
     BallotConfiguration, ConfigurationIdentity, FollowerConfig, Leader, LeaderConfig, LearningMode,
     ProtocolMessage, ReplicaRole,
@@ -42,7 +44,7 @@ use coord_types::ids::{
     PrincipalId, ReplicaId, ReplicaIncarnation, RequestSequence, SessionId, StoreInstanceId,
 };
 use coord_types::logical_v1::{CanonicalOperation, KeyRange, LogicalRequest, PutOp, RangeOp};
-use coord_types::wire_v1::{Frame, FrameReader, PeerRole, RequestV1};
+use coord_types::wire_v1::{Frame, FrameReader, MessageV1, PeerRole, RequestV1};
 use coord_types::{CommandId, RetryKey};
 
 const NS: NamespaceId = NamespaceId([5; 16]);
@@ -50,6 +52,10 @@ const SESSION: SessionId = SessionId([3; 16]);
 const ALICE: PrincipalId = PrincipalId([0xa; 16]);
 const CLUSTER: ClusterId = ClusterId([1; 16]);
 const DOMAIN: DomainId = DomainId([2; 16]);
+const ORIGIN: CheckpointOrigin = CheckpointOrigin {
+    cluster: CLUSTER,
+    domain: DOMAIN,
+};
 const FRONTEND: PeerId = PeerId {
     replica: ReplicaId([0xf0; 16]),
     incarnation: ReplicaIncarnation::ZERO,
@@ -57,8 +63,16 @@ const FRONTEND: PeerId = PeerId {
 
 type Journaled = JournaledDomain<ModelJournal, ModelEngine>;
 
+thread_local! {
+    /// The configuration that the test's voters are of.
+    static EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// Voter `i` of the configuration. Each has voters of its own.
 fn r(i: u8) -> ReplicaId {
-    ReplicaId([i; 16])
+    let mut id = [i; 16];
+    id[15] = i ^ (EPOCH.get() as u8 - 1);
+    ReplicaId(id)
 }
 
 fn inc() -> ReplicaIncarnation {
@@ -66,7 +80,7 @@ fn inc() -> ReplicaIncarnation {
 }
 
 fn epoch() -> ConfigurationEpoch {
-    ConfigurationEpoch::new(1).unwrap()
+    ConfigurationEpoch::new(EPOCH.get()).unwrap()
 }
 
 fn ballot() -> Ballot {
@@ -104,10 +118,10 @@ fn membership() -> Membership {
     let manifest = GenesisManifest {
         cluster: hex(&CLUSTER.0),
         domain: hex(&DOMAIN.0),
-        epoch: 1,
+        epoch: epoch().get(),
         voters: (0u8..3)
             .map(|n| VoterSeed {
-                node: hex(&[n; 16]),
+                node: hex(&r(n).0),
                 incarnation: 1,
                 public_key: b64url(&[n + 1; 32]),
             })
@@ -271,6 +285,32 @@ fn submission(sequence: u64, relayed: bool) -> Frame {
     frame
 }
 
+/// The service's own command that ends the configuration.
+fn end_frame(end: Transition) -> Vec<u8> {
+    let Transition { from, to, subject } = end;
+    let mut logical = LogicalRequest::new(
+        NS,
+        CanonicalOperation::EndConfiguration { from, to, subject },
+    );
+    logical.canonicalize();
+    let key = RetryKey {
+        session_id: SessionId([0; 16]),
+        client_instance_id: ClientInstanceId([0; 16]),
+        ..retry_key(to.get())
+    };
+    let request = RequestV1::new(key, &logical, 0, 0).unwrap();
+    MessageV1::Request(request).encode().unwrap()
+}
+
+/// The change from this configuration to a later one.
+fn to_epoch(to: u64) -> Transition {
+    Transition {
+        from: epoch(),
+        to: ConfigurationEpoch::new(to).unwrap(),
+        subject: Digest32([0x5b; 32]),
+    }
+}
+
 /// A current read of the one key.
 fn read(sequence: u64, ballot: Ballot) -> Frame {
     let mut logical = LogicalRequest::new(
@@ -291,23 +331,18 @@ fn read(sequence: u64, ballot: Ballot) -> Frame {
     frame(&read_frame(&ReadV1 { ballot, request }).expect("a read frame"))
 }
 
-/// The store of a voter that starts from the state of another one, and has no journal or
-/// protocol rows of its own.
-fn installed_applier(
-    boot: BootId,
-    me: ReplicaId,
-    donor: &Applier<Journaled>,
-) -> Applier<Journaled> {
+/// The domain's common state in a voter's store.
+fn exported(donor: &Applier<Journaled>) -> coord_checkpoint::SharedCheckpointV1 {
+    let gated = donor.read_view().unwrap();
+    let limits = coord_checkpoint::ExportLimits::default();
+    coord_checkpoint::export_shared(gated.view(), ORIGIN, &limits).unwrap()
+}
+
+/// The engine of a voter that starts from the state of another one.
+fn installed_engine(me: ReplicaId, artifact: &SharedCheckpointV1) -> ModelEngine {
     use coord_checkpoint::install::{ChunkSet, InstallLimits, InstallRequirements, install_shared};
     use coord_store_api::engine::{LocalEngine as _, WriteTxn as _};
     use coord_store_api::registry::{Collection, meta_fields};
-    let origin = coord_checkpoint::CheckpointOrigin {
-        cluster: CLUSTER,
-        domain: DOMAIN,
-    };
-    let gated = donor.read_view().unwrap();
-    let limits = coord_checkpoint::ExportLimits::default();
-    let artifact = coord_checkpoint::export_shared(gated.view(), origin, &limits).unwrap();
     let mut chunks = ChunkSet::for_manifest(&artifact.manifest).unwrap();
     for chunk in &artifact.chunks {
         let bytes = chunk.encode().unwrap();
@@ -316,9 +351,10 @@ fn installed_applier(
     let mut engine = ModelEngine::new();
     let mut tx = engine.begin_write().unwrap();
     for (key, value) in [
-        (meta_fields::CLUSTER_ID, CLUSTER.as_bytes()),
+        (meta_fields::CLUSTER_ID, &CLUSTER.as_bytes()[..]),
         (meta_fields::DOMAIN_ID, DOMAIN.as_bytes()),
         (meta_fields::REPLICA_ID, me.as_bytes()),
+        (meta_fields::INCARNATION, &inc().get().to_be_bytes()),
     ] {
         tx.put(Collection::MetaV1.id(), key, value).unwrap();
     }
@@ -331,6 +367,11 @@ fn installed_applier(
     let limits = InstallLimits::default();
     let installed = install_shared(&mut engine, &artifact.manifest, chunks, &required, &limits);
     installed.expect("installed");
+    engine
+}
+
+/// The store of a voter that has this engine, and no journal yet.
+fn applier_over(boot: BootId, me: ReplicaId, engine: ModelEngine) -> Applier<Journaled> {
     let journal = ModelJournal::new();
     let limits = JournalLimits::default();
     let mut store = JournaledStore::open(journal, CLUSTER, me, inc(), boot, limits).unwrap();
@@ -338,6 +379,16 @@ fn installed_applier(
     store.attach(DOMAIN, shard, engine).unwrap();
     let domain = JournaledDomain::new(store, DOMAIN, ballot()).expect("attached");
     Applier::new(domain, BarrierAllocator::new(inc(), boot)).unwrap()
+}
+
+/// The store of a voter that starts from the state of another one, and has no journal or
+/// protocol rows of its own.
+fn installed_applier(
+    boot: BootId,
+    me: ReplicaId,
+    donor: &Applier<Journaled>,
+) -> Applier<Journaled> {
+    applier_over(boot, me, installed_engine(me, &exported(donor)))
 }
 
 /// The rows of the store's frame log, if it has one.
@@ -409,7 +460,9 @@ fn voter_by_command(
         }
     }
     let at = |b: Ballot| BallotConfiguration::c2_default(epoch(), b, (0..3).map(r).collect());
-    let machine = if me == 0 && promise.is_none() && recovered.records.is_empty() {
+    // As `coordd`: a voter that starts with what others executed leads after an election.
+    let fresh = promise.is_none() && recovered.records.is_empty() && recovered.history.is_empty();
+    let machine = if me == 0 && fresh {
         let config = LeaderConfig {
             identity: identity(me),
             quorum: at(ballot()).unwrap(),
@@ -516,6 +569,31 @@ impl Cluster {
         };
         cluster.settle();
         cluster
+    }
+
+    /// The voters of the next configuration, which each start from the state of the last
+    /// one, by command.
+    fn over(engines: Vec<ModelEngine>) -> Self {
+        let mut cluster = Self::new_by_command();
+        for (me, engine) in (0u8..).zip(engines) {
+            cluster.boots += 1;
+            let boot = BootId([cluster.boots; 16]);
+            let applier = applier_over(boot, r(me), engine);
+            cluster.voters[usize::from(me)] = voter_by_command(me, boot, applier, me != 0);
+        }
+        cluster
+    }
+
+    /// Voter `i` is asked to end its configuration for `end`.
+    fn end(&mut self, i: usize, end: Transition) {
+        let out = self.voters[i].propose_service(&end_frame(end));
+        self.carry(i, out.expect("driven"));
+    }
+
+    /// What the voter's store says of its configuration's end.
+    fn log_end(&self, i: usize) -> Option<LogEnd> {
+        let gated = self.voters[i].node().applier().read_view().unwrap();
+        LogEnd::read(gated.view(), epoch()).expect("its log")
     }
 
     fn carry(&mut self, from: usize, out: Outbound) {
@@ -677,15 +755,11 @@ impl Cluster {
     /// learned each by command or by frame, and whichever rows they still have it in.
     #[track_caller]
     fn same_state(&self) {
-        let origin = coord_checkpoint::CheckpointOrigin {
-            cluster: CLUSTER,
-            domain: DOMAIN,
-        };
         let limits = coord_checkpoint::ExportLimits::default();
         let mut roots = BTreeMap::new();
         for (i, voter) in self.voters.iter().enumerate() {
             let gated = voter.node().applier().read_view().unwrap();
-            let state = coord_checkpoint::state_root(gated.view(), origin, &limits, None);
+            let state = coord_checkpoint::state_root(gated.view(), ORIGIN, &limits, None);
             let state = state.expect("a state root");
             let through = voter.node().machine().executed_through();
             assert_eq!(state.boundary.execution_position, through, "voter {i}");
@@ -2203,4 +2277,181 @@ fn catch_up(w: &mut Cluster, i: usize, donor: usize) {
         w.carry(i, out);
         w.settle();
     }
+}
+
+/// Rule 13: the end of a configuration is the last command of its log. What a follower
+/// took ahead of it, and what comes after it, is never executed, whoever leads.
+#[test]
+fn a_configuration_ends_with_the_last_command_of_its_log() {
+    let mut w = Cluster::new();
+    for sequence in 1..=12 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+    }
+    // Only a leader ends its configuration, and only for a later one.
+    w.end(1, to_epoch(2));
+    w.end(0, to_epoch(1));
+    let two = ConfigurationEpoch::new(2).unwrap();
+    let three = ConfigurationEpoch::new(3).unwrap();
+    w.end(
+        0,
+        Transition {
+            from: two,
+            to: three,
+            ..to_epoch(3)
+        },
+    );
+    w.settle();
+    assert_eq!(w.executed(0).len(), 12);
+    assert!(ALL.iter().all(|i| w.log_end(*i).is_none()));
+
+    w.submit(13, &[1, 2], false);
+    w.end(0, to_epoch(2));
+    w.submit(14, &ALL, false);
+    w.end(0, to_epoch(3));
+    w.repair();
+    w.submit(15, &ALL, false);
+    w.repair();
+    let end = w.log_end(0).expect("it ended");
+    assert_eq!(end.transition(), to_epoch(2));
+    assert_eq!(
+        end.place().position.get(),
+        14,
+        "a bootstrap, and 13 commands"
+    );
+    for i in ALL {
+        assert_eq!(w.executed(i).len(), 13, "voter {i}");
+        assert_eq!(
+            w.executed(i)[..12],
+            (1..=12).map(command).collect::<Vec<_>>()
+        );
+        assert_eq!(w.log_end(i), Some(end), "voter {i}");
+    }
+    w.same_state();
+    assert!((13..=15).all(|n| !w.released.contains_key(&command(n))));
+
+    // The next configuration may have written since, so this one answers no read.
+    w.read_at_leader(1);
+    w.settle();
+    w.pump();
+    assert!(
+        matches!(w.reads[..], [ReadOutcomeV1::Refused { .. }]),
+        "{:?}",
+        w.reads
+    );
+
+    // Nor does it go on after a restart, or with another leader.
+    for i in ALL {
+        w.restart(i);
+    }
+    w.campaign(1);
+    w.repair();
+    assert!(w.voters[1].leads());
+    w.submit(16, &ALL, false);
+    w.end(1, to_epoch(3));
+    w.repair();
+    for i in ALL {
+        assert_eq!(w.log_end(i), Some(end), "voter {i}");
+        assert_eq!(w.executed(i).len(), 13, "voter {i}");
+    }
+}
+
+/// Other voters go on from the end of a configuration: each installs the state that a
+/// majority of the old ones report there, which one that is behind can't hold up. They
+/// start by command, and go on by frame in a log of their own.
+#[test]
+fn the_next_configuration_goes_on_from_the_end_of_the_last() {
+    use coord_checkpoint::{
+        TerminalInstallV1, activate_successor, record_local_install, select_certificate,
+    };
+    use coord_consensus::handoff::seal;
+    use coord_consensus::quorum::EpochVoters;
+    use coord_store_api::engine::{LocalEngine as _, SnapshotSource as _};
+
+    let mut w = Cluster::new_by_command();
+    for sequence in 1..=3 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+    }
+    // A per-command ballot has no log to end.
+    w.end(0, to_epoch(2));
+    w.settle();
+    assert_eq!(w.executed(0).len(), 3);
+    w.down = Some(2);
+    w.campaign(1);
+    w.repair();
+    for sequence in 4..=20 {
+        w.submit(sequence, &[0, 1], false);
+        w.settle();
+    }
+    w.end(1, to_epoch(2));
+    w.repair();
+    assert!(w.log_end(2).is_none());
+
+    let transition = to_epoch(2);
+    let old = EpochVoters::new(epoch(), (0..3).map(r).collect()).unwrap();
+    let old_ids = [r(0), r(1)];
+    let ends = [0, 1].map(|i| w.log_end(i).expect("it ended"));
+    assert_eq!(ends[0], ends[1]);
+    let artifact = exported(w.voters[1].node().applier());
+    EPOCH.set(2);
+    let successors: BTreeMap<_, _> = (0..3).map(|i| (r(i), inc())).collect();
+    let reports = [0, 1].map(|i| {
+        let gated = w.voters[i].node().applier().read_view().unwrap();
+        let limits = coord_checkpoint::ExportLimits::default();
+        let state = ends[i].terminal_state(gated.view(), ORIGIN, &limits, successors.clone());
+        (old_ids[i], state.expect("a state root"))
+    });
+    let stances = [0, 1].map(|i| ends[i].stance(old_ids[i]));
+    let sealed = seal(&old, transition, &stances).expect("a majority ended");
+    let certificate = select_certificate(&old, &sealed, &reports).expect("they agree");
+
+    let engines: Vec<_> = (0..3).map(|i| installed_engine(r(i), &artifact)).collect();
+    let installs = engines.iter().map(|engine| {
+        let view = engine.reader().snapshot().unwrap();
+        let update = record_local_install(&certificate, &view).expect("the certified state");
+        TerminalInstallV1::decode(&update.value.unwrap()).unwrap()
+    });
+    let installs: Vec<_> = installs.collect();
+    activate_successor(&certificate, &installs).expect("all of them have it");
+
+    let mut w = Cluster::over(engines);
+    assert_eq!(w.executed(0).len(), 21);
+    assert_eq!(w.leader(), None);
+    w.campaign(0);
+    w.settle();
+    // A client that heard no answer from the last configuration asks this one again.
+    w.submit(5, &ALL, false);
+    for sequence in 21..=23 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+    }
+    assert!(w.voters[0].leads() && !w.voters[0].node().by_frame());
+    assert_eq!(w.executed(2).len(), 24);
+    w.campaign(1);
+    w.repair();
+    for sequence in 24..=40 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+    }
+    all_by_frame(&w, 1);
+    assert!(log_start(&w, 1) > ends[1].place().position);
+    // What the last one ended for is not taken for this one's end.
+    assert!(ALL.iter().all(|i| w.log_end(*i).is_none()));
+    for i in ALL {
+        w.restart(i);
+    }
+    w.campaign(2);
+    w.repair();
+    w.submit(41, &ALL, false);
+    w.settle();
+    all_by_frame(&w, 2);
+    let after: Vec<_> = (21..=41).map(command).collect();
+    assert!(w.executed(2).ends_with(&after));
+    // It ends as the last one did.
+    w.end(2, to_epoch(3));
+    w.repair();
+    let end = w.log_end(2).expect("it ended");
+    assert!(ALL.iter().all(|i| w.log_end(*i) == Some(end)));
+    w.same_state();
 }
