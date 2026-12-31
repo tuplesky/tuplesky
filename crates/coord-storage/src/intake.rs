@@ -60,7 +60,9 @@
 //!   so `payload_v1` has no hole at a position, except at a command
 //!   decided as nothing (task-d121), whose record holds the marker and
 //!   which has no payload by decision, and past the start of a frame log
-//!   (TIP-0003), whose entries rows hold the payloads and are kept. A
+//!   (TIP-0003), whose entries rows hold the payloads. Those rows move to
+//!   `decided_v1` as they are, under the position of the first command of
+//!   each, once the voter's log row says that it has dropped them. A
 //!   payload put under a record decided as nothing is refused.
 //!
 //! **The bound** (the lead on #237, #240's proposal): the same transaction
@@ -77,7 +79,9 @@ use std::collections::BTreeSet;
 use std::ops::Bound;
 
 use coord_consensus::digest::DigestMap;
-use coord_consensus::frames::rows::{LOG_TAG, decode_log};
+use coord_consensus::frames::rows::{
+    LOG_TAG, LogRowV1, decode_log, entries_key, executed_rows, is_entries, log_key,
+};
 use coord_consensus::rows::{DEPENDENCY_TAG, PROPOSAL_TAG, decode_dependency};
 use coord_core::effect::{CollectionId, StoreUpdate};
 use coord_store_api::engine::{Direction, EngineError, ErrorClass, OrderedRead, ScanRequest};
@@ -498,7 +502,8 @@ impl IntakeIndex {
                     ),
                 )),
                 ProtocolKey::Other => {
-                    index.log_start = first(index.log_start, log_start(key, Some(value))?);
+                    let start = log_row(key, Some(value))?.map(|log| log.start.position.get());
+                    index.log_start = first(index.log_start, start);
                     Ok(())
                 }
             }
@@ -683,14 +688,43 @@ fn scan_all<V: OrderedRead>(
     }
 }
 
-/// Where the frame log starts, if this is its log row.
-fn log_start(key: &[u8], value: Option<&[u8]>) -> Result<Option<u64>, EngineError> {
+/// The frame log's log row, if this is one.
+fn log_row(key: &[u8], value: Option<&[u8]>) -> Result<Option<LogRowV1>, EngineError> {
     match value {
-        Some(value) if key.len() == 9 && key[8] == LOG_TAG => {
-            Ok(Some(decode_log(value)?.start.position.get()))
-        }
+        Some(value) if key.len() == 9 && key[8] == LOG_TAG => Ok(Some(decode_log(value)?)),
         _ => Ok(None),
     }
+}
+
+/// A frame log's entries rows whose commands were all executed go from `protocol_v1`,
+/// which is kept in memory, to `decided_v1`, which is not (TIP-0003). `log` is the log
+/// row being written, and says which. `read` reads `protocol_v1` as it is before.
+fn move_executed(
+    log: &LogRowV1,
+    mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, EngineError>,
+) -> Result<Vec<StoreUpdate>, EngineError> {
+    let epoch = log.label.epoch;
+    let Some(before) = read(&log_key(epoch))? else {
+        return Ok(Vec::new());
+    };
+    let rows = executed_rows(&decode_log(&before)?, log, read)?;
+    let mut writes = Vec::with_capacity(2 * rows.len());
+    for (after, row) in rows {
+        let first = after.checked_next().map_err(|_| {
+            EngineError::new(ErrorClass::Corrupt, "an entries row past the last position")
+        })?;
+        writes.push(StoreUpdate {
+            collection: Collection::DecidedV1.id(),
+            key: position_key(first).to_vec(),
+            value: Some(decided_value(epoch.to_be_bytes(), &row)),
+        });
+        writes.push(StoreUpdate {
+            collection: Collection::ProtocolV1.id(),
+            key: entries_key(epoch, after),
+            value: None,
+        });
+    }
+    Ok(writes)
 }
 
 /// The first of two starts: an epoch's log goes on where the one before ends.
@@ -1082,6 +1116,9 @@ impl<'a> Assigner<'a> {
         let decided = Collection::DecidedV1.id();
         let key = position_key(position).to_vec();
         let old = read(decided, &key)?;
+        if self.is_by_frame(position, old.as_deref(), read)? {
+            return Ok(Some(Assigned::Skip));
+        }
         let held = match &old {
             Some(bytes) => Some(u64::from_be_bytes(split_decided(bytes)?.0)),
             None => None,
@@ -1129,6 +1166,28 @@ impl<'a> Assigner<'a> {
         }))
     }
 
+    /// Whether a frame ballot decided what executed at `position` (TIP-0003), given what
+    /// `decided_v1` has there. Then a row of the log has the command, among others, and
+    /// no record of its own takes that row's place.
+    fn is_by_frame(
+        &self,
+        position: ExecutionPosition,
+        decided: Option<&[u8]>,
+        read: &mut impl FnMut(CollectionId, &[u8]) -> Result<Option<Vec<u8>>, EngineError>,
+    ) -> Result<bool, EngineError> {
+        let log = first(self.base.log_start, self.delta.log_start);
+        if log.is_none_or(|start| position.get() <= start) {
+            return Ok(false);
+        }
+        match decided {
+            Some(decided) => Ok(is_entries(split_decided(decided)?.1)),
+            None => {
+                let payload = read(Collection::PayloadV1.id(), &position_key(position))?;
+                Ok(payload.is_none())
+            }
+        }
+    }
+
     /// Assign `update`, the `ordinal`th of the record at `seq`. `read`
     /// reads a row at the state the record's earlier updates have left.
     pub fn assign(
@@ -1145,6 +1204,13 @@ impl<'a> Assigner<'a> {
             return self.assign_executed(seq, update, &mut read);
         }
         if update.collection == Collection::DecidedV1.id() {
+            // A frame log's row (TIP-0003): its commands are no key's tail.
+            let old = read(update.collection, &update.key)?;
+            if let Some(old) = old
+                && is_entries(split_decided(&old)?.1)
+            {
+                return Ok(Assigned::AsIs);
+            }
             // A decided row written by position (a trim step's delete):
             // each key's tails can't follow it (task-d116).
             return Ok(Assigned::Writes(vec![
@@ -1157,9 +1223,19 @@ impl<'a> Assigner<'a> {
         }
         match parse(&update.key) {
             ProtocolKey::Other => {
-                let start = log_start(&update.key, update.value.as_deref())?;
+                let Some(log) = log_row(&update.key, update.value.as_deref())? else {
+                    return Ok(Assigned::AsIs);
+                };
+                let start = Some(log.start.position.get());
                 self.delta.log_start = first(self.delta.log_start, start);
-                Ok(Assigned::AsIs)
+                if log.from == log.start {
+                    return Ok(Assigned::AsIs);
+                }
+                let moves = move_executed(&log, |key| read(update.collection, key))?;
+                Ok(match moves.is_empty() {
+                    true => Assigned::AsIs,
+                    false => Assigned::Writes([moves, vec![update.clone()]].concat()),
+                })
             }
             // A row named by its intake key: a trim step's deletion. It is
             // lowered as it is, and the index follows it. No writer puts a
@@ -1709,6 +1785,7 @@ mod tests {
                 leader: coord_types::ids::ReplicaId([0; 16]),
             },
             start,
+            from: start,
             accepted: start,
             staged: None,
         };

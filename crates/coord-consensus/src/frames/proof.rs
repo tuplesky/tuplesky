@@ -61,35 +61,61 @@ pub open spec fn collide(start: Digest32, a: Seq<Entry>, b: Seq<Entry>) -> bool 
     exists|i: int| #[trigger] collide_at(start, a, b, i)
 }
 
-/// `places` has each command of the log, at the first place where it stands.
-pub open spec fn places_are(places: Map<CommandId, usize>, log: Seq<Entry>) -> bool {
+/// `places` has each command of `kept`, which follows `gone` entries, at the first
+/// place where it stands there.
+pub open spec fn places_are(places: Map<CommandId, usize>, gone: nat, kept: Seq<Entry>) -> bool {
     &&& forall|c: CommandId| #[trigger]
-        places.contains_key(c) ==> places[c] < log.len() && log[places[c] as int].command == c
+        places.contains_key(c) ==> gone <= places[c] < gone + kept.len() && kept[places[c]
+            - gone].command == c
     &&& forall|i: int|
-        0 <= i < log.len() ==> places.contains_key((#[trigger] log[i]).command)
-            && places[log[i].command] <= i
+        0 <= i < kept.len() ==> places.contains_key((#[trigger] kept[i]).command)
+            && places[kept[i].command] <= gone + i
+}
+
+/// Some log of `gone` entries that has this digest after `start`.
+pub fn some_log(start: Digest32, gone: usize, base: Digest32) -> (r: Ghost<Seq<Entry>>)
+    requires
+        exists|log: Seq<Entry>| log.len() == gone && #[trigger] through(start, log) == base,
+    ensures
+        r@.len() == gone,
+        through(start, r@) == base,
+{
+    Ghost(choose|log: Seq<Entry>| log.len() == gone && #[trigger] through(start, log) == base)
 }
 
 impl View for FrameLog {
     type V = Seq<Entry>;
 
     open(in crate::frames) spec fn view(&self) -> Seq<Entry> {
-        self.entries@
+        self.dropped@ + self.entries@
     }
 }
 
 impl FrameLog {
+    /// How many of its first entries it dropped.
+    pub open(in crate::frames) spec fn dropped(&self) -> nat {
+        self.gone as nat
+    }
+
+    /// The entries that it kept.
+    pub open spec fn kept(&self) -> Seq<Entry> {
+        self@.skip(self.dropped() as int)
+    }
+
     pub open(in crate::frames) spec fn root(&self) -> Digest32 {
         self.start
     }
 
     pub open(in crate::frames) spec fn inv(&self) -> bool {
         &&& self.heads@.len() == self.entries@.len()
-        &&& places_are(self.places@, self.entries@)
+        &&& self.dropped@.len() == self.gone
+        &&& self.gone + self.entries@.len() <= usize::MAX
+        &&& self.base == through(self.start, self.dropped@)
+        &&& places_are(self.places@, self.gone as nat, self.entries@)
         &&& forall|i: int|
             0 <= i < self.entries@.len() ==> #[trigger] self.heads@[i] == through(
                 self.start,
-                self.entries@.take(i + 1),
+                self@.take(self.gone + i + 1),
             )
     }
 }

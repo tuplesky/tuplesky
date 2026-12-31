@@ -1055,6 +1055,7 @@ fn a_voter_starts_from_staged_rows() {
     let log = LogRowV1 {
         label: ballot(),
         start: first,
+        from: first,
         accepted: place,
         staged: Some(parts[1].0),
     };

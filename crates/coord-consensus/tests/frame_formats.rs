@@ -213,6 +213,7 @@ fn the_bytes_are_frozen() {
         let row = LogRowV1 {
             label: ballot(3, 1),
             start: start(),
+            from: first,
             accepted: second,
             staged,
         };
@@ -474,6 +475,7 @@ impl OnDisk {
             log: LogRowV1 {
                 label: first,
                 start: start(),
+                from: start(),
                 accepted: start(),
                 staged: None,
             },
@@ -552,6 +554,7 @@ impl OnDisk {
         self.log = LogRowV1 {
             label: ballot,
             start: start(),
+            from: start(),
             accepted: self.place(log.len()),
             staged: None,
         };
@@ -599,6 +602,7 @@ impl OnDisk {
         self.log = LogRowV1 {
             label: ballot,
             start: start(),
+            from: start(),
             accepted: self.place(log.len()),
             staged: Some(self.place(keep)),
         };
@@ -648,7 +652,7 @@ fn the_rows_give_back_the_log_after_every_step() {
     fn check(disk: &OnDisk) {
         let read = disk.read();
         assert_eq!(read.label, disk.log.label);
-        assert_eq!(read.start, start().position);
+        assert_eq!(read.start, start());
         assert_eq!(read.log.entries(), disk.voter.log().entries());
         assert_eq!(read.accepted, disk.voter.accepted());
         assert_eq!(read.entries, disk.bytes);
@@ -741,6 +745,7 @@ fn rows_that_are_not_a_log_are_refused() {
     let log = |n: usize| LogRowV1 {
         label,
         start: start(),
+        from: start(),
         accepted: start().after(&entries[..n]).unwrap(),
         staged: None,
     };
@@ -897,6 +902,7 @@ fn a_log_has_an_end_and_its_tail_a_length() {
     let log = |start: Place| LogRowV1 {
         label,
         start,
+        from: start,
         accepted: start,
         staged: None,
     };

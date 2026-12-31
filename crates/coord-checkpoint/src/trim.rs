@@ -78,6 +78,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound;
 
+use coord_consensus::frames::rows::{entries_count, is_entries};
 use coord_consensus::rows::{
     DEPENDENCY_TAG, PROPOSAL_TAG, SYNC_TAG, decode_dependency, decode_proposal,
 };
@@ -719,7 +720,7 @@ pub fn plan_trim<V: OrderedRead>(
     let mut upper = floor.configuration.to_be_bytes().to_vec();
     upper.push(SYNC_TAG + 1);
 
-    let mut candidates: Vec<(Collection, Vec<u8>, CommandId)> = Vec::new();
+    let mut candidates: Vec<(Collection, Vec<u8>, Option<CommandId>)> = Vec::new();
     let mut pins: BTreeSet<CommandId> = BTreeSet::new();
     // Dependencies of every command seen, so a pin can be closed over
     // them. Pinning only the direct dependencies of retained commands
@@ -760,7 +761,7 @@ pub fn plan_trim<V: OrderedRead>(
                     // though it is a candidate: a command pinned later may
                     // depend on it, and closure has to continue through it.
                     deps_of.entry(command).or_insert(deps);
-                    candidates.push((Collection::ProtocolV1, row.key.clone(), command));
+                    candidates.push((Collection::ProtocolV1, row.key.clone(), Some(command)));
                 }
             }
         }
@@ -803,6 +804,17 @@ pub fn plan_trim<V: OrderedRead>(
                     limit: limits.max_examined_rows,
                 });
             }
+            if is_entries(record) {
+                // Commands that a frame ballot decided (TIP-0003), which depend on
+                // none by name. Their row goes when all of them are below.
+                let end = position.get().saturating_add(entries_count(record)?);
+                if end > boundary.get().saturating_add(1) {
+                    retained += 1;
+                } else {
+                    candidates.push((Collection::DecidedV1, row.key.clone(), None));
+                }
+                continue;
+            }
             let deps = decode_dependency(record)?.deps;
             if position > boundary {
                 retained += 1;
@@ -813,7 +825,7 @@ pub fn plan_trim<V: OrderedRead>(
                 .get(&position)
                 .ok_or_else(|| corrupt("a decided record at a position with no executed row"))?;
             deps_of.entry(command).or_insert(deps);
-            candidates.push((Collection::DecidedV1, row.key.clone(), command));
+            candidates.push((Collection::DecidedV1, row.key.clone(), Some(command)));
         }
         match page.rows.last() {
             Some(last) if !page.exhausted => resume = Some(last.key.clone()),
@@ -839,7 +851,7 @@ pub fn plan_trim<V: OrderedRead>(
     let mut eligible = 0u32;
     let mut pinned = 0u32;
     for (collection, key, command) in candidates {
-        if pins.contains(&command) {
+        if command.is_some_and(|command| pins.contains(&command)) {
             pinned += 1;
             retained += 1;
             continue;

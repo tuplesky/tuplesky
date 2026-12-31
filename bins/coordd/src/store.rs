@@ -1033,12 +1033,11 @@ impl Opened {
             // (TIP-0003). Read here and not by the guard above: the protocol
             // rows are in the recovery map, not in the projection.
             if !cfg!(feature = "frame-ballots-without-activation") {
-                let budget = coord_storage::views::ViewBudget::default();
                 let refused = |reason| StoreError::Refused {
                     root: show(&directory),
                     reason,
                 };
-                match coord_storage::protocol::first_frame_log(view.view(), budget) {
+                match coord_storage::protocol::first_frame_log(view.view()) {
                     Ok(None) => {}
                     Ok(Some(epoch)) => {
                         return Err(refused(format!(
@@ -1758,6 +1757,7 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
         let log = coord_consensus::frames::rows::LogRowV1 {
             label,
             start,
+            from: start,
             accepted: start,
             staged: None,
         };

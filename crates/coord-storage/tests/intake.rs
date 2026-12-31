@@ -1736,6 +1736,7 @@ fn a_store_opened_again_knows_its_frame_log() {
     let row = LogRowV1 {
         label: ballot(1),
         start,
+        from: start,
         accepted: start,
         staged: None,
     };

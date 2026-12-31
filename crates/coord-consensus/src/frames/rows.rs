@@ -24,12 +24,19 @@
 //! the staged rows to entries rows, some in each batch, and the log row says how
 //! far it is. A staged row that no log row names is left from a Sync that was
 //! never installed.
+//!
+//! **What was executed leaves these rows,** but for the last of it. The voter drops
+//! it from memory, and its log row says from where on it still has the log
+//! ([`LogRowV1::from`]). The store then moves the entries rows before that place to
+//! its executed history, as they are ([`executed_rows`]). So neither the voter nor
+//! what its store keeps in memory grows with the log.
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use coord_core::effect::StoreUpdate;
-use coord_store_api::engine::EngineError;
+use coord_store_api::engine::{EngineError, ErrorClass};
+use coord_store_api::envelope::StoreEnvelopeV1;
 use coord_store_api::registry::Collection;
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
@@ -74,9 +81,11 @@ pub struct EntriesRowV1 {
 pub struct LogRowV1 {
     /// The ballot whose Sync the voter installed last.
     pub label: Ballot,
-    /// Where this voter's rows of the log begin. That is the first frame
-    /// ballot's start, until trimming moves it (phase F5).
+    /// Where the log starts: the first frame ballot's start.
     pub start: Place,
+    /// Where the voter's entries rows begin. What the log has before that was
+    /// executed, and its rows are in the store's history.
+    pub from: Place,
     /// How far the log was accepted at `label` when this was written.
     pub accepted: Place,
     /// From here on the log is in the rows staged at `label`, and no entries
@@ -183,6 +192,54 @@ pub fn decode_log(bytes: &[u8]) -> Result<LogRowV1, EngineError> {
     unwrap(LOG_KIND, bytes, "log record")
 }
 
+/// Whether these are the bytes of an entries row, and not of another kind of record.
+pub fn is_entries(bytes: &[u8]) -> bool {
+    StoreEnvelopeV1::open(bytes).is_ok_and(|(kind, ..)| kind == ENTRIES_KIND)
+}
+
+/// How many commands an entries row has, from its bytes. It reads no command.
+pub fn entries_count(bytes: &[u8]) -> Result<u64, EngineError> {
+    // [`EntriesRowV1`]'s fields up to its commands, which start with their number.
+    type Head = (Digest32, Option<Ballot>, u64);
+    let bad = || EngineError::new(ErrorClass::Corrupt, "entries record");
+    let (kind, version, payload) = StoreEnvelopeV1::open(bytes)?;
+    if (kind, version) != (ENTRIES_KIND, 1) {
+        return Err(bad());
+    }
+    let head: Result<(Head, &[u8]), _> = postcard::take_from_bytes(payload);
+    head.map(|((.., count), _)| count).map_err(|_| bad())
+}
+
+/// The entries rows that go to the store's history when `now` takes the place of the
+/// log row `before`: what each follows, and its bytes. `read` reads a row of
+/// `protocol_v1` by its key. The rows are one after another up to where `now` says that
+/// they begin, or the store is damaged.
+pub fn executed_rows(
+    before: &LogRowV1,
+    now: &LogRowV1,
+    mut read: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, EngineError>,
+) -> Result<Vec<(ExecutionPosition, Vec<u8>)>, EngineError> {
+    let mut rows = Vec::new();
+    // Nothing of another log was executed.
+    if before.start != now.start {
+        return Ok(rows);
+    }
+    let bad = |what| EngineError::new(ErrorClass::Corrupt, what);
+    let mut at = before.from.position;
+    while at < now.from.position {
+        let row = read(&entries_key(now.label.epoch, at))?;
+        let row = row.ok_or_else(|| bad("an executed entries row is missing"))?;
+        // One with no command is none, and would go on for ever.
+        let end = at.get().checked_add(entries_count(&row)?.max(1));
+        let end = end.and_then(|end| ExecutionPosition::new(end).ok());
+        rows.push((at, row));
+        at = end
+            .filter(|end| *end <= now.from.position)
+            .ok_or_else(|| bad("an entries row was executed in part"))?;
+    }
+    Ok(rows)
+}
+
 /// Why a voter's rows are not a log. Each means that the store is damaged,
 /// and the voter must not go on with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,9 +269,9 @@ pub enum NotALog {
 pub struct Restored {
     /// The ballot whose Sync the voter installed last.
     pub label: Ballot,
-    /// The position before the log's first command.
-    pub start: ExecutionPosition,
-    /// The log, the tail with it.
+    /// The place before the log's first command.
+    pub start: Place,
+    /// The log, the tail with it. It dropped what its rows no longer have.
     pub log: FrameLog,
     /// How many of its commands were accepted.
     pub accepted: usize,
@@ -222,29 +279,34 @@ pub struct Restored {
     /// rows. The others, which may be none, are staged. A voter goes on only once
     /// the log row names none.
     pub moved: Option<usize>,
-    /// Its commands with their bytes, in order.
+    /// Its commands with their bytes, in order, but for those that it dropped.
     pub entries: Vec<LogEntry>,
 }
 
-/// Put a voter's log together from its rows: the entries rows from its start on, and
-/// the rows staged at the log row's label. Both are given with the position each
-/// follows, in key order. Entries rows from before the start are of the log that it
-/// had before this one, and are passed over.
+/// Put a voter's log together from its rows: the entries rows from where they begin
+/// on, and the rows staged at the log row's label. Both are given with the position
+/// each follows, in key order. Entries rows from before that are of the log that it had
+/// before this one, and are passed over.
 pub fn restore(
     row: &LogRowV1,
     rows: impl IntoIterator<Item = (ExecutionPosition, EntriesRowV1)>,
     staged: impl IntoIterator<Item = (ExecutionPosition, EntriesRowV1)>,
 ) -> Result<Restored, NotALog> {
+    let gone = row.index(row.from.position);
+    let gone = gone.ok_or(NotALog::Gap(row.from.position))?;
+    if gone == 0 && row.from != row.start {
+        return Err(NotALog::Differs(row.from.position));
+    }
     let mut read = Reading {
         row,
-        log: FrameLog::new(row.start.digest),
+        log: FrameLog::after(row.start.digest, gone, row.from.digest),
         entries: Vec::new(),
         commands: BTreeSet::new(),
         accepted: 0,
     };
     for (after, part) in rows {
         // Of the log that the voter had before this one.
-        if after < row.start.position {
+        if after < row.from.position {
             continue;
         }
         // What the log's place in the staged rows leaves behind.
@@ -255,7 +317,7 @@ pub fn restore(
     }
     let moved = read.log.len();
     if let Some(from) = &row.staged {
-        if read.index(from.position) != Some(moved) {
+        if row.index(from.position) != Some(moved) {
             return Err(NotALog::Gap(from.position));
         }
         if read.log.digest_at(moved) != Some(from.digest) {
@@ -265,7 +327,7 @@ pub fn restore(
             read.take(after, part)?;
         }
     }
-    let written = read
+    let written = row
         .index(row.accepted.position)
         .filter(|n| read.log.digest_at(*n) == Some(row.accepted.digest))
         .ok_or(NotALog::NotAccepted)?;
@@ -277,7 +339,7 @@ pub fn restore(
     }
     Ok(Restored {
         label: row.label,
-        start: row.start.position,
+        start: row.start,
         log: read.log,
         accepted,
         moved: row.staged.map(|_| moved),
@@ -294,15 +356,17 @@ struct Reading<'a> {
     accepted: usize,
 }
 
-impl Reading<'_> {
+impl LogRowV1 {
     /// How many commands of the log a position is after.
     fn index(&self, position: ExecutionPosition) -> Option<usize> {
-        let held = position.get().checked_sub(self.row.start.position.get())?;
+        let held = position.get().checked_sub(self.start.position.get())?;
         usize::try_from(held).ok()
     }
+}
 
+impl Reading<'_> {
     fn take(&mut self, after: ExecutionPosition, part: EntriesRowV1) -> Result<(), NotALog> {
-        if self.index(after) != Some(self.log.len()) {
+        if self.row.index(after) != Some(self.log.len()) {
             return Err(NotALog::Gap(after));
         }
         if self.log.digest_at(self.log.len()) != Some(part.before) {

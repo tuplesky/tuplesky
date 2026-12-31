@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use coord_consensus::CountedStore;
 use coord_consensus::frames::machine::{BATCH_UPDATES, Batch, Domain, Limits, Machine, Say, Send};
-use coord_consensus::frames::rows::{
-    ENTRIES_TAG, decode_entries, decode_log, entries_position, log_key, restore, staged_position,
-};
+use coord_consensus::frames::rows::{Restored, decode_log, log_key, staged_position};
 use coord_consensus::frames::wire::{FrameMessage, LogEntry, LogReport, MAX_TAIL, Place};
 use coord_consensus::rows::{PayloadRecordV1, decode_promise, promise_key};
 use coord_core::effect::StoreUpdate;
@@ -18,7 +16,8 @@ use coord_types::ids::{
     ReplicaId, ReplicaIncarnation, RequestSequence, SessionId, StoreInstanceId,
 };
 
-type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+mod frame_disk;
+use frame_disk::{Disk, Rows};
 
 struct Rng(u64);
 
@@ -79,6 +78,8 @@ const SMALL: Limits = Limits {
     frame: 3_000,
     batch: 7_500,
     open: 14,
+    keep: 3,
+    keep_bytes: 1_000_000,
 };
 
 fn command(sequence: u64) -> LogEntry {
@@ -100,7 +101,7 @@ struct Voter {
     machine: Machine,
     /// Given out and not durable yet, in order.
     batches: VecDeque<Batch>,
-    disk: Rows,
+    disk: Disk,
     /// How far its projection is.
     executed: usize,
     /// One in how many of its chances its journal takes.
@@ -121,6 +122,9 @@ struct Sim {
     led: BTreeSet<u64>,
     ahead: usize,
     parts: usize,
+    /// Commands dropped from memory, and messages of what only a store had.
+    dropped: usize,
+    older: usize,
     limits: Limits,
     /// One leader, and nobody crashes or campaigns.
     calm: bool,
@@ -152,7 +156,7 @@ impl Sim {
                 )
                 .unwrap(),
                 batches: VecDeque::new(),
-                disk: Rows::new(),
+                disk: Disk::new(),
                 executed: 0,
             })
             .collect();
@@ -169,6 +173,8 @@ impl Sim {
             led: BTreeSet::new(),
             ahead: 0,
             parts: 0,
+            dropped: 0,
+            older: 0,
             limits,
             calm: false,
             staged: 0,
@@ -186,9 +192,18 @@ impl Sim {
 
     /// Ends the voter's turn, and checks what it knows to be decided.
     fn end_turn(&mut self, v: usize) {
+        self.learn(v);
         let seed = self.seed;
         let voter = &mut self.voters[v];
-        let turn = voter.machine.turn();
+        self.dropped += voter.machine.drop_executed(voter.executed).len();
+        let mut turn = voter.machine.turn();
+        if voter.machine.owes_older() {
+            let disk = &voter.disk;
+            voter.machine.serve_older(|position| disk.log_row(position));
+            let older = voter.machine.take_sends();
+            self.older += older.len();
+            turn.sends.extend(older);
+        }
         assert_eq!(voter.machine.fault(), None, "seed {seed}");
         for batch in &turn.batches {
             let takes = |u: &StoreUpdate| 16 + u.key.len() + u.value.as_ref().map_or(0, Vec::len);
@@ -218,26 +233,34 @@ impl Sim {
         if let Some(ballot) = voter.machine.leads() {
             self.led.insert(ballot.number);
         }
-        let known = &voter.machine.entries()[..voter.machine.decided()];
-        let both = known.len().min(self.decided.len());
-        assert_eq!(
-            known[..both],
-            self.decided[..both],
-            "seed {seed}: two logs decided"
-        );
-        self.decided.extend_from_slice(&known[both..]);
+        self.learn(v);
+        let voter = &self.voters[v];
         // What the projection may take is on the disk, whatever is on its way.
         if self.rng.below(6) == 0 {
             let ready = voter.machine.decided().min(voter.machine.journaled());
             if ready > 0 {
-                let held = held(&voter.disk).entries;
                 assert_eq!(
-                    held[..ready],
-                    known[..ready],
+                    whole(&voter.disk)[..ready],
+                    self.decided[..ready],
                     "seed {seed}: not on the disk"
                 );
             }
         }
+    }
+
+    /// What the voter knows to be decided is one log.
+    fn learn(&mut self, v: usize) {
+        let machine = &self.voters[v].machine;
+        let gone = machine.gone();
+        let known = &machine.entries()[..machine.decided() - gone];
+        let both = known.len().min(self.decided.len() - gone);
+        assert_eq!(
+            known[..both],
+            self.decided[gone..gone + both],
+            "seed {}: two logs decided",
+            self.seed
+        );
+        self.decided.extend_from_slice(&known[both..]);
     }
 
     fn deliver(&mut self, from: usize, to: usize, again: bool) {
@@ -256,10 +279,7 @@ impl Sim {
     fn finish_one(voter: &mut Voter) -> Option<u64> {
         let batch = voter.batches.pop_front()?;
         for update in batch.updates {
-            match update.value {
-                Some(value) => voter.disk.insert(update.key, value),
-                None => voter.disk.remove(&update.key),
-            };
+            voter.disk.write(update);
         }
         Some(batch.id)
     }
@@ -277,8 +297,8 @@ impl Sim {
             // What it says that its journal has, its journal has.
             let has = voter.machine.journaled();
             assert_eq!(
-                held(&voter.disk).entries.get(..has),
-                voter.machine.entries().get(..has),
+                whole(&voter.disk).get(..has),
+                log_of(voter).get(..has),
                 "seed {}",
                 self.seed
             );
@@ -292,18 +312,13 @@ impl Sim {
             "seed {}: the log lost what was executed",
             self.seed
         );
-        let held = held(&voter.disk).entries;
-        assert_eq!(
-            held[..ready],
-            voter.machine.entries()[..ready],
-            "seed {}",
-            self.seed
-        );
+        let (held, log) = (whole(&voter.disk), log_of(voter));
+        assert_eq!(held[..ready], log[..ready], "seed {}", self.seed);
         if self.rng.below(2) == 0 {
             voter.executed = ready;
         }
         if voter.batches.is_empty() && self.settling {
-            assert_eq!(held, voter.machine.entries(), "seed {}", self.seed);
+            assert_eq!(held, log, "seed {}", self.seed);
         }
     }
 
@@ -353,6 +368,10 @@ impl Sim {
                 // The collector sends it to every voter.
                 for u in 0..n {
                     let machine = &mut self.voters[u].machine;
+                    // What it dropped it knows by name.
+                    if self.decided[..machine.gone()].contains(&entry) {
+                        continue;
+                    }
                     let _ = if machine.leads().is_some() {
                         machine.propose(entry.clone())
                     } else if self.rng.below(3) > 0 {
@@ -461,7 +480,7 @@ impl Sim {
         }
         for voter in &self.voters {
             let machine = &voter.machine;
-            let known = &machine.entries()[..machine.decided()];
+            let known = &log_of(voter)[..machine.decided()];
             assert_eq!(
                 known.last(),
                 Some(&entry),
@@ -475,22 +494,23 @@ impl Sim {
     }
 }
 
-fn held(disk: &Rows) -> coord_consensus::frames::rows::Restored {
-    let row = decode_log(&disk[&log_key(epoch())]).unwrap();
-    let rows = disk
-        .iter()
-        .filter(|(key, _)| key[8] == ENTRIES_TAG)
-        .map(|(key, value)| {
-            (
-                entries_position(key).unwrap(),
-                decode_entries(value).unwrap(),
-            )
-        });
-    let of_label = disk.iter().filter_map(|(key, value)| {
-        let (ballot, after) = staged_position(key)?;
-        (ballot == row.label).then(|| (after, decode_entries(value).unwrap()))
-    });
-    restore(&row, rows, of_label).unwrap()
+fn held(disk: &Disk) -> Restored {
+    disk.restored(&decode_log(&disk[&log_key(epoch())]).unwrap())
+}
+
+/// The log that a disk has, with what its voter dropped.
+fn whole(disk: &Disk) -> Vec<LogEntry> {
+    let held = held(disk);
+    let mut log = disk.first(held.log.gone());
+    log.extend(held.entries);
+    log
+}
+
+/// A voter's log, with what it dropped.
+fn log_of(voter: &Voter) -> Vec<LogEntry> {
+    let mut log = voter.disk.first(voter.machine.gone());
+    log.extend_from_slice(voter.machine.entries());
+    log
 }
 
 fn staged(disk: &Rows) -> Vec<(Ballot, ExecutionPosition)> {
@@ -498,23 +518,15 @@ fn staged(disk: &Rows) -> Vec<(Ballot, ExecutionPosition)> {
 }
 
 /// A voter from its disk; a new one if that was never written.
-fn boot(domain: Domain, disk: &Rows, executed: usize) -> Machine {
+fn boot(domain: Domain, disk: &Disk, executed: usize) -> Machine {
     let Some(promise) = disk.get(&promise_key(epoch())) else {
         return Machine::new(domain, ballot(1, 0), true).unwrap();
     };
     let promised = decode_promise(promise).unwrap().promised;
     let executed = ExecutionPosition::new(start().position.get() + executed as u64).unwrap();
-    let rows: Vec<_> = disk
-        .iter()
-        .filter(|(key, _)| key[8] == ENTRIES_TAG)
-        .map(|(key, value)| {
-            let row = decode_entries(value).unwrap();
-            (
-                entries_position(key).unwrap(),
-                row.entries.len(),
-                row.accepted,
-            )
-        })
+    let rows = disk.entries_rows();
+    let rows: Vec<_> = rows
+        .map(|(after, row)| (after, row.entries.len(), row.accepted))
         .collect();
     Machine::resume(domain, promised, executed, held(disk), rows, staged(disk)).unwrap()
 }
@@ -524,6 +536,7 @@ fn every_run_decides_one_log_and_goes_on() {
     let runs = std::env::var("FRAME_RUNS").map_or(1_000, |n| n.parse().unwrap());
     let (mut decided, mut crashes, mut led, mut ahead, mut parts) = (0, 0, 0, 0, 0);
     let (mut staged, mut interrupted) = (0, 0);
+    let (mut dropped, mut older) = (0, 0);
     for seed in 1..=runs {
         let n = if seed % 3 == 0 { 5 } else { 3 };
         let mut sim = Sim::new(n, seed);
@@ -542,10 +555,14 @@ fn every_run_decides_one_log_and_goes_on() {
         led += sim.led.len();
         ahead += sim.ahead;
         parts += sim.parts;
+        dropped += sim.dropped;
+        older += sim.older;
     }
     println!("{decided} decided, {crashes} crashes, {led} led, {ahead} votes ahead, {parts} parts");
     println!("{staged} batches with staged rows, {interrupted} restarts that found some");
+    println!("{dropped} dropped, {older} messages of what only a store had");
     assert!(staged > runs as usize && interrupted > 0);
+    assert!(dropped > runs as usize && older > 0);
 }
 
 /// A voter that executed a command it had taken ahead, and crashed before its
@@ -556,7 +573,7 @@ fn what_was_executed_is_accepted_after_a_restart() {
     let mut voter = Voter {
         machine: Machine::new(domain(1, 3), first, false).unwrap(),
         batches: VecDeque::new(),
-        disk: Rows::new(),
+        disk: Disk::new(),
         executed: 0,
         slow: 1,
     };
@@ -838,7 +855,7 @@ fn a_restart_writes_what_it_accepted() {
     let mut voter = Voter {
         machine: started(1),
         batches: VecDeque::new(),
-        disk: Rows::new(),
+        disk: Disk::new(),
         executed: 0,
         slow: 1,
     };
@@ -1257,7 +1274,7 @@ fn what_is_too_large_for_a_batch_takes_several() {
             let mut voter = Voter {
                 machine: Machine::new(domain(1, 3), first, false).unwrap(),
                 batches: VecDeque::new(),
-                disk: Rows::new(),
+                disk: Disk::new(),
                 executed: 0,
                 slow: 1,
             };
@@ -1655,7 +1672,7 @@ fn a_shorter_sync_leaves_a_log_that_goes_on() {
     let mut voter = Voter {
         machine: Machine::new(mine(), first, false).unwrap(),
         batches: VecDeque::new(),
-        disk: Rows::new(),
+        disk: Disk::new(),
         executed: 0,
         slow: 1,
     };
@@ -1781,7 +1798,7 @@ fn a_step_makes_room_after_what_the_turn_has() {
     let mut voter = Voter {
         machine: started(1),
         batches: VecDeque::new(),
-        disk: Rows::new(),
+        disk: Disk::new(),
         executed: 0,
         slow: 1,
     };
@@ -1835,8 +1852,8 @@ fn a_step_makes_room_after_what_the_turn_has() {
     let many = Domain {
         limits: Limits {
             frame: 1,
-            batch: Limits::default().batch,
             open: 2 * BATCH_UPDATES,
+            ..Limits::default()
         },
         ..domain(1, 3)
     };

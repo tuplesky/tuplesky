@@ -9,9 +9,10 @@ mod payloads;
 use std::ops::Bound;
 
 use coord_consensus::frames::rows::{
-    ENTRIES_TAG, EntriesRowV1, LogRowV1, STAGED_TAG, decode_entries, decode_log, entries_position,
-    log_key, staged_position,
+    ENTRIES_TAG, EntriesRowV1, LogRowV1, STAGED_TAG, decode_entries, decode_log, entries_key,
+    entries_position, is_entries, log_key, staged_position,
 };
+use coord_consensus::frames::wire::LogEntry;
 use coord_consensus::rows::{
     DEPENDENCY_TAG, PromiseRecordV1, SYNC_TAG, SealRecordV1, decode_dependency, decode_payload,
     decode_promise, decode_seal, decode_sync, promise_key, seal_key,
@@ -54,9 +55,15 @@ pub struct FrameLogRows {
 /// The first epoch that the voter has a frame log of, if any.
 pub fn first_frame_log<V: OrderedRead>(
     view: &V,
-    budget: ViewBudget,
 ) -> Result<Option<ConfigurationEpoch>, EngineError> {
-    let mut lower = Bound::Unbounded;
+    frame_log_from(view, Bound::Unbounded)
+}
+
+/// [`first_frame_log`], among the epochs whose keys are within `lower`.
+fn frame_log_from<V: OrderedRead>(
+    view: &V,
+    mut lower: Bound<Vec<u8>>,
+) -> Result<Option<ConfigurationEpoch>, EngineError> {
     loop {
         let page = view.scan_page(
             Collection::ProtocolV1.id(),
@@ -66,7 +73,7 @@ pub fn first_frame_log<V: OrderedRead>(
                 direction: Direction::Forward,
                 resume_after: None,
                 max_rows: core::num::NonZeroU32::MIN,
-                max_bytes: budget.max_bytes.max(1).try_into().expect("non-zero"),
+                max_bytes: core::num::NonZeroU32::MAX,
             },
         )?;
         // Each key starts with its epoch. The next one is looked for past this.
@@ -124,6 +131,124 @@ pub fn read_frame_log<V: OrderedRead>(
         entries,
         staged,
     }))
+}
+
+/// The row of the epoch's frame log that has the command after `position`, if one does,
+/// and the position that the row follows. It is in the store's executed history, or an
+/// entries row still.
+pub fn frame_log_row<V: OrderedRead>(
+    view: &V,
+    epoch: ConfigurationEpoch,
+    position: ExecutionPosition,
+) -> Result<Option<LogRow>, EngineError> {
+    if let Some(row) = entries_row(view, epoch, position)? {
+        return Ok(Some(row));
+    }
+    let row = executed_log_row(view, position)?;
+    Ok(row.and_then(|(of, row)| (of == epoch.to_be_bytes()).then_some(row)))
+}
+
+/// A row of a frame log, and the position that it follows.
+type LogRow = (ExecutionPosition, EntriesRowV1);
+
+/// The entries row that has the command after `position`.
+fn entries_row<V: OrderedRead>(
+    view: &V,
+    epoch: ConfigurationEpoch,
+    position: ExecutionPosition,
+) -> Result<Option<LogRow>, EngineError> {
+    let lower = entries_key(epoch, ExecutionPosition::ZERO);
+    let upper = entries_key(epoch, position);
+    let Some(row) = last_row(view, Collection::ProtocolV1, lower, upper)? else {
+        return Ok(None);
+    };
+    let after = entries_position(&row.key).ok_or_else(|| corrupt("an entries row's key"))?;
+    Ok(covers((after, decode_entries(&row.value)?), position))
+}
+
+/// The row of a frame log in the store's executed history that has the command after
+/// `position`, and its epoch.
+fn executed_log_row<V: OrderedRead>(
+    view: &V,
+    position: ExecutionPosition,
+) -> Result<Option<([u8; 8], LogRow)>, EngineError> {
+    let Ok(command) = position.checked_next() else {
+        return Ok(None);
+    };
+    let upper = position_key(command).to_vec();
+    let Some(row) = last_row(view, Collection::DecidedV1, Vec::new(), upper)? else {
+        return Ok(None);
+    };
+    let (epoch, record) = codecs::split_decided(&row.value)?;
+    if !is_entries(record) {
+        return Ok(None);
+    }
+    let first = codecs::position_of(&row.key)?.get().checked_sub(1);
+    let after = first.and_then(|after| ExecutionPosition::new(after).ok());
+    let after = after.ok_or_else(|| corrupt("an executed entries row's key"))?;
+    let row = covers((after, decode_entries(record)?), position);
+    Ok(row.map(|row| (epoch, row)))
+}
+
+/// The row, if it has the command after `position`.
+fn covers(row: LogRow, position: ExecutionPosition) -> Option<LogRow> {
+    let within = position.get().checked_sub(row.0.get())?;
+    (within < row.1.entries.len() as u64).then_some(row)
+}
+
+/// The last row of `collection` from `lower` through `upper`.
+fn last_row<V: OrderedRead>(
+    view: &V,
+    collection: Collection,
+    lower: Vec<u8>,
+    upper: Vec<u8>,
+) -> Result<Option<coord_store_api::engine::Row>, EngineError> {
+    let page = view.scan_page(
+        collection.id(),
+        &ScanRequest {
+            lower: Bound::Included(lower),
+            upper: Bound::Included(upper),
+            direction: Direction::Reverse,
+            resume_after: None,
+            max_rows: core::num::NonZeroU32::MIN,
+            max_bytes: core::num::NonZeroU32::MAX,
+        },
+    )?;
+    Ok(page.rows.into_iter().next())
+}
+
+/// The command that the store executed at `position`, with its payload if it was not
+/// decided as nothing. `None` if no row has it any more, or for a nothing of a
+/// per-command ballot, whose decided record says so.
+///
+/// A command that a frame ballot decided has its payload in a row of the frame log
+/// (TIP-0003), and every other one in `payload_v1`.
+pub fn executed_entry<V: OrderedRead>(
+    view: &V,
+    position: ExecutionPosition,
+) -> Result<Option<LogEntry>, EngineError> {
+    if let Some(bytes) = view.get(Collection::PayloadV1.id(), &position_key(position))? {
+        return Ok(Some(LogEntry::Command(decode_payload(&bytes)?)));
+    }
+    let before = position.get().checked_sub(1);
+    let Some(Ok(before)) = before.map(ExecutionPosition::new) else {
+        return Ok(None);
+    };
+    let mut found = executed_log_row(view, before)?.map(|(_, row)| row);
+    let mut lower = Bound::Unbounded;
+    while found.is_none() {
+        let Some(epoch) = frame_log_from(view, lower)? else {
+            return Ok(None);
+        };
+        found = entries_row(view, epoch, before)?;
+        let next = epoch.get().saturating_add(1);
+        lower = Bound::Included(next.to_be_bytes().to_vec());
+    }
+    let entry = found.and_then(|(after, mut row)| {
+        let at = usize::try_from(before.get() - after.get()).ok()?;
+        (at < row.entries.len()).then(|| row.entries.swap_remove(at))
+    });
+    Ok(entry)
 }
 
 /// Everything a restarted replica recovers its consensus role from
@@ -295,6 +420,21 @@ impl RecoveredProtocol {
     }
 }
 
+/// How far a decided record can be one of the epoch's: as far as it goes, or where the
+/// epoch's frame log starts (TIP-0003). The rows past that are the log's, and there can
+/// be many.
+fn last_by_command<V: OrderedRead>(
+    view: &V,
+    epoch: ConfigurationEpoch,
+) -> Result<Bound<Vec<u8>>, EngineError> {
+    let row = view.get(Collection::ProtocolV1.id(), &log_key(epoch))?;
+    let Some(row) = row else {
+        return Ok(Bound::Unbounded);
+    };
+    let start = decode_log(&row)?.start.position;
+    Ok(Bound::Included(position_key(start).to_vec()))
+}
+
 fn corrupt(what: &'static str) -> EngineError {
     EngineError::new(ErrorClass::Corrupt, what)
 }
@@ -339,19 +479,26 @@ pub fn read_protocol<V: OrderedRead>(
     // so each key's latest command, which a key keeps naming after the
     // command executes, comes back with its paths.
     let epoch_bytes = epoch.to_be_bytes();
-    scan_rows(view, Collection::DecidedV1, budget, |key, value| {
-        let position = codecs::position_of(key)?;
-        let (decided_in, record) = codecs::split_decided(value)?;
-        if decided_in != epoch_bytes {
-            return Ok(());
-        }
-        let command = by_position
-            .get(&position)
-            .copied()
-            .ok_or_else(|| corrupt("a decided record at a position with no executed row"))?;
-        records.push((command, decode_dependency(record)?));
-        Ok(())
-    })?;
+    let by_command = (Bound::Unbounded, last_by_command(view, epoch)?);
+    scan_between(
+        view,
+        Collection::DecidedV1,
+        by_command,
+        budget,
+        |key, value| {
+            let position = codecs::position_of(key)?;
+            let (decided_in, record) = codecs::split_decided(value)?;
+            if decided_in != epoch_bytes || is_entries(record) {
+                return Ok(());
+            }
+            let command = by_position
+                .get(&position)
+                .copied()
+                .ok_or_else(|| corrupt("a decided record at a position with no executed row"))?;
+            records.push((command, decode_dependency(record)?));
+            Ok(())
+        },
+    )?;
     finish(
         view,
         records,
@@ -464,6 +611,7 @@ pub fn read_protocol_kept<V: OrderedRead>(
     let mut retiring = 0usize;
     let mut low: Option<ExecutionPosition> = None;
     let mut resume: Option<Vec<u8>> = None;
+    let upper = last_by_command(view, epoch)?;
     'window: loop {
         if window == 0 {
             break;
@@ -472,7 +620,7 @@ pub fn read_protocol_kept<V: OrderedRead>(
             Collection::DecidedV1.id(),
             &ScanRequest {
                 lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
+                upper: upper.clone(),
                 direction: Direction::Reverse,
                 resume_after: resume.take(),
                 max_rows: budget.max_rows.max(1).try_into().expect("non-zero"),
@@ -482,7 +630,7 @@ pub fn read_protocol_kept<V: OrderedRead>(
         for row in &page.rows {
             let position = codecs::position_of(&row.key)?;
             let (decided_in, record) = codecs::split_decided(&row.value)?;
-            if decided_in != epoch_bytes {
+            if decided_in != epoch_bytes || is_entries(record) {
                 continue;
             }
             let command = command_at(position)
@@ -1057,7 +1205,8 @@ pub fn catch_up_entry_at<V: OrderedRead>(
     let decided = match view.get(Collection::DecidedV1.id(), &position_key(position))? {
         Some(bytes) => {
             let (decided_in, record) = codecs::split_decided(&bytes)?;
-            if decided_in == epoch.to_be_bytes() {
+            // A row of a frame log is no command's record.
+            if decided_in == epoch.to_be_bytes() && !is_entries(record) {
                 Some(decode_dependency(record)?)
             } else {
                 None
@@ -1065,8 +1214,8 @@ pub fn catch_up_entry_at<V: OrderedRead>(
         }
         None => None,
     };
-    let payload = match view.get(Collection::PayloadV1.id(), &position_key(position))? {
-        Some(bytes) => Some(decode_payload(&bytes)?),
+    let payload = match executed_entry(view, position)? {
+        Some(LogEntry::Command(payload)) => Some(payload),
         // A command decided as nothing executed with none (task-d121): it
         // is served without one, on its decided record and the canonical
         // refusal's digest together. Short of both, a missing payload is
@@ -1076,7 +1225,7 @@ pub fn catch_up_entry_at<V: OrderedRead>(
         {
             None
         }
-        None => return Ok(None),
+        None | Some(LogEntry::Nothing(_)) => return Ok(None),
     };
     Ok(Some(CatchUpEntry {
         command: *command,

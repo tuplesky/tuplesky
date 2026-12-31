@@ -417,12 +417,24 @@ impl View for VoterLog {
 }
 
 impl VoterLog {
+    /// How many commands its log dropped.
+    pub open(in crate::frames::voter) spec fn dropped(&self) -> nat {
+        self.log.dropped()
+    }
+
+    /// What it still knows of its log.
+    pub open spec fn known(&self) -> Seq<Entry> {
+        self@.full().skip(self.dropped() as int)
+    }
+
     pub open(in crate::frames::voter) spec fn root(&self) -> Digest32 {
         self.log.root()
     }
 
     pub open(in crate::frames::voter) spec fn inv(&self) -> bool {
         &&& self.log.inv()
+        &&& self.dropped() <= self.durable
+        &&& self.dropped() <= self.decided
         &&& self.accepted <= self.log@.len()
         &&& self.durable <= self.accepted
         &&& self.decided <= self.accepted

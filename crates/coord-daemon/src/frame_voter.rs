@@ -69,7 +69,8 @@ fn agreed(
     recovered: &RecoveredProtocol,
     executed: ExecutionPosition,
 ) -> ExecutionPosition {
-    let start = rows.log.start.position;
+    // What the log has before its rows was executed, and moved to the store's history.
+    let start = rows.log.from.position;
     let staged = rows.log.staged.map(|place| place.position);
     let mut log = std::collections::BTreeMap::new();
     let mut lay = |after: ExecutionPosition, entries: &[LogEntry]| {
@@ -150,6 +151,7 @@ mod tests {
             log: LogRowV1 {
                 label: ballot,
                 start: place(12),
+                from: place(12),
                 accepted: place(14),
                 staged: None,
             },
