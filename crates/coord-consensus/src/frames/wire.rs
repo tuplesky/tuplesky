@@ -199,12 +199,15 @@ pub enum FrameMessage {
     },
     /// Part of the log that ends at `log`: `entries` come right after
     /// `after`. It proves nothing until what the asker holds reaches `log`'s
-    /// digest.
+    /// digest, or the digest that the next part follows.
     Part {
         /// The log's end, as it was asked for.
         log: Place,
         /// The place that the part follows.
         after: Place,
+        /// Whether the sender knows that the log is decided through this part (rule 6),
+        /// and that the domain uses the log.
+        decided: bool,
         /// The commands, in log order: all that is left, or as many as fit.
         entries: Vec<LogEntry>,
     },
@@ -244,6 +247,7 @@ impl FrameMessage {
                 log,
                 after,
                 entries,
+                ..
             } => {
                 !entries.is_empty()
                     && after.position < log.position

@@ -2,15 +2,16 @@
 
 What a domain in frame ballots needs to be kept: memory and restarts that don't grow
 with its log, checkpoints, reinstalls and changes of voters
-([TIP-0003](tip-0003-perf2.md), Section 8). **Being built.** The first part is there.
+([TIP-0003](tip-0003-perf2.md), Section 8). **Being built.** The first two parts are there.
 
 ## The parts
 
 1. **The log's start leaves memory**
    ([task-d194](archive/tuplesky-alpha-prs-plan.md#task-d194)). Below.
-2. **Restores and reinstalls:** a checkpoint of a domain in frame ballots, a voter that
-   starts from one, and a restored domain's first frame ballot
-   ([#512](https://github.com/tuplesky/tuplesky/issues/512)).
+2. **Restores and voters that come back** ([task-d195](archive/tuplesky-alpha-prs-plan.md#task-d195)):
+   a checkpoint of a domain in frame ballots, a voter that starts from one, a restored
+   domain's first frame ballot ([#512](https://github.com/tuplesky/tuplesky/issues/512)),
+   and one that lacks much of the log. [Below](#restores-and-voters-that-come-back).
 3. **Trimming:** what of a frame ballot can go below a floor. Its log's rows stay, as
    every other payload does.
 4. **A change of voters** out of a frame ballot, and the next configuration's first one.
@@ -101,7 +102,81 @@ or can open a store with one. A store of an older measured build can't be read b
   says nothing, as a leader by command that forgot one. The collector looks at its own
   node's record once it asked twice, even if it heard nothing at all. The simulators and the
   daemon's tests have that path now; they stopped without it.
-- **Still in memory:** the names, and what a voter that is behind fetches. It holds all of
-  that until it has the last part, since only the end of it is known to be right. A voter
-  that was away for long needs as much memory as what it missed.
+- **Still in memory:** the names. What a voter that is behind fetches was too, until
+  [task-d195](#a-voter-that-lacks-much-of-the-log).
+
+## Restores and voters that come back
+
+### A checkpoint has every payload
+
+A checkpoint is the common state, and has to be the same whichever voter it comes from.
+Payloads are part of it. By command they are in `payload_v1`. By frame they are in the
+log's rows, and nowhere else.
+
+- **An export reads the payloads from the log's rows** and writes them as `payload_v1` has
+  them. So an artifact doesn't tell how a command was decided, and an older build can
+  install it. Only what was executed goes in: the rows have undecided commands too.
+- **It streams them.** The history is as long as the domain is old.
+- **Every test of the daemon's voters compares their state roots now.** With the old export
+  the roots differ as soon as one voter executed a command by command and another by frame.
+  That takes a voter that crashes between its vote and its execution, so the simplest test
+  didn't show it.
+
+### A voter that starts from a checkpoint
+
+It has every command up to the checkpoint's boundary as executed by command, though frame
+ballots decided some of them. [F4](tip-0003-f4-notes.md) built what it needs: it compares
+what it executed after the log's start with the log, and refuses one that differs. So it
+joins, votes and can lead.
+
+- **It reads all of that into memory,** and writes it again as the log's rows. `coordd`
+  can't install a peer's checkpoint into a voter yet, by command or by frame. Whoever
+  builds that has to let the voter's log begin at the boundary. A voter that was down
+  since before the domain's first frame ballot does the same with what it missed.
+
+### Empty voters beside a restored one
+
+A restored voter can execute only what comes after its backup's boundary, and no peer can
+give voters with empty stores what is before it. If those are a majority, the domain can't
+serve ([#512](https://github.com/tuplesky/tuplesky/issues/512)). With frame ballots it did:
+
+1. The restored voter led the first frame ballot, whose log starts at the boundary. The
+   empty voters had its Sync, and could never install it.
+2. They took that for having no leader, and one stood. It counted the other's report, and
+   laid out a log that starts at 0.
+
+Two things were wrong, and each is mended:
+
+- **A voter that has its ballot's Sync has a leader,** though it can't install it yet. By
+  command it was so already: there the ballot's Sync counts as soon as it is taken.
+- **A candidate gives up if its majority knows less than some voter executed.** What one
+  voter executed was decided, so any majority has it. If none of theirs does, stores were
+  lost or were never the domain's. Voters say how far they executed in their reports and in
+  a frame ballot's Sync. The switch simulator fails if a sound domain ever comes to this:
+  it didn't in 26,000 runs.
+
+**What is left:** a voter remembers that in memory only. If every empty voter restarts while
+the restored one is down, they serve an empty state. By command they do so too, without a
+restart. The restore guide says now that such a majority serves after an election. It said
+that they couldn't.
+
+### A voter that lacks much of the log
+
+A voter that comes back after a change of leader gets a Sync, and has to have the whole log
+before it installs it. It held all that it lacked until the last part came, since only the
+log's end was known to be right. An hour at 10,000 commands a second, of 300 bytes each, is
+10 GB.
+
+- **A part says whether the log is decided through it.** Whoever sends it knows. The voter
+  learns such a part (rule 6) once the next part, or the end, confirms its digest. So it
+  holds one part, and what isn't decided yet.
+- **It needs no trust in the sender that wasn't there.** Rule 6 already learns what another
+  voter says is decided. And the next part's digest comes from the sender's own rows, so a
+  part that was damaged on the way is not learned.
+- **What it learned is durable.** A restart goes on from there, not from the beginning.
+- **A voter that has reported drops commands too.** It kept all of them until it installed
+  the ballot, in case a candidate by command asked for them. None does once the log is in
+  use, so the rule was not needed.
+- **The message has a new field,** and its version is the same. No released build takes part
+  in frame ballots.
 

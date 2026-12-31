@@ -155,6 +155,7 @@ fn messages() -> Vec<(&'static str, FrameMessage)> {
             FrameMessage::Part {
                 log: through,
                 after: start(),
+                decided: true,
                 entries,
             },
         ),
@@ -293,6 +294,7 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
             position: at(after),
             ..start()
         },
+        decided: false,
         entries: (1..=count).map(command).collect(),
     };
     let ran = |label, executed: u64, accepted: u64, tail: usize| FrameMessage::Report {

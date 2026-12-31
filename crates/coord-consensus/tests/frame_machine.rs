@@ -772,6 +772,7 @@ fn a_turn_says_nothing_of_what_it_gave_up() {
         FrameMessage::Part {
             log: place(&[8, 9]),
             after: start(),
+            decided: false,
             entries: vec![command(8), command(9)],
         },
     );
@@ -1327,6 +1328,7 @@ fn what_is_too_large_for_a_batch_takes_several() {
                     FrameMessage::Part {
                         log: through,
                         after: start().after(&entries[..from]).unwrap(),
+                        decided: false,
                         entries: entries[from..to].to_vec(),
                     },
                 );
@@ -1394,6 +1396,7 @@ fn a_sync_gives_the_stores_it_counted() {
         FrameMessage::Part {
             log: place(&[1]),
             after: start(),
+            decided: false,
             entries: vec![command(1)],
         },
     );
@@ -1440,6 +1443,7 @@ fn a_part_that_denies_the_selection_passes_its_holder_over() {
         FrameMessage::Part {
             log: place(&[1]),
             after: start(),
+            decided: false,
             entries: vec![command(2)],
         },
     );
@@ -1471,6 +1475,7 @@ fn a_leader_that_others_went_on_without_stops_leading() {
         FrameMessage::Part {
             log,
             after: start(),
+            decided: false,
             entries: vec![command(8), command(9)],
         },
     );
@@ -1498,6 +1503,7 @@ fn a_fetch_moves_to_who_is_up_and_goes_on() {
     let part = |commands: &[u64], from: usize| FrameMessage::Part {
         log: place(commands),
         after: place(&commands[..from]),
+        decided: false,
         entries: commands[from..].iter().map(|c| command(*c)).collect(),
     };
     let mut voter = started(1);
@@ -1521,6 +1527,94 @@ fn a_fetch_moves_to_who_is_up_and_goes_on() {
     assert_eq!(asks(&mut voter), []);
     voter.hear(0, decided(0, &[1, 2, 3]));
     assert_eq!(asks(&mut voter), [(0, place(&[1, 2, 3]))]);
+}
+
+/// A voter that lacks much of a log learns it as it comes, as far as it is decided, and
+/// holds no more than the last part and what isn't decided. It takes no part before the
+/// next one says the same digest.
+#[test]
+fn what_is_decided_is_learned_part_by_part() {
+    let (first, next) = (ballot(1, 0), ballot(2, 2));
+    let log: Vec<u64> = (1..=8).collect();
+    let part = |i: usize, decided: bool| FrameMessage::Part {
+        log: place(&log),
+        after: place(&log[..i]),
+        decided,
+        entries: vec![command(log[i])],
+    };
+    let sync = FrameMessage::Sync {
+        ballot: next,
+        source: first,
+        start: start(),
+        through: place(&log),
+        counted: BTreeMap::new(),
+    };
+    let asked = |voter: &mut Machine| -> Vec<u64> {
+        let said = voter.finish().into_iter();
+        let after = said.filter_map(|m| match m {
+            FrameMessage::PartRequest { after, .. } => Some(after.get() - start().position.get()),
+            _ => None,
+        });
+        after.collect()
+    };
+    let mut domain = domain(1, 3);
+    domain.limits.keep = 1;
+    let mut voter = Machine::new(domain.clone(), first, false).unwrap();
+    voter.finish();
+    voter.receive(replica(2), incarnation(), Say::Campaign(next));
+    voter.hear(2, sync.clone());
+    assert_eq!(asked(&mut voter), [0]);
+    for i in 0..5 {
+        voter.hear(2, part(i, true));
+        // The last one is not confirmed yet.
+        assert_eq!((voter.decided(), voter.end()), (i, i));
+        assert_eq!(asked(&mut voter), [i as u64 + 1]);
+        // What it executed leaves memory, though it has reported and is not there yet.
+        voter.drop_executed(i);
+        assert!(voter.entries().len() <= 2);
+        voter.finish();
+    }
+    assert!(voter.gone() >= 2);
+    // It is still in the ballot before. A restart goes on from what it learned.
+    assert_eq!(voter.label(), first);
+    let mut again = voter.clone();
+    // Another log's part after it: the fifth command may be of that log.
+    let other = place(&[1, 2, 3, 4, 9]);
+    let wrong = FrameMessage::Part {
+        log: place(&log),
+        after: other,
+        decided: true,
+        entries: vec![command(6)],
+    };
+    again.hear(2, wrong);
+    assert_eq!((again.decided(), again.end()), (4, 4));
+    assert!(again.held_sync().is_none());
+    again.hear(2, sync);
+    assert_eq!(asked(&mut again), [4]);
+    // The rest is the leader's tail: it comes with the Sync.
+    for i in 5..8 {
+        assert_eq!(voter.label(), first);
+        voter.hear(2, part(i, false));
+        assert_eq!(voter.decided(), 5);
+    }
+    assert_eq!((voter.label(), voter.end()), (next, 8));
+    // A voter that is on its way writes nothing before the step.
+    let promised = ballot(2, 2);
+    let mut crosses = Machine::cross(domain, first, promised, vec![], [], []).unwrap();
+    let to = FrameMessage::Sync {
+        ballot: promised,
+        source: first,
+        start: start(),
+        through: place(&log),
+        counted: BTreeMap::new(),
+    };
+    crosses.hear(2, to);
+    for i in 0..8 {
+        assert!(crosses.is_crossing() && crosses.decided() == 0);
+        crosses.hear(2, part(i, true));
+    }
+    assert!(!crosses.is_crossing());
+    assert_eq!(crosses.end(), 8);
 }
 
 /// A leader goes no further ahead of its own journal, nor of what is decided,
@@ -1809,6 +1903,7 @@ fn a_step_makes_room_after_what_the_turn_has() {
     let part = |n: usize, i: usize| FrameMessage::Part {
         log: end(n),
         after: end(i),
+        decided: false,
         entries: vec![log[i].clone()],
     };
     voter.machine.hear(
@@ -1911,6 +2006,7 @@ fn a_message_waits_for_its_own_batch() {
     let part = |i: usize| FrameMessage::Part {
         log: through,
         after: start().after(&log[..i]).unwrap(),
+        decided: false,
         entries: vec![log[i].clone()],
     };
     // Votes ahead, and a report.

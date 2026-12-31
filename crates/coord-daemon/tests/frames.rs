@@ -291,6 +291,55 @@ fn read(sequence: u64, ballot: Ballot) -> Frame {
     frame(&read_frame(&ReadV1 { ballot, request }).expect("a read frame"))
 }
 
+/// The store of a voter that starts from the state of another one, and has no journal or
+/// protocol rows of its own.
+fn installed_applier(
+    boot: BootId,
+    me: ReplicaId,
+    donor: &Applier<Journaled>,
+) -> Applier<Journaled> {
+    use coord_checkpoint::install::{ChunkSet, InstallLimits, InstallRequirements, install_shared};
+    use coord_store_api::engine::{LocalEngine as _, WriteTxn as _};
+    use coord_store_api::registry::{Collection, meta_fields};
+    let origin = coord_checkpoint::CheckpointOrigin {
+        cluster: CLUSTER,
+        domain: DOMAIN,
+    };
+    let gated = donor.read_view().unwrap();
+    let limits = coord_checkpoint::ExportLimits::default();
+    let artifact = coord_checkpoint::export_shared(gated.view(), origin, &limits).unwrap();
+    let mut chunks = ChunkSet::for_manifest(&artifact.manifest).unwrap();
+    for chunk in &artifact.chunks {
+        let bytes = chunk.encode().unwrap();
+        chunks.accept(&artifact.manifest, bytes).unwrap();
+    }
+    let mut engine = ModelEngine::new();
+    let mut tx = engine.begin_write().unwrap();
+    for (key, value) in [
+        (meta_fields::CLUSTER_ID, CLUSTER.as_bytes()),
+        (meta_fields::DOMAIN_ID, DOMAIN.as_bytes()),
+        (meta_fields::REPLICA_ID, me.as_bytes()),
+    ] {
+        tx.put(Collection::MetaV1.id(), key, value).unwrap();
+    }
+    tx.commit_durable().unwrap();
+    let required = InstallRequirements {
+        cluster: CLUSTER,
+        domain: DOMAIN,
+        minimum_configuration: artifact.manifest.configuration,
+    };
+    let limits = InstallLimits::default();
+    let installed = install_shared(&mut engine, &artifact.manifest, chunks, &required, &limits);
+    installed.expect("installed");
+    let journal = ModelJournal::new();
+    let limits = JournalLimits::default();
+    let mut store = JournaledStore::open(journal, CLUSTER, me, inc(), boot, limits).unwrap();
+    let shard = ShardId::new(0).unwrap();
+    store.attach(DOMAIN, shard, engine).unwrap();
+    let domain = JournaledDomain::new(store, DOMAIN, ballot()).expect("attached");
+    Applier::new(domain, BarrierAllocator::new(inc(), boot)).unwrap()
+}
+
 /// The rows of the store's frame log, if it has one.
 fn frame_log(applier: &Applier<Journaled>) -> Option<FrameLogRows> {
     let gated = applier.store().reader().snapshot().expect("a snapshot");
@@ -1610,6 +1659,48 @@ fn empty_voters_do_not_go_on_without_what_another_executed() {
     for i in [1, 2] {
         assert_eq!(w.voters[i].node().synchronized(), w.voters[0].ballot());
     }
+}
+
+/// A voter starts from another's state, past the start of the domain's log. It has every
+/// command as executed by command, those that frame ballots decided with them. It finds
+/// that they are the log's, and goes on with it: also after a restart, and as the leader.
+#[test]
+fn a_voter_that_starts_from_a_checkpoint_joins_the_log() {
+    let mut w = Cluster::new_by_command();
+    for sequence in 1..=3 {
+        w.submit(sequence, &ALL, false);
+        w.settle();
+    }
+    w.down = Some(2);
+    w.campaign(1);
+    w.repair();
+    w.restart(1);
+    w.campaign(1);
+    w.repair();
+    for sequence in 4..=20 {
+        w.submit(sequence, &[0, 1], false);
+        w.settle();
+    }
+    assert!(w.dropped(1) > 2);
+    w.boots += 1;
+    let boot = BootId([w.boots; 16]);
+    let applier = installed_applier(boot, r(2), w.voters[1].node().applier());
+    w.voters[2] = voter_by_command(2, boot, applier, true);
+    assert_eq!(w.executed(2).len(), 20);
+    w.down = None;
+    w.repair();
+    all_by_frame(&w, 1);
+    assert_eq!(log_start(&w, 2), log_start(&w, 1));
+    w.submit(21, &ALL, false);
+    w.settle();
+    all_by_frame(&w, 1);
+    w.restart(2);
+    w.campaign(2);
+    w.repair();
+    w.submit(22, &ALL, false);
+    w.settle();
+    all_by_frame(&w, 2);
+    assert_eq!(w.executed(2).len(), 22);
 }
 
 /// The leader turns the feature on, and nobody lost it: it campaigns once more, and
