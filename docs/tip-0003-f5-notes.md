@@ -22,8 +22,9 @@ they are for ballots by command.
 ## The log's start leaves memory
 
 F3 kept the whole log of a ballot in memory, at every voter, and a restart read all of it.
-Now a voter keeps the last commands that it executed, 4,096 of them or 16 MiB, whichever is
-less, and what it didn't execute.
+Now a voter keeps what it didn't execute, and of what it did the last 4,096 commands or
+16 MiB, whichever is less. It lets that double before it drops the older half, so that it
+seldom does.
 
 - **It is the same log.** Positions still count from the log's start, and digests do too. A
   log says nothing of what it dropped: not its digests, not whether it has a command. So
@@ -85,4 +86,12 @@ or can open a store with one. A store of an older measured build can't be read b
   first version wrote it at once when commands were dropped. A turn's commands that were not
   given to the journal yet were then accepted by the row, and in none. If the voter crashed
   between the two batches, it refused its own store.
+- **The leader doesn't answer for what it dropped.** Asked again for a command that it
+  executed, it used to send the release again, for as long as it ran. For a dropped one it
+  says nothing, as a leader by command that forgot one. The collector looks at its own
+  node's record once it asked twice, even if it heard nothing at all. The simulators and the
+  daemon's tests have that path now; they stopped without it.
+- **Still in memory:** the names, and what a voter that is behind fetches. It holds all of
+  that until it has the last part, since only the end of it is known to be right. A voter
+  that was away for long needs as much memory as what it missed.
 

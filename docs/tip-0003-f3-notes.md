@@ -154,9 +154,9 @@ as a journal record's size allows.
 - **An executed command's payload stays in its entries row.** The store used to
   refuse an execution without a pending payload to move to `payload_v1` (task-d113,
   rule (b)). Writing it there would journal each payload twice. Past the start of
-  a frame log it now takes one without, since nothing trims the entries before F5.
-  So until F5 a voter of such a domain serves nobody executed history the old way,
-  and a checkpoint of it has no payloads.
+  a frame log it now takes one without. A voter of such a domain served nobody
+  executed history the old way, and a checkpoint of it had no payloads, until
+  [F5](tip-0003-f5-notes.md) moved those rows to the executed history.
 - **For F4: that rule goes by position alone.** The store keeps the lowest start of
   a frame log that it ever saw. TIP Section 7 lets a per-command ballot follow a
   frame ballot that no majority installed. A voter that did install that one would
@@ -178,8 +178,8 @@ as a journal record's size allows.
   releases at execution) are always on in a frame ballot.
 - **A retry key used again for another command** is refused at its execution. No
   table of keys is kept beside the log.
-- **The whole log is in memory until F5 trims it.** The gate's memory figures
-  have to be read with that.
+- **The whole log was in memory** until [F5](tip-0003-f5-notes.md). The gate's memory
+  figures have to be read with that.
 
 **The measured build.** `coordd` with the cargo feature
 `frame-ballots-without-activation` starts a new domain in frame ballots. It is for
@@ -290,7 +290,7 @@ three CPUs of a Xeon, state in memory:
 | Mixed, 30 callers | 3,689 → 5,193 (1.41x) | 706 → 509 | 15.6 → 11.3 | |
 | Puts, 30 callers | 3,301 → 5,281 (1.60x) | 781 → 493 | 17.7 → 10.8 | |
 
-Memory goes up since the whole log stays in it until F5.
+Memory goes up since the whole log stayed in it until [F5](tip-0003-f5-notes.md).
 
 **2. Low load is no worse: yes.** p50 and p99 of puts, in ms:
 

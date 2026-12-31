@@ -766,11 +766,12 @@ impl Sim {
         let mut page = Vec::new();
         for (i, p) in past.skip(count(after)).take(16) {
             let nothing = p.decided.as_ref().is_some_and(CommandRecord::is_nothing);
-            let by_frame = || match log_row(&self.nodes[v], at(i))? {
-                (after, row) => match &row.entries[i - count(after)] {
+            let by_frame = || {
+                let (after, row) = log_row(&self.nodes[v], at(i))?;
+                match &row.entries[i - count(after)] {
                     LogEntry::Command(payload) => Some(payload.clone()),
                     LogEntry::Nothing(_) => None,
-                },
+                }
             };
             let payload = p.payload.clone().or_else(by_frame);
             if payload.is_none() && !nothing {
