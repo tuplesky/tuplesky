@@ -182,7 +182,8 @@ joins, votes and can lead.
 - **It reads all of that into memory,** and writes it again as the log's rows. `coordd`
   can't install a peer's checkpoint into a voter yet, by command or by frame. Whoever
   builds that has to let the voter's log begin at the boundary. A voter that was down
-  since before the domain's first frame ballot does the same with what it missed.
+  since before the domain's first frame ballot does the same with what it missed
+  ([#518](https://github.com/tuplesky/tuplesky/issues/518)).
 
 ### Empty voters beside a restored one
 
@@ -226,3 +227,20 @@ log's end was known to be right. An hour at 10,000 commands a second, of 300 byt
 - **What it learned is durable.** A restart goes on from there, not from the beginning.
 - **The message has a new field,** and its version is the same. No released build takes part
   in frame ballots.
+
+### Runs of this part
+
+The same runs on the fork as [for the first part](#under-faults). No verdict was false or
+unknown, and no voter stopped:
+
+| Run | Voters | On after | Valid verdicts | Moves of rows at a voter | Most served by one |
+|---|---|---|---|---|---|
+| Jepsen `append` | 5 | 60 s | 292 | 612–1,542 | 132 |
+| Jepsen `wr` | 5 | 30 s | 352 | 420–992 | 50 |
+| Jepsen `register` | 3 | 30 s | 474 | 294–641 | 21 |
+| Jepsen `append`, three regions | 5 | 60 s | 394 | 888–890 | 0 |
+
+LazyFS killed a voter in 27 of 32 rounds, and all 1,724 answered puts were read back at
+every quorum. `coordd`'s own tests in the measured build, with the switch after 5 s, now
+fail in one place only: the test that waits for ballot 1, a number that the switch has used
+by then. The restored voter beside two empty ones passed 16 times out of 16.
