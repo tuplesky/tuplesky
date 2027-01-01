@@ -11,7 +11,7 @@ pub use vstd::std_specs::iter::IteratorSpec;
 pub use super::super::proposals::proof::{Proposed, machine_laws};
 use super::*;
 pub use crate::commands::proof::{Table, commits_all};
-pub use crate::learner::proof::{Learning, learned_as, notes_fast};
+pub use crate::learner::proof::{Learning, learned_as, looked_at, notes_fast};
 use crate::quorum::proof::{Policy, majority_of};
 use crate::recovery::proof::lemma_push_contains;
 use crate::vote::proof::Count;

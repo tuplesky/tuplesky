@@ -2877,6 +2877,25 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** Benchmarks, a workflow and documentation. No change to what a voter runs.
 
+<a id="task-d198"></a>
+### task-d198: TIP-0003 F6: less CPU in a voter's loop and network
+
+**Prerequisites:** task-d115, task-d91.  
+**Design:** [The batching rule](../design/tuplesky-batching-rule.md), Section 9.4 (amended). The readings are in [milestone 2's notes](../tip-0003-m2-notes.md).
+
+**Why.** At 120 callers the voters' CPU decides the comparison with etcd, and part of what the loop did grew with the commands in flight.
+
+**Implement.**
+- **A pass takes up to 32 ready events** before the next turn, within the bounds of a flush, and stops wherever the loop has a check to make before it answers more.
+- **A voter learns from what changed.** Leader and follower list the commands at ACCEPT whose votes decide them, and a pass looks at those. It still checks each one's votes, proposal and dependencies, so the list decides nothing. Debug builds check that it lacks none.
+- **`worker_threads = 0`** runs the network and the timers on the domain's thread, for a voter with about one core.
+- **A stream's read buffer has the size of its frame,** not 16 KiB, and the allocator asks for no huge pages.
+- **Connection IDs are 64 random bits** ([#517](https://github.com/tuplesky/tuplesky/issues/517)). With 24, a connection attempt could come back under an ID in use, and nobody answered it.
+
+**Acceptance:** Verus proves of a pass over the list what it proved of one over every accepted command, and a mutant of it is rejected. `coordd` serves with no workers. 20,000 Retries name 20,000 IDs. The simulators' runs are unchanged.
+
+**Review boundary:** The loop, the learner and the transport. No change to what decides a command, to a message or to a row.
+
 <a id="task-d203"></a>
 ### task-d203: TIP-0003 F6: a loss no longer slows a link that is not full
 

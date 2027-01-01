@@ -9935,6 +9935,45 @@ async fn the_runtime_runs_the_configured_number_of_workers() {
     assert_eq!(workers(&running[2]), default);
 }
 
+/// A node configured for no workers runs its network on the main thread:
+/// it has no tokio worker, and it links with peers that have some.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_no_workers_serves_with_its_peers() {
+    let dir = workspace("no-workers");
+    let cluster = three_voters(&dir);
+    for config in &cluster.configs[..2] {
+        let mut text = std::fs::read_to_string(config).expect("read config");
+        text.push_str("\n[runtime]\nworker_threads = 0\n");
+        std::fs::write(config, text).expect("write config");
+    }
+    for config in &cluster.configs {
+        assert_eq!(run(config, &["init"]).code, Some(0));
+    }
+    let running: Vec<Running> = cluster
+        .configs
+        .iter()
+        .map(|c| start_with(c, &[("TOKIO_WORKER_THREADS", "2")]))
+        .collect();
+    for node in &running {
+        assert!(
+            node.waits_to_say("voters submittable=2 of 2"),
+            "{}",
+            node.said()
+        );
+    }
+    let workers = |node: &Running| -> usize {
+        std::fs::read_dir(format!("/proc/{}/task", node.child.id()))
+            .expect("the daemon's threads")
+            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+            .filter(|name| name.trim() == "tokio-rt-worker")
+            .count()
+    };
+    assert_eq!(workers(&running[0]), 0);
+    assert_eq!(workers(&running[1]), 0);
+    assert_eq!(workers(&running[2]), 2);
+}
+
 // ---------------------------------------------------------------------
 // Subprocess death under the oracles (task-j05 step 6).
 // ---------------------------------------------------------------------

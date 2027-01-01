@@ -1925,6 +1925,22 @@ fn server_config(
     Ok(server_config)
 }
 
+/// An endpoint whose connection IDs are eight random bytes.
+///
+/// Five of the eight bytes of quinn's default are a hash of the other
+/// three, so that it can tell a foreign packet at once. Only 24 bits are
+/// then random, and a Retry names the ID an attempt comes back under
+/// without looking whether a connection holds it (`retry` in quinn-proto
+/// 0.11.19). An attempt that came back under a held ID was handed to that
+/// connection, which can't read it, so nobody answered it and it failed at
+/// its handshake timeout. With a few hundred connections open, that was
+/// one attempt in several thousand.
+fn endpoint_config() -> quinn::EndpointConfig {
+    let mut config = quinn::EndpointConfig::default();
+    config.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(8)));
+    config
+}
+
 /// A client configuration offering `alpn` and presenting `chain`.
 fn client_config(
     provider: &Arc<rustls::crypto::CryptoProvider>,
@@ -2039,12 +2055,8 @@ impl Transport {
             crate::udp::size(&socket, limits.udp_receive_buffer, limits.udp_send_buffer);
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TransportError::Tls("no async runtime for the endpoint".into()))?;
-        let mut endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(server_config),
-            socket,
-            runtime,
-        )?;
+        let mut endpoint =
+            quinn::Endpoint::new(endpoint_config(), Some(server_config), socket, runtime)?;
         // A fallback only: every dial here names its configuration
         // (`Dialer::connect`), so a renewal need not replace this one.
         let mut default_client = quinn::ClientConfig::new(client_tls[1].clone());

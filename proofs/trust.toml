@@ -442,6 +442,7 @@ kind = "precondition"
 why = "each asks that the set of commands learned fast is one the standard library made, which it is from `with_mode` on; to commit, the invariants of the table and of each vote set too, which `new` establishes and the private fields keep, and that the question whether a command may commit can be asked of any, which a closure that does not panic can answer"
 
 [trust.requires]
+"Learner::has_learned" = "are_sets(votes@)"
 "Learner::commit_learned" = "old(self).inv(), old(table).inv(), are_sets(votes@)"
 "Learner::commit_learned_where" = "old(self).inv(), old(table).inv(), are_sets(votes@), forall|c: CommandId| #[trigger] eligible.requires((&c,))"
 "Learner::set_mode" = "old(self).inv()"
