@@ -546,6 +546,9 @@ pub struct Opened {
     /// The most positions a segment of executed history holds
     /// (`limits.history_segment_positions`).
     history_segment_positions: u64,
+    /// Whether the history's segments on disk are left as they are
+    /// ([`Opened::leaving_segments`]).
+    leaves_segments: bool,
     /// An authorized replacement's adoption, still to be made durable.
     adoption: Option<Adoption>,
     /// How the projection's generation is opened, for a reinstall
@@ -884,6 +887,7 @@ pub fn open_storage_with(
             .limits
             .history_segment_positions
             .unwrap_or(coord_storage::history::SEGMENT_POSITIONS),
+        leaves_segments: false,
         adoption,
         options: OpenOptions {
             cache_bytes: config.state.cache_bytes,
@@ -893,6 +897,16 @@ pub fn open_storage_with(
 }
 
 impl Opened {
+    /// For a command that only reads the store, such as a backup: the
+    /// history's segments on disk are neither removed nor written. They may
+    /// be a stopped node's that this one is a copy of.
+    pub fn leaving_segments(self) -> Self {
+        Opened {
+            leaves_segments: true,
+            ..self
+        }
+    }
+
     /// Attach the projection to the journal.
     ///
     /// This is where the two frontiers are checked against each other
@@ -933,6 +947,7 @@ impl Opened {
             boot,
             checkpoint_root,
             history_segment_positions,
+            leaves_segments,
             adoption,
             options,
             mut phases,
@@ -991,6 +1006,11 @@ impl Opened {
                 reason: format!("the local checkpoint directory could not be opened: {e}"),
             })?
             .cutting_history_at(history_segment_positions);
+        let checkpoints = if leaves_segments {
+            checkpoints.leaving_segments()
+        } else {
+            checkpoints
+        };
         let baseline = store
             .recovery_baseline(domain_id)
             .map_err(|e| StoreError::Refused {

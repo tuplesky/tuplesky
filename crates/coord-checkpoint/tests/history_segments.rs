@@ -118,6 +118,14 @@ impl Node {
     /// Start it: `coordd`'s order, the journal and then the projection,
     /// attached at the baseline the journal selects.
     fn start(&mut self) -> Result<Boot, BaselineError> {
+        self.start_over(|images| images)
+    }
+
+    /// [`Self::start`], over its checkpoints `as_` that leaves them.
+    fn start_over(
+        &mut self,
+        as_: impl FnOnce(LocalCheckpointStore) -> LocalCheckpointStore,
+    ) -> Result<Boot, BaselineError> {
         self.boots += 1;
         let boot = BootId(u128::from(self.boots).to_be_bytes());
         let identity = JournalIdentity {
@@ -144,6 +152,7 @@ impl Node {
         let images = LocalCheckpointStore::open(&self.dir.path().join("checkpoints"))
             .unwrap()
             .cutting_history_at(POSITIONS);
+        let images = as_(images);
         attach_at_baseline(&mut store, &images, A, ShardId::new(0).unwrap(), engine)?;
         Ok(Boot {
             domain: JournaledDomain::new(store, A, ballot()).unwrap(),
@@ -399,6 +408,43 @@ fn a_boot_clears_away_the_segments_no_image_names() {
     assert!(!stray.exists() && !pending.exists());
     drop(boot);
     node.start().unwrap().check(9);
+}
+
+/// A boot to be read, a backup's, leaves every file as it is: they may be
+/// those of a node that this one is a copy of. What its replay cuts it keeps
+/// to itself, and reads that before a file of the same name.
+#[test]
+fn a_boot_to_be_read_changes_no_file() {
+    let mut node = Node::new();
+    let mut boot = node.start().unwrap();
+    boot.execute(1..=5);
+    assert_eq!(boot.write_segments(), 1);
+    boot.publish();
+    boot.execute(6..=9);
+    assert_eq!(boot.write_segments(), 1);
+    boot.execute(10..=30);
+    drop(boot);
+    let named = node.segments();
+    assert_eq!(named.len(), 2);
+    std::fs::write(&named[1], b"another's, of this name").unwrap();
+    std::fs::write(named[0].with_file_name("no image names it"), b"").unwrap();
+    let files = |node: &Node| -> Vec<(PathBuf, Vec<u8>)> {
+        let all = node.segments().into_iter();
+        all.map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect()
+    };
+    let before = files(&node);
+    let boot = node
+        .start_over(LocalCheckpointStore::leaving_segments)
+        .unwrap();
+    boot.check(30);
+    assert!(
+        boot.in_memory() <= 2 * 2 * POSITIONS as usize,
+        "the replay cut no segment"
+    );
+    drop(boot);
+    assert_eq!(files(&node), before);
+    node.start().unwrap().check(30);
 }
 
 /// A boot with no image, or a long way past it, writes the segments as it

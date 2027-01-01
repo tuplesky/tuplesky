@@ -46,7 +46,9 @@ use std::time::{Duration, Instant};
 
 use coord_journal_api::frontier::{CheckpointPointerV1, LOCAL_CHECKPOINT_FORMAT_V1};
 use coord_journal_api::record::RecordOrigin;
-use coord_storage::history::{HistoryImageV1, SEGMENT_POSITIONS, SegmentFiles, SegmentStore};
+use coord_storage::history::{
+    HistoryImageV1, MemorySegments, SEGMENT_POSITIONS, SegmentFiles, SegmentStore,
+};
 use coord_types::identity::{Digest32, HashDomain};
 use coord_types::ids::{ClusterId, DomainId, ReplicaId};
 
@@ -334,6 +336,9 @@ pub struct LocalCheckpointStore {
     fs: Arc<dyn ImageFs>,
     /// The most positions a segment of executed history holds.
     segment_positions: u64,
+    /// Whether the segments on disk are left as they are
+    /// ([`LocalCheckpointStore::leaving_segments`]).
+    leaves_segments: bool,
 }
 
 impl LocalCheckpointStore {
@@ -350,6 +355,7 @@ impl LocalCheckpointStore {
             root: root.to_path_buf(),
             fs,
             segment_positions: SEGMENT_POSITIONS,
+            leaves_segments: false,
         })
     }
 
@@ -358,6 +364,18 @@ impl LocalCheckpointStore {
     pub fn cutting_history_at(self, positions: u64) -> Self {
         LocalCheckpointStore {
             segment_positions: positions,
+            ..self
+        }
+    }
+
+    /// With the segments on disk only read, for a domain that is attached to
+    /// be read and publishes no image: a backup's. None is removed or written
+    /// over, and those its replay cuts stay in memory, which the journal above
+    /// the image bounds. So a copy of a node that names the node's own
+    /// checkpoints can be backed up without harm to the node.
+    pub fn leaving_segments(self) -> Self {
+        LocalCheckpointStore {
+            leaves_segments: true,
             ..self
         }
     }
@@ -720,11 +738,15 @@ impl LocalCheckpointStore {
             dir,
             _held: held,
         };
-        Ok(SegmentStore::cut_at(
-            Arc::new(files),
-            mark,
-            self.segment_positions,
-        ))
+        let files: Arc<dyn SegmentFiles> = if self.leaves_segments {
+            Arc::new(SegmentsLeft {
+                files,
+                own: MemorySegments::default(),
+            })
+        } else {
+            Arc::new(files)
+        };
+        Ok(SegmentStore::cut_at(files, mark, self.segment_positions))
     }
 
     /// Image identities present on disk, for diagnostics.
@@ -793,6 +815,51 @@ impl SegmentFiles for SegmentDir {
 
     fn remove(&self, name: &str) -> io::Result<()> {
         self.fs.remove_file(&self.dir.join(name))
+    }
+}
+
+/// A directory of segments that is left as it is, and what a replay over it
+/// cut, in memory ([`LocalCheckpointStore::leaving_segments`]).
+#[derive(Debug)]
+struct SegmentsLeft {
+    files: SegmentDir,
+    /// Read before a file of the same name, which another cut may have left.
+    own: MemorySegments,
+}
+
+impl SegmentFiles for SegmentsLeft {
+    fn store(&self, name: &str, bytes: &[u8], over: Duration) -> io::Result<()> {
+        self.own.store(name, bytes, over)
+    }
+
+    fn len(&self, name: &str) -> io::Result<u64> {
+        match self.own.len(name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.files.len(name),
+            own => own,
+        }
+    }
+
+    fn read(&self, name: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        match self.own.read(name, offset, len) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.files.read(name, offset, len),
+            own => own,
+        }
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        let mut names = self.files.list()?;
+        names.extend(self.own.list()?);
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    /// Of its own alone: a file stays, whoever no longer names it.
+    fn remove(&self, name: &str) -> io::Result<()> {
+        match self.own.remove(name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            own => own,
+        }
     }
 }
 
