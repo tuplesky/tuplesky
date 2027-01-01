@@ -3,25 +3,29 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
-
-
 ## After alpha.2: a domain can decide by frame
 
 A new feature, `frame-log`, has the leader decide whole frames of commands and
 not each command by itself ([TIP-0003](../tip-0003-perf2.md)). A write costs
-less CPU and less disk on every voter. It is off unless you turn it on, in new
-domains too.
+less CPU and less disk on every voter. A domain that `coord-harness` provisions
+now has it from its first election on. One that is running has it only once you
+turn it on.
 
 - **Turning it on.** Once every voter runs this build and holds
   `answer-on-release` and `batched-round` (a domain that `coord-harness`
   provisioned has both from its start), ask the leader:
   `coordctl feature --socket "$sock" activate frame-log`. No restart is needed.
   The domain has one more election.
+- **The fastest build has a profile of itself under load.** A release's `coordd`
+  is built so ([releases.md](releases.md)), and `scripts/build/pgo.sh OUT` does it
+  from the sources. With it, five voters did 1.03 to 1.15 times etcd's operations
+  with 120 writers, on four CPU models and all with TLS. A plain build did 0.95
+  to 1.13 times ([the readings](../tip-0003-f6-notes.md)).
 - **Seeing it.** Every voter logs `this voter decides by frame from ballot ...`,
   and `coordctl feature --socket "$sock" status` shows who holds it.
 - **There is no way back.** Once a voter has prepared for it, no build without
   the feature opens its store. Take a backup first: restored under a new
-  cluster identity, it starts without the feature.
+  cluster identity, it has the features that its new genesis names.
 - **Any feature is now activated only after every voter has answered its own
   prepare.** Before, a voter that had prepared an earlier feature was counted
   for a later one before it had written the marker that keeps an older build
@@ -56,36 +60,6 @@ send to it, though both were up (task-d204).
   for longer is this fault.
 - **What to do on alpha.2.** Restart either of the two voters. Otherwise it
   lasts until their connection is replaced, 12 hours at most.
-
-## After alpha.2: a domain can decide by frame
-
-A new feature, `frame-log`, has the leader decide whole frames of commands and
-not each command by itself ([TIP-0003](../tip-0003-perf2.md)). A write costs
-less CPU and less disk on every voter. A domain that `coord-harness` provisions
-now has it from its first election on. One that is running has it only once you
-turn it on.
-
-- **Turning it on.** Once every voter runs this build and holds
-  `answer-on-release` and `batched-round` (a domain that `coord-harness`
-  provisioned has both from its start), ask the leader:
-  `coordctl feature --socket "$sock" activate frame-log`. No restart is needed.
-  The domain has one more election.
-- **Build with a profile for the best speed.** `scripts/build/pgo.sh OUT` builds
-  `coordd` with a profile of itself under load. With it, five voters did 1.03 to
-  1.15 times etcd's operations with 120 writers, on four CPU models and all with
-  TLS. A plain build did 0.95 to 1.13 times
-  ([the readings](../tip-0003-f6-notes.md)).
-- **Seeing it.** Every voter logs `this voter decides by frame from ballot ...`,
-  and `coordctl feature --socket "$sock" status` shows who holds it.
-- **There is no way back.** Once a voter has prepared for it, no build without
-  the feature opens its store. Take a backup first: restored under a new
-  cluster identity, it has the features that its new genesis names.
-- **Any feature is now activated only after every voter has answered its own
-  prepare.** Before, a voter that had prepared an earlier feature was counted
-  for a later one before it had written the marker that keeps an older build
-  off its store.
-
-
 
 ## After alpha.2: losing the voter furthest ahead no longer stops elections
 
@@ -261,7 +235,6 @@ something that reads the projection asks. It was 32 and 5.
 - **The old hold:** `projection_commit_records = 32` and
   `projection_commit_ms = 5` in `[journal]`.
 
-
 ## After alpha.2: a connection attempt no longer goes unanswered now and then
 
 With a few hundred connections open, one attempt in several thousand got no
@@ -285,25 +258,6 @@ the timers on the main thread, between the domain loop's passes.
 - **Going back to an earlier build:** take the setting out first. That build
   refuses the configuration.
 - **The default is unchanged:** a worker a core, or `TOKIO_WORKER_THREADS`.
-
-
-
-## After alpha.2: a few lost packets no longer slow a domain
-
-A link between nodes keeps a congestion window of at least 64 KiB when
-packets are lost (task-d203). With round trips of 40 ms, 1% loss and
-ballots decided by frame, 99 of 100 puts took up to 390 ms, and now take
-130.
-
-- **When to raise it.** Where packets are lost and a link has more than
-  64 KiB to send in a round trip: 470 KB/s at 140 ms. Set
-  `COORDD_WINDOW_FLOOR=<bytes>` on every node, 262144 for that link. The
-  most is 4194304.
-- **When to lower it.** Where a node's uplink carries less than 10 Mbit/s for
-  each link that shares it. Every connection has a floor of its own, and a
-  leader of five voters sends to four, so that begins at 40 Mbit/s there.
-  Floors that come to more than the path and its queue hold make it drop
-  packets. 0 is no floor, as in alpha.2.
 
 ## After alpha.2: a voter that cannot catch up is marked for replacement
 

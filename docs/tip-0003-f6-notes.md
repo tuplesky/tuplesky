@@ -11,7 +11,9 @@ F6's build is F1 to F5 with the performance work that was read beside them
 [task-d199](archive/tuplesky-alpha-prs-plan.md#task-d199) (the lab),
 [task-d200](archive/tuplesky-alpha-prs-plan.md#task-d200) (journal and projection) and
 [task-d201](archive/tuplesky-alpha-prs-plan.md#task-d201) (executed history).
-[Task-d202](archive/tuplesky-alpha-prs-plan.md#task-d202) turns the feature on.
+[Task-d202](archive/tuplesky-alpha-prs-plan.md#task-d202) turns the feature on, and
+[task-d205](archive/tuplesky-alpha-prs-plan.md#task-d205) has releases ship the build with a
+profile.
 
 ## The milestone's reading
 
