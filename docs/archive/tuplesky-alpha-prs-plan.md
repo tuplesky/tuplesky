@@ -2891,15 +2891,15 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** Benchmarks, workflows and documentation. No change to what a voter runs.
 
-<a id="task-d205"></a>
-### task-d205: TIP-0003 F6: releases ship programs built with a profile, and an image
+<a id="task-d206"></a>
+### task-d206: TIP-0003 F6: releases ship programs built with a profile, and an image
 
 **Prerequisites:** task-d199.  
 **Design:** Section 22.3 (no change).
 
 **Why.** The comparison with etcd is of a `coordd` built with a profile of itself. Two releases shipped sources alone, and the usual command builds a slower one.
 
-**Implement.** The release workflow builds `coordd` with a profile and `coordctl` for x86_64 and aarch64, each on a runner of its kind. It packs them with the licences, makes one container image of the same programs for both, and attaches the archives, the profiles and their digests to the release. What can be done again comes before what can't: the builds, the image, the tag, the release. A dry run does all but publish, from a commit of any branch.
+**Implement.** The release workflow builds `coordd` with a profile and `coordctl` for x86_64 and aarch64, each on a runner of its kind. It packs them with the licences, makes one container image of the same programs for both, and attaches the archives, the profiles and their digests to the release. What can be done again comes before what can't: the builds, the image, the tag, the release. A release's text is what the release notes did not say at the release before. A dry run does all but publish, from a commit of any branch.
 
 **Acceptance:** A dry run passes on both architectures. In it each packed `coordd` serves a short load as five voters without a failed operation, the programs need no newer glibc than 2.34, and both start in the image as a user that isn't root.
 

@@ -7,7 +7,7 @@ newest entry comes first.
 
 alpha.1 and alpha.2 shipped sources alone. From the next release on there are
 archives with `coordd` and `coordctl` for Linux on x86_64 and arm64, and an
-image with the same programs (task-d205, [releases.md](releases.md)).
+image with the same programs (task-d206, [releases.md](releases.md)).
 
 - **`coordd` is built with a profile of itself under load,** which is the faster
   build and the one measured against etcd.

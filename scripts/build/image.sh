@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Make a release's container image from its archives (task-d205).
+# Make a release's container image from its archives (task-d206).
 #
 #   scripts/build/image.sh ARCHIVES_DIR VERSION COMMIT [BUILDX_ARGUMENT...]
 #

@@ -1,4 +1,4 @@
-# A release's container image (task-d205): the programs of its archives, and
+# A release's container image (task-d206): the programs of its archives, and
 # beneath them glibc, libgcc and the CA certificates. No shell, no package
 # manager, and not root.
 #
