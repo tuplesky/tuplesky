@@ -1017,3 +1017,51 @@ fn a_decided_nothings_result_digest_is_one_constant() {
         );
     }
 }
+
+/// What the Kine edge does about a client that is refused for good, against
+/// the code's own window (spec/tla's ClientWindow finds the history).
+///
+/// No outage is needed. One slow request holds the acknowledged prefix while
+/// the client's others go on. Once it has sent more of them than a window
+/// and one retirement, it is refused whatever it acknowledges, since a
+/// refusal moves nothing. Another instance of the session has a floor of its
+/// own, so it is admitted.
+#[test]
+fn a_client_refused_for_good_goes_on_as_another_instance() {
+    for (others, locked) in [(1086u64, false), (1087, true)] {
+        let mut d = Domain::new(ModelEngine::new());
+        d.activate_session(retry::DEFAULT_WINDOW);
+        let request = put(b"k", b"v");
+        // Sequence 1 is slow. The others have nothing to acknowledge.
+        for seq in 2..=1 + others {
+            d.submit_acking(seq, &request, 0);
+        }
+        assert_eq!(d.submit_acking(1, &request, 0).0, Admission::New);
+        // The client has an answer to everything it sent, and says so.
+        let mut next = 2 + others;
+        let mut refused = 0;
+        while refused < 200 && d.submit_acking(next, &request, next - 1).0 != Admission::New {
+            next += 1;
+            refused += 1;
+        }
+        assert_eq!(refused, if locked { 200 } else { 0 }, "{others} others");
+        if !locked {
+            continue;
+        }
+
+        let renewed = RetryKey {
+            client_instance_id: ClientInstanceId([0xc2; 16]),
+            ..key(1)
+        };
+        let first = RetryBinding {
+            retires: None,
+            retry_key: renewed,
+            command_id: CommandId::derive(&renewed, &request).unwrap(),
+        };
+        let gated = d.worker.reader().snapshot().unwrap();
+        assert_eq!(
+            retry::admit(gated.view(), &first, |_| Ok(true)).unwrap(),
+            Admission::New
+        );
+    }
+}
