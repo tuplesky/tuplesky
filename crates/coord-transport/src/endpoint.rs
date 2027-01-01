@@ -1916,7 +1916,7 @@ fn server_config(
     // limits (credit can only be raised once advertised); the lane
     // declared in `Hello` raises them to its own.
     let floor =
-        lane::transport_config(&accepted_limits(limits), limits).map_err(TransportError::Tls)?;
+        lane::transport_config(&accepted_limits(limits), limits, 0).map_err(TransportError::Tls)?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
     server_config
         .transport_config(floor)
@@ -2019,8 +2019,10 @@ impl Transport {
             &local.key,
             &limits,
         )?;
+        // Whoever this endpoint dials serves: it is no client.
         let lane_config = |i: usize| {
-            lane::transport_config(&limits.lanes[i], &limits).map_err(TransportError::Tls)
+            let floor = lane::window_floor(Lane::ALL[i], PeerRole::Voter, &limits);
+            lane::transport_config(&limits.lanes[i], &limits, floor).map_err(TransportError::Tls)
         };
         let lane_transport: [Arc<quinn::TransportConfig>; 4] = [
             lane_config(0)?,
@@ -3619,6 +3621,8 @@ async fn negotiate_incoming(
     // (#312 finding 4).
     if unbound.is_none() {
         lane::apply_to_connection(conn, &shared.limits.lanes[lane.index()]);
+        let floor = lane::window_floor(lane, bound.role, &shared.limits);
+        lane::set_window_floor(conn.congestion_state(), floor);
     }
     // The `HelloAck` is written within the same wait: a caller that grants
     // the control stream no credit would otherwise hold its place past the
