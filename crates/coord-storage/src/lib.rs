@@ -110,6 +110,7 @@
         feature = "negative-control-late-completion-after-reconcile",
         feature = "negative-control-pointer-before-durable-stamp",
         feature = "negative-control-skip-replay-validation",
+        feature = "negative-control-forget-an-images-segments",
     )
 ))]
 compile_error!("negative-control features are for tests only; a release build refuses them");
@@ -119,6 +120,7 @@ pub mod authorizations;
 pub mod codecs;
 pub mod compaction;
 pub mod cut;
+pub mod history;
 pub mod intake;
 pub mod journaled;
 pub mod kv_index;

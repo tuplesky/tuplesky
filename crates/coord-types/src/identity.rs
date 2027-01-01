@@ -116,6 +116,9 @@ pub enum HashDomain {
     DecidedNothing,
     /// Chain digest of a domain's frame log at a position (TIP-0003, rule 1).
     FrameLog,
+    /// Digest of a block, or of the index, of a segment of executed
+    /// history (task-d117).
+    HistorySegment,
 }
 
 /// What BLAKE3 makes of each of [`HashDomain::context`]'s strings.
@@ -185,6 +188,8 @@ mod keys {
         hex(b"b7a094a01c353324fe692458c8a3e25b22797611d9c8cea221a53445c7cf2edd");
     pub(super) static FRAME_LOG: ContextKey =
         hex(b"05752a36024d73685e6f88b26c1c284dc7b3a650762265f2baecda598b41ab03");
+    pub(super) static HISTORY_SEGMENT: ContextKey =
+        hex(b"27110fabea9280fa6163438b4ba0e12e13a8a45b80ae394bbf5db6ff2ca05df7");
 }
 
 impl HashDomain {
@@ -220,6 +225,7 @@ impl HashDomain {
             HashDomain::ConfigurationCatalog => "tuplesky coord.v1 2026-09 configuration-catalog",
             HashDomain::DecidedNothing => "tuplesky coord.v1 2026-11 decided-nothing",
             HashDomain::FrameLog => "tuplesky coord.v1 2026-12 frame-log",
+            HashDomain::HistorySegment => "tuplesky coord.v1 2026-12 history-segment",
         }
     }
 
@@ -250,6 +256,7 @@ impl HashDomain {
             HashDomain::ConfigurationCatalog => &keys::CONFIGURATION_CATALOG,
             HashDomain::DecidedNothing => &keys::DECIDED_NOTHING,
             HashDomain::FrameLog => &keys::FRAME_LOG,
+            HashDomain::HistorySegment => &keys::HISTORY_SEGMENT,
         }
     }
 
@@ -453,6 +460,7 @@ mod tests {
             ConfigurationCatalog,
             DecidedNothing,
             FrameLog,
+            HistorySegment,
         ];
         for domain in all {
             let mut hasher = blake3::Hasher::new_derive_key(domain.context());

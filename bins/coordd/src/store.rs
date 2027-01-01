@@ -543,6 +543,12 @@ pub struct Opened {
     boot: BootId,
     /// Where this node's local recovery checkpoints are published.
     checkpoint_root: PathBuf,
+    /// The most positions a segment of executed history holds
+    /// (`limits.history_segment_positions`).
+    history_segment_positions: u64,
+    /// Whether the history's segments on disk are left as they are
+    /// ([`Opened::leaving_segments`]).
+    leaves_segments: bool,
     /// An authorized replacement's adoption, still to be made durable.
     adoption: Option<Adoption>,
     /// How the projection's generation is opened, for a reinstall
@@ -877,6 +883,11 @@ pub fn open_storage_with(
         replica,
         boot,
         checkpoint_root,
+        history_segment_positions: config
+            .limits
+            .history_segment_positions
+            .unwrap_or(coord_storage::history::SEGMENT_POSITIONS),
+        leaves_segments: false,
         adoption,
         options: OpenOptions {
             cache_bytes: config.state.cache_bytes,
@@ -886,6 +897,16 @@ pub fn open_storage_with(
 }
 
 impl Opened {
+    /// For a command that only reads the store, such as a backup: the
+    /// history's segments on disk are neither removed nor written. They may
+    /// be a stopped node's that this one is a copy of.
+    pub fn leaving_segments(self) -> Self {
+        Opened {
+            leaves_segments: true,
+            ..self
+        }
+    }
+
     /// Attach the projection to the journal.
     ///
     /// This is where the two frontiers are checked against each other
@@ -925,6 +946,8 @@ impl Opened {
             replica,
             boot,
             checkpoint_root,
+            history_segment_positions,
+            leaves_segments,
             adoption,
             options,
             mut phases,
@@ -977,13 +1000,17 @@ impl Opened {
         // image that no longer loads has to stop the node here rather than
         // when a recovery needs it.
         let reading = std::time::Instant::now();
-        let checkpoints =
-            coord_checkpoint::LocalCheckpointStore::open(&checkpoint_root).map_err(|e| {
-                StoreError::Refused {
-                    root: show(&checkpoint_root),
-                    reason: format!("the local checkpoint directory could not be opened: {e}"),
-                }
-            })?;
+        let checkpoints = coord_checkpoint::LocalCheckpointStore::open(&checkpoint_root)
+            .map_err(|e| StoreError::Refused {
+                root: show(&checkpoint_root),
+                reason: format!("the local checkpoint directory could not be opened: {e}"),
+            })?
+            .cutting_history_at(history_segment_positions);
+        let checkpoints = if leaves_segments {
+            checkpoints.leaving_segments()
+        } else {
+            checkpoints
+        };
         let baseline = store
             .recovery_baseline(domain_id)
             .map_err(|e| StoreError::Refused {
@@ -1000,12 +1027,23 @@ impl Opened {
         let represented = baseline.map_or(LocalJournalSeq::ZERO, |pointer| pointer.represented);
         // The recovery map at `C` (task-d117, step 2): the image's protocol
         // rows and pending payloads, which the attach lays `(C, J]` over.
+        // Executed history lies over the segments it names, in a directory
+        // beside the images (step 4): one missing or damaged stops the
+        // node here, since its rows are in no journal.
+        let unread = |e: String| StoreError::Refused {
+            root: show(&checkpoint_root),
+            reason: format!("the local image's recovery rows could not be read: {e}"),
+        };
+        let segments = checkpoints
+            .segments(store.identity(), domain_id)
+            .map_err(|e| unread(e.to_string()))?;
         let recovery = match &image {
-            Some(image) => image.recovery_image().map_err(|e| StoreError::Refused {
-                root: show(&checkpoint_root),
-                reason: format!("the local image's recovery rows could not be read: {e}"),
-            })?,
-            None => coord_storage::journaled::RecoveryImage::initial(),
+            Some(image) => image
+                .recovery_image(Some(segments))
+                .map_err(|e| unread(e.to_string()))?,
+            None => coord_storage::journaled::RecoveryImage::initial()
+                .keep_history_in(segments, &Default::default())
+                .map_err(|e| unread(format!("{e:?}")))?,
         };
         if recovery.represented() != represented {
             return Err(StoreError::Refused {

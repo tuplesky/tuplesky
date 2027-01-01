@@ -885,10 +885,26 @@ fn the_journaled_stores_open_builds_the_key_index_from_the_projection() {
 /// outcomes. When `materialize_inline` is false the projection is left
 /// behind and the pipeline is reopened, which replays `(M, J]`.
 fn run_workload(materialize_inline: bool) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
-    workload_store(materialize_inline)
-        .projection(A)
-        .unwrap()
-        .durable_rows()
+    let store = workload_store(materialize_inline);
+    let mut rows = store.projection(A).unwrap().durable_rows();
+    rows.extend(event_rows(&store));
+    rows
+}
+
+/// The event rows of `A`, which the store keeps in its log and reads through
+/// its views (task-d117, step 4). This workload compacts nothing, so the
+/// projection has none.
+fn event_rows(store: &JournaledStore<ModelJournal, ModelEngine>) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
+    let events = coord_store_api::registry::Collection::EventsV1.id();
+    let all = coord_store_api::engine::ScanRequest::all(1000, 1 << 24);
+    let projection = store.reader(A).unwrap().projection_snapshot().unwrap();
+    let there = projection.view().scan_page(events, &all).unwrap();
+    assert!(there.rows.is_empty(), "an event row in the projection");
+    let view = store.reader(A).unwrap().snapshot().unwrap();
+    let page = view.view().scan_page(events, &all).unwrap();
+    assert!(page.exhausted);
+    let rows = page.rows.into_iter();
+    rows.map(|row| (events.0, row.key, row.value)).collect()
 }
 
 /// [`run_workload`]'s store, reopened and attached after the boot ends.
@@ -1144,11 +1160,14 @@ fn regrouped(journal: &mut ModelJournal, prefix: usize, forms: &[Form]) {
 /// its sequence and digest, and the tails' coverage, which is that sequence
 /// (task-d116): those differ between the two forms, and nothing else
 /// may.
-fn rows_but_the_stamp(engine: &ModelEngine) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
+fn rows_but_the_stamp(
+    store: &JournaledStore<ModelJournal, ModelEngine>,
+) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
     let meta = coord_store_api::registry::Collection::MetaV1.id().0;
-    engine
-        .durable_rows()
+    let projection = store.projection(A).unwrap().durable_rows();
+    projection
         .into_iter()
+        .chain(event_rows(store))
         .filter(|(c, k, _)| {
             !(*c == meta
                 && (k.as_slice() == coord_store_api::registry::meta_fields::APPLIED_STAMP
@@ -1205,7 +1224,7 @@ fn replay_and_continue(
 fn a_journal_of_grouped_outcomes_replays_to_the_state_of_per_command_records() {
     let (journal, engine, _) = outcomes_unmaterialized();
     let reference = replay_and_continue(journal, engine);
-    let expected = rows_but_the_stamp(reference.projection(A).unwrap());
+    let expected = rows_but_the_stamp(&reference);
     assert!(
         expected
             .iter()
@@ -1232,11 +1251,7 @@ fn a_journal_of_grouped_outcomes_replays_to_the_state_of_per_command_records() {
             "{forms:?}: a record a form"
         );
         let store = replay_and_continue(journal, engine);
-        assert_eq!(
-            rows_but_the_stamp(store.projection(A).unwrap()),
-            expected,
-            "{forms:?}"
-        );
+        assert_eq!(rows_but_the_stamp(&store), expected, "{forms:?}");
     }
 }
 
@@ -1274,7 +1289,7 @@ fn a_stream_of_formats_one_two_one_opens_and_opens_again() {
     let (journal, engine, _) = outcomes_unmaterialized();
     let (j, mut e) = replay_and_continue(journal, engine).into_parts();
     let reference = reopen(j, e.pop().unwrap().1);
-    let expected = rows_but_the_stamp(reference.projection(A).unwrap());
+    let expected = rows_but_the_stamp(&reference);
     for forms in [
         &[Form::Group(4)][..],
         &[Form::Single, Form::Group(2), Form::Single],
@@ -1295,18 +1310,10 @@ fn a_stream_of_formats_one_two_one_opens_and_opens_again() {
             "{formats:?}: this build writes 1"
         );
         let again = reopen(j, e.pop().unwrap().1);
-        assert_eq!(
-            rows_but_the_stamp(again.projection(A).unwrap()),
-            expected,
-            "{forms:?}"
-        );
+        assert_eq!(rows_but_the_stamp(&again), expected, "{forms:?}");
         let (j, mut e) = again.into_parts();
         let third = reopen(j, e.pop().unwrap().1);
-        assert_eq!(
-            rows_but_the_stamp(third.projection(A).unwrap()),
-            expected,
-            "{forms:?}"
-        );
+        assert_eq!(rows_but_the_stamp(&third), expected, "{forms:?}");
     }
 }
 
@@ -2757,6 +2764,25 @@ fn a_restored_retry_window_is_the_map_at_the_initial_stamp() {
     assert_eq!(read(&next, b"restored-2"), Some(b"two".to_vec()));
 }
 
+/// Every row of a recovery map: its collection, key and value.
+fn map_rows(
+    map: &coord_storage::recovery_map::RecoveryMap,
+) -> Vec<(coord_core::effect::CollectionId, Vec<u8>, Vec<u8>)> {
+    let mut rows = Vec::new();
+    for collection in coord_storage::recovery_map::diverted_collections() {
+        let page = map
+            .scan_page(
+                collection.id(),
+                &coord_store_api::ScanRequest::all(10_000, 1 << 24),
+            )
+            .unwrap();
+        assert!(page.exhausted);
+        let id = collection.id();
+        rows.extend(page.rows.into_iter().map(|row| (id, row.key, row.value)));
+    }
+    rows
+}
+
 /// Each key's tails in the recovery map (task-d116; design Section 17.18,
 /// point 2), across attaches: kept by the lowering and carried by the
 /// local image, rebuilt from `decided_v1` only when the image has none (an
@@ -2821,7 +2847,7 @@ fn each_keys_tails_are_rebuilt_at_attach_only_when_the_image_does_not_keep_them(
         let held: BTreeMap<Vec<u8>, Vec<u8>> = tails::kept_rows(map)
             .map(|(k, v)| (k.to_vec(), v.to_vec()))
             .collect();
-        assert_eq!(&held, tails::Fold::of_view(projection).unwrap().rows());
+        assert_eq!(&held, tails::Fold::of_view(gated.view()).unwrap().rows());
         let row = map
             .row(
                 coord_store_api::registry::Collection::ProtocolV1.id(),
@@ -2876,11 +2902,9 @@ fn each_keys_tails_are_rebuilt_at_attach_only_when_the_image_does_not_keep_them(
     let alpha = RecoveryImage {
         map: RecoveryMap::from_rows(
             image.map.stamp(),
-            image
-                .map
-                .rows()
-                .filter(|(_, key, _)| !tails::in_region(key))
-                .map(|(c, k, v)| (c, k.to_vec(), v.to_vec())),
+            map_rows(&image.map)
+                .into_iter()
+                .filter(|(_, key, _)| !tails::in_region(key)),
         )
         .unwrap(),
         ..image.clone()
@@ -2956,12 +2980,14 @@ fn each_keys_tails_are_rebuilt_at_attach_only_when_the_image_does_not_keep_them(
     let older = RecoveryImage {
         map: RecoveryMap::from_rows(
             fourth.map.stamp(),
-            fourth
-                .map
-                .rows()
+            map_rows(&fourth.map)
+                .into_iter()
                 .filter(|(_, key, _)| !tails::in_region(key))
-                .chain(third.map.rows().filter(|(_, key, _)| tails::in_region(key)))
-                .map(|(c, k, v)| (c, k.to_vec(), v.to_vec())),
+                .chain(
+                    map_rows(&third.map)
+                        .into_iter()
+                        .filter(|(_, key, _)| tails::in_region(key)),
+                ),
         )
         .unwrap(),
         ..fourth.clone()

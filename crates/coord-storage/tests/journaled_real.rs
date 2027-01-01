@@ -127,8 +127,8 @@ fn rows<E: coord_store_api::engine::LocalEngine>(
     store: &JournaledStore<RaftEngineJournal, E>,
     domain: DomainId,
 ) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
-    // The protocol rows and pending payloads from the recovery map
-    // (task-d117, step 2).
+    // The protocol rows, pending payloads and executed history from the
+    // recovery map (task-d117, steps 2 and 4).
     let gated = store.reader(domain).unwrap().recovery_snapshot().unwrap();
     let mut out = Vec::new();
     for collection in Collection::ALL {
@@ -172,7 +172,7 @@ fn attached_rows<E: coord_store_api::engine::LocalEngine>(
         coord_storage::tails::kept(map, projection).unwrap(),
         "an attach leaves each key's tails kept"
     );
-    let fold = coord_storage::tails::Fold::of_view(projection).unwrap();
+    let fold = coord_storage::tails::Fold::of_view(gated.view()).unwrap();
     let held: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = coord_storage::tails::kept_rows(map)
         .map(|(k, v)| (k.to_vec(), v.to_vec()))
         .collect();

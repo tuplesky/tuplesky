@@ -33,7 +33,8 @@ use coord_types::ordered_key;
 use serde::{Deserialize, Serialize};
 
 use crate::codecs;
-use crate::kv_index::KvIndex;
+use crate::history::events::EventAt;
+use crate::kv_index::{KvIndex, Version};
 use crate::sync::{Arc, Mutex, lock};
 
 /// Logical identity of a history row: `(namespace, key)`.
@@ -68,11 +69,58 @@ pub struct HistoryCursor {
     pub done: bool,
 }
 
-/// Persisted event GC frontier.
+/// Persisted event GC frontier: every row before it has been through a pass,
+/// and is kept or gone. A journaled store keeps the rows from it on in its
+/// event log ([`crate::history::events`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventsCursor {
-    /// Revisions at or below this are deleted.
+    /// Revisions at or below this are behind it.
     pub through: KvRevision,
+    /// So are the rows of the revision after it with an ordinal below this.
+    pub within: u32,
+}
+
+impl EventsCursor {
+    /// The cursor whose first row not yet looked at is at `next`.
+    fn before(next: EventAt) -> Result<Self, EngineError> {
+        Ok(EventsCursor {
+            through: KvRevision::new(next.revision.saturating_sub(1))
+                .map_err(|_| EngineError::new(ErrorClass::Limit, "revision overflow"))?,
+            within: next.ordinal,
+        })
+    }
+
+    /// The place of the first row it has not been past.
+    pub const fn next(&self) -> EventAt {
+        EventAt {
+            revision: self.through.get() + 1,
+            ordinal: self.within,
+        }
+    }
+}
+
+/// Put the events cursor before the row at `next`, as a batch does whose
+/// pass went that far.
+pub fn events_cursor_at(next: EventAt) -> Result<StoreUpdate, EngineError> {
+    Ok(StoreUpdate {
+        collection: Collection::MetaV1.id(),
+        key: EVENTS_GC_FIELD.to_vec(),
+        value: Some(encode(&EventsCursor::before(next)?)?),
+    })
+}
+
+/// Where the events cursor stands after a batch of `updates`, if they move
+/// it.
+pub(crate) fn events_cursor_in(
+    updates: &[StoreUpdate],
+) -> Result<Option<EventsCursor>, EngineError> {
+    updates
+        .iter()
+        .filter(|u| u.collection == Collection::MetaV1.id() && u.key == EVENTS_GC_FIELD)
+        .filter_map(|u| u.value.as_deref())
+        .next_back()
+        .map(decode)
+        .transpose()
 }
 
 /// Explicit retention holds from active views and watches.
@@ -151,6 +199,10 @@ pub struct GcBudget {
     /// floor) deletes nothing, and a floor raised over a million of them
     /// would be read in one call.
     pub max_revisions: usize,
+    /// Maximum bytes of rows the events pass keeps per call. A journaled
+    /// store writes them to its projection in the batch's commit (task-d117,
+    /// step 4).
+    pub max_kept_bytes: usize,
 }
 
 impl Default for GcBudget {
@@ -159,6 +211,7 @@ impl Default for GcBudget {
             max_examined: 4096,
             max_deletes: 1024,
             max_revisions: 4096,
+            max_kept_bytes: 4 << 20,
         }
     }
 }
@@ -215,6 +268,7 @@ pub fn cursors<V: OrderedRead>(
         Some(b) => decode(&b)?,
         None => EventsCursor {
             through: KvRevision::ZERO,
+            within: 0,
         },
     };
     Ok((history, events))
@@ -355,60 +409,72 @@ pub fn plan_gc<V: OrderedRead>(
     }
 
     // ---- events ----
-    let mut events_through = events_cursor.through;
-    // Rows at or below `settled` are what earlier passes kept.
-    let settled = events_cursor.through;
+    // The first row the pass has not been past, and where it started: the
+    // rows before that are what earlier passes kept.
+    let mut next = events_cursor.next();
+    let started = next;
+    let kept_before =
+        |v: &&Version| (v.revision.get(), v.ordinal) < (started.revision, started.ordinal);
     let mut superseded: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
     let mut events_done = true;
     let mut revisions = 0usize;
+    let mut kept_bytes = 0usize;
     if floor > KvRevision::ZERO {
-        let target = KvRevision::new(floor.get() - 1).expect("bounded");
-        while events_through < target {
-            if deleted >= budget.max_deletes || revisions >= budget.max_revisions {
+        'pass: while next.revision < floor.get() {
+            if deleted >= budget.max_deletes
+                || revisions >= budget.max_revisions
+                || kept_bytes >= budget.max_kept_bytes
+            {
                 events_done = false;
                 break;
             }
             revisions += 1;
-            let next = events_through
-                .checked_next()
-                .map_err(|_| EngineError::new(ErrorClass::Limit, "revision overflow"))?;
+            let last = EventAt {
+                ordinal: u32::MAX,
+                ..next
+            };
             let request = ScanRequest {
-                lower: Bound::Included(codecs::event_key(next, 0)),
-                upper: Bound::Included(codecs::event_key(next, u32::MAX)),
+                lower: Bound::Included(next.key().to_vec()),
+                upper: Bound::Included(last.key().to_vec()),
                 direction: Direction::Forward,
                 resume_after: None,
                 max_rows: NonZeroU32::new(u32::MAX).expect("nonzero"),
                 max_bytes: NonZeroU32::new(u32::MAX).expect("nonzero"),
             };
             let page = view.scan_page(Collection::EventsV1.id(), &request)?;
-            // The deletion budget applies inside a revision too: delete as
-            // many of its rows as the budget allows and advance the frontier
-            // only once the whole revision is gone (the next step finds the
-            // remaining rows).
-            let mut partial = false;
+            // The budgets apply inside a revision too: the cursor stops at
+            // the row the next step takes up.
             for row in page.rows {
-                if deleted >= budget.max_deletes {
-                    partial = true;
-                    break;
+                let at = EventAt::of_key(&row.key)?;
+                if deleted >= budget.max_deletes || kept_bytes >= budget.max_kept_bytes {
+                    next = at;
+                    events_done = false;
+                    break 'pass;
                 }
-                // A version of this key at or below the cursor where this
-                // pass started was kept by an earlier pass, as the newest at
+                // A version of this key before the place where this pass
+                // started was kept by an earlier pass, as the newest at
                 // or below that pass's floor; this row, newer and below the
                 // floor, supersedes it.
                 let record = codecs::decode_event(&row.value)?;
                 let mut owed: Vec<Vec<u8>> = index
                     .versions_of(record.namespace, &record.key)
                     .iter()
-                    .take_while(|v| v.revision <= settled)
+                    .take_while(kept_before)
                     .map(|v| codecs::event_key(v.revision, v.ordinal))
                     .filter(|key| !superseded.contains(key))
                     .collect();
-                if !index.keeps_below_floor(&row.key, &row.value, floor)? {
+                let bytes = row.key.len() + row.value.len();
+                let keeps = index.keeps_below_floor(&row.key, &row.value, floor)?;
+                if !keeps {
                     owed.push(row.key);
                 }
                 if deleted > 0 && deleted + owed.len() > budget.max_deletes {
-                    partial = true;
-                    break;
+                    next = at;
+                    events_done = false;
+                    break 'pass;
+                }
+                if keeps {
+                    kept_bytes += bytes;
                 }
                 for key in owed {
                     superseded.insert(key.clone());
@@ -420,11 +486,10 @@ pub fn plan_gc<V: OrderedRead>(
                     deleted += 1;
                 }
             }
-            if partial {
-                events_done = false;
-                break;
-            }
-            events_through = next;
+            next = EventAt {
+                revision: next.revision + 1,
+                ordinal: 0,
+            };
         }
         if deleted > 0 {
             updates.push(StoreUpdate {
@@ -433,14 +498,8 @@ pub fn plan_gc<V: OrderedRead>(
                 value: Some(codecs::encode_counter(floor.get())?),
             });
         }
-        if events_through != events_cursor.through {
-            updates.push(StoreUpdate {
-                collection: meta,
-                key: EVENTS_GC_FIELD.to_vec(),
-                value: Some(encode(&EventsCursor {
-                    through: events_through,
-                })?),
-            });
+        if next != started {
+            updates.push(events_cursor_at(next)?);
         }
     }
     Ok(GcPlan {
