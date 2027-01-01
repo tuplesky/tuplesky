@@ -120,6 +120,9 @@ A first run on an EPYC 7763 and a Xeon 6975P-C read the same for 64, 128 and 256
 50 Mbit/s 1.00x to etcd with the floor, 1.06x without and 1.11x for alpha.2.
 
 - **Losses** no longer cost more than the packet that is sent again.
+- **The loss is the loopback's,** whose MTU is 65,536 bytes. A message of etcd's over 1,450
+  bytes or so is one packet there and several datagrams of QUIC's, so etcd loses less here
+  than it would between machines.
 - **No queue filled.** Without the floor the leader's queue for a follower did, and that
   voter's callers got answers without a known outcome: 28 of 72,000.
 - **Narrow links** are not helped or hurt much, and there TupleSky does not beat etcd
