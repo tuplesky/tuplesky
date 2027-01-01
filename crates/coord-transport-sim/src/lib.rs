@@ -35,10 +35,11 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use coord_core::event::PeerProvenance;
 use coord_sim::rng::NamedStreams;
+use coord_transport::lane::DialConfigs;
 use coord_transport::{
     ALPN_API, ALPN_PEER, BoundIdentity, Budget, BudgetError, Class, CloseCode, CloseReason,
     FairQueue, IdentityBinder, Lane, LaneLimits, Limits, QueueError, Queued, lane_of_hello,
-    role_class, role_lanes,
+    role_class, role_lanes, set_window_floor, window_floor,
 };
 use coord_transport_testkit::TestIdentity;
 use coord_types::ids::{ClusterId, DomainId, ReplicaId, ReplicaIncarnation};
@@ -83,6 +84,12 @@ pub struct LinkFaults {
     pub reorder_ticks: u64,
     /// Datagrams above this size are dropped.
     pub mtu: usize,
+    /// What the link carries, in bytes a tick; 0 is without limit. Every
+    /// connection between the two nodes shares it.
+    pub rate: u64,
+    /// The bytes that may wait for a link of a limited `rate`. A datagram
+    /// that would go over this is dropped.
+    pub queue: u64,
     /// Directed cut: nothing is delivered.
     pub cut: bool,
 }
@@ -97,6 +104,8 @@ impl Default for LinkFaults {
             reorder_ppm: 0,
             reorder_ticks: 30,
             mtu: 1452,
+            rate: 0,
+            queue: 64 * 1024,
             cut: false,
         }
     }
@@ -274,7 +283,7 @@ struct Node {
     addr: SocketAddr,
     endpoint: Endpoint,
     client_tls: [Arc<QuicClientConfig>; 2],
-    lane_transport: [Arc<quinn_proto::TransportConfig>; 4],
+    dials: DialConfigs,
     connections: BTreeMap<ConnectionHandle, Conn>,
     conn_events: BTreeMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
     inbound: VecDeque<(u64, u64, SocketAddr, BytesMut)>,
@@ -339,18 +348,13 @@ impl Node {
         server.max_early_data_size = 0;
         let quic_server = QuicServerConfig::try_from(server).expect("quic server");
         let limits = config.limits;
-        let lane_config = |l: &LaneLimits| {
-            coord_transport::lane::transport_config(l, &limits).expect("lane config")
-        };
-        let lane_transport = [
-            lane_config(&limits.lanes[0]),
-            lane_config(&limits.lanes[1]),
-            lane_config(&limits.lanes[2]),
-            lane_config(&limits.lanes[3]),
-        ];
+        let accepted = LaneLimits::floor(&limits.lanes);
+        let accepted =
+            coord_transport::lane::transport_config(&accepted, &limits, 0).expect("lane config");
+        let dials = DialConfigs::new(&limits).expect("lane configs");
         let mut server_config = quinn_proto::ServerConfig::with_crypto(Arc::new(quic_server));
         server_config
-            .transport_config(lane_config(&LaneLimits::floor(&limits.lanes)))
+            .transport_config(accepted)
             .migration(false)
             .max_incoming(limits.max_connections);
         let client_for = |alpn: &[u8]| {
@@ -382,7 +386,7 @@ impl Node {
             addr: node_addr(id),
             endpoint,
             client_tls,
-            lane_transport,
+            dials,
             connections: BTreeMap::new(),
             conn_events: BTreeMap::new(),
             inbound: VecDeque::new(),
@@ -895,6 +899,10 @@ impl Node {
             .set_max_concurrent_streams(Dir::Uni, VarInt::from_u32(limits.max_uni_streams));
         c.conn
             .set_max_concurrent_streams(Dir::Bi, VarInt::from_u32(limits.max_bidi_streams));
+        set_window_floor(
+            c.conn.congestion_state().clone_box(),
+            window_floor(lane, bound.role, &self.limits),
+        );
         // The acceptor starts at the cross-lane floor and is raised to
         // the lane once `Hello` names it, windows included. Raising only
         // the stream counts would leave bulk and watch credit exhausting
@@ -1051,6 +1059,9 @@ pub struct PacketWorld {
     nodes: Vec<Node>,
     faults: BTreeMap<(NodeId, NodeId), LinkFaults>,
     default_faults: LinkFaults,
+    /// What each link of a limited rate has taken, in the bytes that it
+    /// carries by then: what is over the present tick's is waiting.
+    taken: BTreeMap<(NodeId, NodeId), u64>,
     rng: NamedStreams,
     clock: Clock,
     trace: blake3::Hasher,
@@ -1083,6 +1094,7 @@ impl PacketWorld {
             nodes,
             faults: BTreeMap::new(),
             default_faults: LinkFaults::default(),
+            taken: BTreeMap::new(),
             rng,
             clock: Clock::new(),
             trace: blake3::Hasher::new(),
@@ -1184,7 +1196,7 @@ impl PacketWorld {
             Class::Peer => node.client_tls[1].clone(),
         };
         let mut config = quinn_proto::ClientConfig::new(tls);
-        config.transport_config(node.lane_transport[lane.index()].clone());
+        config.transport_config(node.dials.get(lane, local_role));
         let (ch, conn) = node
             .endpoint
             .connect(now, config, remote, server_name)
@@ -1430,6 +1442,18 @@ impl PacketWorld {
             self.dropped += 1;
             return;
         }
+        let mut wait = 0;
+        if faults.rate > 0 {
+            let carried = self.clock.tick * faults.rate;
+            let taken = self.taken.entry((from, to)).or_default();
+            let after = (*taken).max(carried) + bytes.len() as u64;
+            if after - carried > faults.queue {
+                self.dropped += 1;
+                return;
+            }
+            *taken = after;
+            wait = (after - carried) / faults.rate;
+        }
         let copies = if self.rng.chance(&name, faults.duplicate_ppm) {
             2
         } else {
@@ -1444,7 +1468,7 @@ impl PacketWorld {
             if self.rng.chance(&name, faults.reorder_ppm) {
                 delay += faults.reorder_ticks;
             }
-            let at = self.clock.tick + delay;
+            let at = self.clock.tick + wait + delay;
             self.sequence += 1;
             self.datagrams += 1;
             self.trace.update(&at.to_be_bytes());

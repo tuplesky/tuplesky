@@ -1557,6 +1557,8 @@ Kine implements only published API and authorized collection/configuration DTOs,
 
 Streams share congestion and flow control. Separate connections isolate some queues, not shared path/CPU/disk. Apply global peer/destination budget so connection count cannot multiply allowed bandwidth. Reserve queue, stream credit and receive CPU for recovery/control. Bound opens and bytes passed into Quinn. Snapshot work has separate CPU/disk limits. Priority APIs are optimizations, not correctness or a Go dependency. [S13]
 
+Both nodes of a pair dial, and one connection per lane stays: the one dialled by the lower replica ID, which both ends work out alike. The one that loses may leave the link while the one that stays enters it. So entering a link and forgetting an idle one exclude each other. Otherwise the connection that stays could be in a link that sends no longer find, and the link would carry one way: this end reads and can't send, and the other end, which has its connection, refuses each redial (task-d204).
+
 Benchmark per-message streams versus bounded ready batches; avoid an endless ordered stream for all peer traffic that recreates blocking above QUIC. Bound pools, decoders and workers by count and bytes.
 
 <a id="s11-4"></a>
@@ -1565,6 +1567,8 @@ Benchmark per-message streams versus bounded ready batches; avoid an endless ord
 Authoritative traffic uses reliable streams. DATAGRAM would require separate audited reliability/fragmentation and is not the default. [S16] Completed write/FIN only means transport state, not execution. Reset/deadline/reconnect after admission is ambiguous and uses stable retry/ResolveRequest; before admission unused work may be discarded. Accepted obligations continue to be recoverable despite client cancellation.
 
 Retries and bounded hedges keep the same identity. Backoff/jitter reconnects but do not delay eligible protocol sends or ignore already warm alternatives for a full reconnect interval. RTT, keepalive and transport ACK are liveness/performance, not leases, membership or read authority. A killed process closes nothing, so a link to it ends only at the idle timeout, and what the link decides waits that long: whether a follower is led (Section 5.5, O14), and where a frontend sends a submission. A domain node's endpoints therefore run a 5 s idle timeout with a 1 s keep-alive on both planes (task-d82). QUIC takes the smaller of the two ends' values, so a link to an older build or a caller on the defaults runs at the node's. Never wait for transport ACK before a reply whose durable learning predicate already holds. Tune ACK behavior only under supported standards/interoperability tests. [S15]
+
+**A floor under the congestion window.** A controller cuts its window for every loss and widens it only while the window is filled. A link between two nodes of a domain is seldom full, so a few losses would leave it a window of a few packets, and every decision would wait round trips for it. Such a link therefore keeps a window of at least 64 KiB for what it sends, on the lanes that carry the protocol (control and unary). Watch and bulk lanes have none, and neither end of a client's link has one. Nor has a path after persistent congestion, until a packet sent since has arrived, so a path that carries nothing isn't sent 64 KiB again and again (task-d203).
 
 <a id="s11-5"></a>
 ### 11.5 Transport authentication and replay
