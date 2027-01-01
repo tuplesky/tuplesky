@@ -16,7 +16,7 @@
 
 **What it costs:**
 - a new journal record format, which one release has to read before another writes it;
-- a rule that compaction waits for the local image ([Section 4](#compaction-waits-for-the-image));
+- a rule that compaction waits for the local image, while there are such records past it ([Section 4](#compaction-waits-for-the-image));
 - a start that does a little more for each record, and reads far fewer bytes.
 
 **What the owner is asked** is in [Section 10](#10-decisions-for-the-owner).
@@ -152,7 +152,7 @@ sequenceDiagram
 - **The key index, from `C` on.** Today a start builds it once it has reached `M`, and the first stretch doesn't tell it of any write. Here it is built from the image before the first record, and both stretches keep it.
 - **Each record sees all those before it,** also the ones read in the same batch and not yet committed: the log's row is often only a few records back.
 
-**A wrong checksum, or a missing input, stops the start** before the voter serves or votes, and names the position. Nothing is changed on disk. It is handled as a damaged journal is.
+**A wrong checksum, or a missing input, stops the start** before the voter serves or votes, and names the position. Nothing is removed, and the journal stays as it is. The projection may have moved on through the records before it, which were right. It is handled as a damaged journal is.
 
 **A candidate's cut of its own journal needs none of it.** An election takes the cut ([design 4.8](design/tuplesky-design.md#s4-8)) to read the protocol's rows, and no one reads keys, events or results from it. So from facts it takes only what those rows need: that this command executed at this position, with this revision and digest, which are all in the record. It looks up nothing and makes no other row, which is less than it does today. The cut refuses a read of what it left out.
 
@@ -160,14 +160,17 @@ sequenceDiagram
 
 Compaction deletes a version once a later one at or below its floor replaces it. Today a start doesn't need the deleted one: the later version's record has a copy. With facts it does.
 
-**The rule: a voter compacts no further than the KV revision of its published image.** An image counts as published once the pointer to it is durable, and not when it is taken or written.
+**The rule: while the journal has facts past the published image, a voter compacts no further than the KV revision before the first of them.** An image counts as published once the pointer to it is durable, and not when it is taken or written.
 
-- **It is enough.** Say a record after `C` replaced version *r'* by *r*. Then *r* is above the image's revision, so above the floor in use, and compaction keeps *r'* until an image has *r*.
+- **It is enough.** Say a record of facts after `C` replaced version *r'* by *r*. Then *r* is above the held revision, so above the floor in use, and compaction keeps *r'* until an image has *r*. A record with rows needs no older version, so it holds nothing.
 - **It changes nothing for clients.** The floor that answers them is the replicated one. Only the deleting comes later.
 - **It is a local rule,** like the image itself. Voters that are at different points already export the same checkpoint.
-- **The wait is an image's interval:** 65,536 records and 30 s by default. So at most the versions of about 65,536 records stay longer. Before its first image a voter deletes nothing.
+- **What waits is bounded** by what an image waits for: 65,536 records *and* 30 s by default, whichever is later. A voter with facts and no image yet deletes nothing. In a quiet domain the time is long: almost 4 hours at 5 writes a second. If images fail, it lasts until one succeeds.
+- **An operator can see why.** The metrics have the replicated floor and how far compaction got. The held revision joins them.
 - **The way to do it is there.** `RetentionHolds` lowers the floor in use, and nothing in `coordd` holds one today. The compaction's driver sleeps once it has reached the replicated floor. It has to sleep at the held one too and wake when the hold moves, or it would plan again every turn for a whole image interval.
-- **After a start** the voter has to know the revision at its image again, which the image doesn't name. It is the one before the first that a record after `C` assigned, over both stretches and every kind of record, or the projection's own if none did. The hold is set before compaction first runs.
+- **After a start** the replay has seen every record after `C`, in both stretches, so it knows the first with facts that changed a key. The hold is set from it before compaction first runs.
+
+**A voter without images writes rows.** `checkpoint_after_records = 0` turns them off, and then no image would ever end the hold. So there `rows` is the default, and a configuration that asks for `facts` is refused. If a voter had facts before its images were turned off, it publishes one more image, and holds nothing after that.
 
 **Trims don't get in the way.** They keep the payloads of executed commands, in ballots of either kind ([F5's notes](tip-0003-f5-notes.md)). If executed history is ever cut as well, that has to wait for the image as compaction does.
 
@@ -195,7 +198,7 @@ A start that reads facts must reach the state that it would have reached from ro
 - **Format 3 of the journal's record.** Releases write 1 now, and read 2 ([formats](../crates/coord-types/src/formats.rs)).
 - **One release reads it before another writes it,** as for every format. A voter can then go back by one release.
 - **It is each voter's own matter.** A record never leaves the voter, so voters with and without facts work together, and no feature has to be activated.
-- **A switch:** `[journal] execution_records`, `rows` or `facts`. The release that reads has `rows` as its default, and the next one `facts`. Going back to `rows` works at any time: old records stay readable.
+- **A switch:** `[journal] execution_records`, `rows` or `facts`. The release that reads has `rows` as its default, so there compaction waits for nothing. The next one has `facts`, except in a voter without local images ([Section 4](#compaction-waits-for-the-image)). Going back to `rows` works at any time: old records stay readable.
 
 ## 7. What it costs at a start
 
@@ -210,10 +213,10 @@ I expect the two to be close, but have not measured it. The boot line has the ti
 
 **Proved in Verus:**
 - `plan_of(facts_of(plan)) = plan`, for every plan that `facts_of` accepts;
-- compaction at or below the image's revision deletes no version that a record after the image replaces.
+- compaction at or below the held revision deletes no version that facts after the image replace.
 
 **Broken on purpose.** Each of these must fail a proof or a test in CI:
-- compaction past the image's revision;
+- compaction past the held revision;
 - a write matched with the wrong put, or the wrong replaced version;
 - facts for a command with a lease;
 - the command taken by position alone, without comparing its id;
@@ -226,6 +229,7 @@ I expect the two to be close, but have not measured it. The boot line has the ti
 - **Two starts, one result:** the same run journaled once with rows and once with facts. Projection, memory and key index must be equal after each start.
 - **A crash at every operation** of journal, projection, image and compaction together, under `replay` and `strict`, with both kinds of record in one journal.
 - **Jepsen and LazyFS** with kills, compaction running and images taken often, so that each start crosses both stretches.
+- **Compaction with rows only, with images off, and with images turned off after facts were written:** the first two delete what they do today, and the third does after one image.
 - **A journal of this format as a test file,** read by every later build.
 
 **The gate, before the default changes.** In alternating runs against the same build with `rows`:
