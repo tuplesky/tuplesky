@@ -1413,6 +1413,50 @@ fn the_admission_rate_is_written_into_every_voter_and_recorded() {
     }
 }
 
+/// The worker count is part of what is provisioned, so a reading of voters
+/// that share a host can set it and say so. Without it nothing is written
+/// and the daemon's default stands. Zero is a count: the main thread alone.
+#[test]
+fn the_worker_count_is_written_into_every_voter_and_recorded() {
+    let dir = tempfile::tempdir().expect("a run directory");
+    let out = provision(&Plan {
+        max_admitted_per_second: Some(100_000),
+        worker_threads: Some(0),
+        ..Plan::loopback(dir.path().to_path_buf(), 3, 0)
+    })
+    .expect("provisioned");
+    for node in &out.voters {
+        let config = std::fs::read_to_string(&node.config).expect("config");
+        assert!(
+            config.contains("\n[runtime]\nworker_threads = 0\n"),
+            "{config}"
+        );
+    }
+    assert_eq!(
+        Provisioned::read(dir.path())
+            .expect("the description")
+            .worker_threads,
+        Some(0)
+    );
+
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().expect("a run directory");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_coord-harness"))
+            .args(["provision", "--voters", "3", "--dir"])
+            .arg(dir.path())
+            .args(args)
+            .env_remove("COORD_HARNESS_WORKER_THREADS")
+            .envs(env.iter().copied())
+            .output()
+            .expect("ran");
+        assert!(output.status.success());
+        std::fs::read_to_string(dir.path().join("n1/coordd.toml")).expect("config")
+    };
+    assert!(run(&["--worker-threads", "1"], &[]).contains("worker_threads = 1\n"));
+    assert!(run(&[], &[("COORD_HARNESS_WORKER_THREADS", "0")]).contains("worker_threads = 0\n"));
+    assert!(!run(&[], &[]).contains("[runtime]"));
+}
+
 /// task-d127: the projection's page cache is part of what is provisioned,
 /// so a pair can set it on one side. Without it nothing is written and
 /// the daemon's default stands; with it every voter's `[state]` carries it,

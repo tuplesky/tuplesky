@@ -30,7 +30,7 @@ use super::Entry;
 use super::machine::{Domain, Fault, Limits, Machine, NotAVoter, Say, Send};
 use super::rows::{EntriesRowV1, LogRowV1, NotALog, restore};
 use super::voter::is_above;
-use super::wire::{FrameMessage, LogEntry, Place};
+use super::wire::{FrameMessage, LogEntry, Place, transition_of};
 use crate::ballot::ConfigurationIdentity;
 use crate::commands::NOTHING_ADMISSION;
 use crate::digest::{self, DigestSet};
@@ -93,6 +93,8 @@ pub enum FrameRejection {
     Backpressure,
     /// The command was admitted before under other facts.
     OtherFacts(CommandId),
+    /// The log has come to its configuration's end, and takes nothing more.
+    Ended,
 }
 
 /// Why an outcome is not the next one.
@@ -577,10 +579,21 @@ impl Replica {
         self.propose(payload, true, relayed)
     }
 
-    /// Proposes one of the service's own commands, as [`crate::Leader`] does.
+    /// Proposes one of the service's own commands, as [`crate::Leader`] does. A follower
+    /// takes none ahead: it's the leader that has them ordered. Only a frame ballot's
+    /// leader ends a configuration (rule 13), and only its own. An end acknowledges no
+    /// request: its entry doesn't say what it would, and all who have the entry have to
+    /// have the same bytes.
     pub fn propose_service(&mut self, frame: &[u8]) -> Vec<Effect> {
-        match payload_of(frame, None).filter(|_| is_service_request(frame)) {
-            Some(payload) if self.boot.is_some() => self.propose(payload, false, false),
+        let epoch = self.quorum.epoch();
+        let is_ours = |payload: &PayloadRecordV1| match transition_of(payload) {
+            Some(end) => end.from == epoch && end.to > epoch && payload.ack_through == 0,
+            None => is_service_request(frame),
+        };
+        match payload_of(frame, None).filter(is_ours) {
+            Some(payload) if self.boot.is_some() && self.leads() => {
+                self.propose(payload, false, false)
+            }
             Some(_) => Vec::new(),
             None => {
                 self.rejections.push(FrameRejection::MalformedRequest);
@@ -621,7 +634,9 @@ impl Replica {
             let _ = self.machine.take_ahead_named(name, entry);
             return Vec::new();
         }
-        if self.unexecuted() >= self.config.capacity || !self.machine.has_room() {
+        if self.machine.is_ended() {
+            self.rejections.push(FrameRejection::Ended);
+        } else if self.unexecuted() >= self.config.capacity || !self.machine.has_room() {
             self.rejections.push(FrameRejection::Backpressure);
         } else if self.machine.propose_named(name, entry).is_ok() && client {
             self.entered += 1;
@@ -690,6 +705,13 @@ impl Replica {
             }
             .encode(),
         }]
+    }
+
+    /// Whether the log has come to its configuration's end, decided or not (rule 13).
+    /// A leader answers no read then: once the end is decided the next configuration
+    /// may go on, and this one doesn't hear of it.
+    pub fn is_ended(&self) -> bool {
+        self.machine.is_ended()
     }
 
     // Execution.

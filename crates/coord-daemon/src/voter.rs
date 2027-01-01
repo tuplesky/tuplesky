@@ -1320,6 +1320,14 @@ impl<P: Persistence> Voter<P> {
         }
     }
 
+    /// The same, unless this voter's log has come to its configuration's
+    /// end: a read that comes then may have to see what the next one has
+    /// written (TIP-0003, rule 13).
+    fn answers_reads(&self) -> Option<Leading> {
+        let ended = matches!(self.node.machine(), Machine::Frame(m) if m.is_ended());
+        self.leading().filter(|_| !ended)
+    }
+
     /// Whether this voter leads a ballot in which it has proposed
     /// nothing yet (#320). Such a leader has no read index, so it refuses
     /// every read and every freshness ask (`ReadRefusal::NothingProposed`)
@@ -1347,7 +1355,7 @@ impl<P: Persistence> Voter<P> {
         let Ok(read) = decode_read(frame) else {
             return out;
         };
-        let leading = self.leading();
+        let leading = self.answers_reads();
         if let Err(refused) = self.reads.admit(origin, read, leading, now) {
             let (origin, answer) = *refused;
             push_answer(&mut out, origin, &answer);
@@ -1375,7 +1383,7 @@ impl<P: Persistence> Voter<P> {
         let Ok(ask) = decode_freshness(frame) else {
             return out;
         };
-        let leading = self.leading();
+        let leading = self.answers_reads();
         if let Err((origin, answer)) = self.reads.admit_ask(origin, ask, leading, now) {
             push_freshness(&mut out, origin, &answer);
             return out;
@@ -1389,7 +1397,7 @@ impl<P: Persistence> Voter<P> {
     /// wakes then, since on an idle domain nothing else arrives to pump
     /// the reads.
     pub fn next_read_round_at(&self) -> Option<MonotonicMillis> {
-        self.leading()
+        self.answers_reads()
             .and_then(|l| self.reads.next_round_at(l.ballot))
     }
 
@@ -1408,7 +1416,7 @@ impl<P: Persistence> Voter<P> {
             self.reads_behind_at = None;
             return out;
         }
-        let leading = self.leading();
+        let leading = self.answers_reads();
         if let Some(l) = leading
             && let Some(round) = self.reads.round_to_start(l.ballot, l.slow_size, now)
         {

@@ -1569,6 +1569,8 @@ Authoritative traffic uses reliable streams. DATAGRAM would require separate aud
 
 Retries and bounded hedges keep the same identity. Backoff/jitter reconnects but do not delay eligible protocol sends or ignore already warm alternatives for a full reconnect interval. RTT, keepalive and transport ACK are liveness/performance, not leases, membership or read authority. A killed process closes nothing, so a link to it ends only at the idle timeout, and what the link decides waits that long: whether a follower is led (Section 5.5, O14), and where a frontend sends a submission. A domain node's endpoints therefore run a 5 s idle timeout with a 1 s keep-alive on both planes (task-d82). QUIC takes the smaller of the two ends' values, so a link to an older build or a caller on the defaults runs at the node's. Never wait for transport ACK before a reply whose durable learning predicate already holds. Tune ACK behavior only under supported standards/interoperability tests. [S15]
 
+**A floor under the congestion window.** A controller cuts its window for every loss and widens it only while the window is filled. A link between two nodes of a domain is seldom full, so a few losses would leave it a window of a few packets, and every decision would wait round trips for it. Such a link therefore keeps a window of at least 64 KiB for what it sends, on the lanes that carry the protocol (control and unary). Watch and bulk lanes have none, and neither end of a client's link has one. Nor has a path after persistent congestion, until a packet sent since has arrived, so a path that carries nothing isn't sent 64 KiB again and again (task-d203).
+
 <a id="s11-5"></a>
 ### 11.5 Transport authentication and replay
 
@@ -1691,7 +1693,7 @@ At-rest encrypted volumes and scoped access protect files/checkpoints/backups. V
      - It sends `FeaturePrepare { feature, epoch }` to every voter.
      - A voter whose build supports the feature writes its durable `FeatureSupportV1` row (`record_support`) and, in the same batch, adds the feature's prepare marker to its own `ActiveFeaturesV1` record (below). Once the batch is durable it answers `FeaturePrepared` with its report. The leader records each answer in its own store with `record_support`.
   2. **Activate.**
-     - Once every configured voter's prepared report is durable in its store, the leader writes `ActiveFeaturesV1` (`activate_feature`, which checks unanimity over those rows).
+     - Once every configured voter has answered this prepare and its report is durable in the leader's store, the leader writes `ActiveFeaturesV1` (`activate_feature`, which checks unanimity over those rows). The rows alone don't say that a voter has the marker: one written for an earlier feature names all that its build supports.
      - It then sends `FeatureActivated { feature, record }` to every voter, where the record is the activation row's epoch, features and reporters.
      - A voter writes the activation row only if its own durable support row names the feature. An activation never lands in a store whose build didn't promise it.
      - The leader sends `FeatureActivated` again on its re-send timer to any follower that hasn't said it holds it (below), and a new leader does the same.

@@ -109,6 +109,7 @@ fn messages() -> Vec<(&'static str, FrameMessage)> {
                 store: StoreInstanceId([6; 16]),
                 label: ballot(3, 1),
                 executed: at(41),
+                heard: at(41),
                 log: Some(LogReport {
                     start: start(),
                     accepted: through,
@@ -124,6 +125,7 @@ fn messages() -> Vec<(&'static str, FrameMessage)> {
                 store: StoreInstanceId([6; 16]),
                 label: ballot(3, 1),
                 executed: at(41),
+                heard: at(43),
                 log: None,
             },
         ),
@@ -155,6 +157,7 @@ fn messages() -> Vec<(&'static str, FrameMessage)> {
             FrameMessage::Part {
                 log: through,
                 after: start(),
+                decided: true,
                 entries,
             },
         ),
@@ -293,6 +296,7 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
             position: at(after),
             ..start()
         },
+        decided: false,
         entries: (1..=count).map(command).collect(),
     };
     let ran = |label, executed: u64, accepted: u64, tail: usize| FrameMessage::Report {
@@ -301,6 +305,7 @@ fn a_message_that_cannot_be_so_is_not_well_formed() {
         store: StoreInstanceId([6; 16]),
         label,
         executed: at(executed),
+        heard: at(executed),
         log: Some(LogReport {
             start: start(),
             accepted: Place {
