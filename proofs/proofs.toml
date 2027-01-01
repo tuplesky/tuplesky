@@ -160,6 +160,9 @@ measured = [
     { file = "crates/coord-storage/src/journaled/doubt/proof.rs" },
     { file = "crates/coord-storage/src/protocol/payloads.rs" },
     { file = "crates/coord-storage/src/protocol/payloads/proof.rs" },
+    { file = "crates/coord-storage/src/history/layer.rs" },
+    { file = "crates/coord-storage/src/history/layer/proof.rs" },
+    { file = "crates/coord-storage/src/history/rows.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -8445,6 +8448,123 @@ file = "protocol/payloads.rs"
 old = "            payloads.push((*command, held));\n"
 new = ""
 fails = ["protocol::payloads::hand_over"]
+
+[[mutant]]
+name = "history-deleted-row-read"
+what = "a row deleted in memory is read from the segment under it"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "            Some(None) => Ok(None),\n            None => self.segments.row"
+new = "            Some(None) | None => self.segments.row"
+fails = ["history::layer::Layer::row"]
+
+[[mutant]]
+name = "history-later-row-let-go"
+what = "a row put since a segment was written is let go of with those it holds"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "            (Some(now), Some(then)) => one_row(now, then),"
+new = "            (Some(_), Some(_)) => true,"
+fails = ["history::layer::Layer::let_go"]
+
+[[mutant]]
+name = "history-segments-overlap"
+what = "a segment is taken that holds positions another does"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "                Some(last) => last < name.first && name.first - last == 1,"
+new = "                Some(_) => true,"
+fails = ["history::layer::Segments::take"]
+
+[[mutant]]
+name = "history-segment-written-shorter"
+what = "a segment is written again with fewer positions, and the rest are gone"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "                held.last == name.last && held.generation < name.generation"
+new = "                held.generation < name.generation"
+fails = ["history::layer::Segments::take"]
+
+[[mutant]]
+name = "history-segments-not-asked-for"
+what = "segments are taken that another write wrote, of rows since changed"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "            Some(from) => one_thing(from, &written.from),"
+new = "            Some(_) => true,"
+fails = ["history::layer::History::take"]
+
+[[mutant]]
+name = "history-written-while-let-go"
+what = "a write begins, or rows are forgotten, while rows of the last are still being let go of"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "        self.writing.is_some() || self.settling.is_some()\n"
+new = "        self.writing.is_some()\n"
+fails = ["history::layer::History::at_work"]
+
+[[mutant]]
+name = "history-forgets-at-work"
+what = "rows are forgotten under a write that is out"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "        if self.at_work() {\n            return;\n        }\n"
+new = ""
+fails = ["history::layer::History::forget"]
+
+[[mutant]]
+name = "history-let-go-of-untaken"
+what = "the rows of a segment that was refused are let go of"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "                taken = Err(Refused::Misfit);\n                break;"
+new = "                taken = Err(Refused::Misfit);"
+fails = ["history::layer::History::take"]
+
+[[mutant]]
+name = "history-walk-skips-a-row"
+what = "a walk back stops at the farther of the memory's next row and the segments'"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "                if (over < under) == back {"
+new = "                if over > under {"
+fails = ["history::layer::Layer::next_held"]
+
+[[mutant]]
+name = "history-walk-skips-a-segment"
+what = "a walk back enters a segment at its first position"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "            Some((_, segment)) if back => Some(segment.name().last),"
+new = "            Some((_, segment)) if back => Some(segment.name().first),"
+fails = ["history::layer::Segments::next_held"]
+
+[[mutant]]
+name = "history-segment-of-memory-alone"
+what = "a segment written again has none of the rows that only the one before held"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "            draft.push(column, self.row(column, position)?)?;"
+new = "            let row = match self.tail[column].get(position) {\n                Some(Some(row)) => Some(copied(row)),\n                _ => None,\n            };\n            draft.push(column, row)?;"
+fails = ["history::layer::Layer::draft_at"]
+
+[[mutant]]
+name = "history-forgets-a-segment-in-reach"
+what = "a segment that ends at the first position still read is let go of"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "        if last >= before {"
+new = "        if last > before {"
+fails = ["history::layer::Segments::forget_next"]
+
+[[mutant]]
+name = "history-forgets-a-row-in-reach"
+what = "the rows in memory at the first position still read are let go of"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "                Some((position, _)) if position < before => position,"
+new = "                Some((position, _)) if position <= before => position,"
+fails = ["history::layer::Layer::forget_rows"]
 
 [[mutant]]
 name = "premise-other-dependencies"

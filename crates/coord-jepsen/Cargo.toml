@@ -32,6 +32,7 @@ path = "src/bin/coord-jepsen-executed.rs"
 [dependencies]
 coord-types.workspace = true
 coord-storage.workspace = true
+coord-store-api.workspace = true
 redb.workspace = true
 coord-state.workspace = true
 coord-harness.workspace = true

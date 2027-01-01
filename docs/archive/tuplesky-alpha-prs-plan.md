@@ -2942,6 +2942,22 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** When records are journaled, committed and made durable. What is journaled doesn't change, nor what a barrier reports, nor when a vote is durable.
 
+<a id="task-d201"></a>
+### task-d201: TIP-0003 F6: executed history in files of its own
+
+**Prerequisites:** task-d200, task-d117, task-d194.  
+**Design:** [Section 17.17](../design/tuplesky-design.md#s17-17), point 3 (amended).
+
+**Why.** Three rows of every executed command, and the event log, were most of what a voter wrote to its projection, and each local image copied all of it again. Only a peer that catches up, a read at an older revision or a late watch reads them.
+
+**Implement.** Task-d117's step 4, without the history digest in the floor's root, which changes every node's root at once. The recovery map holds history until 4,096 positions or 8 MiB have gathered. A thread of its own then writes them once, to a segment that never changes, and a row leaves the map only when a durable segment has the same value. Reads lay the map over the segments. A local image names the segments below its boundary. What a frame ballot decided is moved to the history by its log's rows (task-d194), so a segment ends where those have been moved to, and nothing is written twice.
+
+**Acceptance:** Verus proves the layers' reads: a row is the newest layer's, and a tombstone hides those below. Crashes at every operation of a segment's and a pointer's publication leave a store that opens with all it had. A missing or damaged segment is refused, by name. A copy of a node that names the same checkpoints takes none of its segments, and no pointer is journaled over a missing one. The kill test compacts while it kills, and every version kept is read back. A test for each part of the rule for frame rows fails without it.
+
+**Compatibility.** Store format 7 and local image format 3. A store of an earlier build is refused at start.
+
+**Review boundary:** Where executed history and events are kept. Shared checkpoints, state roots and the wire don't change.
+
 <a id="task-d204"></a>
 ### task-d204: Never forget a link that a connection is entering
 

@@ -84,7 +84,7 @@ pub use export::{
 };
 pub use local::{
     InstallLocalError, InstallLocalLimits, LocalCheckpointV1, LocalError, LocalLimits,
-    LocalManifestV1, LocalPin, export_local, install_local, verify_local,
+    LocalManifestV1, LocalPin, export_local, export_local_over, install_local, verify_local,
 };
 
 pub use feature::{
@@ -98,7 +98,7 @@ pub use floor::{
     ActivatedFloorV1, CheckpointReadinessV1, RecoveryObligation, RecoveryReport, activate_floor,
     publish_activation, read_readiness, record_readiness, recovery_obligation,
 };
-pub use fs::{ImageFs, RealFs};
+pub use fs::{Held, ImageFs, RealFs};
 pub use handoff::{
     HandoffActivationV1, LocalEvidence, LogEnd, TerminalCertificateV1, TerminalInstallV1,
     TerminalStateV1, activate_successor, publish_certificate, publish_handoff_activation,
