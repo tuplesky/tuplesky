@@ -10840,6 +10840,7 @@ fn a_late_answer_in_two_messages_gets_one_sync() {
             store: identity(2).store,
             label: ballot(0, 0),
             executed: ExecutionPosition::ZERO,
+            heard: ExecutionPosition::ZERO,
             log,
         };
         let said = leader.step(peer_event(r(2), ProtocolMessage::FrameLog(report)));
@@ -17893,6 +17894,7 @@ fn of_a_log(to: Ballot, from: u8, label: Ballot, start: u64, executed: u64) -> P
         store: coord_types::ids::StoreInstanceId([from; 16]),
         label,
         executed: ExecutionPosition::new(executed).unwrap(),
+        heard: ExecutionPosition::new(executed).unwrap(),
         log: Some(LogReport {
             start: place,
             accepted,
@@ -18403,6 +18405,7 @@ fn of_commands(to: Ballot, from: u8, label: Ballot, executed: u64) -> ProtocolMe
         store: coord_types::ids::StoreInstanceId([from; 16]),
         label,
         executed: ExecutionPosition::new(executed).unwrap(),
+        heard: ExecutionPosition::new(executed).unwrap(),
         log: None,
     })
 }

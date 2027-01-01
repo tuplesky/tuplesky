@@ -19,8 +19,8 @@
 row = 0
 what = "one crash right after a write, with staged rows on the disk"
 steps = 400
-pr = [3872]
-weekly = [3872, 24942, 27330]
+pr = [27330]
+weekly = [27330, 30252, 31008]
 fired = ["staged_crashes"]
 
 [[row]]
@@ -60,15 +60,15 @@ row = 5
 what = "the collector restarts, the client presents again"
 steps = 400
 pr = [1]
-weekly = [1, 6, 7]
+weekly = [1, 7, 10]
 fired = ["collector_restarts"]
 
 [[row]]
 row = 9
 what = "a candidate crashes in its election"
 steps = 400
-pr = [98]
-weekly = [98, 100, 126]
+pr = [126]
+weekly = [126, 262, 778]
 fired = ["candidate_crashes", "staged"]
 
 [[row]]
@@ -140,7 +140,7 @@ row = 24
 what = "a voter that gives another its log crashes"
 steps = 400
 pr = [506]
-weekly = [506, 530, 562]
+weekly = [506, 562, 594]
 fired = ["donor_crashes", "staged"]
 
 [[mutant]]

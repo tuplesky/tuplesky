@@ -2877,6 +2877,20 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** Benchmarks, a workflow and documentation. No change to what a voter runs.
 
+<a id="task-d203"></a>
+### task-d203: TIP-0003 F6: a loss no longer slows a link that is not full
+
+**Prerequisites:** task-d70.  
+**Design:** [Section 11.4](../design/tuplesky-design.md#s11-4) (amended).
+
+**Why.** With a round trip of 40 ms and 0.1% loss, on two kinds of runner, a put's p99 was 162 ms with frame ballots, 105 in alpha.2 and 113 in etcd. A link between voters sends less than its congestion window lets it. CUBIC doesn't widen a window that isn't filled, but cuts it for every loss, so a few losses leave a window of a few packets. In a frame ballot a voter's callers all wait for its one link to the leader.
+
+**Implement.** A node's links to the other nodes of its domain keep a window of at least 64 KiB, on the control and unary lanes and at both ends. Above that CUBIC decides as before. Watch and bulk lanes and clients' links have no floor. After persistent congestion the floor is off until a packet sent since has arrived. `COORDD_WINDOW_FLOOR` sets another floor, and 0 none.
+
+**Acceptance:** In the packet simulator a link with 1% loss delivers 99 of 100 frames within three round trips of when they were due, and a full link of 10 Mbit/s with a short queue drops at most 3% of its packets. Tests on the real endpoint and in the simulator say which links have the floor. On the same runners a put's p99 is 85 ms.
+
+**Review boundary:** The transport's congestion window. No change to a message or to what decides a command.
+
 <a id="task-d204"></a>
 ### task-d204: Never forget a link that a connection is entering
 
@@ -3132,6 +3146,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 **Acceptance:** Verus proves the changed log, voter and count, and rejects the mutants: a dropped digest that is wrong, a position that shifts, a command dropped before it is decided or durable. The simulators of the machine, the whole voter and the switch pass with voters that keep few commands, and each reaches the path from a store. The store's tests move the rows in one step, and a donor serves what a frame ballot decided. Memory stops growing with the payloads of the log, and throughput and p99 don't get worse.
 
 **Review boundary:** The log's memory, its rows and who serves the old ones. Not in it: restores and reinstalls, `coordd`'s trimming and a change of voters.
+
+<a id="task-d195"></a>
+### task-d195: TIP-0003 F5: restores, and voters that come back
+
+**Prerequisites:** task-d194.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 8. What building it found is in [its notes](../tip-0003-f5-notes.md#restores-and-voters-that-come-back).
+
+**Why.** A checkpoint has no payload of what frame ballots decided, so two voters with the same state give different ones. Two voters with empty stores beside a restored one elect themselves and serve an empty state while it is up ([#512](https://github.com/tuplesky/tuplesky/issues/512)). And a voter that was away holds all that it missed in memory before it takes any of it.
+
+**Implement.** An export reads the payloads of what was executed from the frame log's rows, in either place, and writes them as a command by command has them. A voter that has its ballot's Sync counts as led, and a candidate gives up when its majority knows of less than some voter executed. A part of a log says whether its sender knows it to be decided. The voter that asked learns such a part once the next one confirms its digest.
+
+**Acceptance:** Voters that executed the same commands have the same state root in every test of the daemon's voters, however each command was decided, and the old export fails that. A voter that starts from a checkpoint past the log's start joins the log and leads it. `coordd`'s test of a restored voter beside two empty ones passes in the measured build, and a sound domain never comes to the refusal in the switch simulator. A voter that lacks a decided log holds one part of it at a time.
+
+**Review boundary:** Exports, the two election rules and how a log is fetched. Not in it: a way for `coordd` to install a peer's checkpoint into a voter.
 
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
