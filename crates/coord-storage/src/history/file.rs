@@ -521,13 +521,14 @@ impl SegmentStore {
         let io = |e: io::Error| {
             EngineError::new(ErrorClass::Io, format!("the history segments' files: {e}"))
         };
+        let named: BTreeSet<String> = named.iter().map(SegmentName::file).collect();
         let mut removed = 0;
         for file in self.files.list().map_err(io)? {
             if file.starts_with(EVENTS) {
                 // The event log's store's to say.
                 continue;
             }
-            if SegmentName::parse(&file).is_none_or(|name| !named.contains(&name)) {
+            if !named.contains(&file) {
                 self.files.remove(&file).map_err(io)?;
                 removed += 1;
             }
