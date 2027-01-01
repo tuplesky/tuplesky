@@ -350,6 +350,7 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d172"></a>[task-d172](../archive/tuplesky-alpha-prs-plan.md#task-d172) | Slow the domain while a voter catches up, for a bounded time | task-d170, task-d25 |
 | <a id="task-d173"></a>[task-d173](../archive/tuplesky-alpha-prs-plan.md#task-d173) | Mark a voter that ran its catch-up reserve out for replacement | task-d172, task-d25 |
 | <a id="task-d174"></a>[task-d174](../archive/tuplesky-alpha-prs-plan.md#task-d174) | Compare with TLS etcd with the clients on their own CPUs | task-63, task-d45 |
+| <a id="task-d204"></a>[task-d204](../archive/tuplesky-alpha-prs-plan.md#task-d204) | Never forget a link that a connection is entering | task-31 |
 | <a id="task-d178"></a>[task-d178](../archive/tuplesky-alpha-prs-plan.md#task-d178) | Write a carried row as the Sync marker in flight leaves it | task-d11, task-d90 |
 | <a id="task-d179"></a>[task-d179](../archive/tuplesky-alpha-prs-plan.md#task-d179) | End a voter's wait for one ahead that is lost | task-d10, task-d33, task-d81 |
 | <a id="task-d180"></a>[task-d180](../archive/tuplesky-alpha-prs-plan.md#task-d180) | TIP-0003 F1: the frame log's rules as proved code, without a caller | None |
