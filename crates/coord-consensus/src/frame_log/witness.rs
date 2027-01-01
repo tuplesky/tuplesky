@@ -11,13 +11,15 @@ use vstd::prelude::*;
 verus! {
 
 /// Three voters; voter `b % 3` leads ballot `b`, and the one after it is the
-/// other member of its fast set. Entry `c` admits command `id(c)`.
+/// other member of its fast set. Entry `c` admits command `id(c)`, and entry 9 ends
+/// the configuration.
 pub open spec fn three_with(id: spec_fn(int) -> int) -> Config {
     Config {
         voters: set![0nat, 1nat, 2nat],
         leader: |b: Ballot| (b % 3) as nat,
         fast: |b: Ballot| set![(b % 3) as nat, ((b + 1) % 3) as nat],
         id,
+        ends: |c: int| c == 9,
     }
 }
 
@@ -132,6 +134,52 @@ pub proof fn witness_steps()
     let h6 = h5.push(w6);
     assert(h6.last() == w6);
     assert(h6[5] == w5 && h6[5 - 1] == w4);
+}
+
+/// A configuration can end: its end is decided, and a follower executes it.
+pub proof fn witness_end()
+    ensures
+        exists|h: Seq<World>|
+            {
+                &&& #[trigger] run(three(), h)
+                &&& three().ended((h.last().v)(2).com)
+            },
+{
+    let cfg = three();
+    lemma_three(cfg.id);
+    let x = seq![9int];
+    let none = Seq::<int>::empty();
+    assert(none.push(9) =~= x);
+    let w0 = init(cfg);
+    let h0 = seq![w0];
+    assert(run(cfg, h0));
+    let w1 = proposed(cfg, w0, 0, 9);
+    assert(propose(cfg, w0, 0, 9, w1));
+    lemma_push(cfg, h0, w1);
+    let h1 = h0.push(w1);
+    assert((w1.b)(0).prop.take(1) =~= x);
+    assert((w1.v)(2).acc =~= none);
+    let w2 = accepted(w1, 2, 0, 1);
+    assert(accept(cfg, w1, 2, 0, 1, w2));
+    lemma_push(cfg, h1, w2);
+    let h2 = h1.push(w2);
+    let w3 = led(cfg, w2, 0, (w2.v)((cfg.leader)(0)).acc.len());
+    assert(leader_durable(cfg, w2, 0, (w2.v)((cfg.leader)(0)).acc.len(), w3));
+    lemma_push(cfg, h2, w3);
+    let h3 = h2.push(w3);
+    let q = set![0nat, 2nat];
+    assert(q.len() == 2 && q.subset_of(cfg.voters));
+    assert(cfg.majority(q));
+    assert(((w3.b)(0).ack)(0) == x && ((w3.b)(0).ack)(2) == x);
+    assert(decided_slow(cfg, w3, 0, x));
+    assert(decided(cfg, w3, 0, x) && starts(x, x));
+    assert(known(cfg, w3, x));
+    let w4 = learned(cfg, w3, 2, x);
+    assert(learn(cfg, w3, 2, x, w4));
+    lemma_push(cfg, h3, w4);
+    let h4 = h3.push(w4);
+    assert(h4.last() == w4);
+    assert((w4.v)(2).com == x);
 }
 
 pub proof fn witness_takeover()

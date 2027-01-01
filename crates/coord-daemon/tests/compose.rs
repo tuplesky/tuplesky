@@ -1196,26 +1196,42 @@ fn the_replay_profile_is_the_default_and_its_cadence_is_bounded() {
         replay.journal, unnamed.journal,
         "naming the default changes nothing"
     );
-    assert_eq!(replay.journal.projection_durable_commits, 64);
-    assert_eq!(replay.journal.projection_durable_records, 4096);
-    assert_eq!(replay.journal.projection_durable_ms, 100);
+    assert_eq!(replay.journal.projection_durable_commits, 1024);
+    assert_eq!(replay.journal.projection_durable_records, 65_536);
+    assert_eq!(replay.journal.projection_durable_ms, 2000);
     // The commit hold (task-d86): on under either profile, and zero
     // turns it off rather than being refused.
-    assert_eq!(replay.journal.projection_commit_records, 32);
-    assert_eq!(replay.journal.projection_commit_ms, 5);
+    assert_eq!(replay.journal.projection_commit_records, 128);
+    assert_eq!(replay.journal.projection_commit_ms, 20);
     assert_eq!(
         replay.journal.projection_commit_hold(),
-        Some((32, std::time::Duration::from_millis(5)))
+        Some((128, std::time::Duration::from_millis(20)))
     );
     assert_eq!(
         strict.journal.projection_commit_hold(),
-        Some((32, std::time::Duration::from_millis(5)))
+        Some((128, std::time::Duration::from_millis(20)))
     );
     for field in ["projection_commit_records", "projection_commit_ms"] {
         let zero = named.replace("[journal]\n", &format!("[journal]\n{field} = 0\n"));
         let parsed = Config::parse(&zero).unwrap_or_else(|e| panic!("{field} = 0: {e:?}"));
         assert_eq!(parsed.journal.projection_commit_hold(), None, "{field} = 0");
     }
+
+    // The append hold: on by default, and zero turns it off.
+    assert_eq!(
+        replay.journal.append_hold().map(|hold| hold.wait),
+        Some(std::time::Duration::from_millis(20))
+    );
+    let zero = named.replace("[journal]\n", "[journal]\nappend_hold_ms = 0\n");
+    let parsed = Config::parse(&zero).expect("zero is allowed");
+    assert_eq!(parsed.journal.append_hold(), None);
+
+    // Zeroes ahead of the journal's data: on by default, and zero writes
+    // none.
+    assert_eq!(replay.journal.zero_ahead_bytes, 128 * 1024);
+    let zero = named.replace("[journal]\n", "[journal]\nzero_ahead_bytes = 0\n");
+    let parsed = Config::parse(&zero).expect("zero is allowed");
+    assert_eq!(parsed.journal.zero_ahead_bytes, 0);
 
     for field in [
         "projection_durable_commits",

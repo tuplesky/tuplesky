@@ -386,6 +386,7 @@ fn gc_is_incremental_crash_resumable_and_identical_across_engines() {
         max_examined: 2,
         max_deletes: 2,
         max_revisions: 2,
+        ..GcBudget::default()
     };
     let steps = model.gc(tiny);
     assert!(steps >= 3, "tiny budget needs several steps: {steps}");
@@ -471,6 +472,7 @@ fn gc_budgets_hold_inside_hot_keys_and_wide_revisions() {
         max_examined: 3,
         max_deletes: 2,
         max_revisions: 3,
+        ..GcBudget::default()
     };
     let mut steps = 0;
     loop {

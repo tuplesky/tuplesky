@@ -50,6 +50,12 @@ class TraceTests(Checks):
         self.assertEqual(module.count("r |-> TRUE"), 1)
         self.assertIn("MaxRestarts = 1", (self.work / "FrameTraceRun.cfg").read_text(encoding="utf-8"))
 
+    def test_the_ends_are_named_to_the_model(self):
+        trace = ft.Trace(self.trace(HEAD, {"ending": 1}, TOOK, END))
+        self.assertEqual((trace.ending, len(trace.lines)), ([1], 1))
+        ft.write_run(trace, self.work)
+        self.assertIn("TheEnds == {1}\n", (self.work / "FrameTraceRun.tla").read_text(encoding="utf-8"))
+
     def test_a_trace_cut_off_is_no_whole_run(self):
         self.assertEqual(self.check(HEAD, TOOK), "unsupported")
 
@@ -72,6 +78,12 @@ class ModelTests(Checks):
 
     def test_a_vote_for_what_nobody_proposed_is_refused(self):
         self.assertEqual(self.check(HEAD, TOOK, END), "refused")
+
+    def test_nothing_is_proposed_after_the_end(self):
+        more = {**self.LEADS, "o": {**START, "a": [1, 2]}, "m": [{"k": "frame", "b": 0, "l": [1, 2]}]}
+        self.assertEqual(self.check(HEAD, self.LEADS, more, END), "behaviour")
+        self.assertEqual(self.check(HEAD, {"ending": 2}, self.LEADS, more, END), "behaviour")
+        self.assertEqual(self.check(HEAD, {"ending": 1}, self.LEADS, more, END), "refused")
 
     def test_a_vote_said_before_it_is_durable_is_refused(self):
         early = {**TOOK, "o": START}

@@ -151,7 +151,7 @@ fn rows<V: OrderedRead>(view: &V, collection: Collection) -> Vec<(Vec<u8>, Vec<u
 /// (task-d117, step 2).
 enum Rows {
     Projection(<Raw as SnapshotSource>::View),
-    WithMap(WithRecovery<<Raw as SnapshotSource>::View>),
+    WithMap(Box<WithRecovery<<Raw as SnapshotSource>::View>>),
 }
 
 impl OrderedRead for Rows {
@@ -390,10 +390,10 @@ impl Store {
     fn rows(&self) -> Rows {
         let view = self.raw().snapshot().unwrap();
         match self {
-            Store::Journaled { store, .. } => Rows::WithMap(WithRecovery::new(
+            Store::Journaled { store, .. } => Rows::WithMap(Box::new(WithRecovery::new(
                 view,
                 store.as_ref().unwrap().reader(A).unwrap().recovery_map(),
-            )),
+            ))),
             Store::Worker { .. } => Rows::Projection(view),
         }
     }
@@ -1025,7 +1025,7 @@ fn a_store_of_the_other_layout_is_refused_with_the_reason() {
         assert!(
             refused
                 .diagnostic
-                .contains(&format!("store format {format} is not this build's (6)")),
+                .contains(&format!("store format {format} is not this build's (7)")),
             "{refused:?}"
         );
     }
@@ -1762,6 +1762,8 @@ struct FrameLogStore {
     log: coord_consensus::frames::rows::LogRowV1,
     /// Where each row starts, and where the log ends.
     places: Vec<coord_consensus::frames::wire::Place>,
+    /// How many commands it executed.
+    executed: u64,
 }
 
 /// Commands 3 to 9. The sixth was decided as nothing.
@@ -1821,7 +1823,23 @@ impl FrameLogStore {
             start,
             log,
             places,
+            executed: by_command,
         }
+    }
+
+    /// The voter executes through `n`.
+    fn execute(&mut self, n: u64) {
+        for n in self.executed + 1..=n {
+            let mut execution = executed(&command_of(n), n);
+            if n == 6 {
+                let at = ExecutionPosition::new(n).unwrap();
+                let digest = coord_storage::retry::decided_nothing_digest();
+                execution = coord_storage::retry::executed_update(&command_of(n), at, None, digest)
+                    .unwrap();
+            }
+            self.store.application(n, vec![execution]);
+        }
+        self.executed = n;
     }
 
     /// The voter dropped what is before the row that `from` names.
@@ -1897,7 +1915,8 @@ impl FrameLogStore {
                 1 | 2 => LogEntry::Command(payload_of(n)),
                 n => entries[usize::try_from(n - 3).unwrap()].clone(),
             };
-            assert_eq!(found, Some(expected), "at {n}");
+            let expected = (n <= self.executed).then_some(expected);
+            assert_eq!(found, expected, "at {n}");
         }
         // Recovery by command has what went by command. Once rows of the log moved, that
         // is what did before the log.
@@ -1928,9 +1947,7 @@ fn the_rows_that_a_frame_voter_dropped_move_to_the_history() {
         for store in [Store::journaled(), Store::worker()] {
             let mut log = FrameLogStore::new(store, materialize, by_command);
             log.check(0);
-            for n in by_command + 1..=8 {
-                log.store.application(n, vec![executed(&command_of(n), n)]);
-            }
+            log.execute(8);
             log.check(0);
             // Not the last row, which has a command that did not execute.
             log.move_to(2);
@@ -1943,7 +1960,7 @@ fn the_rows_that_a_frame_voter_dropped_move_to_the_history() {
             log.check(2);
             // The same log row again moves nothing.
             log.move_to(2);
-            log.store.application(9, vec![executed(&command_of(9), 9)]);
+            log.execute(9);
             log.check(2);
             log.move_to(3);
             log.check(3);
@@ -1955,15 +1972,43 @@ fn the_rows_that_a_frame_voter_dropped_move_to_the_history() {
     }
 }
 
+/// A voter that leaves its log deletes the log row. From then on a command that it
+/// executes has to have its payload with it again, as any that goes by command.
+#[test]
+fn a_store_whose_log_is_gone_is_by_command_again() {
+    use coord_consensus::frames::rows::log_key;
+    for store in [Store::journaled(), Store::worker()] {
+        let mut log = FrameLogStore::new(store, true, 2);
+        log.store.assert_index_is_the_rows("with a log");
+        log.store.protocol(vec![StoreUpdate {
+            collection: Collection::ProtocolV1.id(),
+            key: log_key(epoch()),
+            value: None,
+        }]);
+        log.store.materialize();
+        log.store.assert_index_is_the_rows("without its log");
+        let command = command_of(3);
+        log.store.protocol(vec![
+            dependency_update(epoch(), &command, &record(Phase::Commit, &[])).unwrap(),
+            payload_update(&command, &payload_of(3)).unwrap(),
+        ]);
+        log.store.application(3, vec![executed(&command, 3)]);
+        log.store.materialize();
+        log.store.assert_index_is_the_rows("by command");
+        let gated = log.store.reader().snapshot().unwrap();
+        let served = catch_up_entry(&gated, epoch(), &command).unwrap().unwrap();
+        assert_eq!(served.payload, Some(payload_of(3)));
+        assert!(served.decided.is_some());
+    }
+}
+
 /// A donor serves a command that a frame ballot decided, from the log's row, wherever
 /// it is. One decided as nothing has no record that says so, and it does not.
 #[test]
 fn a_donor_serves_what_a_frame_ballot_decided() {
     for store in [Store::journaled(), Store::worker()] {
         let mut log = FrameLogStore::new(store, true, 2);
-        for n in 3..=9 {
-            log.store.application(n, vec![executed(&command_of(n), n)]);
-        }
+        log.execute(9);
         for moved in [0, 2, 3] {
             log.move_to(moved);
             log.store.materialize();

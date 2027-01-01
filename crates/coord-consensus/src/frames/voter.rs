@@ -37,6 +37,8 @@ pub enum Refusal {
     Differs,
     /// Its log has the command, under these admission facts or others.
     Known,
+    /// Its log has come to its configuration's end (rule 13).
+    Ended,
     /// Its journal does not have all of its log yet.
     NotDurable,
     /// The step is a leader's and it leads nothing, or a follower's and it
@@ -275,9 +277,25 @@ impl VoterLog {
         &self.log
     }
 
+    /// Whether its log, with the tail, has come to its configuration's end (rule 13).
+    /// The caller has to know that the log didn't drop that.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            r == super::proof::ended(self.known()),
+    ))]
+    pub fn is_ended(&self) -> bool {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self@.full() =~= self.log@);
+        }
+        self.log.is_ended()
+    }
+
     /// Rules 1 and 2: the leader of `ballot` puts a command at the end of its
-    /// log. Returns where it stands. The caller has to know that the log didn't drop
-    /// the command.
+    /// log. Returns where it stands. The caller has to know that the log dropped neither
+    /// the command nor the configuration's end.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
@@ -289,6 +307,7 @@ impl VoterLog {
                     &&& old(self)@.follows(*ballot)
                     &&& old(self)@.leads
                     &&& !super::proof::has(old(self).known(), entry.command)
+                    &&& !super::proof::ended(old(self).known())
                     &&& final(self)@ == old(self)@.proposed(entry)
                     &&& end == final(self)@.acc.len()
                 },
@@ -308,6 +327,9 @@ impl VoterLog {
         }
         if self.log.has(&entry.command) {
             return Err(Refusal::Known);
+        }
+        if self.log.is_ended() {
+            return Err(Refusal::Ended);
         }
         if self.log.len() == usize::MAX {
             return Err(Refusal::Gap);
@@ -393,13 +415,12 @@ impl VoterLog {
         };
         #[cfg(verus_keep_ghost)]
         proof! {
+            assert(starts(self@.acc, self.log@));
             assert forall|p: Seq<Entry>| #[trigger] is_frame(old(self).root(), p, from as nat, *before, frame@) implies {
                 &&& theirs == ours ==> agree(self@.acc, p.take(end as int)) || clash(self.root(), self@.acc, p)
                 &&& theirs != ours ==> !agree(self@.acc, p.take(end as int))
             } by {
-                assert(self.log@.take(both as int) =~= self@.acc.take(both as int));
-                lemma_after(old(self).root(), p, from as nat, *before, frame@, both - from);
-                lemma_overlap(self.root(), self@.acc, p, both as int, end as int);
+                lemma_frame_meets(self.root(), self.log@, self@.acc, p, from as nat, *before, frame@, both as int);
             }
         }
         if theirs != ours {
@@ -415,7 +436,39 @@ impl VoterLog {
             }
             return Ok(end);
         }
-        // How far the tail goes on with the frame.
+        let same = self.goes_on(from, frame);
+        if same < end {
+            self.log.cut(same);
+            self.log.append(frame, same - from);
+        }
+        self.accepted = end;
+        self.durable = end;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(old(self)@.full() =~= old(self).log@);
+            assert(self@.com =~= old(self)@.com);
+            assert forall|p: Seq<Entry>| #[trigger] is_frame(old(self).root(), p, from as nat, *before, frame@)
+                && agree(old(self)@.acc, p.take(end as int)) implies self@ == old(self)@.accepted(p.take(end as int)) by {
+                lemma_frame_on(old(self)@, old(self).root(), p, from as nat, *before, frame@, same as int, self.log@);
+            }
+        }
+        Ok(end)
+    }
+
+    /// How far its log goes on with a frame that starts after `from` entries and
+    /// goes on past what is accepted.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+            from <= self@.acc.len() < from + frame@.len() <= usize::MAX,
+        ensures
+            self@.acc.len() <= r <= from + frame@.len(),
+            r <= self.log@.len(),
+            forall|j: int| self@.acc.len() <= j < r ==> #[trigger] self.log@[j] == frame@[j - from],
+            r < from + frame@.len() && r < self.log@.len() ==> self.log@[r as int] != frame@[r - from],
+    ))]
+    fn goes_on(&self, from: usize, frame: &[Entry]) -> usize {
+        let end = from + frame.len();
         let mut same = self.accepted;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
@@ -427,7 +480,6 @@ impl VoterLog {
                 forall|j: int| self.accepted <= j < same ==> #[trigger] self.log@[j] == frame@[j - from],
             ensures
                 same < end && same < self.log@.len() ==> self.log@[same as int] != frame@[same - from],
-                same == end || same < self.log@.len() || same == self.log@.len(),
             decreases
                 end - same,
         ))]
@@ -441,41 +493,13 @@ impl VoterLog {
             }
             same += 1;
         }
-        if same < end {
-            self.log.cut(same);
-            self.log.append(frame, same - from);
-        }
-        self.accepted = end;
-        self.durable = end;
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            assert forall|p: Seq<Entry>| #[trigger] is_frame(old(self).root(), p, from as nat, *before, frame@)
-                && agree(old(self)@.acc, p.take(end as int)) implies self@ == old(self)@.accepted(p.take(end as int)) by {
-                let f = p.take(end as int);
-                assert forall|j: int| from <= j < end implies #[trigger] f[j] == frame@[j - from] by {
-                    assert(p.subrange(from as int, end as int)[j - from] == p[j]);
-                }
-                assert(self@.acc =~= f);
-                assert(old(self)@.full() =~= old(self).log@);
-                assert(self@.com =~= old(self)@.com);
-                if same == end {
-                    assert(starts(f, old(self)@.full()));
-                    assert(self@.tail =~= old(self)@.full().skip(end as int));
-                } else {
-                    assert(self@.tail =~= Seq::empty());
-                    if starts(f, old(self)@.full()) {
-                        assert(f[same as int] == old(self)@.full()[same as int]);
-                    }
-                }
-            }
-            assert(self@.com =~= old(self)@.com);
-        }
-        Ok(end)
+        same
     }
 
     /// Rule 5: a fast-set follower of `ballot` takes a command before its
-    /// frame. The caller has to know that the log didn't drop the command. Returns its
-    /// vote: where the command stands, and the digest there.
+    /// frame. The caller has to know that the log dropped neither the command nor the
+    /// configuration's end. Returns its vote: where the command stands, and the digest
+    /// there.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
@@ -487,6 +511,7 @@ impl VoterLog {
                     &&& old(self)@.follows(*ballot)
                     &&& !old(self)@.leads
                     &&& !super::proof::has(old(self).known(), entry.command)
+                    &&& !super::proof::ended(old(self).known())
                     &&& final(self)@ == old(self)@.pre_accepted(entry)
                     &&& end == final(self)@.full().len()
                     &&& digest == super::proof::through(old(self).root(), old(self)@.full().push(entry))
@@ -511,6 +536,9 @@ impl VoterLog {
         }
         if self.log.has(&entry.command) {
             return Err(Refusal::Known);
+        }
+        if self.log.is_ended() {
+            return Err(Refusal::Ended);
         }
         if self.log.len() == usize::MAX {
             return Err(Refusal::Gap);
@@ -552,6 +580,7 @@ impl VoterLog {
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(self@.full() =~= self.log@);
+            assert(starts(self@.com, self@.full()));
         }
         if entries.len() > usize::MAX - from {
             return Err(Refusal::Gap);
@@ -560,32 +589,22 @@ impl VoterLog {
         let Some(ours) = self.log.digest_at(from) else {
             return Err(Refusal::Gap);
         };
-        if ours != *before {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert forall|p: Seq<Entry>| #[trigger] is_whole(self.root(), p, from as nat, *before, entries@)
-                    && from <= self.decided implies !agree(self@.com, p) by {
-                    if agree(self@.com, p) {
-                        assert(self.log@.take(from as int) =~= p.take(from as int)) by {
-                            assert forall|i: int| 0 <= i < from implies #[trigger] self.log@[i] == p[i] by {
-                                assert(self@.com[i] == self.log@[i]);
-                            }
-                        }
-                    }
-                }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|p: Seq<Entry>| #[trigger] is_whole(self.root(), p, from as nat, *before, entries@) implies {
+                &&& ours != *before && from <= self.decided ==> !agree(self@.com, p)
+                &&& ours == *before ==> self@.full().take(from as int) == p.take(from as int)
+                    || clash(self.root(), self@.full(), p)
+            } by {
+                lemma_fits_from(self.root(), self@.full(), self@.com, p, from as nat, *before, entries@);
             }
+        }
+        if ours != *before {
             return Err(if from <= self.decided {
                 Refusal::Behind
             } else {
                 Refusal::Differs
             });
-        }
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            assert forall|p: Seq<Entry>| #[trigger] is_whole(self.root(), p, from as nat, *before, entries@) implies
-                self@.full().take(from as int) == p.take(from as int) || clash(self.root(), self@.full(), p) by {
-                super::proof::theorem_digest_is_the_log(self.root(), self.log@.take(from as int), p.take(from as int));
-            }
         }
         if from < self.decided {
             let both = if end < self.decided {
@@ -603,13 +622,7 @@ impl VoterLog {
                     &&& theirs == known ==> agree(self@.com, p) || clash(self.root(), self@.full(), p)
                     &&& theirs != known ==> !agree(self@.com, p)
                 } by {
-                    lemma_after(self.root(), p, from as nat, *before, entries@, both - from);
-                    assert(self.log@.take(both as int) =~= self@.com.take(both as int));
-                    assert(p.take(end as int) =~= p);
-                    lemma_overlap(self.root(), self@.com, p, both as int, end as int);
-                    if clash(self.root(), self@.com, p) {
-                        lemma_clash_longer(self.root(), self@.com, self@.full(), p);
-                    }
+                    lemma_fits_decided(self.root(), self@.full(), self@.com, p, from as nat, *before, entries@, both as int);
                 }
             }
             if theirs != known {
@@ -620,9 +633,7 @@ impl VoterLog {
             proof! {
                 assert forall|p: Seq<Entry>| #[trigger] is_whole(self.root(), p, from as nat, *before, entries@)
                     && self@.full().take(from as int) == p.take(from as int) implies agree(self@.com, p) by {
-                    assert forall|i: int| 0 <= i < self@.com.len() implies #[trigger] self@.com[i] == p[i] by {
-                        assert(self@.full().take(from as int)[i] == p.take(from as int)[i]);
-                    }
+                    lemma_fits_past(self@.full(), self@.com, p, from as int);
                 }
             }
         }
@@ -677,9 +688,8 @@ impl VoterLog {
                 &&& theirs == ours ==> agree(self@.full(), g) || clash(self.root(), self@.full(), g)
                 &&& theirs != ours ==> !agree(self@.full(), g)
             } by {
-                lemma_after(self.root(), g, from as nat, *before, entries@, both - from);
                 assert(g.take(end as int) =~= g);
-                lemma_overlap(self.root(), self@.full(), g, both as int, end as int);
+                lemma_frame_meets(self.root(), self.log@, self@.full(), g, from as nat, *before, entries@, both as int);
             }
         }
         if theirs == ours {
