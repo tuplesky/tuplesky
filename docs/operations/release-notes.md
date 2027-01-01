@@ -26,6 +26,19 @@ domains too.
   prepare.** Before, a voter that had prepared an earlier feature was counted
   for a later one before it had written the marker that keeps an older build
   off its store.
+
+## After alpha.2: releases ship programs and a container image
+
+alpha.1 and alpha.2 shipped sources alone. From the next release on there are
+archives with `coordd` and `coordctl` for Linux on x86_64 and arm64, and an
+image with the same programs (task-d205, [releases.md](releases.md)).
+
+- **`coordd` is built with a profile of itself under load,** which is the faster
+  build and the one measured against etcd.
+- **Nothing in a voter's state or configuration changes.** A voter that you built
+  yourself can be stopped, and started again with the release's program.
+- **The image runs as user 65532.** A state directory that another user made has
+  to be given to it first.
 ## After alpha.2: a link between two voters no longer carries only one way
 
 In alpha.2 and before, a voter could receive from another and be unable to

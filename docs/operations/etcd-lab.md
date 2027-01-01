@@ -45,4 +45,5 @@ scripts/bench/lab.py --out /tmp/lab --server-cpus 0-2 --client-cpus 3 \
 `scripts/build/pgo.sh OUT_DIR` builds `coordd` with a profile of itself under
 these loads. A voter's code runs to several megabytes with no hot loop: under
 callgrind two of three first-level cache misses were for instructions. The
-profile puts what runs together in one place.
+profile puts what runs together in one place. A [release](releases.md) ships that
+build.
