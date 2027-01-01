@@ -100,9 +100,9 @@ pub use floor::{
 };
 pub use fs::{ImageFs, RealFs};
 pub use handoff::{
-    HandoffActivationV1, LocalEvidence, TerminalCertificateV1, TerminalInstallV1, TerminalStateV1,
-    activate_successor, publish_certificate, publish_handoff_activation, published_certificate,
-    read_installs, record_install, record_local_install, select_certificate,
+    HandoffActivationV1, LocalEvidence, LogEnd, TerminalCertificateV1, TerminalInstallV1,
+    TerminalStateV1, activate_successor, publish_certificate, publish_handoff_activation,
+    published_certificate, read_installs, record_install, record_local_install, select_certificate,
 };
 pub use maintain::{
     BaselineError, LocalBaseline, Phases, Pinned, Publication, QueuedPointer, Written,

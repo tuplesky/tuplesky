@@ -5958,6 +5958,15 @@ new = "            if true {\n"
 fails = ["learner::Learner::commit_learned_where"]
 
 [[mutant]]
+name = "learner-lists-nothing"
+what = "a pass over every accepted command looks at none"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "                every = table.in_accept();\n"
+new = "                every = Vec::new();\n"
+fails = ["learner::Learner::commit_learned_where"]
+
+[[mutant]]
 name = "leader-commits-over-a-volatile-proposal"
 what = "a leader counts its own vote before the proposal's batch is durable (task-d89)"
 crate = "coord-consensus"
@@ -8850,6 +8859,30 @@ new = "    &&& !(w.b)(b).prop.contains(c)"
 fails = ["frame_log::once::lemma_full_once"]
 
 [[mutant]]
+name = "frame-log-propose-after-the-end"
+what = "a leader proposes a command after its configuration's end"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& !cfg.ended((w.b)(b).prop)
+'''
+new = ""
+fails = ["frame_log::once::lemma_full_once"]
+
+[[mutant]]
+name = "frame-log-tail-after-the-end"
+what = "a follower takes a command ahead after its configuration's end"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& !cfg.ended((w.v)(v).full())
+'''
+new = ""
+fails = ["frame_log::once::lemma_full_once"]
+
+[[mutant]]
 name = "frame-log-restart-short"
 what = "a restarted voter's log stops short of what it executed"
 crate = "coord-consensus"
@@ -8930,6 +8963,54 @@ old = '''
 '''
 new = ""
 fails = ["frames::voter::VoterLog::propose"]
+
+[[mutant]]
+name = "frames-propose-after-the-end"
+what = "a leader proposes after its configuration's end"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+        if self.log.is_ended() {
+            return Err(Refusal::Ended);
+        }
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
+        self.log.push(entry);
+        self.accepted = self.log.len();
+'''
+new = '''
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
+        self.log.push(entry);
+        self.accepted = self.log.len();
+'''
+fails = ["frames::voter::VoterLog::propose"]
+
+[[mutant]]
+name = "frames-tail-after-the-end"
+what = "a follower takes a command ahead after its configuration's end"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+        if self.log.is_ended() {
+            return Err(Refusal::Ended);
+        }
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
+        self.log.push(entry);
+        let end = self.log.len();
+'''
+new = '''
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
+        self.log.push(entry);
+        let end = self.log.len();
+'''
+fails = ["frames::voter::VoterLog::pre_accept"]
 
 [[mutant]]
 name = "frames-deposed-leader-leads"

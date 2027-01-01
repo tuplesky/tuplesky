@@ -45,8 +45,8 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`campaign/proof.rs`](../crates/coord-consensus/src/campaign/proof.rs) | Which reports a candidate counts, when it may decide a command as nothing, and that it decides once. |
 | [`follower/binding/proof.rs`](../crates/coord-consensus/src/follower/binding/proof.rs) | What a candidate refuses to bind, and that what it binds loses no slow decision. |
 | [`system.rs`](../crates/coord-consensus/src/system.rs) | All voters together, on both paths, with their journals: one decision for each command, one order that all execute, reads that miss nothing, and one history for clients. |
-| [`frame_log.rs`](../crates/coord-consensus/src/frame_log.rs) | The design of [TIP-0003](../docs/tip-0003-perf2.md), all voters together: one log that every ballot goes on with, no command in it twice, and reads that miss nothing. |
-| [`frames.rs`](../crates/coord-consensus/src/frames.rs) | TIP-0003's rules as code, which nothing calls yet: the log and its digest, a voter's steps, the vote count and a candidate's selection. Each does a step of `frame_log`'s model, or a digest collided (`frames/refine.rs`). |
+| [`frame_log.rs`](../crates/coord-consensus/src/frame_log.rs) | The design of [TIP-0003](../docs/tip-0003-perf2.md), all voters together: one log that every ballot goes on with, no command in it twice, nothing after its configuration's end, and reads that miss nothing. |
+| [`frames.rs`](../crates/coord-consensus/src/frames.rs) | TIP-0003's rules as code: the log and its digest, a voter's steps, the vote count and a candidate's selection. Each does a step of `frame_log`'s model, or a digest collided (`frames/refine.rs`). |
 | [`link.rs`](../crates/coord-consensus/src/link.rs) | That real reports which say what the model's do meet the premises above, and that what the code selects is a step of the model. |
 | [`recovery/premises.rs`](../crates/coord-consensus/src/recovery/premises.rs) | Those premises as functions that the tests and the simulator run on real reports. |
 | [`outcome/proof.rs`](../crates/coord-collector/src/outcome/proof.rs) | That all that settles a command at its collector says one outcome; [`trusted.rs`](../crates/coord-collector/src/outcome/trusted.rs) is what it assumes of the answer to a nothing. |
@@ -1053,7 +1053,8 @@ when it leaves. The follower's side is in `follower/durability.rs`, the leader's
   (`lands_as`).
 - **What a learning pass commits** (`commit_learned_where`). Only commands at ACCEPT that may
   commit and that the votes counted here have learned, each after its dependencies. When it
-  stops, no such command is left. It says which the fast predicate learned.
+  stops, no such command is left of those it was given to look at, which is every command at
+  ACCEPT unless its caller lists some. It says which the fast predicate learned.
 - **A leader commits nothing over a volatile proposal** (`learn`). Its proposal is its fast
   vote, so what it proposed commits only once the proposal's batch is durable.
 - **Which proposals leave early** (`proposal_sends`). A proposal goes to each other voter once
@@ -1064,6 +1065,10 @@ when it leaves. The follower's side is in `follower/durability.rs`, the leader's
 
 Not covered:
 
+- **That a learning pass is given every command it could commit.** The leader and the follower
+  list the commands at ACCEPT whose votes decide them, and a pass looks at those. One missing
+  from the list commits later, at the next pass over every command, and nothing commits that
+  should not. Debug builds check at every pass that the list misses none.
 - **A batch that fails alone.** A failure can leave rows that name a command whose own rows
   are gone, and `theorem_a_batch_leaves_nothing_owed` says nothing of that. `coordd`'s journal
   fails every batch behind the one that failed. The voter stops if an execution's was among

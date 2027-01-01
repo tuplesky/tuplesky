@@ -1237,10 +1237,10 @@ pub(crate) fn own_store(
 /// Section 7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameRules {
-    /// Every configured voter reads a frame ballot's messages, so its reports say
-    /// how far it executed.
-    pub reports: bool,
-    /// Its campaigns lead by frame.
+    /// It takes part in them: its reports say how far it executed, and it takes
+    /// their Syncs. So its store has `Feature::FrameLogPrepared` or the feature.
+    pub takes_part: bool,
+    /// Its campaigns lead by frame: its store has `Feature::FrameLog` active.
     pub leads: bool,
 }
 
@@ -1351,6 +1351,31 @@ impl<P: Persistence> Node<P> {
         node
     }
 
+    /// The ballot whose Sync this voter has. That is the one it is in, or the frame ballot
+    /// that it promised, whose Sync it can't install yet: it still executes to where that
+    /// log starts, or fetches what the log has (TIP-0003). By command a voter is in a
+    /// ballot once it has the Sync, and executes later. Either way the ballot has a leader,
+    /// and this voter needs no other.
+    pub fn synchronized(&self) -> Ballot {
+        let promised = self.machine().promised();
+        let holds = match self.machine() {
+            Machine::Leader(_) => false,
+            Machine::Follower(follower) => {
+                let steps = follower.held_frame_sync().into_iter();
+                let mut steps = steps.chain(self.frame_step.as_ref());
+                let crossing = self.crossing.as_ref().and_then(|c| c.held_sync());
+                steps.any(|s| s.ballot() == promised && s.sync_counted().is_some())
+                    || crossing.is_some_and(|(ballot, _)| ballot == promised)
+            }
+            Machine::Frame(m) => m.held_sync().is_some_and(|(b, _)| b == promised),
+        };
+        if holds {
+            promised
+        } else {
+            self.machine().active()
+        }
+    }
+
     /// Whether the domain decides by frame (TIP-0003).
     pub fn by_frame(&self) -> bool {
         matches!(self.machine.as_ref(), Some(Machine::Frame(_)))
@@ -1370,9 +1395,14 @@ impl<P: Persistence> Node<P> {
     pub fn set_frame_rules(&mut self, rules: FrameRules) {
         self.frames = rules;
         if let Machine::Follower(f) = self.machine_mut() {
-            f.set_frame_reports(rules.reports);
+            f.set_takes_part_by_frame(rules.takes_part);
             f.set_leads_by_frame(rules.leads);
         }
+    }
+
+    /// What this voter does about frame ballots while it is in none.
+    pub const fn frame_rules(&self) -> FrameRules {
+        self.frames
     }
 
     /// Whether this voter leads by command and is to lead by frame: its store has the
@@ -1480,7 +1510,7 @@ impl<P: Persistence> Node<P> {
         let mut follower = coord_storage::protocol::recover_follower(config, recovered, executed);
         follower.set_learning(mode);
         follower.set_selection_rules(self.selection_rules());
-        follower.set_frame_reports(self.frames.reports);
+        follower.set_takes_part_by_frame(self.frames.takes_part);
         follower.set_leads_by_frame(self.frames.leads);
         self.leave_role();
         let Some(Machine::Frame(replica)) = self.machine.take() else {
@@ -2100,7 +2130,7 @@ impl<P: Persistence> Node<P> {
                 let pending = l.pending_sync().cloned().filter(|_| !refuse_pending);
                 let mut follower = Follower::from_recovered(l.into_recovered(), quorum);
                 follower.set_selection_rules(self.selection_rules());
-                follower.set_frame_reports(self.frames.reports);
+                follower.set_takes_part_by_frame(self.frames.takes_part);
                 follower.set_leads_by_frame(self.frames.leads);
                 self.won = None;
                 let effects = match pending {
@@ -2311,7 +2341,7 @@ impl<P: Persistence> Node<P> {
         let quorum = l.config_quorum();
         let mut follower = Follower::from_recovered(l.into_recovered(), quorum);
         follower.set_selection_rules(self.selection_rules());
-        follower.set_frame_reports(self.frames.reports);
+        follower.set_takes_part_by_frame(self.frames.takes_part);
         follower.set_leads_by_frame(self.frames.leads);
         self.won = None;
         self.machine = Some(Machine::Follower(Box::new(follower)));
@@ -2345,7 +2375,7 @@ impl<P: Persistence> Node<P> {
     /// alone: its leaders send early without an activation, to every
     /// follower that cannot make a fast quorum from the proposal.
     /// The release rule stays off in this build (`follow_features` returns
-    /// before its switch), so a local pair meant to measure both levers
+    /// before its switch, and takes only the rules for frame ballots), so a local pair meant to measure both levers
     /// runs the activated path instead (#199 review).
     pub fn send_early_without_activation(&mut self) {
         self.early_without_activation = true;
@@ -2385,9 +2415,6 @@ impl<P: Persistence> Node<P> {
     /// only toward the followers that said they hold it; release at
     /// execution on once its row for `ReleaseAtExecution` is.
     fn follow_features(&mut self) {
-        if self.early_without_activation {
-            return;
-        }
         let Some(features) = self.features.as_mut() else {
             return;
         };
@@ -2410,6 +2437,16 @@ impl<P: Persistence> Node<P> {
         let decided_nothing = features
             .active()
             .contains(&coord_types::formats::Feature::DecidedNothing);
+        let frames = FrameRules {
+            takes_part: features.is_prepared(coord_types::formats::Feature::FrameLog),
+            leads: features
+                .active()
+                .contains(&coord_types::formats::Feature::FrameLog),
+        };
+        self.set_frame_rules(frames);
+        if self.early_without_activation {
+            return;
+        }
         self.set_early_holders(Some(holders));
         if on != self.early_proposal {
             self.set_early_proposal(on);

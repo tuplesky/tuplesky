@@ -17,6 +17,8 @@ CONSTANTS
 Symmetry == Permutations(Cmds)
 \* For a configuration to put in place of what FrameLog defines as FALSE.
 Yes == TRUE
+\* The same for its `Ends`. That command is not like the others then.
+TheEnds == {c1}
 
 \* A witness that a fast vote outlives the proposal it disagreed with: ballot
 \* 0's leader restarts before a row of its own is durable, and only while a

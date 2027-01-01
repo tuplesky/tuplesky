@@ -158,6 +158,7 @@ fn named_leases(op: &CanonicalOperation) -> Vec<LeaseId> {
         | CanonicalOperation::ConsumeAdmission
         | CanonicalOperation::EstablishLeaseAuthority { .. }
         | CanonicalOperation::RetireSession { .. }
+        | CanonicalOperation::EndConfiguration { .. }
         | CanonicalOperation::Compact { .. } => {}
     }
     out

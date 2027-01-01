@@ -504,6 +504,7 @@ impl Sim {
                     store: StoreInstanceId([9; 16]),
                     label: self.voters[to].promise().synced,
                     executed: position(self.voters[to].executed.len()),
+                    heard: position(self.voters[to].executed.len()),
                     log: None,
                 };
                 self.send(to, from, Said::Say(Say::Frame(report)));
@@ -648,6 +649,7 @@ impl Sim {
                         store: StoreInstanceId([9; 16]),
                         label,
                         executed: position(executed),
+                        heard: position(executed),
                         log: None,
                     }),
                     Said::ByCommand { .. } => unreachable!(),
@@ -1003,6 +1005,7 @@ fn report(ballot: Ballot, from: usize, label: Ballot) -> Say {
         store: StoreInstanceId([9; 16]),
         label,
         executed: position(3),
+        heard: position(3),
         log: None,
     })
 }

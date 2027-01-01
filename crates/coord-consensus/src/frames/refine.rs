@@ -18,7 +18,7 @@ use coord_types::ids::Ballot;
 use vstd::prelude::*;
 
 use super::Entry;
-use super::proof::has as has_command;
+use super::proof::{ended, ends, has as has_command};
 use super::voter::proof::{Held, above, agree, longer, starts, tail_after};
 use crate::frame_log::invariant::{ballot_ok, inv, lemma_take, voter_ok, votes_ok};
 use crate::frame_log::model as m;
@@ -39,14 +39,15 @@ pub ghost struct Names {
 }
 
 impl Names {
-    /// They tell entries, commands and ballots apart, and keep the ballots'
-    /// order.
+    /// They tell entries, commands and ballots apart, keep the ballots' order, and
+    /// know which entries end a configuration.
     pub open spec fn ok(self, cfg: m::Config) -> bool {
         &&& forall|a: Entry, b: Entry| #[trigger]
             (self.entry)(a) == #[trigger] (self.entry)(b) ==> a == b
         &&& forall|a: Entry, b: Entry|
             (cfg.id)(#[trigger] (self.entry)(a)) == (cfg.id)(#[trigger] (self.entry)(b))
                 <==> a.command == b.command
+        &&& forall|e: Entry| (cfg.ends)(#[trigger] (self.entry)(e)) == ends(e)
         &&& (self.ballot)(self.first) == 0
         &&& forall|a: Ballot, b: Ballot|
             since(self.first, a) && since(self.first, b) ==> {
@@ -180,6 +181,17 @@ proof fn lemma_has(names: Names, cfg: m::Config, log: Seq<Entry>, e: Entry)
     }
 }
 
+proof fn lemma_ended(names: Names, cfg: m::Config, log: Seq<Entry>)
+    requires
+        names.ok(cfg),
+    ensures
+        cfg.ended(names.log(log)) == ended(log),
+{
+    if log.len() > 0 {
+        assert(names.log(log).last() == (names.entry)(log.last()));
+    }
+}
+
 // ---- The voter's steps ----
 /// `VoterLog::new`: the first ballot is bound, with an empty Sync.
 pub proof fn theorem_new(names: Names, cfg: m::Config, v: m::Voter, held: Held)
@@ -215,6 +227,7 @@ pub proof fn theorem_propose(
         names.is(cfg, w, v, held),
         held.leads,
         !has_command(held.acc, entry.command),
+        !ended(held.acc),
     ensures
         m::propose(cfg, w, (names.ballot)(held.label), (names.entry)(entry), w2),
         m::step(cfg, w, w2),
@@ -225,6 +238,7 @@ pub proof fn theorem_propose(
     let c = (names.entry)(entry);
     assert(ballot_ok(cfg, w, b));
     lemma_has(names, cfg, held.acc, entry);
+    lemma_ended(names, cfg, held.acc);
     lemma_parts(names, held.acc, held.tail, entry);
     let w2 = m::proposed(cfg, w, b, c);
     assert(m::propose(cfg, w, b, c, w2));
@@ -330,6 +344,7 @@ pub proof fn theorem_pre_accept(
         v != (cfg.leader)((names.ballot)(held.label)),
         (cfg.fast)((names.ballot)(held.label)).contains(v),
         !has_command(held.full(), entry.command),
+        !ended(held.full()),
     ensures
         m::step(cfg, w, w2),
         names.is(cfg, w2, v, held.pre_accepted(entry)),
@@ -340,6 +355,7 @@ pub proof fn theorem_pre_accept(
     let c = (names.entry)(entry);
     assert(voter_ok(cfg, w, v));
     lemma_has(names, cfg, held.full(), entry);
+    lemma_ended(names, cfg, held.full());
     lemma_parts(names, held.acc, held.tail, entry);
     lemma_parts(names, held.full(), held.tail, entry);
     lemma_parts(names, held.tail, held.tail, entry);

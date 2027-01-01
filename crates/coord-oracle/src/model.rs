@@ -260,7 +260,9 @@ impl KvModel {
             | CanonicalOperation::EstablishLeaseAuthority { .. }
             | CanonicalOperation::ExpireLease { .. }
             // Nor is ending a session, which changes no key.
-            | CanonicalOperation::RetireSession { .. } => ModelResponse {
+            | CanonicalOperation::RetireSession { .. }
+            // Nor is ending a configuration.
+            | CanonicalOperation::EndConfiguration { .. } => ModelResponse {
                 revision: self.revision,
                 outcome: Outcome::Unsupported,
             },
