@@ -64,6 +64,13 @@ an etcd release unpacked:
 scripts/ci/etcd_parity.py run OUT --etcd-bin ETCD_DIR --pairs 1 --seconds 10
 ```
 
+`--worker-threads N` (the workflow's `worker-threads`) sets each voter's
+`[runtime] worker_threads`, and the workflow's `pgo` builds `coordd` with
+`scripts/build/pgo.sh`. The summary names both; without them TupleSky is a
+plain release build at its defaults. Five voters on three CPUs are what
+`worker_threads = 0` is for. etcd stays as shipped: `GOMAXPROCS` at 1 or 2
+cost it 2 to 9% of its throughput there.
+
 `OUT/summary.md` is the reading, `OUT/runs/` each run's figures, `OUT/bench/`
 the clients' reports and `OUT/logs/` the servers' logs.
 

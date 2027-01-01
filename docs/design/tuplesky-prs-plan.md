@@ -352,6 +352,7 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d174"></a>[task-d174](../archive/tuplesky-alpha-prs-plan.md#task-d174) | Compare with TLS etcd with the clients on their own CPUs | task-63, task-d45 |
 | <a id="task-d198"></a>[task-d198](../archive/tuplesky-alpha-prs-plan.md#task-d198) | TIP-0003 F6: less CPU in a voter's loop and network | task-d115, task-d91 |
 | <a id="task-d203"></a>[task-d203](../archive/tuplesky-alpha-prs-plan.md#task-d203) | TIP-0003 F6: a loss no longer slows a link that is not full | task-d70 |
+| <a id="task-d199"></a>[task-d199](../archive/tuplesky-alpha-prs-plan.md#task-d199) | TIP-0003 F6: a lab that compares builds with TLS etcd | task-d174 |
 | <a id="task-d204"></a>[task-d204](../archive/tuplesky-alpha-prs-plan.md#task-d204) | Never forget a link that a connection is entering | task-31 |
 | <a id="task-d178"></a>[task-d178](../archive/tuplesky-alpha-prs-plan.md#task-d178) | Write a carried row as the Sync marker in flight leaves it | task-d11, task-d90 |
 | <a id="task-d179"></a>[task-d179](../archive/tuplesky-alpha-prs-plan.md#task-d179) | End a voter's wait for one ahead that is lost | task-d10, task-d33, task-d81 |
