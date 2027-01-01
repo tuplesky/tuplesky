@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The licences of what is linked into a release's programs (task-d206).
+"""The licences of what is linked into a release's programs (task-d205).
 
     scripts/build/notices.py TARGET PACKAGE... > THIRD-PARTY.txt
 

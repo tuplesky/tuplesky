@@ -2891,8 +2891,8 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** Benchmarks, workflows and documentation. No change to what a voter runs.
 
-<a id="task-d206"></a>
-### task-d206: TIP-0003 F6: releases ship programs built with a profile, and an image
+<a id="task-d205"></a>
+### task-d205: TIP-0003 F6: releases ship programs built with a profile, and an image
 
 **Prerequisites:** task-d199.  
 **Design:** Section 22.3 (no change).

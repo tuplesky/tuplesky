@@ -64,8 +64,7 @@ The `release` workflow does all of it, from the Actions tab or through the API
    can't: the builds, the image, the tag, the release. If one fails, "Re-run failed jobs"
    goes on from there.
 3. **Publish it.** Its text is the entries of the [release notes](release-notes.md) that the
-   release before did not have. The first job stops if they are more than GitHub takes, before
-   anything is built. A `draft` is for you to read and publish. Its image and its tag are public
+   release before did not have. The run's summary shows it from the first job on. A `draft` is for you to read and publish. Its image and its tag are public
    by then. `latest` is moved only by a release that is published at once and is no preview.
 
 **Once, after the first image:** GitHub makes a new package private. Make it public in the

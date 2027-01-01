@@ -29,7 +29,7 @@
 # `docs/operations/release-notes.md` says at the tagged commit and didn't at
 # the release before; a draft release is left for the owner to read and publish.
 #
-# What a release ships (task-d206, docs/operations/releases.md): for x86_64 and
+# What a release ships (task-d205, docs/operations/releases.md): for x86_64 and
 # for aarch64 an archive with `coordd`, built with a profile of itself, and
 # `coordctl`, and one image of the same programs for both. The jobs go from what
 # can be done again to what can't: the builds, the image, the tag, the release.
@@ -186,7 +186,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "OK: $TAG ($kind) on $COMMIT, reachable from $on_branch ($behind behind $head)."
 
-      - name: Check the release's text
+      - name: Show the release's text
         if: ${{ inputs.release != 'none' }}
         env:
           TAG: ${{ inputs.tag }}
