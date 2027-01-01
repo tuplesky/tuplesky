@@ -9,17 +9,19 @@ In alpha.2 and before, `kine-coord` could come out of an outage refused for
 good, with the domain healthy again.
 
 - **When.** An edge that sent about 1,100 requests that the domain did not
-  execute, such as 10 s without a quorum at 110 requests a second. Requests the
-  edge itself turns away as `session busy` count. So does one slow request, if
-  the edge sends as many others before it is answered.
+  execute, such as 10 s without a quorum at 110 requests a second. Requests that
+  a frontend turned away as `session busy` count. Load alone could do it too: an
+  API server with more than about 1,000 requests waiting at its edge at once, or
+  one slow request while the edge sent as many others.
 - **What it does.** Every request of that edge fails with `retry key outside the
   window`, reads too, until its next credential exchange gives it a new
-  session.
+  session. Under load, some of them fail for as long as the load lasts.
 - **What to do on alpha.2.** Restart the edge.
 - **Now.** The edge goes on under a new client instance at the first such
   refusal, and issues the refused operation again. The old one's retained
   results, at most a window of them, stay in the store, as they do when an edge
-  restarts or gets a new session.
+  restarts or gets a new session. And a request that waits at the edge no longer
+  counts against the window until it is sent.
 - **Upgrading.** Replace the edges. Voters need nothing, and an edge of this
   build works with alpha.2's.
 

@@ -364,6 +364,20 @@ func (b *Backend) invoke(ctx context.Context, op string, mk func(key wire.RetryK
 // outcome by identity a bounded number of times, and decode the result. It
 // also returns the client instance that the command was allocated under.
 func (b *Backend) command(ctx context.Context, op string, mk func(key wire.RetryKey) wire.LogicalOp) (wire.Result, *client.Instance, error) {
+	// Before the wait for a slot, so that a frontend that can't be reached
+	// is reported as that.
+	if err := b.cfg.Client.Connect(ctx); err != nil {
+		return wire.Result{}, nil, mapClientError(err)
+	}
+	// The sequence is allocated once there is a slot to send it in. A call
+	// that queues for one, or gives up there, uses none, so a long queue
+	// can't take this client past its window.
+	release, err := b.cfg.Client.Slot(ctx)
+	if err != nil {
+		return wire.Result{}, nil, mapClientError(err)
+	}
+	release = sync.OnceFunc(release)
+	defer release()
 	// The identity an invocation is allocated under has to be the one the
 	// connection is bound to, so the binding is made current before the
 	// retry key is formed: connecting afterwards could roll the session
@@ -403,7 +417,7 @@ func (b *Backend) command(ctx context.Context, op string, mk func(key wire.Retry
 		return wire.Result{}, nil, status.Error(codes.Internal, err.Error())
 	}
 	event := Event{Op: op, Kind: kind, Sequence: inv.Sequence, PayloadBytes: payloadBytes}
-	res, err := b.exchange(ctx, inst, inv, &event)
+	res, err := b.exchange(ctx, release, inst, inv, &event)
 	event.CodecNs += int64(codec)
 	if err != nil {
 		event.Outcome = "error: " + status.Code(err).String()
@@ -418,8 +432,10 @@ func (b *Backend) command(ctx context.Context, op string, mk func(key wire.Retry
 // identity: a transport loss or a Pending answer is followed by a
 // resolution; a resolution the endpoint answers Unknown (it never saw the
 // identity) re-sends the identical invocation, which an endpoint that did
-// see it answers from its retained result. Attempts are bounded.
-func (b *Backend) exchange(ctx context.Context, inst *client.Instance, inv client.Invocation, event *Event) (wire.Result, error) {
+// see it answers from its retained result. Attempts are bounded. The first
+// is sent in the caller's slot, which release gives back; each other one
+// waits for its own.
+func (b *Backend) exchange(ctx context.Context, release func(), inst *client.Instance, inv client.Invocation, event *Event) (wire.Result, error) {
 	// This invocation is finished with when the exchange returns, one
 	// way or the other: an established outcome is its result, and an
 	// outcome still unknown after the bounded resolutions is reported
@@ -442,7 +458,8 @@ func (b *Backend) exchange(ctx context.Context, inst *client.Instance, inv clien
 	if observing {
 		sent = time.Now()
 	}
-	out, err := b.cfg.Client.Do(ctx, inv.Frame)
+	out, err := b.cfg.Client.Send(ctx, inv.Frame)
+	release()
 	if err != nil {
 		return wire.Result{}, mapClientError(err)
 	}

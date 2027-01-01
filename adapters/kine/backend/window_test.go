@@ -16,9 +16,12 @@ import (
 const pastRecovery = fakedomain.Window + 64
 
 // together runs n calls, at most 32 at a time.
-func together(n int, call func(i int)) {
+func together(n int, call func(i int)) { atOnce(n, 32, call) }
+
+// atOnce runs n calls, at most `width` at a time.
+func atOnce(n, width int, call func(i int)) {
 	var wg sync.WaitGroup
-	slots := make(chan struct{}, 32)
+	slots := make(chan struct{}, width)
 	for i := range n {
 		wg.Add(1)
 		slots <- struct{}{}
@@ -116,5 +119,22 @@ func TestTheBackendGoesOnWhileASlowRequestHoldsItsWindow(t *testing.T) {
 	}
 	if _, executed := br.byInstance(); len(executed) != 1 || executed[configured] != 1 {
 		t.Errorf("the slow create, by client instance: %v", executed)
+	}
+}
+
+// More calls at once than the window holds, all waiting behind the pool's
+// few slots, use no sequences while they wait: none is refused, and the
+// client keeps its instance.
+func TestAQueueLongerThanTheWindowIsNotRefused(t *testing.T) {
+	br := startBridge(t, bridgeOptions{frameTimeout: time.Minute})
+	const n = 2 * fakedomain.Window
+	atOnce(n, n, func(int) {
+		if _, _, err := br.backend.Get(ctxT(t), "/registry/other", 0, false); err != nil {
+			t.Errorf("get: %v", err)
+		}
+	})
+	refused, executed := br.byInstance()
+	if len(refused) != 0 || len(executed) != 1 || executed[configured] < n {
+		t.Errorf("by client instance: refused %v, executed %v", refused, executed)
 	}
 }
