@@ -1,5 +1,5 @@
 """Tests for scripts/bench/lab.py: where each side's servers keep their stores,
-and the table of readings that lack something."""
+that all of them are measured, and the table of readings that lack something."""
 import argparse
 import json
 import sys
@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 import lab  # noqa: E402
@@ -16,9 +17,42 @@ ETCD = """#!/bin/sh
 for a in "$@"; do case "$a" in --data-dir=*) echo kept > "$(mkdir -p "${a#*=}"; echo "${a#*=}")/wal";; esac; done
 exec sleep 60
 """
-REPORT = {"achieved": {"completed": 10, "wall_ns": 10**9, "failed": 0}, "paths": {}}
+REPORT = {"achieved": {"completed": 10, "wall_ns": 10**9, "failed": 0, "refused": 0, "unknown": 0, "abandoned": 0},
+          "paths": {}}
 BENCH = f"""#!/bin/sh
 for a in "$@"; do case "$a" in -out=*) echo '{json.dumps(REPORT)}' > "${{a#*=}}";; esac; done
+"""
+WAN_BENCH = f"""#!/bin/sh
+while [ "$1" != --out ]; do shift; done
+echo '{json.dumps(REPORT)}' > "$2"
+"""
+# A script's process has the script's name, as a voter's has coordd's.
+COORDD = f"""#!{sys.executable}
+import time
+time.sleep(60)
+"""
+# Says that every voter is live and names them `late` seconds after. In round
+# `short` it runs one less than it was asked for.
+HARNESS = f"""#!{sys.executable}
+import json, pathlib, subprocess, sys, time
+bins = pathlib.Path(__file__).parent
+state = pathlib.Path(sys.argv[sys.argv.index("--dir") + 1])
+nodes = [state / f"n{{i}}" for i in range(1, 6)]
+if sys.argv[1] == "provision":
+    for node in nodes:
+        node.mkdir()
+        (node / "coordd.toml").write_text("")
+    (state / "harness.json").write_text(json.dumps({{"voters": [{{"api": "a:1", "peer": "a:2"}}] * 5}}))
+    sys.exit()
+late, short = json.loads((bins / "plan").read_text())
+rounds = bins / "rounds"
+rounds.write_text((rounds.read_text() if rounds.exists() else "") + "x")
+voters = [subprocess.Popen([bins / "coordd"]) for _ in nodes[len(rounds.read_text()) == short:]]
+for node in nodes:
+    (node / "coordd.log").write_text("coordd phase=live")
+time.sleep(late)
+(state / "harness.pids").write_text("".join(f"{{v.pid}}\\n" for v in voters))
+time.sleep(60)
 """
 
 
@@ -69,6 +103,42 @@ class Disks(unittest.TestCase):
         self.binary("etcd", ETCD.replace("${a#*=}", "${a#*=}-elsewhere"))
         with self.assertRaisesRegex(lab.NoReading, "server 1 kept nothing on its disk"):
             self.round()
+
+
+    def test_an_etcd_member_that_stops_during_the_run_gives_no_reading(self):
+        self.binary("etcd", ETCD.replace("exec sleep 60", 'case "$*" in *name=n5*) exec sleep 2;; esac; exec sleep 60'))
+        self.binary("etcd-bench", BENCH + "sleep 2\n")
+        with self.assertRaisesRegex(lab.NoReading, "1 of 5 servers stopped during the run"):
+            self.round()
+
+
+class Voters(unittest.TestCase):
+    def setUp(self):
+        warnings.simplefilter("ignore", ResourceWarning)
+        held = tempfile.TemporaryDirectory()
+        self.addCleanup(held.cleanup)
+        self.root = Path(held.name)
+        (self.root / "bin").mkdir()
+        for name, text in (("coordd", COORDD), ("coord-harness", HARNESS), ("coord-wan-bench", WAN_BENCH)):
+            (self.root / "bin" / name).write_text(text)
+            (self.root / "bin" / name).chmod(0o755)
+
+    def lab(self, rounds, late=0, short=0):
+        """The lab's exit code, and how many voters each reading has."""
+        (self.root / "bin" / "plan").write_text(json.dumps([late, short]))
+        argv = ["lab.py", "--out", str(self.root / "out"), "--state", str(self.root / "state"),
+                "--side", f"new={self.root / 'bin'}", "--rounds", str(rounds), "--ops", "10", "--warmup", "0"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "log"), mock.patch("builtins.print"), \
+                mock.patch.object(lab.TupleSky, "named_within", 2):
+            code = lab.main()
+        kept = json.loads((self.root / "out" / "readings.json").read_text())
+        return code, [len(r["server_us_per_op_each"]) for r in kept["readings"]], kept["broken"]
+
+    def test_voters_named_after_they_are_live_are_all_measured(self):
+        self.assertEqual(self.lab(rounds=1, late=2), (0, [5], []))
+
+    def test_a_round_that_lacks_a_voter_is_refused_and_the_one_before_stands(self):
+        self.assertEqual(self.lab(rounds=2, short=2), (1, [5], ["round 2 new: 4 of 5 voters run"]))
 
 
 class Table(unittest.TestCase):

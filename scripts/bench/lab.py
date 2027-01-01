@@ -159,6 +159,7 @@ class Link:
 class TupleSky:
     # Each server has one socket a plane, which it sends from too.
     link_rules = ("udp sport @servers udp dport @servers",)
+    named_within = 10  # seconds
 
     def __init__(self, bins, settings):
         self.bins, self.settings = bins, settings
@@ -207,9 +208,17 @@ class TupleSky:
         time.sleep(1.5)
         voters = json.loads((state / "harness.json").read_text())["voters"]
         self.server_ports = [int(v[plane].rsplit(":", 1)[1]) for v in voters for plane in ("api", "peer")]
-        return self.pids()
+        # The harness names its processes once it has started all of them, which
+        # can be after they are live. And it goes on without one that stopped.
+        end = time.time() + self.named_within
+        while len(running := set(self.pids())) != a.voters:
+            if time.time() > end:
+                raise NoReading(f"{len(running)} of {a.voters} voters run")
+            time.sleep(0.1)
+        return sorted(running)
 
     def pids(self):
+        """The voters that run, of those that the harness has named so far."""
         named = self.state / "harness.pids"
         pids = [int(p) for p in named.read_text().split()] if named.exists() else []
         return [p for p in pids if alive(p) and
@@ -328,6 +337,8 @@ def one(a, round_, name, side, run_dir, state):
         client.returncode = os.waitstatus_to_exitcode(status)
         if perf:
             perf.wait()
+        if stopped := sum(not alive(p) for p in pids):
+            raise NoReading(f"{stopped} of {len(pids)} servers stopped during the run")
         after = [cpu_seconds(p) for p in pids]
         threads_after = [thread_cpu(p) for p in pids]
         io_after = [io_bytes(p) for p in pids]
