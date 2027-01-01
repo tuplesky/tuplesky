@@ -12,7 +12,8 @@
 //! counted as they become durable, is executed with the value that they chose, after what
 //! it depends on, and before any command that came later; no voter stops; and once the
 //! faults stop, every command is answered, every voter executes everything, and they are
-//! all by frame if all have the feature on.
+//! all by frame if all have the feature on. A configuration that came to its end goes no
+//! further than that: the end is the last command that is executed (rule 13).
 //!
 //! `SWITCH_SIM_ONE=ROW,VOTERS,SEED` runs one, and says what happens in it with
 //! `SWITCH_SIM_LOG=1`. `SWITCH_SIM_SEEDS=N` sets how many seeds a row runs.
@@ -97,6 +98,8 @@ struct Knobs {
     step_crash: usize,
     /// The only voter in a frame ballot cut off, and another campaigns.
     alone: usize,
+    /// And before that it is asked for the end of the configuration.
+    end: usize,
     /// Who left its log and is in no other ballot yet crashes.
     parked_crash: usize,
     /// The leader by command crashes for long while a follower with the feature on
@@ -127,6 +130,7 @@ const BASE: Knobs = Knobs {
     cut_steps: 200,
     step_crash: 0,
     alone: 0,
+    end: 0,
     parked_crash: 0,
     holder_crash: 0,
     all_crash: 0,
@@ -136,7 +140,7 @@ const BASE: Knobs = Knobs {
     one_leads: false,
 };
 
-const ROWS: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+const ROWS: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
 const fn knobs(row: u8) -> Knobs {
     match row {
@@ -210,6 +214,17 @@ const fn knobs(row: u8) -> Knobs {
             all_crash: 3_000,
             campaign: 3_000,
             admit: 60_000,
+            ..BASE
+        },
+        // Row 3, where the voter in a frame ballot of its own is asked for the end of
+        // the configuration: that stays in its log if no majority comes to it.
+        10 => Knobs {
+            alone: MILLION,
+            end: 700_000,
+            parked_crash: 4_000,
+            campaign: 2_500,
+            admit: 80_000,
+            commands: 100,
             ..BASE
         },
         _ => panic!("no such row"),
@@ -308,6 +323,26 @@ fn request(sequence: u64) -> (CommandId, Vec<u8>) {
         session_id: SessionId([3; 16]),
         client_instance_id: ClientInstanceId([4; 16]),
         request_sequence: RequestSequence::new(sequence).unwrap(),
+    };
+    let frame = MessageV1::Request(RequestV1::new(key, &request, 0, 0).unwrap())
+        .encode()
+        .unwrap();
+    (CommandId::derive(&key, &request).unwrap(), frame)
+}
+
+/// The service's own command that ends the configuration.
+fn end() -> (CommandId, Vec<u8>) {
+    let to = epoch().checked_next().unwrap();
+    let subject = Digest32([0x5b; 32]);
+    let from = epoch();
+    let operation = CanonicalOperation::EndConfiguration { from, to, subject };
+    let request = LogicalRequest::new(NamespaceId([5; 16]), operation);
+    let key = RetryKey {
+        cluster_id: ClusterId([1; 16]),
+        domain_id: DOMAIN,
+        session_id: SessionId([0; 16]),
+        client_instance_id: ClientInstanceId([0; 16]),
+        request_sequence: RequestSequence::new(to.get()).unwrap(),
     };
     let frame = MessageV1::Request(RequestV1::new(key, &request, 0, 0).unwrap())
         .encode()
@@ -526,6 +561,11 @@ struct Stats {
     /// Leaders by command that turned the feature on.
     once_more: usize,
     alone: usize,
+    /// Ends that a voter alone in its ballot put in its log, that left the log with it
+    /// again, and that were executed.
+    ends_asked: usize,
+    ends_left: usize,
+    ended: usize,
     /// Ballots by command won after one by frame was led.
     command_after_frame: usize,
     /// Commands decided by votes that some frame ballot's log had to carry.
@@ -1024,7 +1064,7 @@ impl Sim {
     fn fit(&self, v: usize, follower: &mut Follower) {
         follower.set_learning(LearningMode::Full);
         follower.set_selection_rules(self.selection_rules());
-        follower.set_frame_reports(self.reports(v));
+        follower.set_takes_part_by_frame(self.reports(v));
         follower.set_leads_by_frame(self.feature(v));
         follower.track_execution_durability();
     }
@@ -1349,6 +1389,7 @@ impl Sim {
         };
         let (promised, label) = (replica.promised(), replica.machine().label());
         let (executed, config) = (replica.executed_through(), replica.follower_config());
+        let ended = replica.is_ended();
         let recovered = self.recovered(v);
         let promise = recovered.promise.as_ref();
         if promise.is_none_or(|p| (p.promised, p.synced) != (promised, label))
@@ -1366,6 +1407,7 @@ impl Sim {
             self.fail(&format!("voter {v} can't take its own place"));
         };
         self.stats.parked += 1;
+        self.stats.ends_left += usize::from(ended);
         effects.extend(follower.hear(from, &sync));
         self.nodes[v].voter = Some(Voter::Follower(Box::new(follower)));
         self.note(|| format!("{v} leaves its log: {}", self.what(v)));
@@ -1521,8 +1563,11 @@ impl Sim {
             Some(Voter::Follower(f)) => {
                 for rejection in f.take_rejections() {
                     match &rejection {
+                        // The last one is for voters that lost their stores: here a
+                        // majority always knows of what one executed.
                         FollowerRejection::RecoveryCycle { .. }
-                        | FollowerRejection::IncompatibleAdmission { .. } => {
+                        | FollowerRejection::IncompatibleAdmission { .. }
+                        | FollowerRejection::LacksExecuted { .. } => {
                             wrong = Some(format!("{rejection:?}"));
                         }
                         _ if self.log => println!("{:>5} {v} refuses: {rejection:?}", self.step),
@@ -1653,6 +1698,15 @@ impl Sim {
                 None => {
                     if self.order.iter().any(|(c, _)| *c == command) {
                         self.fail("a command twice");
+                    }
+                    if self.has_ended() {
+                        self.fail(&format!("{command:?} after the configuration's end"));
+                    }
+                    if command == end().0 {
+                        if !by_frame {
+                            self.fail("the configuration's end by command");
+                        }
+                        self.stats.ended += 1;
                     }
                     self.stats.nothing += usize::from(nothing);
                     self.stats.nothing_by_frame += usize::from(nothing && by_frame);
@@ -1827,7 +1881,7 @@ impl Sim {
                 effects
             }
             Some(Voter::Follower(f)) => {
-                f.set_frame_reports(reports);
+                f.set_takes_part_by_frame(reports);
                 f.set_leads_by_frame(leads);
                 let mut effects = f.request_report_pages();
                 if f.report_wait().is_some() {
@@ -1943,6 +1997,22 @@ impl Sim {
         ((0..self.n).filter(of).count() == 1).then_some(v)
     }
 
+    /// The leader of a frame ballot is asked for the end of its configuration.
+    fn ask_for_the_end(&mut self, v: usize) {
+        let Some(Voter::Frame(f)) = self.nodes[v].voter.as_mut() else {
+            return;
+        };
+        let effects = f.propose_service(&end().1);
+        self.stats.ends_asked += usize::from(f.is_ended());
+        self.note(|| format!("{v} is asked for the end"));
+        self.follow(v, effects);
+    }
+
+    /// Whether the end was executed.
+    fn has_ended(&self) -> bool {
+        self.order.last().is_some_and(|(c, _)| *c == end().0)
+    }
+
     /// Whether the voter's step into a frame ballot is in its queue, and where.
     fn step_in_queue(&self, v: usize) -> Option<usize> {
         let first = !self.nodes[v]
@@ -2041,6 +2111,9 @@ impl Sim {
             && self.rng.chance(knobs.alone)
         {
             self.stats.alone += 1;
+            if knobs.end > 0 && self.rng.chance(knobs.end) {
+                self.ask_for_the_end(v);
+            }
             self.cut_from_the_others(v);
         }
     }
@@ -2165,7 +2238,7 @@ impl Sim {
                 && (!all_on || matches!(node.voter, Some(Voter::Frame(_))))
         };
         self.net.is_empty()
-            && self.offers.values().all(|offer| offer.answered)
+            && (self.has_ended() || self.offers.values().all(|offer| offer.answered))
             && self.nodes.iter().all(all)
     }
 }
@@ -2278,7 +2351,7 @@ fn row(row: u8, fired: impl Fn(&Stats) -> Vec<usize>) {
              more, {} by command after a frame, {} carried, {} nothing {} by frame \
              after {} holders crashed, {} again; {} decided unheard, {} votes lost; {} all \
              crashed, {} far behind, {} syncs {} pages lost, {} idle; {} forgotten, {} from a \
-             store",
+             store; ends {} asked for, {} left, {} executed",
             sum(&|s| s.executed),
             sum(&|s| s.crashes),
             sum(&|s| s.campaigns),
@@ -2311,6 +2384,9 @@ fn row(row: u8, fired: impl Fn(&Stats) -> Vec<usize>) {
             sum(&|s| s.idle),
             sum(&|s| s.forgotten),
             sum(&|s| s.older),
+            sum(&|s| s.ends_asked),
+            sum(&|s| s.ends_left),
+            sum(&|s| s.ended),
         );
         for at in 0..fired(&Stats::default()).len() {
             let times: usize = runs.iter().map(|s| fired(s)[at]).sum();
@@ -2378,6 +2454,11 @@ fn row_8_reports_in_part() {
 #[test]
 fn row_9_every_voter_crashes_at_once() {
     row(9, |s| vec![s.all_crashes, s.carried]);
+}
+
+#[test]
+fn row_10_the_end_in_a_ballot_of_one_voter() {
+    row(10, |s| vec![s.ends_asked, s.ends_left, s.ended]);
 }
 
 /// Three voters by command, of which the first leads, before anything happens.

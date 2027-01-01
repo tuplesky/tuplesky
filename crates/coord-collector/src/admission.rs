@@ -282,12 +282,13 @@ impl Admission {
             return Err(AdmissionRefusal::RoleNotAdmitted(caller.role));
         }
         let logical = request.logical().map_err(|_| AdmissionRefusal::Malformed)?;
-        // Refused before any voter sees it, and not at its execution as the
-        // service's other operations are: a voter of an older build can't
-        // decode this one (task-d157).
+        // Refused before any voter sees them, and not at their execution as
+        // the service's other operations are: a voter of an older build can't
+        // decode these (task-d157).
         if matches!(
             logical.operation,
             coord_types::logical_v1::CanonicalOperation::RetireSession { .. }
+                | coord_types::logical_v1::CanonicalOperation::EndConfiguration { .. }
         ) {
             return Err(AdmissionRefusal::RoleNotAdmitted(caller.role));
         }

@@ -199,6 +199,13 @@ impl ActiveFeaturesV1 {
             .filter(|f| !f.is_marker())
             .collect())
     }
+
+    /// Whether it names `feature` or its prepare marker, so that no build without
+    /// the feature opens the store.
+    pub fn is_prepared(&self, feature: Feature) -> bool {
+        let named = |f: Feature| self.features.contains(&f.id());
+        named(feature) || feature.prepare_marker().is_some_and(named)
+    }
 }
 
 /// This node's own support row, if it has written one.

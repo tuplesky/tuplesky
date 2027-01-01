@@ -105,7 +105,7 @@ impl Election {
     ///
     /// It does when it leads, or when the ballot it promised names another
     /// voter it holds a link to -- as long as that ballot has synchronized
-    /// here (`active`, the ballot whose Sync it adopted, is `promised`),
+    /// here (`synced`, the ballot whose Sync it has, is `promised`),
     /// or has had the ceiling to do so (task-d10).
     ///
     /// A promise is not yet a leader. A candidate collects its promises
@@ -127,7 +127,7 @@ impl Election {
         leads: bool,
         me: ReplicaId,
         promised: Ballot,
-        active: Ballot,
+        synced: Ballot,
         linked: bool,
         now: Instant,
     ) -> bool {
@@ -138,7 +138,7 @@ impl Election {
         if promised.leader == me || !linked {
             return false;
         }
-        if active == promised {
+        if synced == promised {
             self.unsynced = None;
             return true;
         }

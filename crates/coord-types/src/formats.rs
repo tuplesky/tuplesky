@@ -401,6 +401,19 @@ pub enum Feature {
     /// `SessionRetirement`'s prepare marker, as `EarlyProposalPrepared` is
     /// `EarlyProposal`'s.
     SessionRetirementPrepared = 0x000F,
+    /// One log for the domain, decided by frame and not by command (TIP-0003,
+    /// `docs/tip-0003-perf2.md`). A leader whose store has it active campaigns
+    /// once more and leads a frame ballot. No ballot by command can follow one
+    /// that a majority installed, and a build from before this can't take part
+    /// in it, so there is no way back. It is activated only after
+    /// `BatchedRound`: a frame ballot has no votes for each command, so a
+    /// collector has to be answered on the leader's release alone.
+    FrameLog = 0x0010,
+    /// `FrameLog`'s prepare marker, as `EarlyProposalPrepared` is
+    /// `EarlyProposal`'s. A voter that has it takes part in frame ballots,
+    /// whether its own activation is durable yet or not: every configured
+    /// voter has it before any store has the feature active.
+    FrameLogPrepared = 0x0011,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -409,7 +422,7 @@ impl Feature {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures Feature::ALL@ == proof::every_feature(),
     ))]
-    pub const ALL: [Feature; 15] = [
+    pub const ALL: [Feature; 17] = [
         Feature::CheckpointFloor,
         Feature::SealedHandoff,
         Feature::LocalCheckpoint,
@@ -425,6 +438,8 @@ impl Feature {
         Feature::DecidedNothingPrepared,
         Feature::SessionRetirement,
         Feature::SessionRetirementPrepared,
+        Feature::FrameLog,
+        Feature::FrameLogPrepared,
     ];
 }
 
@@ -452,6 +467,8 @@ impl Feature {
             Feature::DecidedNothingPrepared => "decided-nothing-prepared",
             Feature::SessionRetirement => "session-retirement",
             Feature::SessionRetirementPrepared => "session-retirement-prepared",
+            Feature::FrameLog => "frame-log",
+            Feature::FrameLogPrepared => "frame-log-prepared",
         }
     }
 
@@ -467,6 +484,7 @@ impl Feature {
             Feature::BatchedRound => Some(Feature::BatchedRoundPrepared),
             Feature::DecidedNothing => Some(Feature::DecidedNothingPrepared),
             Feature::SessionRetirement => Some(Feature::SessionRetirementPrepared),
+            Feature::FrameLog => Some(Feature::FrameLogPrepared),
             _ => None,
         }
     }
@@ -481,6 +499,7 @@ impl Feature {
             Feature::BatchedRoundPrepared => Some(Feature::BatchedRound),
             Feature::DecidedNothingPrepared => Some(Feature::DecidedNothing),
             Feature::SessionRetirementPrepared => Some(Feature::SessionRetirement),
+            Feature::FrameLogPrepared => Some(Feature::FrameLog),
             _ => None,
         }
     }
@@ -495,10 +514,13 @@ impl Feature {
     /// - `BatchedRound` comes after `AnswerOnRelease`: a relayed command
     ///   is marked and answered on the leader's release alone (task-d100's
     ///   step B, design Section 4.3's B3).
+    /// - `FrameLog` comes after `BatchedRound`, and so after `AnswerOnRelease`
+    ///   too (TIP-0003, Section 7).
     pub const fn requires(self) -> Option<Feature> {
         match self {
             Feature::DecidedNothing => Some(Feature::ReleaseAtExecution),
             Feature::BatchedRound => Some(Feature::AnswerOnRelease),
+            Feature::FrameLog => Some(Feature::BatchedRound),
             _ => None,
         }
     }
@@ -534,7 +556,7 @@ impl Supported {
     /// The features this build supports, in identifier order, prepare
     /// markers included: a marker is supported exactly when the feature
     /// it marks is, and `admit` reads one as a requirement on this set.
-    pub const fn features() -> [Feature; 15] {
+    pub const fn features() -> [Feature; 17] {
         Feature::ALL
     }
 

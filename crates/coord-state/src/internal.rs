@@ -110,6 +110,12 @@ pub enum InternalCommand {
         /// New state.
         record: TrustRule,
     },
+    /// The configuration ends here. It changes no state: which one goes on
+    /// is in the log, and this is the log's last command.
+    EndConfiguration {
+        /// Namespace the command is planned in.
+        namespace: NamespaceId,
+    },
 }
 
 impl InternalCommand {
@@ -158,7 +164,8 @@ impl InternalCommand {
             | InternalCommand::CommitGrant { namespace, .. }
             | InternalCommand::AdvanceRefresh { namespace, .. }
             | InternalCommand::PutPolicyRule { namespace, .. }
-            | InternalCommand::PutTrustRule { namespace, .. } => *namespace,
+            | InternalCommand::PutTrustRule { namespace, .. }
+            | InternalCommand::EndConfiguration { namespace } => *namespace,
         }
     }
 

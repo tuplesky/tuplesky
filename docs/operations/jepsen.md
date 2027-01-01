@@ -461,7 +461,9 @@ The harness's genesis names `early-proposal`, `release-at-execution`,
 `answer-on-release`, `batched-round`, `decided-nothing` and
 `session-retirement`; alpha-rc1's
 named only `release-at-execution` and `decided-nothing`, and a build
-before task-d121 names none. Asking `features` to activate one the
+before task-d121 names none. None names `frame-log`: to have a run
+decide by frame (TIP-0003), ask for `frame-log` in `features`, or for
+`frame-log@60` to switch 60 s into the workload. Asking `features` to activate one the
 genesis already named is answered as already active, so a cell that
 reads a live activation starts from `featureless-genesis`. Once every
 voter says `voters submittable`, and before any activation, the nemesis

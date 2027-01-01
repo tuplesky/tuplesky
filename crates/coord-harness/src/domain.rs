@@ -213,6 +213,10 @@ pub struct Provisioned {
     /// the daemon's default (task-d127). Written only when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_cache_bytes: Option<u64>,
+    /// `[runtime] worker_threads` every voter was provisioned with, where
+    /// not the daemon's default. Written only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_threads: Option<u32>,
     /// `max_admitted_per_second` every voter's frontend was provisioned
     /// with, where not the daemon's default (task-d26). Written only when
     /// set.
@@ -296,6 +300,10 @@ pub struct Plan {
     /// `[state] cache_bytes` for every voter, where not the daemon's
     /// default (task-d127): the projection engine's page cache.
     pub state_cache_bytes: Option<u64>,
+    /// `[runtime] worker_threads` for every voter, where not the daemon's
+    /// default, a worker a core: what voters sharing a host want fewer
+    /// of (task-d91). Zero runs a voter's network on its main thread.
+    pub worker_threads: Option<u32>,
     /// Write a genesis that names no feature, at protocol version 1, as
     /// this harness did before task-d121's C5c: a features-off control
     /// (the qualification's T3), where `release-at-execution`, the rule
@@ -489,6 +497,7 @@ impl Plan {
             checkpoint_after_records: None,
             max_admitted_per_second: None,
             state_cache_bytes: None,
+            worker_threads: None,
             featureless_genesis: false,
             restores: None,
         }
@@ -1045,6 +1054,7 @@ pub fn provision(plan: &Plan) -> std::io::Result<Provisioned> {
         journal_profile: plan.journal.profile,
         checkpoint_after_records: plan.checkpoint_after_records,
         state_cache_bytes: plan.state_cache_bytes,
+        worker_threads: plan.worker_threads,
         max_admitted_per_second: plan.max_admitted_per_second,
         featureless_genesis: Some(plan.featureless_genesis),
     };
@@ -1223,7 +1233,7 @@ trust_rule = "{trust_rule}"
 [[grant]]
 principal = "{principal}"
 namespace = "{namespace}"
-{limits}"#,
+{limits}{runtime}"#,
         preamble = layout.preamble(),
         journal = plan.journal.lines(),
         state_cache = plan
@@ -1231,6 +1241,10 @@ namespace = "{namespace}"
             .map(|n| format!("cache_bytes = {n}\n"))
             .unwrap_or_default(),
         limits = limits_section(plan.checkpoint_after_records, plan.max_admitted_per_second),
+        runtime = plan
+            .worker_threads
+            .map(|n| format!("\n[runtime]\nworker_threads = {n}\n"))
+            .unwrap_or_default(),
         manifest = layout.shared("genesis.json"),
         admin_key = layout.shared(ADMIN_KEY),
         endpoints = layout.shared("endpoints.bin"),
