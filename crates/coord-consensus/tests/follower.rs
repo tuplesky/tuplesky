@@ -4160,9 +4160,9 @@ fn every_command_a_follower_initializes_conflicts_under_the_one_conservative_key
     );
 }
 
-/// A build that decodes a frame ballot's messages and has no machine for them
-/// (TIP-0003 phase F2) does nothing with one: no effect, no complaint, and no
-/// change.
+/// A voter whose store isn't closed yet to a build that can't read a frame log takes no
+/// part in frame ballots (TIP-0003, Section 7). Their messages have no effect and change
+/// nothing. It says so of the Sync, which its leader sends again.
 #[test]
 fn a_frame_ballots_messages_change_nothing() {
     let mut machine = booted(2);
@@ -4172,6 +4172,15 @@ fn a_frame_ballots_messages_change_nothing() {
     for message in messages {
         let effects = machine.step(peer(1, message.clone()));
         assert!(effects.is_empty(), "{message:?}: {effects:?}");
+        let refused = match &message {
+            ProtocolMessage::FrameLog(coord_consensus::frames::wire::FrameMessage::Sync {
+                ..
+            }) => {
+                vec![FollowerRejection::NotPrepared]
+            }
+            _ => vec![],
+        };
+        assert_eq!(machine.take_rejections(), refused, "{message:?}");
         assert_eq!(format!("{machine:?}"), before, "{message:?}");
     }
 }
