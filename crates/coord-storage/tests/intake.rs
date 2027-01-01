@@ -1972,6 +1972,36 @@ fn the_rows_that_a_frame_voter_dropped_move_to_the_history() {
     }
 }
 
+/// A voter that leaves its log deletes the log row. From then on a command that it
+/// executes has to have its payload with it again, as any that goes by command.
+#[test]
+fn a_store_whose_log_is_gone_is_by_command_again() {
+    use coord_consensus::frames::rows::log_key;
+    for store in [Store::journaled(), Store::worker()] {
+        let mut log = FrameLogStore::new(store, true, 2);
+        log.store.assert_index_is_the_rows("with a log");
+        log.store.protocol(vec![StoreUpdate {
+            collection: Collection::ProtocolV1.id(),
+            key: log_key(epoch()),
+            value: None,
+        }]);
+        log.store.materialize();
+        log.store.assert_index_is_the_rows("without its log");
+        let command = command_of(3);
+        log.store.protocol(vec![
+            dependency_update(epoch(), &command, &record(Phase::Commit, &[])).unwrap(),
+            payload_update(&command, &payload_of(3)).unwrap(),
+        ]);
+        log.store.application(3, vec![executed(&command, 3)]);
+        log.store.materialize();
+        log.store.assert_index_is_the_rows("by command");
+        let gated = log.store.reader().snapshot().unwrap();
+        let served = catch_up_entry(&gated, epoch(), &command).unwrap().unwrap();
+        assert_eq!(served.payload, Some(payload_of(3)));
+        assert!(served.decided.is_some());
+    }
+}
+
 /// A donor serves a command that a frame ballot decided, from the log's row, wherever
 /// it is. One decided as nothing has no record that says so, and it does not.
 #[test]

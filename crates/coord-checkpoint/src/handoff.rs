@@ -54,6 +54,12 @@
 //! [`coord_consensus::handoff::resume`] to decide where a replacement
 //! coordinator carries on.
 //!
+//! A domain in frame ballots (TIP-0003) ends its configuration with the last command
+//! of its log instead, and that is both the fence and the selection: nothing is
+//! decided after it, and every voter that executed it has the same commands before
+//! it. [`LogEnd`] reads it from an old voter's store, and gives the stance and the
+//! terminal state that the rest of this module starts from.
+//!
 //! The module writes rows and computes digests; it drives nothing.
 //! Asking the old voters for their reports, moving the checkpoint to
 //! the successor and telling anyone to install are the runtime's.
@@ -61,19 +67,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
+use coord_consensus::frames::wire::Place;
 use coord_consensus::handoff::{
-    ActivationCertificate, HandoffError, InstallRecord, SealCertificate, TerminalCertificate,
-    TerminalReport, Transition, activate, select_terminal,
+    ActivationCertificate, HandoffError, InstallRecord, SealCertificate, Stance, StanceRecord,
+    TerminalCertificate, TerminalReport, Transition, activate, select_terminal,
 };
 use coord_consensus::quorum::EpochVoters;
 use coord_consensus::recovery::SyncDecision;
 use coord_core::effect::StoreUpdate;
+use coord_storage::protocol::executed_end;
 use coord_store_api::engine::{Direction, EngineError, OrderedRead, ScanRequest};
 use coord_store_api::registry::{Collection, meta_fields};
 use coord_types::identity::{Digest32, HashDomain};
-use coord_types::ids::{ClusterId, DomainId, ReplicaId, ReplicaIncarnation};
+use coord_types::ids::{ClusterId, ConfigurationEpoch, DomainId, ReplicaId, ReplicaIncarnation};
 use serde::{Deserialize, Serialize};
 
+use crate::export::{CheckpointOrigin, ExportError, ExportLimits, state_root};
 use crate::install::{INSTALLED_KEY, InstalledCheckpointV1};
 use crate::manifest::CheckpointBoundary;
 use crate::trim::{TrimError, TrimLimits, corrupt, decode_record, encode_record};
@@ -178,6 +187,81 @@ impl TerminalStateV1 {
             transition: self.transition,
             terminal_root: self.terminal_root(),
         }
+    }
+}
+
+/// The end of a configuration's frame log, as the store of a voter that executed it has
+/// it (TIP-0003, rule 13).
+///
+/// All of it follows from the log, so the reports of any two voters agree, whoever asks
+/// them and however often.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogEnd {
+    transition: Transition,
+    place: Place,
+}
+
+impl LogEnd {
+    /// The store's, if it executed the end of `epoch`'s log.
+    pub fn read<V: OrderedRead>(
+        view: &V,
+        epoch: ConfigurationEpoch,
+    ) -> Result<Option<Self>, EngineError> {
+        let end = executed_end(view, epoch)?;
+        Ok(end.map(|(transition, place)| LogEnd { transition, place }))
+    }
+
+    /// The change of voters that the log ended for.
+    pub const fn transition(&self) -> Transition {
+        self.transition
+    }
+
+    /// Where it ended.
+    pub const fn place(&self) -> Place {
+        self.place
+    }
+
+    /// The stance of the voter whose store this is from. It takes no more commands in
+    /// the old configuration, in any ballot, as a voter that wrote a seal doesn't.
+    pub const fn stance(&self, voter: ReplicaId) -> StanceRecord {
+        StanceRecord {
+            voter,
+            transition: self.transition,
+            stance: Stance::Sealed,
+        }
+    }
+
+    /// The digest that is a [`TerminalStateV1::closure_root`]: the log's own, which
+    /// binds every command that was decided, in order.
+    pub fn closure_root(&self) -> Digest32 {
+        let position = self.place.position.to_be_bytes();
+        HashDomain::HandoffClosure.digest(&[b"frame log", &position, &self.place.digest.0])
+    }
+
+    /// The terminal state that this voter reports, from the view that the end was read
+    /// from. `successors` are the ones that the transition's subject binds.
+    ///
+    /// It names no checkpoint floor. Voters publish floors one by one, so two could
+    /// report different ones, and a successor needs none: it starts from a checkpoint
+    /// at the end, which no floor is past.
+    pub fn terminal_state<V: OrderedRead>(
+        &self,
+        view: &V,
+        origin: CheckpointOrigin,
+        limits: &ExportLimits,
+        successors: BTreeMap<ReplicaId, ReplicaIncarnation>,
+    ) -> Result<TerminalStateV1, ExportError> {
+        let state = state_root(view, origin, limits, None)?;
+        Ok(TerminalStateV1 {
+            cluster: origin.cluster,
+            domain: origin.domain,
+            transition: self.transition,
+            boundary: state.boundary,
+            state_root: state.root,
+            closure_root: self.closure_root(),
+            floor: Digest32([0; 32]),
+            successors,
+        })
     }
 }
 

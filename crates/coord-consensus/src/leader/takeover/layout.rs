@@ -41,6 +41,8 @@ pub enum NoLayout {
     Unordered(usize),
     /// Neither the selection nor this replica has the command's admission.
     Unnamed(CommandId),
+    /// The command ends the configuration, which only a frame ballot orders (rule 13).
+    End(CommandId),
 }
 
 /// The admission of what `made` proposes.

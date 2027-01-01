@@ -25,7 +25,7 @@ use crate::frames::machine::{BATCH_UPDATES, Limits};
 use crate::frames::replica::{Replica, ReplicaConfig};
 use crate::frames::rows::{entries_key, log_key};
 use crate::frames::voter::is_above;
-use crate::frames::wire::{FrameMessage, LogEntry, Place};
+use crate::frames::wire::{FrameMessage, LogEntry, Place, transition_of};
 use crate::leader::{NoLayout, first_log};
 use crate::messages::ProtocolMessage;
 use crate::phase::Phase;
@@ -848,6 +848,9 @@ pub(crate) fn unheard_campaign(
 }
 
 /// The log of the selection, with every command's bytes.
+///
+/// It has no end of a configuration (rule 13). A frame ballot's leader puts one last in
+/// its own log, and here it would stand among the others.
 fn log_of(
     decision: &SyncDecision,
     table: &CommandTable,
@@ -861,7 +864,80 @@ fn log_of(
         let payload = payloads.get(&entry.command);
         let payload = payload.filter(|p| p.admission_digest() == entry.admission);
         let payload = payload.ok_or(NoLayout::Unnamed(entry.command))?;
+        if transition_of(payload).is_some() {
+            return Err(NoLayout::End(entry.command));
+        }
         Ok(LogEntry::Command(payload.clone()))
     };
     log.into_iter().map(entry).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use coord_types::ids::{ConfigurationEpoch, NamespaceId, RequestSequence};
+    use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
+
+    use super::*;
+    use crate::leader::CONSERVATIVE_KEY;
+
+    fn epoch(n: u64) -> ConfigurationEpoch {
+        ConfigurationEpoch::new(n).unwrap()
+    }
+
+    /// The first log of a selection with one command that has the payload.
+    fn first(operation: CanonicalOperation) -> (CommandId, Result<Vec<LogEntry>, NoLayout>) {
+        let mut logical = LogicalRequest::new(NamespaceId([5; 16]), operation);
+        logical.canonicalize();
+        let payload = PayloadRecordV1 {
+            retry_key: coord_types::RetryKey {
+                cluster_id: coord_types::ids::ClusterId([1; 16]),
+                domain_id: coord_types::ids::DomainId([2; 16]),
+                session_id: coord_types::ids::SessionId([0; 16]),
+                client_instance_id: coord_types::ids::ClientInstanceId([0; 16]),
+                request_sequence: RequestSequence::new(1).unwrap(),
+            },
+            logical: logical.canonical_bytes().unwrap(),
+            admission: None,
+            ack_through: 0,
+        };
+        let command = CommandId::from_canonical(&payload.retry_key, &payload.logical);
+        let mut table = CommandTable::with_capacity(4);
+        let keys = alloc::vec![CONSERVATIVE_KEY.to_vec()];
+        table
+            .initialize(command, payload.admission_digest(), keys)
+            .unwrap();
+        let ballot = Ballot {
+            epoch: epoch(1),
+            number: 1,
+            leader: ReplicaId([1; 16]),
+        };
+        let decision = SyncDecision {
+            ballot,
+            source_ballot: ballot,
+            entries: BTreeMap::new(),
+            reproposed: BTreeSet::from([command]),
+            counted: BTreeMap::new(),
+            nothing: BTreeSet::new(),
+        };
+        let payloads = BTreeMap::from([(command, payload)]);
+        (command, log_of(&decision, &table, &payloads))
+    }
+
+    /// No voter takes one along from a log that it left, and none comes by command.
+    #[test]
+    fn a_first_log_has_no_end_of_a_configuration() {
+        let put = CanonicalOperation::Put(PutOp {
+            key: b"k".to_vec(),
+            value: Vec::new(),
+            lease: None,
+            prev_kv: false,
+        });
+        assert_eq!(first(put).1.map(|log| log.len()), Ok(1));
+        let (end, log) = first(CanonicalOperation::EndConfiguration {
+            from: epoch(1),
+            to: epoch(2),
+            subject: Digest32([7; 32]),
+        });
+        assert_eq!(log, Err(NoLayout::End(end)));
+    }
 }

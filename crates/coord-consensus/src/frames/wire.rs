@@ -11,10 +11,12 @@ use alloc::vec::Vec;
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ExecutionPosition, ReplicaId, StoreInstanceId};
+use coord_types::logical_v1::{CanonicalOperation, LogicalRequest};
 use serde::{Deserialize, Serialize};
 
-use super::{Entry, chain};
+use super::{END_ADMISSION, Entry, chain};
 use crate::commands::NOTHING_ADMISSION;
+use crate::handoff::Transition;
 use crate::recovery::{CountedStore, MAX_REPORT_ENTRIES};
 use crate::rows::PayloadRecordV1;
 
@@ -60,6 +62,32 @@ impl Place {
     }
 }
 
+/// The admission that a payload's entry has: that of its facts, or [`END_ADMISSION`]
+/// if it is the command that ends a configuration (rule 13).
+pub fn admission_of(payload: &PayloadRecordV1) -> Digest32 {
+    if transition_of(payload).is_some() {
+        END_ADMISSION
+    } else {
+        payload.admission_digest()
+    }
+}
+
+/// The change of voters that a payload ends its configuration for, if it is that command
+/// of the service's own. Those of clients have admission facts, so only the service's few
+/// are decoded.
+pub fn transition_of(payload: &PayloadRecordV1) -> Option<Transition> {
+    if payload.admission.is_some() {
+        return None;
+    }
+    let request: LogicalRequest = postcard::from_bytes(&payload.logical).ok()?;
+    match request.operation {
+        CanonicalOperation::EndConfiguration { from, to, subject } => {
+            Some(Transition { from, to, subject })
+        }
+        _ => None,
+    }
+}
+
 /// What stands at one position of a log, with its bytes.
 ///
 /// It doesn't name the command, which is derived from what is here. So a
@@ -89,7 +117,7 @@ impl LogEntry {
     /// The command and its admission: what the log's digest chains.
     pub fn entry(&self) -> Entry {
         let admission = match self {
-            LogEntry::Command(payload) => payload.admission_digest(),
+            LogEntry::Command(payload) => admission_of(payload),
             LogEntry::Nothing(_) => NOTHING_ADMISSION,
         };
         Entry {
