@@ -86,12 +86,12 @@ A new kind of journal record, `ApplicationFacts`, beside `ApplicationOutcome`:
 |---|---|---|
 | Context, base, position, revision, result digest | about 80 | the same |
 | The command's id | 32 | in the executed row |
-| Whether the result is kept under the client's retry key, and which older results it retires | 1 to 10 | in the retry rows |
+| Whether the result is kept under the client's retry key, and which older results it retires: from, through, and the window's width | 1 to 13 | in the retry rows |
 | The response: its exact bytes, up to 256, or "Kine's answer to write *n*" | about 6 | in the retry row |
 | For each write: which of the command's puts it is, the key's creation revision, its version, and the revision that it replaces | about 9 | in the current and event rows, with the key and the values |
 | A checksum of the rows (64 bits) | 8 | |
 
-It has no key and no value. Those are in the command.
+It has no key and no value. Those are in the command, as the client's retry key is.
 
 **From facts to rows** goes in two steps:
 1. `plan_of(facts, command, replaced versions)` gives the plan that execution had made, exactly.
@@ -107,10 +107,12 @@ So there is one new function, it is pure, and it has an inverse, `facts_of(plan,
 |---|---|
 | Put, or a transaction's puts, without a lease | facts |
 | Create and update from Kubernetes, without a TTL | facts |
-| Refused, or changed nothing | facts |
+| Refused, changed nothing, or decided as nothing | facts |
 | Anything with a lease or a TTL, before or after the write | rows |
-| Deletes, sessions, policies, compaction | rows |
+| Deletes, sessions, policies, compaction, and the other internal commands | rows |
 | A response over 256 bytes, such as a put that asks for the old value; more than 32 writes | rows |
+
+**No command writes a key twice:** validation refuses such a transaction before it is planned. `facts_of` says no to a plan that does it all the same, since the first of the two versions would be in no event row yet.
 
 Two can follow later:
 - **Kubernetes' writes with a TTL,** such as its Event objects. The lease is made by the command itself, so the facts suffice, but there are more rows to prove.
@@ -142,25 +144,30 @@ sequenceDiagram
     Note over S: then as today: into memory,<br/>and into the projection past M
 ```
 
-**All three readers of records do this:** both stretches of a start, and the cut that a candidate takes of its own journal ([design 4.8](design/tuplesky-design.md#s4-8)).
+**Both stretches of a start do this.** They need:
 
-- **The command** is in the log's row at the position, if a frame ballot decided it, and otherwise among the payloads not yet executed. The record's command id says which is right: a voter that left a log can have another command at that place. A row holds a whole frame, so the start keeps the last row that it decoded.
-- **The replaced version** is an event row, and the key index, which a start keeps as it goes, says which. So this is one read by key. An entry never changes after it is written, so the row has it exactly as it was.
+- **The command, as far as the record asks for it.** With writes, all of it. With none, only the client's retry key, from the payload's envelope, so a request that was refused as invalid isn't decoded. A refusal kept under no retry key needs nothing, and neither does a command decided as nothing, which has no payload.
+- **Where it is:** in the log's row at the position, if a frame ballot decided it, and otherwise among the payloads not yet executed. The record's command id says which is right: a voter that left a log can have another command at that place. A row holds a whole frame, so the start keeps the last row that it decoded.
+- **The version that each write replaces.** It is an event row, and the key index says which. So this is one read by key, of that revision and not of the key's latest. An entry never changes after it is written, so the row has it exactly as it was.
+- **The key index, from `C` on.** Today a start builds it once it has reached `M`, and the first stretch doesn't tell it of any write. Here it is built from the image before the first record, and both stretches keep it.
 - **Each record sees all those before it,** also the ones read in the same batch and not yet committed: the log's row is often only a few records back.
-- **A wrong checksum, or a missing input, stops the start** before the voter serves or votes, and names the position. Nothing is changed on disk. It is handled as a damaged journal is.
+
+**A wrong checksum, or a missing input, stops the start** before the voter serves or votes, and names the position. Nothing is changed on disk. It is handled as a damaged journal is.
+
+**A candidate's cut of its own journal needs none of it.** An election takes the cut ([design 4.8](design/tuplesky-design.md#s4-8)) to read the protocol's rows, and no one reads keys, events or results from it. So from facts it takes only what those rows need: that this command executed at this position, with this revision and digest, which are all in the record. It looks up nothing and makes no other row, which is less than it does today. The cut refuses a read of what it left out.
 
 ### Compaction waits for the image
 
 Compaction deletes a version once a later one at or below its floor replaces it. Today a start doesn't need the deleted one: the later version's record has a copy. With facts it does.
 
-**The rule: a voter compacts no further than the KV revision of its published image.**
+**The rule: a voter compacts no further than the KV revision of its published image.** An image counts as published once the pointer to it is durable, and not when it is taken or written.
 
 - **It is enough.** Say a record after `C` replaced version *r'* by *r*. Then *r* is above the image's revision, so above the floor in use, and compaction keeps *r'* until an image has *r*.
 - **It changes nothing for clients.** The floor that answers them is the replicated one. Only the deleting comes later.
 - **It is a local rule,** like the image itself. Voters that are at different points already export the same checkpoint.
 - **The wait is an image's interval:** 65,536 records and 30 s by default. So at most the versions of about 65,536 records stay longer. Before its first image a voter deletes nothing.
-- **The way to do it is there.** `RetentionHolds` lowers the floor in use, and nothing in `coordd` holds one today.
-- **After a start** the voter has to know the revision at its image again, which the image doesn't name. It is the one before the first that the replay assigned, or the projection's own if it assigned none.
+- **The way to do it is there.** `RetentionHolds` lowers the floor in use, and nothing in `coordd` holds one today. The compaction's driver sleeps once it has reached the replicated floor. It has to sleep at the held one too and wake when the hold moves, or it would plan again every turn for a whole image interval.
+- **After a start** the voter has to know the revision at its image again, which the image doesn't name. It is the one before the first that a record after `C` assigned, over both stretches and every kind of record, or the projection's own if none did. The hold is set before compaction first runs.
 
 **Trims don't get in the way.** They keep the payloads of executed commands, in ballots of either kind ([F5's notes](tip-0003-f5-notes.md)). If executed history is ever cut as well, that has to wait for the image as compaction does.
 
@@ -174,7 +181,7 @@ A start that reads facts must reach the state that it would have reached from ro
 
 | | What has to be true | Why it is | What guards it |
 |---|---|---|---|
-| 1 | The command is there when its record is read | A voter executes no more than it has given its journal (rule 11; intake does the same for command ballots), so the log's row comes first. Log rows and payloads are kept in the image, so a start has them at each record as the voter had them then | A missing command stops the start. The crash tests |
+| 1 | The command is there when its record is read, if the record asks for it | A voter executes no more than it has given its journal (rule 11; intake does the same for command ballots), so the log's row comes first. Log rows and payloads are kept in the image, so a start has them at each record as the voter had them then | A missing command stops the start. The crash tests |
 | 2 | The replaced version is there | Compaction's rule above. An entry never changes | The same. A proof of the rule |
 | 3 | Facts give back the plan | `plan_of` undoes `facts_of` | The proof, the check of 1 in 64, the checksum |
 | 4 | The plan gives the same rows in every release | The rows' encodings are those of the store's format, so they can't change without a new one. `plan_to_batch` has to keep to the same rule | The checksum. Journals written by older releases, kept as test files |
@@ -210,6 +217,8 @@ I expect the two to be close, but have not measured it. The boot line has the ti
 - a write matched with the wrong put, or the wrong replaced version;
 - facts for a command with a lease;
 - the command taken by position alone, without comparing its id;
+- the key index built at `M` in place of `C`;
+- the hold moved when an image is taken, before its pointer is durable;
 - a checksum that is not compared.
 
 **Tests:**
