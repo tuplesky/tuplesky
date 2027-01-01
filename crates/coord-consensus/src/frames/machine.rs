@@ -117,6 +117,36 @@ const OLDER_ROWS: usize = 512;
 /// What a key, or a row without its commands, takes at most.
 const ROW: usize = 256;
 
+/// Frames that came before the ones they follow. Each stream between voters has a
+/// reader of its own, so a frame can be a moment ahead of the one sent before it.
+/// Dropped, it would be sent again, a round trip later, with all that came since.
+#[derive(Clone, Debug, Default)]
+struct Early {
+    /// By where they start, each with its ballot.
+    frames: BTreeMap<usize, (Ballot, Place, Vec<LogEntry>)>,
+    bytes: usize,
+}
+
+impl Early {
+    /// Keeps a frame that starts at `from`, while that is no more than `most` bytes
+    /// in all.
+    fn keep(&mut self, from: usize, frame: (Ballot, Place, Vec<LogEntry>), most: usize) {
+        let bytes = self.bytes + weight(&frame.2);
+        if bytes <= most && !self.frames.contains_key(&from) {
+            self.bytes = bytes;
+            self.frames.insert(from, frame);
+        }
+    }
+
+    /// The first one, if it follows a log of `end` commands.
+    fn next(&mut self, end: usize) -> Option<(Ballot, Place, Vec<LogEntry>)> {
+        let first = self.frames.first_entry().filter(|f| *f.key() <= end)?;
+        let frame = first.remove();
+        self.bytes -= weight(&frame.2);
+        Some(frame)
+    }
+}
+
 /// What one voter says to another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Say {
@@ -386,6 +416,8 @@ pub struct Machine {
     drop_at: usize,
     /// What others lack that only the store has.
     older: Vec<Older>,
+    /// What came before the frames that it follows.
+    early: Early,
     /// The stores that an installed Sync counted.
     counted: BTreeMap<ReplicaId, CountedStore>,
     /// It is on its way to its ballot ([`Machine::cross`]), and no row is of its log
@@ -694,6 +726,7 @@ impl Machine {
             learning: None,
             further: None,
             staged: None,
+            early: Early::default(),
             counted: BTreeMap::new(),
             crossing: None,
             sealed: Vec::new(),
@@ -1034,6 +1067,13 @@ impl Machine {
     }
 
     fn on_frame(&mut self, ballot: Ballot, after: Place, frame: Vec<LogEntry>) {
+        self.take_frame(ballot, after, frame);
+        while let Some((ballot, after, frame)) = self.early.next(self.log.accepted()) {
+            self.take_frame(ballot, after, frame);
+        }
+    }
+
+    fn take_frame(&mut self, ballot: Ballot, after: Place, frame: Vec<LogEntry>) {
         // A restarted leader still follows its ballot, but takes nothing of it.
         if ballot.leader == self.domain.me || !self.log.follows(&ballot) {
             return;
@@ -1055,9 +1095,15 @@ impl Machine {
                 }
                 self.acknowledge(ballot, end);
             }
-            // The frames before it are lost. What the voter has says where to
-            // go on from.
-            Err(Refusal::Gap) => self.acknowledge(ballot, had),
+            // The frames before it are lost, or it overtook them. What the voter has
+            // says where to go on from, and if they come after all, so does this one.
+            Err(Refusal::Gap) => {
+                if from > had {
+                    let most = REPAIR_FRAMES * self.domain.limits.frame;
+                    self.early.keep(from, (ballot, after, frame), most);
+                }
+                self.acknowledge(ballot, had);
+            }
             // It learned what a higher ballot decided.
             Err(_) => {}
         }
@@ -1325,6 +1371,7 @@ impl Machine {
                 self.reign = None;
                 self.candidacy = None;
                 self.taking = None;
+                self.early = Early::default();
                 self.room(ROW, 1);
                 self.write_promise();
                 self.then.push(Then::Promised(ballot));

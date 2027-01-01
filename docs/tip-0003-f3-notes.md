@@ -108,6 +108,14 @@ From F1's `requires` and F2's notes:
   only past that.
 - **A voter that is being repaired learns as it goes.** A decision past what it has
   covers what it has.
+- **A frame can come a moment before the one it follows.** Nothing was lost: each
+  stream between two voters has a reader of its own. The voter dropped it, and was
+  sent it again a round trip later, with all that came since. At 16 KiB a command and
+  900 a second, 80 ms from the leader, that was some twenty times in twelve seconds.
+  Now it keeps such frames, up to the four that a repair sends, and takes them when
+  the one before them comes. It still says at once where it is, since the frame may be
+  lost after all. So the leader sends up to four frames for nothing, and no command
+  waits for them.
 - **A Sync can take the staged way with nothing to stage.** One that only shortens
   the log, by more rows than a batch deletes, left its mark in the log row for
   good. The voter went on, and a restart lost what it had taken since. Part 3's
@@ -119,8 +127,8 @@ From F1's `requires` and F2's notes:
 
 ## What the simulator covers
 
-`tests/frame_machine.rs` runs domains of three and five voters. Links lose and
-repeat messages, some journals are slow, voters crash with any part of their
+`tests/frame_machine.rs` runs domains of three and five voters. Links lose,
+repeat and reorder messages, some journals are slow, voters crash with any part of their
 batches durable and start again from their rows, and candidates compete. A voter's
 turn takes in several events at times. All decide one log, what may be
 materialized is on the disk, and once nothing is lost every voter gets it all
