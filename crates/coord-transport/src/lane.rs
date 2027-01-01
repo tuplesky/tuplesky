@@ -10,7 +10,7 @@ use std::sync::Arc;
 use coord_types::wire_v1::{HelloV1, PeerRole};
 use quinn::VarInt;
 
-use crate::config::{Congestion, Limits};
+use crate::config::{Class, Congestion, Limits};
 
 /// One traffic lane of a peer link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -91,6 +91,55 @@ pub fn lane_of_hello(hello: &HelloV1) -> Result<Lane, LaneError> {
     }
 }
 
+/// The most one stream of a connection a client may have dialed holds
+/// unread. A client's frame that waits for its turn is given room for as
+/// much ([`crate::BudgetLimits::window_bytes`]), out of what all clients
+/// share, so a wider one would let fewer of them wait.
+pub const CLIENT_STREAM_WINDOW: u64 = 256 * 1024;
+
+/// The order a peer lane's streams are sent in: the priority of each, one
+/// below the last one's, so QUIC sends what is left of an earlier stream
+/// first.
+///
+/// What a voter sends another is a log, in order, and the receiver has no
+/// use for a frame that overtook the one before it: it drops it, says where
+/// it is, and is sent the frames again. quinn takes streams of one priority
+/// in turn, so behind one long frame every short one did that, and with
+/// 16 KiB values at 100 a second from each of three regions the leader sent
+/// its followers two and a half times the log.
+///
+/// Not [`quinn::TransportConfig::send_fairness`]: without it streams go out
+/// whole too, but what was lost of one is sent after all that is queued, and
+/// the log waits behind it that long.
+#[derive(Debug)]
+pub struct SendOrder(i32);
+
+impl SendOrder {
+    /// The priority of the first stream: below the control stream's, which
+    /// has quinn's default of zero.
+    const FIRST: i32 = -1;
+
+    /// For a new connection.
+    pub const fn new() -> Self {
+        SendOrder(Self::FIRST)
+    }
+
+    /// The priority of the next stream opened. It starts again at the top
+    /// after two thousand million streams, where the next one overtakes
+    /// those still being sent, once.
+    pub fn priority(&mut self) -> i32 {
+        let this = self.0;
+        self.0 = this.checked_sub(1).unwrap_or(Self::FIRST);
+        this
+    }
+}
+
+impl Default for SendOrder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Bounds of one lane: stream counts, windows and the fair queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneLimits {
@@ -111,17 +160,27 @@ pub struct LaneLimits {
 }
 
 impl LaneLimits {
-    /// Control: many short streams, small windows, deep enough queue.
+    /// Control: many short streams, and a queue deep enough.
+    ///
+    /// A stream's window holds the longest log frame whole: 1 MiB of
+    /// commands, or one command longer than that. A lane writes one frame
+    /// at a time, and a frame longer than the window takes a round trip
+    /// for each window of it, with everything behind it waiting. At 256 KiB
+    /// a leader 80 ms from its followers sent them no more than about
+    /// 3 MiB/s once its frames had grown past that, which they do as soon
+    /// as it falls behind.
     pub const CONTROL: LaneLimits = LaneLimits {
         max_uni_streams: 256,
         max_bidi_streams: 32,
-        stream_receive_window: 256 * 1024,
+        stream_receive_window: 3 * 1024 * 1024 + 64 * 1024,
         receive_window: 4 * 1024 * 1024,
         send_window: 4 * 1024 * 1024,
         queue_depth: 256,
         max_groups: 64,
     };
-    /// Unary: bounded bidirectional streams.
+    /// Unary: bounded bidirectional streams. A node that forwards many
+    /// callers' requests on one connection is allowed more
+    /// ([`Limits::forwarded_requests`]).
     pub const UNARY: LaneLimits = LaneLimits {
         max_uni_streams: 0,
         max_bidi_streams: 64,
@@ -180,16 +239,29 @@ impl LaneLimits {
     /// stream counts here, and the connection's receive window to its share
     /// of the node's ([`crate::BudgetLimits::window_bytes`]). The per-stream receive
     /// window stays the floor's (#312 finding 4; see
-    /// [`apply_to_connection`]).
-    pub fn floor(lanes: &[LaneLimits; 4]) -> LaneLimits {
+    /// [`apply_to_connection`]), so there it is the least of the lanes that
+    /// can be opened at the endpoint: one that `serves` the peer plane alone
+    /// gives a voter's frames their whole window. Any other may be dialed by
+    /// clients, and gives a stream [`CLIENT_STREAM_WINDOW`] at most.
+    pub fn floor(lanes: &[LaneLimits; 4], serves: Option<Class>) -> LaneLimits {
         let mut out = lanes[0];
         for l in &lanes[1..] {
             out.max_uni_streams = out.max_uni_streams.min(l.max_uni_streams);
             out.max_bidi_streams = out.max_bidi_streams.min(l.max_bidi_streams);
-            out.stream_receive_window = out.stream_receive_window.min(l.stream_receive_window);
             out.receive_window = out.receive_window.min(l.receive_window);
             out.send_window = out.send_window.min(l.send_window);
         }
+        out.stream_receive_window = match serves {
+            Some(Class::Peer) => role_lanes(PeerRole::Voter)
+                .iter()
+                .map(|lane| lanes[lane.index()].stream_receive_window)
+                .min()
+                .unwrap_or(CLIENT_STREAM_WINDOW),
+            _ => lanes
+                .iter()
+                .map(|lane| lane.stream_receive_window)
+                .fold(CLIENT_STREAM_WINDOW, u64::min),
+        };
         // The control stream needs one bidirectional stream, and a
         // connection without a certificate stays at the floor until its
         // `BindAck`, so its bind stream needs another (task-d122, #334
@@ -267,8 +339,8 @@ fn varint(v: u64) -> Result<VarInt, String> {
 /// lane's, and without this a watch or bulk connection's sends stayed
 /// capped at the control lane's 4 MiB in flight for its life.
 /// The per-stream receive window is a transport parameter sent in the
-/// handshake, before the lane is known, so it stays the floor's; quinn
-/// has no way to raise it afterwards.
+/// handshake, before the lane is known, so it stays the floor's
+/// ([`LaneLimits::floor`]); quinn has no way to raise it afterwards.
 pub fn apply_to_connection(conn: &quinn::Connection, limits: &LaneLimits) {
     conn.set_max_concurrent_uni_streams(VarInt::from_u32(limits.max_uni_streams));
     conn.set_max_concurrent_bi_streams(VarInt::from_u32(limits.max_bidi_streams));

@@ -36,7 +36,7 @@ use crate::gate::{
     AddressPlace, AddressPlaces, BIND_REFUSED, BIND_UNAVAILABLE, BindCheck, BindGate,
 };
 use crate::identity::{BoundIdentity, IdentityBinder, role_class};
-use crate::lane::{self, Lane, LaneLimits, lane_of_hello, role_lanes};
+use crate::lane::{self, Lane, LaneLimits, SendOrder, lane_of_hello, role_lanes};
 use crate::sched::{Datagrams, FairQueue, LaneStats, PeerTraffic, QueueError, Queued};
 
 /// Identity of one connection at this endpoint (never reused).
@@ -848,23 +848,21 @@ struct Place {
 }
 
 impl Peer {
+    /// For a connection that a `dialer` opened, this end or the other.
     fn new(
         id: ConnectionId,
         conn: quinn::Connection,
-        class: Class,
+        dialer: PeerRole,
         lane: Lane,
         identity: BoundIdentity,
         accepted: bool,
         shared: &Shared,
     ) -> Arc<Peer> {
-        let limits = &shared.limits.lanes[lane.index()];
+        let class = role_class(dialer);
+        let limits = shared.limits.lane(lane, dialer);
         // What the handshake gave the connection: a dialed one its
         // lane's windows, an accepted one the least it may have.
-        let at_first = if accepted {
-            accepted_limits(&shared.limits)
-        } else {
-            *limits
-        };
+        let at_first = if accepted { shared.accepted } else { limits };
         let arrivals = Arrivals::new(
             id.0,
             conn.clone(),
@@ -1323,6 +1321,8 @@ struct Shared {
     replica: Option<ReplicaId>,
     capabilities: Vec<u16>,
     limits: Limits,
+    /// What a connection it accepts starts with ([`accepted_limits`]).
+    accepted: LaneLimits,
     binder: Arc<dyn IdentityBinder>,
     events: [mpsc::Sender<Emitted>; 4],
     peers: Mutex<HashMap<ConnectionId, Arc<Peer>>>,
@@ -1529,7 +1529,7 @@ impl Shared {
         let lane = self.limits.lanes[peer.lane.index()].receive_window;
         let client = peer.accepted && peer.identity.role == PeerRole::Client;
         let window = if client && (peer.lane == Lane::Watch || peer.is_unbound()) {
-            accepted_limits(&self.limits).receive_window.min(lane)
+            self.accepted.receive_window.min(lane)
         } else {
             lane
         };
@@ -1658,7 +1658,6 @@ pub struct Transport {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
     events: [mpsc::Receiver<Emitted>; 4],
-    lane_transport: [Arc<quinn::TransportConfig>; 4],
     socket_buffers: crate::udp::SocketBuffers,
 }
 
@@ -1675,7 +1674,6 @@ pub struct Transport {
 pub struct Dialer {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
-    lane_transport: [Arc<quinn::TransportConfig>; 4],
 }
 
 impl Dialer {
@@ -1702,12 +1700,15 @@ impl Dialer {
             return Err(TransportError::CredentialExpired);
         }
         let mut config = quinn::ClientConfig::new(tls);
-        config.transport_config(self.lane_transport[lane.index()].clone());
+        let limits = self.shared.limits;
+        config.transport_config(
+            lane::transport_config(&limits.lane(lane, local_role), &limits)
+                .map_err(TransportError::Tls)?,
+        );
         let connecting = self
             .endpoint
             .connect_with(config, addr, server_name)
             .map_err(|e| TransportError::Connect(e.to_string()))?;
-        let limits = self.shared.limits;
         let conn = match timeout(limits.handshake_timeout, connecting).await {
             Ok(Ok(c)) => c,
             Ok(Err(quinn::ConnectionError::ConnectionClosed(close)))
@@ -1728,7 +1729,7 @@ impl Dialer {
                 let peer = Peer::new(
                     id,
                     conn.clone(),
-                    class,
+                    local_role,
                     lane,
                     identity.clone(),
                     false,
@@ -1872,8 +1873,8 @@ fn tls_err(e: impl std::fmt::Display) -> TransportError {
 /// What an accepted connection starts with, before its `Hello` names its
 /// lane: the floor of every lane's limits, and the least receive window
 /// ([`crate::BudgetLimits::window_bytes`]).
-fn accepted_limits(limits: &Limits) -> LaneLimits {
-    let mut floor = LaneLimits::floor(&limits.lanes);
+fn accepted_limits(limits: &Limits, serves: Option<Class>) -> LaneLimits {
+    let mut floor = LaneLimits::floor(&limits.lanes, serves);
     let least = Windows::floor(limits.budget.window_bytes, limits.max_connections);
     floor.receive_window = floor.receive_window.min(least);
     floor
@@ -1915,8 +1916,8 @@ fn server_config(
     // Accepted connections start with the floor of every lane's
     // limits (credit can only be raised once advertised); the lane
     // declared in `Hello` raises them to its own.
-    let floor =
-        lane::transport_config(&accepted_limits(limits), limits).map_err(TransportError::Tls)?;
+    let floor = lane::transport_config(&accepted_limits(limits, serves), limits)
+        .map_err(TransportError::Tls)?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
     server_config
         .transport_config(floor)
@@ -2003,15 +2004,6 @@ impl Transport {
             &local.key,
             &limits,
         )?;
-        let lane_config = |i: usize| {
-            lane::transport_config(&limits.lanes[i], &limits).map_err(TransportError::Tls)
-        };
-        let lane_transport: [Arc<quinn::TransportConfig>; 4] = [
-            lane_config(0)?,
-            lane_config(1)?,
-            lane_config(2)?,
-            lane_config(3)?,
-        ];
 
         // Which principal this endpoint dials as. The peer plane is
         // always the node itself; an API-class dial may be somebody
@@ -2056,7 +2048,10 @@ impl Transport {
         // A fallback only: every dial here names its configuration
         // (`Dialer::connect`), so a renewal need not replace this one.
         let mut default_client = quinn::ClientConfig::new(client_tls[1].clone());
-        default_client.transport_config(lane_transport[Lane::Control.index()].clone());
+        default_client.transport_config(
+            lane::transport_config(&limits.lanes[Lane::Control.index()], &limits)
+                .map_err(TransportError::Tls)?,
+        );
         endpoint.set_default_client_config(default_client);
 
         let depth = limits.event_queue.max(1);
@@ -2070,6 +2065,7 @@ impl Transport {
             replica: local.replica,
             capabilities: local.capabilities,
             limits,
+            accepted: accepted_limits(&limits, local.serves),
             binder,
             events: [tx0, tx1, tx2, tx3],
             peers: Mutex::new(HashMap::new()),
@@ -2110,7 +2106,6 @@ impl Transport {
             endpoint,
             shared,
             events: [rx0, rx1, rx2, rx3],
-            lane_transport,
             socket_buffers,
         })
     }
@@ -2336,7 +2331,6 @@ impl Transport {
         Dialer {
             endpoint: self.endpoint.clone(),
             shared: self.shared.clone(),
-            lane_transport: self.lane_transport.clone(),
         }
     }
 
@@ -2966,6 +2960,9 @@ async fn acquire_finishing(
 /// the connection as they were before, and their bytes stay counted
 /// until the stream stops. A stream that ends inside a frame closes the
 /// connection, as it always did.
+///
+/// A peer link's streams go out in the order they were opened, and what is
+/// lost of one is sent again before those after it ([`SendOrder`]).
 async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
     let lane = peer.lane;
     let idx = lane.index();
@@ -2997,6 +2994,7 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
         Duration::ZERO
     };
     let mut open: Option<OpenStream> = None;
+    let mut order = SendOrder::new();
     loop {
         // The room left on the open stream; a whole stream's otherwise.
         let (room_frames, room_bytes) = match &open {
@@ -3116,6 +3114,9 @@ async fn sender_loop(shared: Arc<Shared>, link: Arc<Link>, peer: Arc<Peer>) {
                 };
                 if peer.class == Class::Peer {
                     Traffic::add(&shared.traffic.sent_streams, 1);
+                    // It fails only where the stream is gone, and the
+                    // write says so next.
+                    let _ = send.set_priority(order.priority());
                 }
                 OpenStream {
                     send,
@@ -3295,7 +3296,7 @@ async fn serve_incoming(shared: Arc<Shared>, incoming: quinn::Incoming) {
             let peer = Peer::new(
                 id,
                 conn.clone(),
-                class,
+                identity.role,
                 lane,
                 identity.clone(),
                 true,
@@ -3318,13 +3319,14 @@ async fn serve_incoming(shared: Arc<Shared>, incoming: quinn::Incoming) {
         // No certificate: nothing reaches the runtime until a bind passes
         // the gate (task-d122).
         Ok(Negotiated {
-            class,
             lane,
             identity,
             control,
             unbound: Some((place, deadline)),
+            ..
         }) => {
-            let peer = Peer::new(id, conn.clone(), class, lane, identity, true, &shared);
+            let role = identity.role;
+            let peer = Peer::new(id, conn.clone(), role, lane, identity, true, &shared);
             peer.hold_unbound(place, shared.limits.lanes[lane.index()]);
             tokio::spawn(watch_control(peer.clone(), control));
             if admit_bind(&shared, &peer, until, deadline).await {
@@ -3593,7 +3595,7 @@ async fn negotiate_incoming(
     let ack = match BoundedVec::new(granted.clone()).map(|capabilities| {
         MessageV1::HelloAck(HelloAckV1 {
             capabilities,
-            max_inflight: shared.limits.max_inflight,
+            max_inflight: shared.limits.inflight(bound.role),
         })
         .encode()
     }) {
@@ -3606,7 +3608,7 @@ async fn negotiate_incoming(
     // (task-d122). The per-stream receive window stays the handshake's
     // (#312 finding 4).
     if unbound.is_none() {
-        lane::apply_to_connection(conn, &shared.limits.lanes[lane.index()]);
+        lane::apply_to_connection(conn, &shared.limits.lane(lane, bound.role));
     }
     // The `HelloAck` is written within the same wait: a caller that grants
     // the control stream no credit would otherwise hold its place past the

@@ -51,6 +51,18 @@ use crate::mailbox::Ingress;
 use crate::node::{DriveError, Machine, Node, Outbound};
 use crate::reads::{Evaluated, Leading, ReadBarrier, evaluate};
 
+/// The longest frame of a log fits the window of a stream between voters, so it
+/// crosses in one go: it holds commands of [`MAX_FRAME_BYTES`], or one of the largest
+/// request with up to 128 KiB beside it.
+///
+/// [`MAX_FRAME_BYTES`]: coord_consensus::frames::wire::MAX_FRAME_BYTES
+const _: () = {
+    let window = coord_transport::LaneLimits::CONTROL.stream_receive_window;
+    let request = coord_types::logical_v1::limits::MAX_REQUEST_BYTES + 128 * 1024;
+    assert!(request as u64 <= window);
+    assert!(coord_consensus::frames::wire::MAX_FRAME_BYTES as u64 <= window);
+};
+
 /// The replica identity reserved for a domain's trusted collector.
 ///
 /// A collector is not a node. It holds no replica identity, votes on
