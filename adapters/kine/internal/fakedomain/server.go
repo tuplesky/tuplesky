@@ -48,6 +48,8 @@ type Logged struct {
 	Sequence uint64
 	// CommandID the frame named (requests and resolutions).
 	CommandID [32]byte
+	// ClientInstance of the retry key (requests only).
+	ClientInstance [16]byte
 	// Executed says whether the model applied a command (a retained
 	// result answers a retry without executing again).
 	Executed bool
@@ -68,6 +70,9 @@ type Server struct {
 
 	mu       sync.Mutex
 	retained map[wire.RetryKey]retained
+	// floors is each client instance's retired floor, by its retry key with
+	// the sequence left out.
+	floors   map[wire.RetryKey]uint64
 	log      []Logged
 	conns    map[*quic.Conn]struct{}
 	watchers map[*watcher]struct{}
@@ -90,6 +95,11 @@ type Server struct {
 	// PendingAlways answers every Request and ResolveRequest with Pending
 	// after the first execution (an endpoint that never establishes).
 	PendingAlways atomic.Bool
+	// Lose answers every Request and ResolveRequest with Pending and
+	// executes none, as a frontend does while the domain has no quorum.
+	Lose atomic.Bool
+	// HoldOnce holds the next Request until the channel is closed.
+	HoldOnce atomic.Pointer[chan struct{}]
 	// CrossSessionRefusals counts requests refused because their retry
 	// key named a session other than the connection's binding.
 	CrossSessionRefusals atomic.Uint64
@@ -161,7 +171,7 @@ func Start(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{cfg: cfg, model: NewModel(), udp: udp, ln: ln, cancel: cancel, retained: map[wire.RetryKey]retained{}, conns: map[*quic.Conn]struct{}{}, watchers: map[*watcher]struct{}{}}
+	s := &Server{cfg: cfg, model: NewModel(), udp: udp, ln: ln, cancel: cancel, retained: map[wire.RetryKey]retained{}, floors: map[wire.RetryKey]uint64{}, conns: map[*quic.Conn]struct{}{}, watchers: map[*watcher]struct{}{}}
 	s.model.published = s.publish
 	s.model.compactWatches = s.compactWatches
 	go func() {
@@ -414,8 +424,38 @@ func encodeResponse(r wire.Response) []byte {
 	return out
 }
 
+// The domain's window and the most sequences one command retires
+// (`DEFAULT_WINDOW` and `MAX_RETIRE_PER_COMMAND` in coord-storage's retry.rs).
+const (
+	Window              = 1024
+	maxRetirePerCommand = 64
+)
+
+// inWindow admits a new request of its client instance as coord-storage's
+// `retire_and_admit` does: the window is measured from the floor that the
+// request's own acknowledgement establishes, and a refusal moves nothing.
+func (s *Server) inWindow(req wire.Request) bool {
+	client, seq := req.RetryKey, req.RetryKey.RequestSequence
+	client.RequestSequence = 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	floor := s.floors[client]
+	floor = max(floor, min(req.AckThrough, seq-1, floor+maxRetirePerCommand))
+	if seq > floor+Window {
+		return false
+	}
+	s.floors[client] = floor
+	return true
+}
+
 func (s *Server) request(req wire.Request) []byte {
 	commandID := client.CommandID(req.RetryKey, req.Logical)
+	if hold := s.HoldOnce.Swap(nil); hold != nil {
+		<-*hold
+	}
+	if s.Lose.Load() {
+		return encodeResponse(wire.Response{CommandID: commandID, Tag: wire.OutcomePending})
+	}
 	s.mu.Lock()
 	prior, seen := s.retained[req.RetryKey]
 	s.mu.Unlock()
@@ -435,8 +475,14 @@ func (s *Server) request(req wire.Request) []byte {
 		s.record(Logged{Kind: "request", Op: "malformed", Session: req.RetryKey.SessionID, Sequence: req.RetryKey.RequestSequence, CommandID: commandID})
 		return encodeResponse(wire.Response{CommandID: commandID, Tag: wire.OutcomeErr, Code: 0x0003, Detail: []byte("malformed")})
 	}
+	if !s.inWindow(req) {
+		s.record(Logged{Kind: "request", Op: "out-of-window", Session: req.RetryKey.SessionID, ClientInstance: req.RetryKey.ClientInstance, Sequence: req.RetryKey.RequestSequence, CommandID: commandID})
+		refusal := wire.Result{Revision: s.model.Revision(), Kind: wire.OutcomeErrRejected, Reason: wire.RejectedRetryOutOfWindow}
+		payload, _ := refusal.Encode()
+		return encodeResponse(wire.Response{CommandID: commandID, Tag: wire.OutcomeOk, Result: payload})
+	}
 	result, mutated := s.model.Apply(logical)
-	s.record(Logged{Kind: "request", Op: opName(logical.Op), Session: req.RetryKey.SessionID, Sequence: req.RetryKey.RequestSequence, CommandID: commandID, Executed: true})
+	s.record(Logged{Kind: "request", Op: opName(logical.Op), Session: req.RetryKey.SessionID, Sequence: req.RetryKey.RequestSequence, ClientInstance: req.RetryKey.ClientInstance, CommandID: commandID, Executed: true})
 	payload, _ := result.Encode()
 	resp := wire.Response{CommandID: commandID, Tag: wire.OutcomeOk, Result: payload}
 	if mutated {
@@ -457,7 +503,7 @@ func (s *Server) resolve(req wire.ResolveRequest) []byte {
 	if s.ForgetAll.Load() || s.ForgetOnce.CompareAndSwap(true, false) {
 		return encodeResponse(wire.Response{CommandID: req.CommandID, Tag: wire.OutcomeUnknown})
 	}
-	if s.PendingAlways.Load() {
+	if s.PendingAlways.Load() || s.Lose.Load() {
 		return encodeResponse(wire.Response{CommandID: req.CommandID, Tag: wire.OutcomePending})
 	}
 	s.mu.Lock()

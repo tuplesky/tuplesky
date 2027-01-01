@@ -11,6 +11,7 @@ package backend
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"math"
@@ -80,7 +81,9 @@ type Config struct {
 	// binds a token, the acknowledged session must equal it (nil adopts
 	// the acknowledged one); without a token source it is required.
 	Session *[16]byte
-	// ClientInstance is this process's stable instance identity.
+	// ClientInstance is this process's instance identity. The backend goes
+	// on under a fresh random one if the domain refuses a request as
+	// outside this one's window.
 	ClientInstance [16]byte
 	// DeadlineMs is the per-request deadline carried on the wire.
 	DeadlineMs uint32
@@ -287,6 +290,30 @@ func (b *Backend) adoptBindingLocked() error {
 	return nil
 }
 
+// renewInstance replaces `spent`, whose request the domain refused as
+// outside its window. The client's floor moves only when one of its
+// requests is admitted, so a client that gets further past its window than
+// one admission can retire is refused from then on, whatever it
+// acknowledges. Abandoned requests take it there, such as an outage's, and
+// so does one slow request that holds the acknowledged prefix. A new client
+// instance has a floor of its own, from zero, in the same session.
+//
+// Requests already sent keep the identity they were sent under, as they do
+// across a session rollover. Only the first of several refusals replaces
+// the instance.
+func (b *Backend) renewInstance(spent *client.Instance) error {
+	var fresh [16]byte
+	if _, err := rand.Read(fresh[:]); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.instance == spent {
+		b.instance = spent.Renew(fresh)
+	}
+	return nil
+}
+
 func (b *Backend) instanceOrErr() (*client.Instance, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -316,20 +343,37 @@ func kindName(op wire.LogicalOp) string {
 	}
 }
 
-// invoke performs exactly one native command: allocate a stable identity
-// (the payload may depend on the retry key), send it, resolve an unknown
-// outcome by identity a bounded number of times, and decode the result.
+// invoke performs one operation as one native command. A command refused
+// as outside its client's window changed nothing and never will, so the
+// operation is issued once more, as a new command of a new client instance
+// (see renewInstance).
 func (b *Backend) invoke(ctx context.Context, op string, mk func(key wire.RetryKey) wire.LogicalOp) (wire.Result, error) {
+	res, inst, err := b.command(ctx, op, mk)
+	if err != nil || res.Kind != wire.OutcomeErrRejected || res.Reason != wire.RejectedRetryOutOfWindow {
+		return res, err
+	}
+	if err := b.renewInstance(inst); err != nil {
+		return wire.Result{}, status.Error(codes.Internal, err.Error())
+	}
+	res, _, err = b.command(ctx, op, mk)
+	return res, err
+}
+
+// command performs exactly one native command: allocate a stable identity
+// (the payload may depend on the retry key), send it, resolve an unknown
+// outcome by identity a bounded number of times, and decode the result. It
+// also returns the client instance that the command was allocated under.
+func (b *Backend) command(ctx context.Context, op string, mk func(key wire.RetryKey) wire.LogicalOp) (wire.Result, *client.Instance, error) {
 	// The identity an invocation is allocated under has to be the one the
 	// connection is bound to, so the binding is made current before the
 	// retry key is formed: connecting afterwards could roll the session
 	// over underneath a key already built from the previous one.
 	if err := b.cfg.Client.Connect(ctx); err != nil {
-		return wire.Result{}, mapClientError(err)
+		return wire.Result{}, nil, mapClientError(err)
 	}
 	inst, err := b.instanceOrErr()
 	if err != nil {
-		return wire.Result{}, status.Error(codes.Unavailable, err.Error())
+		return wire.Result{}, nil, status.Error(codes.Unavailable, err.Error())
 	}
 	var kind string
 	var codec time.Duration
@@ -354,9 +398,9 @@ func (b *Backend) invoke(ctx context.Context, op string, mk func(key wire.RetryK
 	})
 	if err != nil {
 		if errors.Is(err, wire.ErrInvalidLogical) {
-			return wire.Result{}, status.Error(codes.InvalidArgument, err.Error())
+			return wire.Result{}, nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		return wire.Result{}, status.Error(codes.Internal, err.Error())
+		return wire.Result{}, nil, status.Error(codes.Internal, err.Error())
 	}
 	event := Event{Op: op, Kind: kind, Sequence: inv.Sequence, PayloadBytes: payloadBytes}
 	res, err := b.exchange(ctx, inst, inv, &event)
@@ -367,7 +411,7 @@ func (b *Backend) invoke(ctx context.Context, op string, mk func(key wire.RetryK
 	if b.cfg.Observer != nil {
 		b.cfg.Observer(event)
 	}
-	return res, err
+	return res, inst, err
 }
 
 // exchange sends the invocation and establishes its outcome under one

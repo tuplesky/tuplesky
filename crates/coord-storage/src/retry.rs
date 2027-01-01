@@ -46,7 +46,12 @@ pub const DEFAULT_WINDOW: u32 = 1024;
 /// that was stalled and then acknowledged a long prefix at once: without
 /// it, that single command's batch would carry up to a whole window of
 /// deletes. The floor still reaches the acknowledged value, a step per
-/// command, because every request after it repeats the acknowledgement.
+/// command, because every request after it repeats the acknowledgement --
+/// as long as those are admitted. A client whose next sequence is more than
+/// a window and this bound past its floor is refused, a refusal moves
+/// nothing, and no later request of that client instance is admitted. It has
+/// to go on as another instance, as the Kine edge does (`renewInstance`);
+/// spec/tla's ClientWindow has how a client gets there.
 pub const MAX_RETIRE_PER_COMMAND: u64 = 64;
 
 /// The prefix of a client's sequences that executing one command

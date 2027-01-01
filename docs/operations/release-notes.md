@@ -3,6 +3,26 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: an API server's edge no longer stays refused after an outage
+
+In alpha.2 and before, `kine-coord` could come out of an outage refused for
+good, with the domain healthy again.
+
+- **When.** An edge that sent about 1,100 requests that the domain did not
+  execute, such as 10 s without a quorum at 110 requests a second. Requests the
+  edge itself turns away as `session busy` count. So does one slow request, if
+  the edge sends as many others before it is answered.
+- **What it does.** Every request of that edge fails with `retry key outside the
+  window`, reads too, until its next credential exchange gives it a new
+  session.
+- **What to do on alpha.2.** Restart the edge.
+- **Now.** The edge goes on under a new client instance at the first such
+  refusal, and issues the refused operation again. The old one's retained
+  results, at most a window of them, stay in the store, as they do when an edge
+  restarts or gets a new session.
+- **Upgrading.** Replace the edges. Voters need nothing, and an edge of this
+  build works with alpha.2's.
+
 ## After alpha.2: a link between two voters no longer carries only one way
 
 In alpha.2 and before, a voter could receive from another and be unable to
