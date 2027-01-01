@@ -6,7 +6,7 @@ newest entry comes first.
 ## After alpha.2: an API server's edge no longer stays refused after an outage
 
 In alpha.2 and before, `kine-coord` could come out of an outage refused for
-good, with the domain healthy again.
+good, with the domain healthy again (task-d205).
 
 - **When.** An edge that sent about 1,100 requests that the domain did not
   execute, such as 10 s without a quorum at 110 requests a second. Requests that
