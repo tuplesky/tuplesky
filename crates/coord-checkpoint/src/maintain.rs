@@ -282,6 +282,7 @@ impl<V: OrderedRead> Pinned<V> {
             Err(StreamedError::Export(e)) => return Err(e.into()),
             Err(StreamedError::Image(e)) => return Err(e.into()),
         };
+        self.segments.are_files().map_err(JournaledError::Engine)?;
         // The files' writes are inside the export's time now; `export`
         // is the rest of it, so the two still add up to the step.
         Ok(Written {

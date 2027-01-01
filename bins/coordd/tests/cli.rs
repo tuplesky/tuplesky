@@ -10043,11 +10043,83 @@ fn event_segments(checkpoints: &Path) -> Vec<String> {
             .into_owned()
     };
     entries(checkpoints)
-        .filter(|path| name(path).starts_with("history-"))
+        .filter(|path| name(path).starts_with("history-") && path.is_dir())
         .flat_map(|dir| entries(&dir))
         .map(|path| name(&path))
         .filter(|name| name.starts_with("events-"))
         .collect()
+}
+
+/// A copy of a node whose configuration names the same checkpoints by an
+/// absolute path, as when a backup or an upgrade is rehearsed on one. While
+/// the node runs the copy is refused, and the node's history segments stay:
+/// each put is still there at the next start. With checkpoints of its own
+/// the copy is backed up.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_of_a_node_takes_no_segment_from_it() {
+    let dir = workspace("segments-of-a-copied-node");
+    let copy = workspace("segments-of-a-copy");
+    let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
+    genesis_of(&dir, 1, Some(&ca.node_spki));
+    let ring = sts_keys(&dir);
+    let path = config_only(&dir);
+    let named = |config: &Path, from: String, to: String| {
+        let text = std::fs::read_to_string(config).expect("read");
+        assert!(text.contains(&from), "{text}");
+        std::fs::write(config, text.replace(&from, &to)).expect("write");
+    };
+    let of = |dir: &Path| format!("checkpoints = \"{}\"\n", dir.join("checkpoints").display());
+    named(&path, "[state]\n".into(), format!("[state]\n{}", of(&dir)));
+    checkpoint_after(&path, 150);
+    assert_eq!(run(&path, &["init"]).code, Some(0));
+    let theirs = copy.join("node.toml");
+    std::fs::copy(&path, &theirs).expect("copy");
+    let state = |dir: &Path| format!("state_directory = \"{}\"", dir.display());
+    named(&theirs, state(&dir), state(&copy));
+
+    let mut seq = 0;
+    for round in 0..3 {
+        let node = start(&path);
+        let caller = Caller::bind(&node, &ca, &ring, [0x59; 16]).await;
+        for _ in 0..[4, 60, 1][round] {
+            seq += 1;
+            ask(
+                &caller.connection,
+                &caller.put_acking(seq, b"k", b"v", seq - 1),
+            )
+            .await
+            .unwrap_or_else(|| panic!("round {round}, put {seq}\n{}", node.said()));
+        }
+        if round == 1 {
+            let out = copy.join("out");
+            let backup = ["backup", "--out", out.to_str().expect("utf-8")];
+            let refused = run(&theirs, &backup);
+            assert_ne!(refused.code, Some(0), "{}", refused.out);
+            assert!(refused.err.contains("state.checkpoints"), "{}", refused.err);
+            // The next images name the segments there, and the journal below
+            // them is let go of.
+            for _ in 0..60 {
+                seq += 1;
+                ask(
+                    &caller.connection,
+                    &caller.put_acking(seq, b"k", b"v", seq - 1),
+                )
+                .await
+                .unwrap_or_else(|| panic!("put {seq}\n{}", node.said()));
+            }
+            assert!(node.waits_to_say("retired=true"), "{}", node.said());
+            named(&theirs, of(&dir), of(&copy));
+            let taken = run(&theirs, &backup);
+            assert_eq!(taken.code, Some(0), "{}", taken.err);
+        }
+        drop(node);
+        if round == 0 {
+            for part in ["state", "journal", "checkpoints"] {
+                copy_contents(&dir.join(part), &copy.join(part));
+            }
+        }
+    }
 }
 
 /// Voters killed with `SIGKILL` at seeded points among the journal's and

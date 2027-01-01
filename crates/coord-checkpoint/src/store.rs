@@ -50,7 +50,7 @@ use coord_storage::history::{HistoryImageV1, SEGMENT_POSITIONS, SegmentFiles, Se
 use coord_types::identity::{Digest32, HashDomain};
 use coord_types::ids::{ClusterId, DomainId, ReplicaId};
 
-use crate::fs::{ImageFs, RealFs};
+use crate::fs::{Held, ImageFs, RealFs};
 use crate::local::{
     ChunkChecks, ChunkSink, LocalCheckpointV1, LocalError, LocalLimits, LocalManifestV1,
     check_manifest, export_into, verify_local, verify_local_each,
@@ -686,6 +686,11 @@ impl LocalCheckpointStore {
     ///
     /// Marked by the cluster, the domain and the replica, not the
     /// incarnation: a replaced key carries its store forward (task-58).
+    ///
+    /// For one process at a time, which holds a lock beside the directory
+    /// while it has the store. A copy of a node has the same mark, and where it
+    /// names the same place it would take the running node's segments for what
+    /// a crash left, and remove them.
     pub fn segments(
         &self,
         (cluster, replica): (ClusterId, ReplicaId),
@@ -697,9 +702,23 @@ impl LocalCheckpointStore {
             self.fs.create_dir(&dir)?;
             self.fs.sync_dir(&self.root)?;
         }
+        let held = self
+            .fs
+            .hold(&self.root.join(format!("{SEGMENTS}{}{LOCK}", hex(&mark))))
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::ResourceBusy => io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e}: this node, or a copy of it, runs over the same checkpoint \
+                         directory; a copy needs one of its own (state.checkpoints)"
+                    ),
+                ),
+                _ => e,
+            })?;
         let files = SegmentDir {
             fs: self.fs.clone(),
             dir,
+            _held: held,
         };
         Ok(SegmentStore::cut_at(
             Arc::new(files),
@@ -732,6 +751,10 @@ impl LocalCheckpointStore {
 /// The start of a segment directory's name.
 const SEGMENTS: &str = "history-";
 
+/// The end of the name of the file beside a segment directory that the
+/// process using it holds.
+const LOCK: &str = ".lock";
+
 /// A segment written and not yet whole under its name.
 const UNNAMED: &str = ".pending";
 
@@ -740,6 +763,8 @@ const UNNAMED: &str = ".pending";
 struct SegmentDir {
     fs: Arc<dyn ImageFs>,
     dir: PathBuf,
+    /// No other process has it meanwhile.
+    _held: Held,
 }
 
 impl SegmentFiles for SegmentDir {

@@ -15,10 +15,13 @@
 //! ([`ImageFs::read_bounded`]), and a segment's of executed history, whose
 //! length its own index gives, a range at a time ([`ImageFs::read_range`]).
 
+use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// What of a file goes to the device at a time.
@@ -26,6 +29,13 @@ const PIECE_BYTES: usize = 256 * 1024;
 
 /// The slowest a file is written, however long it may take.
 const SLOWEST_BYTES_A_SECOND: f64 = (8 << 20) as f64;
+
+/// How long a process waits for one that is ending to let go of a file it
+/// holds ([`ImageFs::hold`]).
+const HOLDER_ENDS_WITHIN: Duration = Duration::from_millis(500);
+
+/// What keeps a file held ([`ImageFs::hold`]).
+pub type Held = Arc<dyn Any + Send + Sync>;
 
 /// One entry of a directory listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,7 +86,20 @@ pub trait ImageFs: fmt::Debug + Send + Sync {
     fn exists(&self, path: &Path) -> bool;
     /// Whether a directory is at `path`.
     fn is_dir(&self, path: &Path) -> bool;
+    /// Hold the file `path` against every other process until what is returned
+    /// is dropped, creating it if it isn't there. One that another process
+    /// holds is refused as [`io::ErrorKind::ResourceBusy`]. This process may
+    /// hold it more than once. A file system that no other process sees has
+    /// nothing to hold.
+    fn hold(&self, path: &Path) -> io::Result<Held> {
+        let _ = path;
+        Ok(Arc::new(()))
+    }
 }
+
+/// The files this process holds ([`ImageFs::hold`]): a lock is an open file's,
+/// so a second one here would be refused as another process's is.
+static HELD: Mutex<BTreeMap<PathBuf, Weak<File>>> = Mutex::new(BTreeMap::new());
 
 /// The real file system, through `std::fs`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -183,6 +206,43 @@ impl ImageFs for RealFs {
 
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
+    }
+
+    fn hold(&self, path: &Path) -> io::Result<Held> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        let at = fs::canonicalize(dir)?.join(name);
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(file) = held.get(&at).and_then(Weak::upgrade) {
+            return Ok(file);
+        }
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&at)?;
+        let asked = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::Error(e)) => return Err(e),
+                Err(TryLockError::WouldBlock) if asked.elapsed() < HOLDER_ENDS_WITHIN => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        format!("another process holds {}", at.display()),
+                    ));
+                }
+            }
+        }
+        let file = Arc::new(file);
+        held.retain(|_, file| file.strong_count() > 0);
+        held.insert(at, Arc::downgrade(&file));
+        Ok(file)
     }
 }
 
