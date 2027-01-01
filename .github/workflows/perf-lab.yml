@@ -4,8 +4,7 @@
 # A diagnosis beside etcd-parity.yml (task-d174), which takes milestone 2's
 # readings (#481): this one compares builds with each other, so a pair of
 # minutes a condition is enough, and it covers arm64, a slow disk and a wide
-# area. Never a gate and not part of CI: a push to a perf-lab branch that
-# changes this file runs it, and so does a dispatch.
+# area. Never a gate and not part of CI: it runs by dispatch alone.
 name: perf-lab
 
 on:
@@ -17,9 +16,6 @@ on:
       rounds:
         description: "Rounds of every side at each condition"
         default: "3"
-  push:
-    branches: ["claude/youthful-hawking-ewpc68"]
-    paths: [".github/workflows/perf-lab.yml"]
 
 permissions:
   contents: read

@@ -124,19 +124,21 @@ def alive(pid):
         return False
 
 
-class ClientFailed(Exception):
-    """A round's client gave no report; the other rounds still stand."""
+class NoReading(Exception):
+    """A round's servers didn't start or its client gave no report; the other
+    rounds still stand."""
 
 
 class Link:
-    """A round trip between servers: what goes from one to another is marked
-    by its ports and leaves through a delayed band of the loopback's queue."""
+    """A round trip between servers, and loss: what goes from one to another is
+    marked by its ports and leaves through a band of the loopback's queue that
+    delays and drops."""
 
     def __init__(self, rtt_ms, loss):
         self.rtt_ms, self.loss = rtt_ms, loss
 
     def up(self, rules, ports):
-        if not self.rtt_ms:
+        if not (self.rtt_ms or self.loss):
             return
         self.down()
         table = "\n".join(["table inet lab {", "set servers { type inet_service; elements = { " +
@@ -149,7 +151,7 @@ class Link:
                         *(["loss", self.loss] if self.loss else [])], check=True)
 
     def down(self):
-        if self.rtt_ms:
+        if self.rtt_ms or self.loss:
             subprocess.run(["sudo", "tc", "qdisc", "del", "dev", "lo", "root"], capture_output=True)
             subprocess.run(["sudo", "nft", "delete", "table", "inet", "lab"], capture_output=True)
 
@@ -162,6 +164,7 @@ class TupleSky:
         self.bins, self.settings = bins, settings
 
     def up(self, a, state):
+        self.state, self.harness = state, None
         env = dict(os.environ, **{k: v for k, v in self.settings.items() if k.isupper()})
         env.setdefault("COORD_HARNESS_MAX_ADMITTED_PER_SECOND", "1000000")
         subprocess.run([self.bins / "coord-harness", "provision", "--dir", state, "--voters", str(a.voters),
@@ -196,17 +199,21 @@ class TupleSky:
             if all(p.exists() and "coordd phase=live" in p.read_text() for p in logs):
                 break
             if self.harness.poll() is not None:
-                raise RuntimeError(f"the harness exited: {(state / 'harness.log').read_text()[-2000:]}")
+                raise NoReading(f"the harness exited: {(state / 'harness.log').read_text()[-2000:]}")
             time.sleep(0.1)
         else:
-            raise RuntimeError("the domain never came up")
+            raise NoReading("the domain never came up")
         # The whole mesh: a run that starts while links form reads those.
         time.sleep(1.5)
-        pids = [int(p) for p in (state / "harness.pids").read_text().split()]
-        self.pids = [p for p in pids if pathlib.Path(f"/proc/{p}/comm").read_text().strip().startswith("coordd")]
         voters = json.loads((state / "harness.json").read_text())["voters"]
         self.server_ports = [int(v[plane].rsplit(":", 1)[1]) for v in voters for plane in ("api", "peer")]
-        return self.pids
+        return self.pids()
+
+    def pids(self):
+        named = self.state / "harness.pids"
+        pids = [int(p) for p in named.read_text().split()] if named.exists() else []
+        return [p for p in pids if alive(p) and
+                pathlib.Path(f"/proc/{p}/comm").read_text().strip().startswith("coordd")]
 
     def load(self, a, state, out):
         return [str(self.bins / "coord-wan-bench"), "--dir", str(state), "--label", "lab", "--durability", a.profile,
@@ -219,7 +226,7 @@ class TupleSky:
         return done["completed"], done["wall_ns"], done["refused"] + done["unknown"] + done["abandoned"]
 
     def down(self):
-        stop([self.harness], self.pids)
+        stop([self.harness] if self.harness else [], self.pids())
 
 
 class Etcd:
@@ -241,13 +248,13 @@ class Etcd:
                 "-days", "2", "-extfile", "ext", "-out", f"{name}.pem")
 
     def up(self, a, state):
+        self.members = []
         self.certificates(state)
         ports = free_ports(2 * a.voters)
         self.clients = [f"https://127.0.0.1:{p}" for p in ports[: a.voters]]
         peers = [f"https://127.0.0.1:{p}" for p in ports[a.voters :]]
         cluster = ",".join(f"n{i}={u}" for i, u in enumerate(peers))
         env = dict(os.environ, **{k: v for k, v in self.settings.items() if k.isupper()})
-        self.members = []
         for i in range(a.voters):
             tls = [f"--{p}{k}={state}/{v}" for p in ("", "peer-") for k, v in
                    (("cert-file", "member.pem"), ("key-file", "member.key"), ("trusted-ca-file", "ca.pem"))]
@@ -265,12 +272,11 @@ class Etcd:
                 break
             time.sleep(0.2)
         else:
-            raise RuntimeError("etcd never became healthy")
+            raise NoReading("etcd never became healthy")
         time.sleep(1)
         self.state = state
         self.server_ports = ports[a.voters :]
-        self.pids = [m.pid for m in self.members]
-        return self.pids
+        return [m.pid for m in self.members]
 
     def load(self, a, state, out):
         return [str(self.bins / "etcd-bench"), f"-endpoints={','.join(self.clients)}", f"-ca={state}/ca.pem",
@@ -283,7 +289,7 @@ class Etcd:
         return done["completed"], done["wall_ns"], done["failed"]
 
     def down(self):
-        stop(self.members, self.pids)
+        stop(self.members, [m.pid for m in self.members])
 
 
 def clear(a, state):
@@ -300,9 +306,9 @@ def one(a, round_, name, side, run_dir, state):
         store.mkdir()
         (state / f"n{i}").symlink_to(store)
     run_dir.mkdir(parents=True, exist_ok=True)
-    pids = side.up(a, state)
     link = Link(a.rtt_ms, a.loss)
     try:
+        pids = side.up(a, state)
         link.up(side.link_rules, side.server_ports)
         idle = [memory(p) for p in pids]
         before = [cpu_seconds(p) for p in pids]
@@ -326,7 +332,7 @@ def one(a, round_, name, side, run_dir, state):
         io_after = [io_bytes(p) for p in pids]
         mem = [memory(p) for p in pids]
         if client.returncode:
-            raise ClientFailed(f"{name}: the client failed: {(run_dir / 'client.log').read_text()[-2000:].strip()}")
+            raise NoReading(f"the client failed: {(run_dir / 'client.log').read_text()[-2000:].strip()}")
     finally:
         # The last metrics line is printed after the load.
         time.sleep(1.2 if isinstance(side, TupleSky) else 0)
@@ -414,7 +420,8 @@ def main():
     p.add_argument("--profile", default="replay", choices=("replay", "strict"))
     p.add_argument("--workers", type=int, default=0, help="Tokio workers a voter; 0 leaves the daemon's default")
     p.add_argument("--rtt-ms", type=float, default=0, help="round trip between any two servers")
-    p.add_argument("--loss", default="", help="loss each way between servers, as netem takes it (0.1%%)")
+    p.add_argument("--loss", default="", help="loss each way between servers, as netem takes it (0.1%%), of packets that may be "
+                   "as long as a message: docs/operations/etcd-lab.md")
     p.add_argument("--server-cpus", default="")
     p.add_argument("--client-cpus", default="")
     p.add_argument("--perf", default="", help="record the servers for 6 s with this call graph (fp, dwarf)")
@@ -440,10 +447,10 @@ def main():
             slug = f"{names.index(name) + 1}-" + re.sub(r"[^\w.-]+", "_", name)[:80]
             try:
                 r = one(a, round_ + 1, name, sides[name], a.out / f"{round_ + 1}-{slug}", a.state)
-            except ClientFailed as e:
+            except (NoReading, OSError, subprocess.SubprocessError) as e:
                 # Named beside the table, and the lab's own failure once it is done.
-                log(f"round {round_ + 1} {e}")
-                broken.append(f"round {round_ + 1} {e}")
+                broken.append(f"round {round_ + 1} {name}: {e}")
+                log(broken[-1])
                 continue
             readings.append(r)
             log(f"round {round_ + 1} {name}: {r['ops_per_s']:,.0f} ops/s, server {r['server_us_per_op']:.0f} µs/op, "
