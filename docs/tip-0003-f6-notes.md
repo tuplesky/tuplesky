@@ -59,39 +59,47 @@ So the milestone needs both, and a profile.
 
 `perf-lab` keeps every side on one machine and takes away the CPU, the disk or the network
 ([task-d199](archive/tuplesky-alpha-prs-plan.md#task-d199)). Medians of four runners a
-condition: three x86_64 (EPYC 7763, EPYC 9V45, Xeon 8370C and 8573C were among them) and
-one arm64 (Neoverse N2 or V3), three rounds each. Five members on three CPUs, all with TLS.
-Every voter decided by frame. Operations a second against etcd, and p99 of puts in ms:
+condition: three x86_64 (Xeon 6975P-C, EPYC 7763, 9V45 and 9V74 were among them) and one
+arm64 (Neoverse N2), three rounds each. Five members on three CPUs, all with TLS.
+Every voter decided by frame, with every part of F6 in the build
+([the run](https://github.com/vicaya/tuplesky-perf/actions/runs/53100276531)).
+Operations a second against etcd, and p99 of puts in ms:
 
 | Limit | Load | alpha.2 | plain build | with a profile | p99: alpha.2, profile, etcd |
 |---|---|---|---|---|---|
-| CPU | mixed, 30 | 0.75x | 1.21x | 1.52x | 12.2, 7.0, 12.0 |
-| CPU | mixed, 120 | 0.66x | 1.27x | 1.54x | 33.9, 17.4, 33.7 |
-| CPU | writes, 30 | 0.61x | 1.10x | 1.35x | 13.5, 7.2, 12.2 |
-| CPU | writes, 120 | 0.49x | 1.10x | 1.28x | 42.8, 21.4, 35.5 |
-| CPU | mixed, 1 | 0.94x | 1.35x | 1.86x | 1.6, 0.9, 1.4 |
-| Runner's disk | mixed, 30 | 0.79x | 1.46x | 1.77x | 19.6, 7.7, 16.4 |
-| Runner's disk | writes, 120 | 0.49x | 1.15x | 1.33x | 41.2, 17.3, 29.2 |
-| Runner's disk | mixed, 1 | 0.82x | 1.23x | 1.61x | 1.9, 1.0, 1.7 |
-| 5 ms a flush | mixed, 30 | 1.49x | 2.49x | 2.58x | 18.4, 11.9, 33.7 |
-| 5 ms a flush | mixed, 120 | 1.03x | 1.88x | 2.04x | 31.2, 18.6, 38.2 |
-| 5 ms a flush | writes, 120 | 0.71x | 1.40x | 1.54x | 39.8, 20.6, 41.1 |
-| 5 ms a flush | mixed, 1 | 0.55x | 1.02x | 1.04x | 12.1, 7.1, 6.8 |
-| 40 ms round trip | mixed, 30 | 1.26x | 1.27x | 1.27x | 82.8, 81.2, 82.0 |
-| 40 ms round trip | mixed, 120 | 1.28x | 1.31x | 1.31x | 86.3, 82.2, 84.9 |
-| 40 ms round trip | writes, 120 | 0.95x | 0.99x | 1.00x | 90.2, 82.7, 85.0 |
-| 5 ms round trip | mixed, 120 | 0.77x | 1.17x | 1.29x | 33.7, 18.2, 26.9 |
-| 40 ms, 0.1% loss | mixed, 120 | 1.27x | 1.21x | 1.19x | 99.7, 171.0, 112.3 |
+| CPU | mixed, 30 | 0.70x | 1.15x | 1.45x | 9.1, 5.2, 8.8 |
+| CPU | mixed, 120 | 0.61x | 1.21x | 1.43x | 27.1, 14.9, 25.4 |
+| CPU | writes, 30 | 0.56x | 1.02x | 1.24x | 10.4, 5.8, 8.7 |
+| CPU | writes, 120 | 0.46x | 1.02x | 1.20x | 36.1, 18.2, 27.8 |
+| CPU | mixed, 1 | 0.80x | 1.28x | 1.83x | 1.2, 0.7, 0.9 |
+| Runner's disk | mixed, 30 | 0.80x | 1.36x | 1.75x | 17.5, 6.6, 11.9 |
+| Runner's disk | writes, 120 | 0.52x | 1.15x | 1.37x | 37.0, 17.4, 28.9 |
+| Runner's disk | mixed, 1 | 0.84x | 1.25x | 1.71x | 2.0, 1.1, 1.7 |
+| 5 ms a flush | mixed, 30 | 1.75x | 2.83x | 2.98x | 18.6, 11.8, 35.8 |
+| 5 ms a flush | mixed, 120 | 1.26x | 2.21x | 2.42x | 30.4, 18.4, 41.1 |
+| 5 ms a flush | writes, 120 | 0.90x | 1.71x | 1.89x | 38.5, 19.5, 43.4 |
+| 5 ms a flush | mixed, 1 | 0.59x | 1.09x | 1.13x | 12.8, 7.6, 15.7 |
+| 40 ms round trip | mixed, 30 | 1.26x | 1.27x | 1.27x | 83.2, 81.4, 83.0 |
+| 40 ms round trip | mixed, 120 | 1.27x | 1.30x | 1.31x | 87.8, 83.1, 86.2 |
+| 40 ms round trip | writes, 120 | 0.94x | 0.99x | 1.00x | 94.2, 83.8, 86.2 |
+| 5 ms round trip | mixed, 120 | 0.77x | 1.19x | 1.34x | 39.7, 21.0, 33.3 |
+| 40 ms, 0.1% loss | mixed, 120 | 1.26x | 1.31x | 1.32x | 98.4, 84.3, 112.7 |
 
-- **The lowest on any runner**, where the CPU or the runner's disk is the limit, is 1.19x
-  with a profile and 1.04x without: both are writes on the EPYC 9V45.
-- **Memory:** past one caller, a voter holds 38 to 66 MiB at the end of the CPU and disk
-  loads, etcd 53 to 62, alpha.2 78 to 128.
+- **The lowest on any runner**, where the CPU or a disk is the limit, is 1.10x with a
+  profile: one caller at 5 ms a flush. At 30 and 120 callers it is 1.12x.
+- **Without a profile** writes do not beat etcd on every CPU: 0.93x at 30 callers and 0.96x
+  at 120 on the EPYC 9V45, and 0.99x at 120 on one of two Xeon 6975P-C.
+- **Memory:** past one caller, a voter holds 34 to 67 MiB at the end of the CPU and disk
+  loads, etcd 52 to 62, alpha.2 77 to 133.
+- **An earlier run read 1.04 to 2.58x at 5 ms a flush.** One of etcd's five members wrote to
+  memory there and not to its slow disk, which a reviewer found. The lab now refuses a
+  reading if a member's disk stays empty.
 - **Writes at 40 ms** are a draw: every write takes the same two round trips on both sides.
 
 ## A lossy path: the window, not the loss
 
-The last row above was a step back: with 0.1% loss a put's p99 was 171 ms, and 100 in alpha.2.
+The last row above was a step back at first: with 0.1% loss a put's p99 was 171 ms, and 100
+in alpha.2.
 More throughput does not excuse it, since a frame ballot made it so.
 
 - **What it was not.** Acknowledging every packet, or within 1 ms, changed nothing (153 to
