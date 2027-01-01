@@ -3,6 +3,24 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: a link between two voters no longer carries only one way
+
+In alpha.2 and before, a voter could receive from another and be unable to
+send to it, though both were up (task-d204).
+
+- **When.** Two voters that connect to each other at the same moment, as after
+  a restart. It is rare, and likelier on a busy machine.
+- **What it does.** With all voters up, one follower's votes don't reach the
+  leader. Where the two are needed for a majority, the domain has no leader
+  or commits nothing.
+- **Seeing it on alpha.2.** The voter repeats `cannot reach a voter on the peer
+  plane: voter ... connection lost` for one that is up, and says that it `could
+  not send to` it: `NotConnected`. For the first 5 s after a voter was killed
+  and restarted the first message is usual, with this build too (#533). Going on
+  for longer is this fault.
+- **What to do on alpha.2.** Restart either of the two voters. Otherwise it
+  lasts until their connection is replaced, 12 hours at most.
+
 ## After alpha.2: losing the voter furthest ahead no longer stops elections
 
 In alpha.2 and before, a domain could stay without a leader with a
@@ -133,6 +151,10 @@ the timers on the main thread, between the domain loop's passes.
 - **When not.** A voter with several idle cores. One core is then all that its
   loop and its network can use. The journal and the projection have threads
   of their own either way.
+- **When it stops,** its last answers may not go out. Their callers see an
+  unknown outcome, as after a lost connection, and ask again.
+- **Going back to an earlier build:** take the setting out first. That build
+  refuses the configuration.
 - **The default is unchanged:** a worker a core, or `TOKIO_WORKER_THREADS`.
 
 ## After alpha.2: a voter that cannot catch up is marked for replacement

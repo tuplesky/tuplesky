@@ -932,7 +932,7 @@ A stage's cap must not end a buffer the stage before it built. So:
   - the leader's due reads from the lowest unexecuted proposal;
   - learning, at both roles, of only the commands whose votes, adoption or durability changed, with the commit frontier through an index by sequence number;
     - **Built, for the votes' half.** A pass at either role looks at a list of the commands at ACCEPT whose votes decide them, which only a dependency holds back, not at every command at ACCEPT (`Leader::to_learn`, `Follower::to_learn`). A command joins the list where a vote is counted, its proposal turns durable or it reaches ACCEPT.
-    - **What commits doesn't rest on the list.** The pass checks each command's votes, proposal and dependencies as before, and that is what is proved. A command the list missed would wait for the next pass over all of them, which every re-send of the leader brings on. Debug builds check at each pass that none is missing.
+    - **What commits doesn't rest on the list.** The pass checks each command's votes, proposal and dependencies as before, and that is what is proved. A command the list missed would wait for a pass over all of them: the first that a vote, a storage event or an execution brings after the leader's next re-send. Debug builds check at each pass that none is missing.
   - the barrier list once a turn at the leader and once a frame at a follower;
   - the payload rows in flight through an index.
 - **With them, depth is worth what the other threads save,** 5 to 7% at depth 25. Without them it is worth nothing.

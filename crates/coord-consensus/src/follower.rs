@@ -5152,9 +5152,9 @@ impl Follower {
     /// ACCEPT ([`Follower::touch_learning`]), and leaves it when a pass
     /// commits it. The pass checks each command's votes and dependencies
     /// itself, so a command missing from the list would only wait for a
-    /// pass over all of them, which each frontier the leader announces
-    /// again makes the next one. Debug builds check at every pass that
-    /// none is missing.
+    /// pass over all of them: the first that an event brings after the
+    /// leader announced its frontier again. Debug builds check at every
+    /// pass that none is missing.
     fn learn(&mut self) {
         if let Some(mut touched) = self.learn_touched.take()
             && !touched.iter().any(|c| self.learnable(c))
