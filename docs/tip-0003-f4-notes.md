@@ -303,9 +303,10 @@ feature on later. A restart reads its rows with the daemon's own code.
 
 ## Jepsen and LazyFS
 
-`coordd`'s measured build takes `COORDD_FRAMES_AFTER`: a new domain starts by command, and
-each voter turns frame ballots on that many seconds after its own start. A restarted voter
-counts again, so with kills the voters turn it on at quite different times.
+`coordd`'s measured build took `COORDD_FRAMES_AFTER` ([F5](tip-0003-f5-notes.md#the-feature)
+has replaced both by the feature). A new domain started by command, and each voter turned
+frame ballots on that many seconds after its own start. A restarted voter counted again, so
+with kills the voters turned it on at quite different times.
 
 - **LazyFS:** the kill test of task-j05 with the switch after 10 s and 16 rounds, under both
   profiles. Every answered put (1,359 and 652) was read back at every quorum, and 1,342 and

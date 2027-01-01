@@ -2,7 +2,7 @@
 
 What a domain in frame ballots needs to be kept: memory and restarts that don't grow
 with its log, checkpoints, reinstalls and changes of voters
-([TIP-0003](tip-0003-perf2.md), Section 8). **Being built.** All but the last part are there.
+([TIP-0003](tip-0003-perf2.md), Section 8). All parts are there.
 
 ## The parts
 
@@ -17,7 +17,8 @@ with its log, checkpoints, reinstalls and changes of voters
    does.
 4. **A change of voters** ([task-d196](archive/tuplesky-alpha-prs-plan.md#task-d196)) out of
    a frame ballot, and the next configuration's first one. [Below](#a-change-of-voters).
-5. **A build that knows the feature,** in place of the measured one.
+5. **A build that knows the feature** ([task-d197](archive/tuplesky-alpha-prs-plan.md#task-d197)),
+   in place of the measured one. [Below](#the-feature).
 
 `coordd` itself trims nothing yet and changes no voters, in ballots of either kind (that
 work is planned for after the beta). So F5 brings the libraries for parts 3 and 4 as far as
@@ -335,3 +336,54 @@ is the rule, its proof, and the libraries.
   decided. It fails if the end goes along in the report or among the payloads.
 - **Daemon:** the last configuration ends in a frame ballot with a voter down. Three new ones
   start from the certified state, go on by command, then by frame, restart, and end in turn.
+
+## The feature
+
+`coordctl feature activate frame-log` takes a running domain to frame ballots. It has to have
+`answer-on-release` and `batched-round` active. The leader prepares every voter, writes the
+activation, campaigns once more, and leads a frame ballot. That is F4's way in, with the
+switch that every other feature has. The measured build and its variable are gone.
+
+- **The leader counted voters that hadn't prepared.** A voter's support row names all that
+  its build has. So the row that it wrote for one feature names the next one too, and the
+  leader took that for its answer to the next prepare. An activation could then be written
+  before every voter had the marker, and a voter could still go back to a build without the
+  feature. Features so far act toward a voter only once it says that it holds them, so it
+  did no harm. A frame ballot acts toward all at once. The leader now counts the answers to
+  the prepare itself. That goes for every feature.
+- **A voter that hasn't prepared takes no part,** for the same reason: a store must have the
+  marker before it has a row of a frame log. `coordd` opens no store that has the rows
+  without it. A candidate without it that hears of a newer frame ballot waits, since it
+  could neither go by that log nor leave it out.
+- **The leader asks every voter to prepare that doesn't say it holds the feature,** also one
+  whose report it has: a voter that lost its store since takes no record without a marker.
+- **A new domain starts by command,** also where its genesis names the feature. The measured
+  build started new voters in a frame ballot, and one that was restored beside them began by
+  command. Now there is one way in, and it costs a new domain one election.
+- **The kill test does both.** It kills by command for half of its rounds, then asks for the
+  switch and kills through it. So CI has the switch with real processes in every run, and the
+  weekly LazyFS run has it too. LazyFS makes no sockets, and `coordd` takes the request on
+  one beside its state, so the run's script patches it.
+- **An activation needs a moment with every voter up.** The leader keeps what it was asked in
+  memory, as for every feature. If it is killed first, somebody has to ask again. Under kills,
+  pauses and partitions every few seconds that moment may not come in five minutes.
+
+### Runs with the feature
+
+`coordd` as it is built for a release, but for keeping 64 commands in memory and saying when
+it moves rows. No verdict was false or unknown, and no voter stopped:
+
+| Jepsen run | Voters | Activated | Valid verdicts |
+|---|---|---|---|
+| `append` | 5 | under load, between kills, pauses and partitions | 328 |
+| `append`, three regions | 5 | under load | 400 |
+| `wr` | 5 | before the faults | 328 |
+| `register` | 3 | before the faults | 474 |
+| `wr`, twice | 5 | never: asked for between the faults | 656 |
+| `register`, twice | 3 | never: asked for between the faults | 624 |
+
+In the last four the domain stayed by command, with some of its voters prepared and others
+not.
+
+LazyFS killed a voter in 28 of 34 rounds, and all 2,017 answered puts were read back at every
+quorum. 649 of those that were answered between kills were decided by frame.

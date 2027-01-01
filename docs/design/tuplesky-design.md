@@ -1692,7 +1692,7 @@ At-rest encrypted volumes and scoped access protect files/checkpoints/backups. V
      - It sends `FeaturePrepare { feature, epoch }` to every voter.
      - A voter whose build supports the feature writes its durable `FeatureSupportV1` row (`record_support`) and, in the same batch, adds the feature's prepare marker to its own `ActiveFeaturesV1` record (below). Once the batch is durable it answers `FeaturePrepared` with its report. The leader records each answer in its own store with `record_support`.
   2. **Activate.**
-     - Once every configured voter's prepared report is durable in its store, the leader writes `ActiveFeaturesV1` (`activate_feature`, which checks unanimity over those rows).
+     - Once every configured voter has answered this prepare and its report is durable in the leader's store, the leader writes `ActiveFeaturesV1` (`activate_feature`, which checks unanimity over those rows). The rows alone don't say that a voter has the marker: one written for an earlier feature names all that its build supports.
      - It then sends `FeatureActivated { feature, record }` to every voter, where the record is the activation row's epoch, features and reporters.
      - A voter writes the activation row only if its own durable support row names the feature. An activation never lands in a store whose build didn't promise it.
      - The leader sends `FeatureActivated` again on its re-send timer to any follower that hasn't said it holds it (below), and a new leader does the same.
