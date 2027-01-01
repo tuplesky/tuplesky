@@ -248,6 +248,7 @@ something that reads the projection asks. It was 32 and 5.
 - **The old hold:** `projection_commit_records = 32` and
   `projection_commit_ms = 5` in `[journal]`.
 
+
 ## After alpha.2: a connection attempt no longer goes unanswered now and then
 
 With a few hundred connections open, one attempt in several thousand got no
@@ -271,6 +272,25 @@ the timers on the main thread, between the domain loop's passes.
 - **Going back to an earlier build:** take the setting out first. That build
   refuses the configuration.
 - **The default is unchanged:** a worker a core, or `TOKIO_WORKER_THREADS`.
+
+
+
+## After alpha.2: a few lost packets no longer slow a domain
+
+A link between nodes keeps a congestion window of at least 64 KiB when
+packets are lost (task-d203). With round trips of 40 ms, 1% loss and
+ballots decided by frame, 99 of 100 puts took up to 390 ms, and now take
+130.
+
+- **When to raise it.** Where packets are lost and a link has more than
+  64 KiB to send in a round trip: 470 KB/s at 140 ms. Set
+  `COORDD_WINDOW_FLOOR=<bytes>` on every node, 262144 for that link. The
+  most is 4194304.
+- **When to lower it.** Where a node's uplink carries less than 10 Mbit/s for
+  each link that shares it. Every connection has a floor of its own, and a
+  leader of five voters sends to four, so that begins at 40 Mbit/s there.
+  Floors that come to more than the path and its queue hold make it drop
+  packets. 0 is no floor, as in alpha.2.
 
 ## After alpha.2: a voter that cannot catch up is marked for replacement
 
