@@ -1558,6 +1558,8 @@ Kine implements only published API and authorized collection/configuration DTOs,
 
 Streams share congestion and flow control. Separate connections isolate some queues, not shared path/CPU/disk. Apply global peer/destination budget so connection count cannot multiply allowed bandwidth. Reserve queue, stream credit and receive CPU for recovery/control. Bound opens and bytes passed into Quinn. Snapshot work has separate CPU/disk limits. Priority APIs are optimizations, not correctness or a Go dependency. [S13]
 
+Both nodes of a pair dial, and one connection per lane stays: the one dialled by the lower replica ID, which both ends work out alike. The one that loses may leave the link while the one that stays enters it. So entering a link and forgetting an idle one exclude each other. Otherwise the connection that stays could be in a link that sends no longer find, and the link would carry one way: this end reads and can't send, and the other end, which has its connection, refuses each redial (task-d204).
+
 Benchmark per-message streams versus bounded ready batches; avoid an endless ordered stream for all peer traffic that recreates blocking above QUIC. Bound pools, decoders and workers by count and bytes.
 
 <a id="s11-4"></a>
