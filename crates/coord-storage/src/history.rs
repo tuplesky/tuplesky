@@ -103,6 +103,13 @@ impl ImageSegments {
         ImageSegments([history, events.revisions()].map(|log| log.segments().clone()))
     }
 
+    /// Remove the files that a crash left where these are kept
+    /// ([`SegmentStore::remove_leftovers`]).
+    pub(crate) fn remove_leftovers(&self) -> Result<usize, EngineError> {
+        let stores = self.0.iter().filter_map(Segments::store);
+        stores.map(|store| store.remove_leftovers()).sum()
+    }
+
     /// Whether every one is still a file: an image that names one which is not
     /// would be refused when it is needed, with the journal below it retired.
     pub fn are_files(&self) -> Result<(), EngineError> {
@@ -686,14 +693,16 @@ mod tests {
         imaged.published(at(5));
         assert_eq!(files.list().unwrap(), [segments.names()[0].file()]);
         files.store("something else", b"", Duration::ZERO).unwrap();
-        assert_eq!(store.remove_others(&segments.names()).unwrap(), 1);
-        assert_eq!(files.list().unwrap().len(), 1);
-
-        // A domain that goes leaves what its last image names.
+        // One that only the image names still is no leftover.
         let third = write(&store, 1..=9, 2, value).unwrap();
         segments.take(third).unwrap();
+        assert_eq!(store.remove_leftovers().unwrap(), 1);
+        assert_eq!(files.list().unwrap().len(), 2);
+
+        // A domain that goes leaves what its last image names.
         drop(imaged);
         assert_eq!(files.list().unwrap().len(), 2);
+        assert_eq!(store.remove_leftovers().unwrap(), 0, "nor removes any");
         assert!(write(&store, 10..=11, 0, value).is_err());
     }
 

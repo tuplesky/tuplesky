@@ -12,6 +12,7 @@ to screen #312's beta candidates. The plan entry is
 | [`MC.tla`](MC.tla) | TLC's depth bound over `Recovery`. |
 | [`FrameLog.tla`](FrameLog.tla), [`FrameLogMC.tla`](FrameLogMC.tla) | Another model: the frame log of [TIP-0003](../../docs/tip-0003-perf2.md), whose code nothing calls yet (see [The frame log](#the-frame-log-tip-0003)). |
 | [`FrameStart.tla`](FrameStart.tla), [`FrameStartMC.tla`](FrameStartMC.tla) | How a domain goes over from per-command ballots to the frame log (see [The first frame ballot](#the-first-frame-ballot-tip-0003)). |
+| [`ClientWindow.tla`](ClientWindow.tla) | One client's sequence window at the domain, and whether a client that was refused can ever write again (see [A client's window](#a-clients-window)). |
 | [`Scripted.tla`](Scripted.tla) | A history given as a script of `Recovery`'s actions, each of which must be enabled where the script takes it. |
 | [`witness/`](witness) | The scripts: seeds 19/3/507 and 19/3/2564's shapes, #312's case for the candidates, review's regressions (`Regressions.tla`: a late report's release, the record case with three commands, a restart between a late report and its install, a first proposal naming two anchors), calibration's (`Calibration.tla`: task-d77's shape, seed 9/3/296's pending and held cases, seed 5/3/39's shape), and the environment's (`Storage.tla`: the early send at three and five voters, the leader's crash after the third follower's adoption, task-d98's commit hold, an execution lost ahead of its durability). |
 | [`bounds/`](bounds) | TLC configurations of the bound runs. |
@@ -1258,3 +1259,43 @@ checks found nothing wrong.
 
 **Not covered:** what a trace does not show, which is reads, results, the
 collector and the bytes of a command; and runs of more commands than eight.
+
+## A client's window
+
+[`ClientWindow.tla`](ClientWindow.tla) has one client, its requests and the floor
+that the domain keeps for it (design Section 6.5). It asks what the other models
+don't: after an outage, can this client still write? A request more than a window past
+the floor is refused, and only an admitted request moves the floor. So a client that
+gets further ahead than one admission can make up for is refused for good.
+
+**What it checks:** `CanWrite`. Once everything in flight has executed or is lost, one
+of the client's next writes is admitted. It is an invariant, not a temporal property:
+every state leads to one with nothing in flight, and from there the client's writes
+are the only steps. The invariant follows them one by one, and after a refusal the client
+goes on as the model's own step has it (`Heard`). `NothingLost` says that the domain never retires a request that
+the client may still present again.
+
+**What it leaves out:** consensus, other clients, retries of one request, and the
+code's sizes: it runs a window of 4 that moves by 2, where the code has 1,024 and 64.
+`coord-storage`'s `a_client_refused_for_good_goes_on_as_another_instance` runs the
+code with its own.
+
+These rules shut a client out. The code had each of them in turn:
+
+| Run | The rules | How the client gets there |
+| --- | --- | --- |
+| `client-no-ack` | Nothing moves the floor. | It sends a window of requests. |
+| `client-burst` | A request carries what its client has finished with. | It sends a window at once. |
+| `client-reads` | The window is measured from the floor that a request's own acknowledgement establishes. | It only reads, which moves nothing. |
+| `client-giveup` | A read past half the window is ordered. | It gives up on requests that never execute, as in an outage. |
+| `client-slow` | The same. | One request is slow, and the others go on. No outage is needed. |
+
+With today's rules a client that is refused goes on as a new client instance, whose
+floor starts at zero. `client-renew` (requests given up) and `client-renew-reads` (three
+at once, with reads) hold, and `client-renewed` is the witness that a client does renew.
+`client-renew-keepseq` shows that `CanWrite` can fail here as well: its new instance
+goes on with the old one's sequence, which is past its window from the start, so it is
+refused again and again. `client-refused` holds too, with another rule in its place:
+that a refused request's acknowledgement moves the floor as well. The code doesn't have
+that one. It changes what every voter computes, so a running domain could only go over
+to it with all its voters at once.

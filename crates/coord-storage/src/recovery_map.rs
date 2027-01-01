@@ -1273,8 +1273,9 @@ mod tests {
                         });
                         let map = RecoveryMap::from_rows(now.map.stamp(), rows).unwrap();
                         let store = open();
-                        store.remove_others(&image.segments).unwrap();
-                        let segments = history::Segments::open(store, &image.segments).unwrap();
+                        let segments =
+                            history::Segments::open(store.clone(), &image.segments).unwrap();
+                        store.remove_leftovers().unwrap();
                         let map = map.over_history(segments, &image.deleted).unwrap();
                         assert_eq!(map.history(), now.map.history());
                         now.map = map;
@@ -1688,8 +1689,8 @@ mod tests {
                         let map = RecoveryMap::from_rows(alone.stamp(), rows).unwrap();
                         let store = open();
                         let named = &under.events.over.segments;
-                        dropped += store.remove_others(named).unwrap();
-                        let segments = history::Segments::open(store, named).unwrap();
+                        let segments = history::Segments::open(store.clone(), named).unwrap();
+                        dropped += store.remove_leftovers().unwrap();
                         let map = map.over_events(segments, &under.events);
                         imaged = history::Imaged::from(at(&map), map.segments());
                         now.map = map;
