@@ -76,17 +76,25 @@ pub enum LogEntry {
 }
 
 impl LogEntry {
+    /// The command.
+    pub fn command(&self) -> CommandId {
+        match self {
+            LogEntry::Command(payload) => {
+                CommandId::from_canonical(&payload.retry_key, &payload.logical)
+            }
+            LogEntry::Nothing(command) => *command,
+        }
+    }
+
     /// The command and its admission: what the log's digest chains.
     pub fn entry(&self) -> Entry {
-        match self {
-            LogEntry::Command(payload) => Entry {
-                command: CommandId::from_canonical(&payload.retry_key, &payload.logical),
-                admission: payload.admission_digest(),
-            },
-            LogEntry::Nothing(command) => Entry {
-                command: *command,
-                admission: NOTHING_ADMISSION,
-            },
+        let admission = match self {
+            LogEntry::Command(payload) => payload.admission_digest(),
+            LogEntry::Nothing(_) => NOTHING_ADMISSION,
+        };
+        Entry {
+            command: self.command(),
+            admission,
         }
     }
 }
@@ -163,6 +171,8 @@ pub enum FrameMessage {
         label: Ballot,
         /// How far it executed.
         executed: ExecutionPosition,
+        /// How far it knows of a voter that executed: itself, or one that said so.
+        heard: ExecutionPosition,
         /// Its log, if its label is a frame ballot.
         log: Option<LogReport>,
     },
@@ -191,12 +201,15 @@ pub enum FrameMessage {
     },
     /// Part of the log that ends at `log`: `entries` come right after
     /// `after`. It proves nothing until what the asker holds reaches `log`'s
-    /// digest.
+    /// digest, or the digest that the next part follows.
     Part {
         /// The log's end, as it was asked for.
         log: Place,
         /// The place that the part follows.
         after: Place,
+        /// Whether the sender knows that the log is decided through this part (rule 6),
+        /// and that the domain uses the log.
+        decided: bool,
         /// The commands, in log order: all that is left, or as many as fit.
         entries: Vec<LogEntry>,
     },
@@ -236,6 +249,7 @@ impl FrameMessage {
                 log,
                 after,
                 entries,
+                ..
             } => {
                 !entries.is_empty()
                     && after.position < log.position
@@ -254,10 +268,12 @@ impl FrameMessage {
                 ballot,
                 label,
                 executed,
+                heard,
                 log,
                 ..
             } => {
                 super::voter::is_above(ballot, label)
+                    && executed <= heard
                     && log.as_ref().is_none_or(|log| {
                         // Whoever has a log has executed all before it, and
                         // executes no more of it than it accepted.

@@ -7779,7 +7779,8 @@ fn led_and_majority<P: Persistence>(
             .iter()
             .any(|peer| peer.replica == promised.leader && p.holds(peer))
     });
-    let led = election.led(voter.leads(), me, promised, machine.active(), linked, now);
+    let synchronized = voter.node().synchronized();
+    let led = election.led(voter.leads(), me, promised, synchronized, linked, now);
     (led, (held + 1) * 2 > voters)
 }
 

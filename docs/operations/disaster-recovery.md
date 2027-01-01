@@ -227,11 +227,12 @@ init`, which comes back leading that ballot with no election, leads
 nobody: the restored voters elect one of themselves.
 
 A majority brought up with `coordd init`, under such a manifest, is
-different only when the genesis's first voter is among them. Those voters are a new, empty
-cluster, and nothing tells them apart from one: they serve, a key the
-backup holds reads as absent, and revisions start again from 1. Only
-the restored voter shows anything, refusing their ballot and staying
-apart. So check that the restore printed `restored rows=` on every
+different. It is a new, empty cluster, and nothing tells it apart from
+one: it serves, a key the backup holds reads as absent, and revisions
+start again from 1. It does so at once if the genesis's first voter is
+among them. If not, it does so after an election, when the restored
+voter is down or out of reach. Only the restored voter shows anything,
+refusing their ballot and staying apart. So check that the restore printed `restored rows=` on every
 voter before you start any of them. If such a majority has served,
 whatever it acknowledged is not in the backup's history: stop every
 voter, remove the `init`ed voters' state root and journal root,

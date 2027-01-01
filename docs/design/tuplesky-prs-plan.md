@@ -2,7 +2,7 @@
 
 **Status:** Index of the plan. The task specifications are in two files, one for open work and one for finished work.  
 **Companion:** [TupleSky implementation design](tuplesky-design.md).  
-**Scope:** 288 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
+**Scope:** 289 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
 
 | File | What it holds |
 |---|---|
@@ -369,6 +369,7 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d192"></a>[task-d192](../archive/tuplesky-alpha-prs-plan.md#task-d192) | TIP-0003 F4: voters of both kinds in one simulator, and the activation | task-d191 |
 | <a id="task-d193"></a>[task-d193](../archive/tuplesky-alpha-prs-plan.md#task-d193) | TIP-0003 F4: a domain switches to frame ballots under Jepsen and on LazyFS | task-d192 |
 | <a id="task-d194"></a>[task-d194](../archive/tuplesky-alpha-prs-plan.md#task-d194) | TIP-0003 F5: what a frame ballot executed leaves memory | task-d193 |
+| <a id="task-d195"></a>[task-d195](../archive/tuplesky-alpha-prs-plan.md#task-d195) | TIP-0003 F5: restores, and voters that come back | task-d194 |
 
 ## Gate checklist and deferred work
 

@@ -3147,6 +3147,20 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 
 **Review boundary:** The log's memory, its rows and who serves the old ones. Not in it: restores and reinstalls, `coordd`'s trimming and a change of voters.
 
+<a id="task-d195"></a>
+### task-d195: TIP-0003 F5: restores, and voters that come back
+
+**Prerequisites:** task-d194.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 8. What building it found is in [its notes](../tip-0003-f5-notes.md#restores-and-voters-that-come-back).
+
+**Why.** A checkpoint has no payload of what frame ballots decided, so two voters with the same state give different ones. Two voters with empty stores beside a restored one elect themselves and serve an empty state while it is up ([#512](https://github.com/tuplesky/tuplesky/issues/512)). And a voter that was away holds all that it missed in memory before it takes any of it.
+
+**Implement.** An export reads the payloads of what was executed from the frame log's rows, in either place, and writes them as a command by command has them. A voter that has its ballot's Sync counts as led, and a candidate gives up when its majority knows of less than some voter executed. A part of a log says whether its sender knows it to be decided. The voter that asked learns such a part once the next one confirms its digest.
+
+**Acceptance:** Voters that executed the same commands have the same state root in every test of the daemon's voters, however each command was decided, and the old export fails that. A voter that starts from a checkpoint past the log's start joins the log and leads it. `coordd`'s test of a restored voter beside two empty ones passes in the measured build, and a sound domain never comes to the refusal in the switch simulator. A voter that lacks a decided log holds one part of it at a time.
+
+**Review boundary:** Exports, the two election rules and how a log is fetched. Not in it: a way for `coordd` to install a peer's checkpoint into a voter.
+
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
 

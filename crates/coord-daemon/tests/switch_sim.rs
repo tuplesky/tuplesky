@@ -1521,8 +1521,11 @@ impl Sim {
             Some(Voter::Follower(f)) => {
                 for rejection in f.take_rejections() {
                     match &rejection {
+                        // The last one is for voters that lost their stores: here a
+                        // majority always knows of what one executed.
                         FollowerRejection::RecoveryCycle { .. }
-                        | FollowerRejection::IncompatibleAdmission { .. } => {
+                        | FollowerRejection::IncompatibleAdmission { .. }
+                        | FollowerRejection::LacksExecuted { .. } => {
                             wrong = Some(format!("{rejection:?}"));
                         }
                         _ if self.log => println!("{:>5} {v} refuses: {rejection:?}", self.step),

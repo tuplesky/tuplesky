@@ -273,7 +273,9 @@ struct Fetch {
     /// Where `held` ends.
     at: Digest32,
     held: Vec<LogEntry>,
-    /// How much was held at the last tick.
+    /// How many of `held` its holder said are decided, and where those end.
+    decided: Option<(usize, Digest32)>,
+    /// How far that went at the last tick.
     ticked: Option<usize>,
 }
 
@@ -989,8 +991,9 @@ impl Machine {
             FrameMessage::Part {
                 log,
                 after,
+                decided,
                 entries,
-            } => self.on_part(from, log, after, entries),
+            } => self.on_part(from, (log, after), decided, entries),
             // Of somebody else's ballot, or in another's name.
             _ => {}
         }
@@ -1291,6 +1294,8 @@ impl Machine {
                 store: self.domain.store,
                 label: report.label,
                 executed: executed.position,
+                // A candidate that counts it goes by its log, which has what is decided.
+                heard: executed.position,
                 log: Some(LogReport {
                     start: self.domain.start,
                     accepted,
@@ -1632,6 +1637,7 @@ impl Machine {
             before,
             at: before,
             held: Vec::new(),
+            decided: None,
             ticked: None,
         })
     }
@@ -1676,6 +1682,7 @@ impl Machine {
         Some(FrameMessage::Part {
             log,
             after: place,
+            decided: self.in_use && after + entries.len() <= self.log.decided(),
             entries,
         })
     }
@@ -1790,9 +1797,11 @@ impl Machine {
                     let end = end.min(self.gone());
                     let part = self.older(after, end, &mut rows, &mut read);
                     if let Some((after, entries)) = part {
+                        // What it dropped it had executed.
                         let part = FrameMessage::Part {
                             log,
                             after,
+                            decided: true,
                             entries,
                         };
                         self.say(to, part);
@@ -1992,7 +2001,13 @@ impl Machine {
         }
     }
 
-    fn on_part(&mut self, from: ReplicaId, log: Place, after: Place, entries: Vec<LogEntry>) {
+    fn on_part(
+        &mut self,
+        from: ReplicaId,
+        (log, after): (Place, Place),
+        decided: bool,
+        entries: Vec<LogEntry>,
+    ) {
         let (Some(end), Some(start)) = (self.index(log.position), self.index(after.position))
         else {
             return;
@@ -2004,8 +2019,11 @@ impl Machine {
                 && start == f.from + f.held.len()
         };
         let (mut takes, mut learns) = (false, false);
+        // A voter on its way writes nothing before its step, so it holds all of it.
+        let decided = decided && !self.is_crossing();
         if let Some((purpose, mut fetch)) = self.taking.take_if(|(_, f)| fits(f)) {
-            match fetch.take(&after, entries.clone()) {
+            self.learn_held(&mut fetch, &after);
+            match fetch.take(&after, decided, entries.clone()) {
                 Some(true) => match purpose {
                     Purpose::Install(sync) => {
                         self.install(sync, fetch.from, &fetch.before, fetch.held);
@@ -2028,7 +2046,8 @@ impl Machine {
             }
         }
         if let Some(mut fetch) = self.learning.take_if(|f| fits(f)) {
-            match fetch.take(&after, entries) {
+            self.learn_held(&mut fetch, &after);
+            match fetch.take(&after, decided, entries) {
                 Some(true) => {
                     self.learn(fetch.from, &fetch.before, fetch.held);
                     self.fetch_further();
@@ -2041,6 +2060,20 @@ impl Machine {
             }
         }
         self.ask(takes, learns);
+    }
+
+    /// Rule 6 for what is held of a log, as far as its holder said that it is decided. So
+    /// a voter that lacks much of the log doesn't have it all in memory at once. The part
+    /// that comes after what is held names its digest, so it has every byte of it.
+    fn learn_held(&mut self, fetch: &mut Fetch, after: &Place) {
+        let Some((count, end)) = fetch.decided.take_if(|_| after.digest == fetch.at) else {
+            return;
+        };
+        let rest = fetch.held.split_off(count);
+        let held = core::mem::replace(&mut fetch.held, rest);
+        self.in_use = true;
+        self.learn(fetch.from, &fetch.before, held);
+        (fetch.from, fetch.before) = (fetch.from + count, end);
     }
 
     /// Says again what seems lost. Whoever calls this waits longer than a round
@@ -2620,7 +2653,7 @@ impl Machine {
 impl Fetch {
     /// Whether nothing came between the last tick and this one.
     fn stalls(&mut self) -> bool {
-        let held = Some(self.held.len());
+        let held = Some(self.from + self.held.len());
         let stalls = self.ticked == held;
         self.ticked = held;
         stalls
@@ -2628,13 +2661,16 @@ impl Fetch {
 
     /// Takes the next part. Returns whether that was the last, or nothing if it
     /// is not of the log that was asked for.
-    fn take(&mut self, after: &Place, entries: Vec<LogEntry>) -> Option<bool> {
+    fn take(&mut self, after: &Place, decided: bool, entries: Vec<LogEntry>) -> Option<bool> {
         if after.digest != self.at {
             return None;
         }
         let part = after.after(&entries)?;
         self.at = part.digest;
         self.held.extend(entries);
+        if decided {
+            self.decided = Some((self.held.len(), self.at));
+        }
         match (self.from + self.held.len()).cmp(&self.end) {
             core::cmp::Ordering::Less => Some(false),
             core::cmp::Ordering::Equal if self.at == self.digest => Some(true),
