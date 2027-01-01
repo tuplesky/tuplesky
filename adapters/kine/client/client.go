@@ -652,10 +652,7 @@ func (c *Client) Close() {
 	}
 }
 
-// Do sends an invocation's frame on a fresh stream and returns the
-// outcome. A stream reset or a timeout is an explicit unknown outcome,
-// never a silent success; the connection is dropped so the next call
-// warm-reconnects with the same identity.
+// Slot waits for one of the pool's places and returns what gives it back.
 //
 // The pool never holds more than MaxStreams requests in flight. A call
 // that finds it full waits for a slot, for at most MaxWait (a frame
@@ -664,22 +661,40 @@ func (c *Client) Close() {
 // server: a Kubernetes API server starting up lists and watches every
 // resource type at once, far past 64, and a refusal there fails those
 // calls instead of queuing them behind the rest.
-func (c *Client) Do(ctx context.Context, frame []byte) (Outcome, error) {
+func (c *Client) Slot(ctx context.Context) (release func(), err error) {
+	release = func() { <-c.sem }
 	select {
 	case c.sem <- struct{}{}:
+		return release, nil
 	default:
-		wait := time.NewTimer(c.cfg.Limits.MaxWait)
-		select {
-		case c.sem <- struct{}{}:
-			wait.Stop()
-		case <-wait.C:
-			return Outcome{}, ErrPoolExhausted
-		case <-ctx.Done():
-			wait.Stop()
-			return Outcome{}, ctx.Err()
-		}
 	}
-	defer func() { <-c.sem }()
+	wait := time.NewTimer(c.cfg.Limits.MaxWait)
+	defer wait.Stop()
+	select {
+	case c.sem <- struct{}{}:
+		return release, nil
+	case <-wait.C:
+		return nil, ErrPoolExhausted
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Do is Send in a slot of its own.
+func (c *Client) Do(ctx context.Context, frame []byte) (Outcome, error) {
+	release, err := c.Slot(ctx)
+	if err != nil {
+		return Outcome{}, err
+	}
+	defer release()
+	return c.Send(ctx, frame)
+}
+
+// Send sends an invocation's frame on a fresh stream and returns the
+// outcome. The caller holds a Slot. A stream reset or a timeout is an
+// explicit unknown outcome, never a silent success; the connection is
+// dropped so the next call warm-reconnects with the same identity.
+func (c *Client) Send(ctx context.Context, frame []byte) (Outcome, error) {
 	conn, err := c.connect(ctx)
 	if err != nil {
 		return Outcome{}, err

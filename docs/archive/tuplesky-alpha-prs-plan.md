@@ -3000,6 +3000,20 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** The transport's link table. No change to a message, to which of two connections stays or to what decides a command.
 
+<a id="task-d206"></a>
+### task-d206: An API server's edge comes back after its window refuses it
+
+**Prerequisites:** task-12, task-46.  
+**Design:** [Section 6.5](../design/tuplesky-design.md#s6-5) (amended).
+
+**Why.** In a Kubernetes control plane over three emulated regions, an edge came out of a region's loss refused for good (`retry key outside the window`), though the domain was healthy ([#538](https://github.com/tuplesky/tuplesky/issues/538)). A request more than 1,024 sequences past its client's floor is refused, and only an admitted request moves the floor, by at most 64. A client that gets 1,089 past its floor is therefore refused whatever it acknowledges. An edge that gives up on its requests for 10 s gets there. Load got there too, since each call took its sequence before it queued for one of the edge's 64 places.
+
+**Implement.** At the first such refusal the edge goes on under a new client instance and issues the refused operation once more. A call takes its sequence once it has a place to send the request from. Voters don't change: a refusal that moved the floor would have a voter with the change and one without compute different state.
+
+**Acceptance:** Backend tests of an outage, of a slow request and of a queue of two windows, each of which fails without the change. A test in `coord-storage` of the boundary with the real limits. A model of one client and its window, in which the client can write again once everything in flight has executed or is lost. It fails with the earlier rules and with a new instance that keeps the old one's sequence, and holds with the new rules. A backend test in which a call resolves with one place in the pool.
+
+**Review boundary:** The Kine backend and client, and a model. No change to a message, to what a voter computes or to `coord-sdk`, whose client has the same fault.
+
 <a id="task-d178"></a>
 ### task-d178: Write a carried row as the Sync marker in flight leaves it
 

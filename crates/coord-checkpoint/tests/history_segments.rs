@@ -88,6 +88,13 @@ impl Node {
         files
     }
 
+    /// [`Self::segments`] with what is in them.
+    fn contents(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        let all = self.segments().into_iter();
+        all.map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect()
+    }
+
     /// Its projection as the last boot left it, or a new one.
     fn engine(&mut self) -> RedbEngine {
         let left = self.projection.crash_image(self.tail);
@@ -428,12 +435,7 @@ fn a_boot_to_be_read_changes_no_file() {
     assert_eq!(named.len(), 2);
     std::fs::write(&named[1], b"another's, of this name").unwrap();
     std::fs::write(named[0].with_file_name("no image names it"), b"").unwrap();
-    let files = |node: &Node| -> Vec<(PathBuf, Vec<u8>)> {
-        let all = node.segments().into_iter();
-        all.map(|path| (path.clone(), std::fs::read(path).unwrap()))
-            .collect()
-    };
-    let before = files(&node);
+    let before = node.contents();
     let boot = node
         .start_over(LocalCheckpointStore::leaving_segments)
         .unwrap();
@@ -443,7 +445,7 @@ fn a_boot_to_be_read_changes_no_file() {
         "the replay cut no segment"
     );
     drop(boot);
-    assert_eq!(files(&node), before);
+    assert_eq!(node.contents(), before);
     node.start().unwrap().check(30);
 }
 
@@ -563,6 +565,43 @@ fn a_refused_start_removes_no_segment() {
     node.start().unwrap().check(6);
 }
 
+/// Nor does a start that is refused once its image is open. One over a new
+/// journal, as with a disk that is not mounted, finds no image: every segment of
+/// the node looks like what a crash left. With its own journal the node then
+/// starts again, and only now the one that no image names goes.
+#[test]
+fn a_start_refused_over_another_journal_removes_no_segment() {
+    let mut node = Node::new();
+    let mut boot = node.start().unwrap();
+    boot.execute(1..=5);
+    assert_eq!(boot.write_segments(), 1);
+    boot.publish();
+    boot.execute(6..=9);
+    assert_eq!(boot.write_segments(), 1);
+    drop(boot);
+    let stray = node.segments()[0].with_file_name("no image names it");
+    std::fs::write(&stray, b"").unwrap();
+    let before = node.contents();
+    assert_eq!(before.len(), 3);
+    let journal = node.dir.path().join("journal");
+    let own = node.dir.path().join("its own journal");
+    std::fs::rename(&journal, &own).unwrap();
+    let boots = std::mem::take(&mut node.boots);
+    let Err(refused) = node.start() else {
+        panic!("started over a journal without its records");
+    };
+    assert!(
+        format!("{refused}").contains("past the journal's durable head"),
+        "{refused}"
+    );
+    assert_eq!(node.contents(), before);
+    std::fs::remove_dir_all(&journal).unwrap();
+    std::fs::rename(&own, &journal).unwrap();
+    node.boots = boots;
+    node.start().unwrap().check(9);
+    assert!(!stray.exists());
+}
+
 /// An image that names a segment whose file is gone is not published: the
 /// journal still has what it has, and the image before stays.
 #[test]
@@ -679,6 +718,9 @@ fn a_projection_without_the_event_rows_left_to_it_is_refused() {
     drop((snapshot, engine));
     assert!(gone.len() > 1, "{gone:?}");
     node.edit(gone);
+    let stray = node.segments()[0].with_file_name("no image names it");
+    std::fs::write(&stray, b"").unwrap();
+    let before = node.contents();
     let Err(refused) = node.start() else {
         panic!("started without the rows its image left to the projection");
     };
@@ -686,6 +728,7 @@ fn a_projection_without_the_event_rows_left_to_it_is_refused() {
         format!("{refused}").contains("fewer event rows"),
         "{refused}"
     );
+    assert_eq!(node.contents(), before, "a refused start removes nothing");
 }
 
 #[test]
