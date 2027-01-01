@@ -31,9 +31,11 @@ turn it on.
   The domain has one more election.
 - **The fastest build has a profile of itself under load.** A release's `coordd`
   is built so ([releases.md](releases.md)), and `scripts/build/pgo.sh OUT` does it
-  from the sources. With it, five voters did 1.03 to 1.15 times etcd's operations
-  with 120 writers, on four CPU models and all with TLS. A plain build did 0.95
-  to 1.13 times ([the readings](../tip-0003-f6-notes.md)).
+  from the sources. With it, five voters on three CPUs did 1.06 to 1.40 times etcd's
+  operations with 120 writers on three CPU models, and 0.96 to 1.02 times on the
+  EPYC 9V45, all with TLS ([the readings](../tip-0003-f6-notes.md)).
+- **Voters that share a machine** should have `worker_threads = 0` in `[runtime]`, as
+  they had there. With the default, a worker a core, it was 0.94 to 1.29 times.
 - **Seeing it.** Every voter logs `this voter decides by frame from ballot ...`,
   and `coordctl feature --socket "$sock" status` shows who holds it.
 - **There is no way back.** Once a voter has prepared for it, no build without

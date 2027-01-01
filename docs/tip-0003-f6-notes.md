@@ -19,9 +19,51 @@ profile.
 
 `etcd-parity`, on GitHub's runners: three alternating pairs of 60 s at each load, five
 members a side on three CPUs, the client on the fourth, all with TLS, on the runner's disk.
-Each run counts only if all five voters decided by frame. The target is 1.00x etcd at 30
-and 120 callers, on two CPU models, and a p50 of at most 1.25x at one caller. **With a
-profile-guided build it is met on all four CPU models that we got:**
+In every run all five voters decided by frame. The target is 1.00x etcd at 30 and 120
+callers, on two CPU models, and a p50 of at most 1.25x at one caller.
+
+The code is this phase's (`15e73fcc`), and `coordd` is built with a profile, as a release's
+is. **With `worker_threads = 0` the target is met on three CPU models. On a fourth, the EPYC
+9V45, 120 writers are level with etcd and not ahead:**
+
+| CPU | mixed, 30 | writes, 30 | mixed, 120 | writes, 120 | p50, 1 caller | Runs |
+|---|---|---|---|---|---|---|
+| EPYC 7763 | 1.77x | 1.65 to 1.67x | 1.50 to 1.52x | 1.36 to 1.37x | 0.60 to 0.61x | [1](https://github.com/vicaya/tuplesky-perf/actions/runs/53115391996), [2](https://github.com/vicaya/tuplesky-perf/actions/runs/53121676732) |
+| EPYC 9V74 | 1.49 to 1.66x | 1.34 to 1.90x | 1.26 to 1.64x | 1.17 to 1.40x | 0.60 to 0.67x | [3](https://github.com/vicaya/tuplesky-perf/actions/runs/53121681977), [4](https://github.com/vicaya/tuplesky-perf/actions/runs/53121679132), [5](https://github.com/vicaya/tuplesky-perf/actions/runs/53115389563), [6](https://github.com/vicaya/tuplesky-perf/actions/runs/53121674098) |
+| Xeon 6975P-C | 1.47x | 1.35x | 1.28 to 1.29x | 1.06 to 1.07x | 0.65 to 0.72x | [7](https://github.com/vicaya/tuplesky-perf/actions/runs/53115394255), [8](https://github.com/vicaya/tuplesky-perf/actions/runs/53115396587) |
+| EPYC 9V45 | 1.28 to 1.33x | 1.15 to 1.16x | 1.14 to 1.20x | 0.96, 0.98, 1.02x | 0.75 to 0.81x | [three jobs](https://github.com/vicaya/tuplesky-perf/actions/runs/53127816691) |
+
+- **Every pair** at 30 and 120 callers on the first three was ahead of etcd, 1.06x the lowest.
+- **Two of the 9V74's runs had a slow disk** (5 and 6): p99 was 72 to 249 ms on both sides and the
+  CPUs were half idle. They have the highest ratios, and their pairs differ by up to a half.
+- **The run on the 9V45** is marked as failed because its other nine jobs got another CPU and
+  ended at once.
+
+**With the default, a worker a core,** it is met on two and missed on the 9V45:
+
+| CPU | mixed, 30 | writes, 30 | mixed, 120 | writes, 120 | p50, 1 caller | Run |
+|---|---|---|---|---|---|---|
+| EPYC 7763 | 1.56x | 1.43x | 1.44x | 1.29x | 0.65x | [9](https://github.com/vicaya/tuplesky-perf/actions/runs/53115401041) |
+| Xeon 6975P-C | 1.28x | 1.17x | 1.22x | 1.07x | 0.86x | [10](https://github.com/vicaya/tuplesky-perf/actions/runs/53115398735) |
+| EPYC 9V45 | 1.11x | 0.98x | 1.07x | 0.94x | 0.90x | [11](https://github.com/vicaya/tuplesky-perf/actions/runs/53115403369) |
+
+Five voters share three CPUs here, and a worker a core costs each of them a wake of another
+thread for every frame. So voters that share a machine should have `worker_threads = 0`.
+
+p99 of all operations with `worker_threads = 0`, TupleSky and etcd, in ms, one run a CPU:
+
+| CPU | mixed, 30 | writes, 30 | mixed, 120 | writes, 120 |
+|---|---|---|---|---|
+| EPYC 7763 (1) | 10.8, 20.5 | 11.6, 19.0 | 29.0, 50.6 | 35.1, 53.1 |
+| EPYC 9V74 (3) | 10.2, 18.3 | 11.4, 17.2 | 28.5, 45.4 | 34.1, 47.4 |
+| Xeon 6975P-C (7) | 6.8, 11.5 | 7.4, 10.9 | 18.1, 28.6 | 26.8, 29.2 |
+| EPYC 9V45 (job 2) | 10.2, 11.4 | 11.2, 10.9 | 23.4, 29.8 | 28.2, 31.0 |
+
+It is over etcd's in 5 of the 44 cells of these eleven runs: four of the 9V45's six at 30 callers,
+by up to 1.5 ms, and 120 mixed callers in run 4 (37.0 and 35.1).
+
+**An earlier build** (`67c1a66d`, before the reviews' fixes), with a profile and 0 or 1
+workers, read on other CPUs too:
 
 | CPU | mixed, 30 | writes, 30 | mixed, 120 | writes, 120 | p50, 1 caller |
 |---|---|---|---|---|---|
@@ -31,26 +73,14 @@ profile-guided build it is met on all four CPU models that we got:**
 | EPYC 9V45 | 1.28x | 1.12x | 1.14x | 1.03x | 0.82x |
 | EPYC 9V45, again | 1.19x | 1.07x | 1.16x | 1.03x | 0.88x |
 
-The second reading on the 9V45 and the one on the 6975P-C have `worker_threads = 1`, the
-others 0. A second one on the 6973P-C lacks a run, so it has no verdict; its lowest is 1.05x.
+A second one on the 6973P-C lacks a run, so it has no verdict; its lowest is 1.05x.
 
-p99 of all operations, TupleSky and etcd, in ms:
+**The margin is thin in one cell:** 120 writers on the newest CPUs. Whether the 9V45 lost its 3%
+since that build or differs by the host is not known yet.
 
-| CPU | mixed, 30 | writes, 30 | mixed, 120 | writes, 120 |
-|---|---|---|---|---|
-| Xeon 8370C | 10.9, 17.6 | 12.0, 17.6 | 27.9, 44.5 | 35.2, 46.5 |
-| Xeon 6975P-C | 7.6, 11.9 | 8.3, 11.2 | 19.2, 29.6 | 24.2, 30.9 |
-| Xeon 6973P-C | 9.4, 11.9 | 10.7, 10.9 | 23.9, 29.1 | 30.6, 29.4 |
-| EPYC 9V45 | 11.1, 13.7 | 11.9, 12.4 | 25.8, 34.0 | 32.1, 35.9 |
-| EPYC 9V45, again | 11.0, 12.2 | 13.0, 12.4 | 24.4, 32.3 | 31.0, 39.5 |
-
-**The margin is thin in one cell:** 120 writers, 1.03x on the newest CPUs. Every pair there
-was over 1.00x, 1.01x the lowest.
-
-**A plain build with the default workers misses it by a little.** 120 writers: 1.05x and
-1.13x on the EPYC 9V74, 0.98x on the Xeon 8573C, 0.95x on the 6975P-C. At one caller on the
-6975P-C it does 0.82x of etcd's operations, where the other build does 1.36x: with five voters on three
-CPUs, a worker a core costs a voter a wake of another thread for every frame.
+**A plain build with the default workers misses the target by a little.** At that commit, with
+120 writers: 1.05x and 1.13x on the EPYC 9V74, 0.98x on the Xeon 8573C, 0.95x on the 6975P-C.
+At one caller on the 6975P-C it did 0.82x of etcd's operations, where the other build did 1.36x.
 
 **What each part gives.** F5 alone, a plain build with the defaults, was at 0.57x (EPYC
 9V74), 0.65x and 0.66x (6975P-C) and 0.84x (7763) for 120 writers. The branch without
