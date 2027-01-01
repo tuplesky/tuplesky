@@ -32,8 +32,10 @@ ballots decided by frame, 99 of 100 puts took up to 390 ms, and now take
   64 KiB to send in a round trip: 470 KB/s at 140 ms. Set
   `COORDD_WINDOW_FLOOR=<bytes>` on every node, 262144 for that link. The
   most is 4194304.
-- **When to lower it.** Where a link between nodes carries less than
-  10 Mbit/s: a floor above what the path and its queue hold makes it drop
+- **When to lower it.** Where a node's uplink carries less than 10 Mbit/s for
+  each link that shares it. Every connection has a floor of its own, and a
+  leader of five voters sends to four, so that begins at 40 Mbit/s there.
+  Floors that come to more than the path and its queue hold make it drop
   packets. 0 is no floor, as in alpha.2.
 
 ## After alpha.2: a voter that cannot catch up is marked for replacement
