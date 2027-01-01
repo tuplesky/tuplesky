@@ -25,9 +25,9 @@
 # `git diff alpha-rc1 <merge commit>` is not empty.
 #
 # `dry_run` runs every check, and with `release` every build too, and publishes
-# nothing. It takes a commit of any branch. A
-# release's notes are `docs/operations/release-notes.md` at the tagged
-# commit; a draft release is left for the owner to read and publish.
+# nothing. It takes a commit of any branch. A release's text is what
+# `docs/operations/release-notes.md` says at the tagged commit and didn't at
+# the release before; a draft release is left for the owner to read and publish.
 #
 # What a release ships (task-d205, docs/operations/releases.md): for x86_64 and
 # for aarch64 an archive with `coordd`, built with a profile of itself, and
@@ -185,6 +185,15 @@ jobs:
             echo "| Dispatched by | @${GITHUB_ACTOR} |"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "OK: $TAG ($kind) on $COMMIT, reachable from $on_branch ($behind behind $head)."
+
+      - name: Show the release's text
+        if: ${{ inputs.release != 'none' }}
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          scripts/build/release_notes.py "$COMMIT" "$TAG" > "$RUNNER_TEMP/notes.md"
+          { echo "<details><summary>The release's text</summary>"; echo; cat "$RUNNER_TEMP/notes.md"; echo; echo "</details>"; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Dry run
         if: ${{ inputs.dry_run }}
@@ -350,6 +359,8 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           ref: ${{ inputs.commit }}
+          # The release before is found by its tag.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Create the GitHub release
@@ -363,9 +374,7 @@ jobs:
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/release-notes.md"
-          if ! git show "${COMMIT}:docs/operations/release-notes.md" > "$notes" 2>/dev/null; then
-            echo "TupleSky ${TAG}." > "$notes"
-          fi
+          scripts/build/release_notes.py "$COMMIT" "$TAG" > "$notes"
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'release-*' --dir "$RUNNER_TEMP/runs"
           mkdir "$RUNNER_TEMP/release" && mv "$RUNNER_TEMP"/runs/*/* "$RUNNER_TEMP/release/"
           cd "$RUNNER_TEMP/release"

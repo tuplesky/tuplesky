@@ -9681,10 +9681,10 @@ async fn the_last_recovered_voter_takes_the_lead_and_every_state_digest_agrees()
         put(n, format!("k{n}").as_bytes(), b"while it was down").await;
     }
     running.push(start(&cluster.configs[2]));
-    // Its loop says so, and the admin socket the digest is asked over is
-    // open before the loop runs; its listeners open earlier than either.
+    // Its admin socket is the last run's until it opens its own, which it
+    // does before it links to its peers.
     assert!(
-        running[2].waits_to_say("voters submittable="),
+        running[2].waits_to_say("voters submittable=2 of 2"),
         "{}",
         running[2].said()
     );
