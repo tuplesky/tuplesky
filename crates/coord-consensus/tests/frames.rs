@@ -3,9 +3,9 @@
 use coord_consensus::frames::count::VoteCount;
 use coord_consensus::frames::select::{Said, Selection, select, top};
 use coord_consensus::frames::voter::{Refusal, Report, VoterLog};
-use coord_consensus::frames::{Entry, FrameLog};
+use coord_consensus::frames::{END_ADMISSION, Entry, FrameLog};
 use coord_types::CommandId;
-use coord_types::identity::Digest32;
+use coord_types::identity::{Digest32, HashDomain};
 use coord_types::ids::{Ballot, ConfigurationEpoch, ReplicaId};
 
 const START: Digest32 = Digest32([7; 32]);
@@ -646,4 +646,45 @@ fn a_late_sync_is_refused_and_stops_nobody() {
         voter.promise(&last).unwrap();
         assert_eq!(voter.install(&last, 0, &START, &entries(&[2])), Ok(1));
     }
+}
+
+/// The end's marker is the log's digest over `the end`, written out.
+/// Rule 13, for a leader and for a follower: nothing goes after the end that is in the
+/// log, accepted or taken ahead. An undecided one can go again, and the log goes on.
+#[test]
+fn a_log_takes_nothing_after_its_end() {
+    let first = ballot(1, 0);
+    let end = Entry {
+        admission: END_ADMISSION,
+        ..entry(9, 0)
+    };
+    let mut leader = VoterLog::new(START, first, true);
+    leader.propose(&first, entry(1, 0)).unwrap();
+    assert!(!leader.is_ended());
+    assert_eq!(leader.propose(&first, end), Ok(2));
+    assert!(leader.is_ended());
+    assert_eq!(leader.propose(&first, entry(2, 0)), Err(Refusal::Ended));
+    assert_eq!(leader.propose(&first, end), Err(Refusal::Known));
+    assert_eq!(commands(&leader), [1, 9]);
+
+    let mut voter = follower(&[1], &[]);
+    voter.pre_accept(&first, end).unwrap();
+    assert!(voter.is_ended(), "though it only took it ahead");
+    assert_eq!(voter.pre_accept(&first, entry(2, 0)), Err(Refusal::Ended));
+    voter
+        .take_frame(&first, 1, &digest(&[1]), &entries(&[3]))
+        .unwrap();
+    assert!(!voter.is_ended(), "the leader has another there");
+    voter.pre_accept(&first, entry(2, 0)).unwrap();
+    // What it took ahead goes where the leader's log has the end before that.
+    voter
+        .take_frame(&first, 2, &digest(&[1, 3]), &[end])
+        .unwrap();
+    assert_eq!(commands(&voter), [1, 3, 9]);
+    assert_eq!(voter.pre_accept(&first, entry(2, 0)), Err(Refusal::Ended));
+}
+
+#[test]
+fn the_end_is_its_domains_digest() {
+    assert_eq!(END_ADMISSION, HashDomain::FrameLog.digest(&[b"the end"]));
 }

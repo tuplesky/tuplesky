@@ -75,12 +75,22 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 9. **The candidate binds** the selection as its ballot's Sync once it holds every byte of it, durably, then leads. A reporter in its majority holds each byte, since a voter acknowledges only what it has. If one of them is lost first, nothing was bound, and it selects again from the reports it can still use. It gives up if it knows of a decision that the selection lacks: a majority has then gone on without it.
 10. **A follower installs a Sync whole,** and only that of the ballot it promised last, above its label. Its log becomes the Sync's, its label the ballot, and its tail goes, in one durable step, and only with every byte in hand. Until then it keeps its old label and does not vote.
     - **What it knows to be decided stays,** even past the Sync's end.
+    - **It learns on the way what is decided.** The bytes come in parts. Whoever sends one says whether it knows the log to be decided through it. The voter takes such a part into its log by rule 6 once the next one confirms its digest, so a voter that lacks much of the log never has to hold all of it.
     - **A Sync that disagrees with what it knows to be decided is refused.** That is no fault: a late candidate can bind after a majority went on without it ([Section 4](#4-why-it-holds)), and its ballot decides nothing. A voter stops only when two decisions differ.
 11. **After a restart** a voter holds what its journal has. It leads nothing and campaigns only at a new ballot. Its executed state is never ahead of its journal, as today: a leader may learn of a majority, execute and answer before its own disk has the frame (rule 6), but its projection takes only what its journal has, and the store refuses to open otherwise. (The model and the proof allow more: executions ahead of the journal, if the log is written up to them first.)
 
 ### Reads
 
 12. **A read** at the leader notes where the leader's log ends. It is answered once a majority has confirmed the ballot after the read came, and the leader has executed that far. This is today's rule. It covers all that was decided before the read came, whoever counted the votes: the leader, a follower, or a collector that answered a client.
+
+### Changing the voters
+
+13. **The end of a configuration** is one of the service's own commands, and the last one of the configuration's log. It names the next configuration.
+    - A leader proposes nothing after it. A follower takes nothing ahead after it: neither after one in its accepted log nor after one in its tail.
+    - It is decided as any command is. Until then it can be lost with its ballot, and the log goes on with others.
+    - Only a frame ballot orders it. If a voter leaves the log for a ballot by command ([Section 7](#7-starting-it-in-a-running-domain)), the end stays there: no majority installed that log, so it was not decided. The voter neither reports it nor takes it along, as it does the other commands.
+    - A leader whose log has it answers no reads. The next configuration may write once it is decided, and this one doesn't hear of that.
+    - An entry says that it is the end by its admission, which no other command's can be. So names and digests are enough to know that a log has ended.
 
 ## 4. Why it holds
 
@@ -94,6 +104,8 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 
 **Review's case on [#276](https://github.com/tuplesky/tuplesky/pull/276#issuecomment-6858204830)** is why the label comes first and the length second. A deposed leader's undecided frames can sit at positions where a later ballot decided a command fast. Its label is older, so its frames are not looked at. The model fails with either simpler rule: the longest log whatever its label, or the newest entry position by position.
 
+**Why the end is the end** (`once::theorem_end`). No log, of a ballot or of a voter, has anything after an end, since both ways to add to a log refuse it. All that is ever decided is one log. So what was decided before the end's decision, or is after it at any ballot, is a start of the log that the end closes. Every voter that executed the end executed that log, and has the same state. Nothing has to be selected among reports, and no voter has to be fenced: the decided end does both. A read that was answered came to a leader whose log had no end, so none was decided when it came (`once::theorem_read_before_the_end`).
+
 **Late candidates.** A candidate can bind after a majority went on to a higher ballot. A reporter may by then hold what that ballot decided, under its own older label. The proof claims nothing of such a selection and needs nothing, because that majority will never install it. In every bound of the model, even these Syncs have all that was decided below them.
 
 ## 5. Evidence
@@ -101,12 +113,13 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 **The proof** is `crates/coord-consensus/src/frame_log`, about 2,700 lines, and CI runs it. Today's protocol takes 12,100 (`system`), which also cover a voter whose memory is ahead of its journal, and clients' histories. It shows, for any run:
 - all that is decided, at any time and ballot, is one log (`theorem_one_log`), and every voter executes starts of it (`theorem_one_order_ever`);
 - no command stands at two positions, under the same admission facts or others (`theorem_once`);
+- once a configuration's end is decided, nothing else ever is, and no read that comes after that is answered (`theorem_end`, `theorem_read_before_the_end`);
 - a read misses nothing decided before it came, by whoever's count, and nothing executed before it came, though every voter that did has restarted since and forgotten it (`theorem_read`);
 - the steps are possible: in one run a follower takes a frame, executes it, restarts and executes it again (`witness_steps`). Another decides a command fast, loses its leader and decides the command again at the same position (`witness_takeover`). In a third, two voters hold one command as two admissions, and neither is decided until the next leader picks one (`witness_two_admissions`).
 
 **The model** is [`spec/tla/FrameLog.tla`](../spec/tla/FrameLog.tla). A run that holds has searched every state its constants allow, with no bound on depth. It also checks what the proof does not: from any state, the reports of any majority give a selection with everything decided. So under these rules no loss of a minority blocks a domain for good. That rests on the end of task-d10's wait (task-d179, Section 6). Runs and times are in [its README](../spec/tla/README.md).
 
-**Rules broken one at a time.** 21 mutants of the proof and 15 runs of the model must fail in CI, each for the rule it names. Rules 5, 6 and 9 have none of their own yet:
+**Rules broken one at a time.** 23 mutants of the proof and 18 runs of the model must fail in CI, each for the rule it names. Rules 5, 6 and 9 have none of their own yet:
 
 | Rule | Broken how | Proof | Model |
 |---|---|---|---|
@@ -130,10 +143,12 @@ The numbers are those the model and the proof use. Voters, ballots, the slow maj
 | 12 | No majority behind the read; too low a position | yes | yes |
 | 12 | A confirmation from before the read | yes | |
 | 12 | A read waits for the leader's commit alone, while followers count votes themselves; or a collector does and answers ([Section 8](#8-phases)) | | yes |
+| 13 | A leader proposes after the end; a follower takes a command ahead after it | yes | yes |
+| 13 | A leader whose log has ended answers a read | | yes |
 
-**The code** of F1 (`crates/coord-consensus/src/frames`) is proved to take the model's steps, or a digest collided. 22 mutants of it must fail in CI too, among them ones for rules 5 and 9 ([notes](tip-0003-f1-notes.md)).
+**The code** of F1 (`crates/coord-consensus/src/frames`) is proved to take the model's steps, or a digest collided. 33 mutants of it must fail in CI too, among them ones for rules 5 and 9 ([notes](tip-0003-f1-notes.md)).
 
-**What neither covers yet:** the first frame ballot ([Section 7](#7-starting-it-in-a-running-domain)), dropping the log's old part, a change of voters, results and retries (so the retry window in rule 5), and a machine that calls the code. The proof takes ballot 0 as a bound one, so rule 2's wait is checked by the model alone. The simulator, the crash matrix and Jepsen cover code once there is some.
+**What neither covers yet:** the first frame ballot ([Section 7](#7-starting-it-in-a-running-domain)), dropping the log's old part, how the next configuration gets the last one's state ([F5's notes](tip-0003-f5-notes.md#a-change-of-voters)), results and retries (so the retry window in rule 5), and a machine that calls the code. The proof takes ballot 0 as a bound one, so rule 2's wait is checked by the model alone. The simulator, the crash matrix and Jepsen cover code once there is some.
 
 ## 6. What it replaces
 
@@ -164,14 +179,16 @@ Within frame ballots, today's recovery rules ([design 4.9](design/tuplesky-desig
 **What the feature needs,** carried over from the batching rule's Section 10.7:
 - **`FrameLog` requires `BatchedRound`, which requires `AnswerOnRelease` (R8).** A frame ballot sends no per-command votes, so a collector that counts them would never answer.
 - **Every decoder is listed by role (R9),** in F2's change. Task-d99 counts voters, not frontends, so F2 says for each new kind who reads it, and activation waits for each role on that list. It is voters alone ([F2's notes](tip-0003-f2-notes.md#who-reads-what)).
-- **A build knows the feature only from the change that completes F5.** Activation is one-way, and until then a domain can neither trim nor change voters. The simulator, the tests and the measured builds turn it on by themselves.
+- **A build knows the feature only from the change that completes F5.** Activation is one-way, and before that a domain could neither trim nor change voters.
+- **A voter takes part once it has prepared.** Its store then has the marker that no build without the feature opens. Before that it says nothing to a frame candidate, takes no frame ballot's Sync, and as a candidate leads neither by frame nor by command once it hears of a newer frame ballot. Every voter has prepared before any store has the feature active, so no candidate waits for that ([F5's notes](tip-0003-f5-notes.md#the-feature)).
+- **A new domain starts by command too,** also if its genesis names the feature. Its first leader goes over at once, so there is one way in.
 - **The name:** in Section 10.7 `FrameLog` was the dark step and `FrameDecision` the one that decides. Here there is one feature, and it decides.
 
 **There is no ordered switch, and none is needed.** Each store turns a feature on at its own time ([design](design/tuplesky-design.md), "No ordered switch"), so a candidate that has not yet done so may come after a frame ballot. The newest label among its majority's reports says what it does:
 - **A frame ballot:** it selects by rule 8 and leads a frame ballot itself, active in its store or not. Every voter supports it by then.
 - **A per-command ballot:** it selects by today's rules. From a reporter with an older label, it takes as decided:
   - if that label is a per-command ballot, its records at COMMIT, executed or not, as today's source rule takes them (task-d12). The rest of what it reports is proposed again, as now;
-  - if that label is a frame ballot, what it executed. No majority installed that ballot, so nothing else in its log was decided there. The rest of its log is proposed again if the selection has it: it can have been decided before, by votes that rest on this voter's copy of the payload, and only the log still has that copy.
+  - if that label is a frame ballot, what it executed. No majority installed that ballot, so nothing else in its log was decided there. The rest of its log is proposed again if the selection has it: it can have been decided before, by votes that rest on this voter's copy of the payload, and only the log still has that copy. An end of the configuration is not (rule 13).
 
 So a per-command ballot can only follow a frame ballot that no majority installed. If a majority had, the candidate would have met one of its voters, or a later ballot that did, and led by frame. A ballot that no majority installed decided nothing, so nothing is lost by passing over it.
 
@@ -225,7 +242,7 @@ Each has its own changes and notes file. No phase starts paid runs.
 | **F5** | Storage: executed history cut from frames, checkpoints, reinstall. A change of voters | A domain can trim, reinstall and change voters in frame ballots |
 | **F6** | Milestone 2's full reading, on two CPU models, then the feature on by default for new domains | The milestone's target |
 
-**Until F5,** a domain in frame ballots refuses a change of voters, and no released build knows the feature (Section 7).
+**No released build before F5** knows the feature (Section 7).
 
 ### The F3 gate
 

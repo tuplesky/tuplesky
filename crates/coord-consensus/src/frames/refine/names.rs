@@ -71,6 +71,18 @@ proof fn lemma_entry(a: Entry, b: Entry)
     assert(a.admission.0 =~= b.admission.0);
 }
 
+spec fn end_name(i: int) -> bool {
+    ends(choose|e: Entry| entry_name(e) == i)
+}
+
+proof fn lemma_end(a: Entry)
+    ensures
+        end_name(entry_name(a)) == ends(a),
+{
+    let e = choose|e: Entry| entry_name(e) == entry_name(a);
+    lemma_entry(e, a);
+}
+
 spec fn command_name(i: int) -> int {
     code((choose|e: Entry| entry_name(e) == i).command.0.0@) as int
 }
@@ -188,14 +200,20 @@ spec fn some_names(first: Ballot) -> Names {
 
 /// Any domain's entries and ballots have names, and a model with any voters,
 /// leaders and fast sets can use them.
-pub proof fn theorem_names(first: Ballot) -> (r: (Names, spec_fn(int) -> int))
+pub proof fn theorem_names(first: Ballot) -> (r: (Names, spec_fn(int) -> int, spec_fn(int) -> bool))
     ensures
         r.0.first == first,
-        forall|cfg: m::Config| cfg.id == r.1 ==> #[trigger] r.0.ok(cfg),
+        forall|cfg: m::Config| cfg.id == r.1 && cfg.ends == r.2 ==> #[trigger] r.0.ok(cfg),
 {
     let names = some_names(first);
     let id = |i: int| command_name(i);
-    assert forall|cfg: m::Config| cfg.id == id implies #[trigger] names.ok(cfg) by {
+    let last = |i: int| end_name(i);
+    assert forall|cfg: m::Config| cfg.id == id && cfg.ends == last implies #[trigger] names.ok(
+        cfg,
+    ) by {
+        assert forall|e: Entry| (cfg.ends)(#[trigger] (names.entry)(e)) == ends(e) by {
+            lemma_end(e);
+        }
         assert forall|a: Entry, b: Entry| #[trigger]
             (names.entry)(a) == #[trigger] (names.entry)(b) implies a == b by {
             lemma_entry(a, b);
@@ -219,7 +237,7 @@ pub proof fn theorem_names(first: Ballot) -> (r: (Names, spec_fn(int) -> int))
             lemma_place(a, b);
         }
     }
-    (names, id)
+    (names, id, last)
 }
 
 } // verus!
