@@ -265,7 +265,8 @@ fn request_permissions(
         // the absence of an admission, checked before planning.
         CanonicalOperation::EstablishLeaseAuthority { .. }
         | CanonicalOperation::ExpireLease { .. }
-        | CanonicalOperation::RetireSession { .. } => Vec::new(),
+        | CanonicalOperation::RetireSession { .. }
+        | CanonicalOperation::EndConfiguration { .. } => Vec::new(),
         CanonicalOperation::KineCreate(c) => vec![(Action::Write, KeyInterval::exact(&c.key))],
         CanonicalOperation::KineUpdate(u) => vec![
             (Action::Write, KeyInterval::exact(&u.key)),
@@ -501,7 +502,8 @@ fn outcome_cost(outcome: &Outcome) -> usize {
         | Outcome::RefreshAdvanced { .. }
         | Outcome::ErrRefreshReuse
         | Outcome::PolicyUpdated
-        | Outcome::ErrRejected { .. } => 0,
+        | Outcome::ErrRejected { .. }
+        | Outcome::ConfigurationEnded => 0,
     }
 }
 
@@ -892,7 +894,8 @@ fn plan_operation(
         // nothing a collector submits ever is.
         CanonicalOperation::EstablishLeaseAuthority { .. }
         | CanonicalOperation::ExpireLease { .. }
-        | CanonicalOperation::RetireSession { .. } => {
+        | CanonicalOperation::RetireSession { .. }
+        | CanonicalOperation::EndConfiguration { .. } => {
             return Err(fail(Outcome::ErrPermissionDenied));
         }
         CanonicalOperation::Range(r) => {
@@ -1445,6 +1448,7 @@ fn plan_internal_command(
             });
             Ok(Outcome::PolicyUpdated)
         }
+        InternalCommand::EndConfiguration { .. } => Ok(Outcome::ConfigurationEnded),
     }
 }
 
@@ -1508,6 +1512,9 @@ pub fn service_command(request: &LogicalRequest) -> Option<InternalCommand> {
         CanonicalOperation::RetireSession { session } => Some(InternalCommand::RetireSession {
             namespace: request.namespace,
             session: *session,
+        }),
+        CanonicalOperation::EndConfiguration { .. } => Some(InternalCommand::EndConfiguration {
+            namespace: request.namespace,
         }),
         _ => None,
     }

@@ -61,7 +61,22 @@ from:
 coordd --config <node.toml> backup --out <backup/>
 ```
 
-It holds `backup.json` (the backup manifest, which you will read), the
+The node must be stopped: the backup reads its store. What the store
+holds can be behind what the node answered. A domain with
+`release-at-execution` active answers a write once a quorum has it, and
+each voter writes that it executed the write a little later, up to
+`append_hold_ms` (20 ms by default) on an idle voter. The cluster loses
+nothing by that, since a voter that restarts gets the write from the
+quorum. A backup is one voter's store, and has only what that voter had
+written. So before you stop a voter to back it up, ask it what it holds,
+and stop it once the revision is at or past the last write that the
+backup must have:
+
+```text
+coordctl state --socket <state_directory>/admin.sock digest
+```
+
+The backup holds `backup.json` (its manifest, which you will read), the
 artifact's own manifest and its chunks, and it is never written over an
 existing one. Every `coordd` invocation names its configuration with
 `--config` before the subcommand; the flags of the subcommand come after
@@ -227,11 +242,12 @@ init`, which comes back leading that ballot with no election, leads
 nobody: the restored voters elect one of themselves.
 
 A majority brought up with `coordd init`, under such a manifest, is
-different only when the genesis's first voter is among them. Those voters are a new, empty
-cluster, and nothing tells them apart from one: they serve, a key the
-backup holds reads as absent, and revisions start again from 1. Only
-the restored voter shows anything, refusing their ballot and staying
-apart. So check that the restore printed `restored rows=` on every
+different. It is a new, empty cluster, and nothing tells it apart from
+one: it serves, a key the backup holds reads as absent, and revisions
+start again from 1. It does so at once if the genesis's first voter is
+among them. If not, it does so after an election, when the restored
+voter is down or out of reach. Only the restored voter shows anything,
+refusing their ballot and staying apart. So check that the restore printed `restored rows=` on every
 voter before you start any of them. If such a majority has served,
 whatever it acknowledged is not in the backup's history: stop every
 voter, remove the `init`ed voters' state root and journal root,

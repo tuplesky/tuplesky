@@ -2894,7 +2894,7 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 <a id="task-d205"></a>
 ### task-d205: TIP-0003 F6: releases ship programs built with a profile, and an image
 
-**Prerequisites:** task-d199.  
+**Prerequisites:** task-d198, task-d199.  
 **Design:** Section 22.3 (no change).
 
 **Why.** The comparison with etcd is of a `coordd` built with a profile of itself. Two releases shipped sources alone, and the usual command builds a slower one.
@@ -2904,6 +2904,73 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 **Acceptance:** A dry run passes on both architectures. In it each packed `coordd` serves a short load as five voters without a failed operation, the programs need no newer glibc than 2.34, and both start in the image as a user that isn't root.
 
 **Review boundary:** The release workflow, `scripts/build/` and documentation. No change to what a voter runs.
+
+<a id="task-d198"></a>
+### task-d198: TIP-0003 F6: less CPU in a voter's loop and network
+
+**Prerequisites:** task-d115, task-d91.  
+**Design:** [The batching rule](../design/tuplesky-batching-rule.md), Section 9.4 (amended). The readings are in [milestone 2's notes](../tip-0003-m2-notes.md).
+
+**Why.** At 120 callers the voters' CPU decides the comparison with etcd, and part of what the loop did grew with the commands in flight.
+
+**Implement.**
+- **A pass takes up to 32 ready events** before the next turn, within the bounds of a flush, and stops wherever the loop has a check to make before it answers more.
+- **A voter learns from what changed.** Leader and follower list the commands at ACCEPT whose votes decide them, and a pass looks at those. It still checks each one's votes, proposal and dependencies, so the list decides nothing. Debug builds check that it lacks none.
+- **`worker_threads = 0`** runs the network and the timers on the domain's thread, for a voter with about one core.
+- **A stream's read buffer has the size of its frame,** not 16 KiB, and the allocator asks for no huge pages.
+- **Connection IDs are 64 random bits** ([#517](https://github.com/tuplesky/tuplesky/issues/517)). With 24, a connection attempt could come back under an ID in use, and nobody answered it.
+
+**Acceptance:** Verus proves of a pass over the list what it proved of one over every accepted command, and a mutant of it is rejected. `coordd` serves with no workers. 20,000 Retries name 20,000 IDs. The simulators' runs are unchanged.
+
+**Review boundary:** The loop, the learner and the transport. No change to what decides a command, to a message or to a row.
+
+<a id="task-d203"></a>
+### task-d203: TIP-0003 F6: a loss no longer slows a link that is not full
+
+**Prerequisites:** task-d70.  
+**Design:** [Section 11.4](../design/tuplesky-design.md#s11-4) (amended).
+
+**Why.** With a round trip of 40 ms and 0.1% loss, on two kinds of runner, a put's p99 was 162 ms with frame ballots, 105 in alpha.2 and 113 in etcd. A link between voters sends less than its congestion window lets it. CUBIC doesn't widen a window that isn't filled, but cuts it for every loss, so a few losses leave a window of a few packets. In a frame ballot a voter's callers all wait for its one link to the leader.
+
+**Implement.** A node's links to the other nodes of its domain keep a window of at least 64 KiB, on the control and unary lanes and at both ends. Above that CUBIC decides as before. Watch and bulk lanes and clients' links have no floor. After persistent congestion the floor is off until a packet sent since has arrived. `COORDD_WINDOW_FLOOR` sets another floor, and 0 none.
+
+**Acceptance:** In the packet simulator a link with 1% loss delivers 99 of 100 frames within three round trips of when they were due, and a full link of 10 Mbit/s with a short queue drops at most 3% of its packets. Tests on the real endpoint and in the simulator say which links have the floor. On the same runners a put's p99 is 85 ms.
+
+**Review boundary:** The transport's congestion window. No change to a message or to what decides a command.
+
+<a id="task-d200"></a>
+### task-d200: TIP-0003 F6: fewer and larger writes to the journal and the projection
+
+**Prerequisites:** task-d198, task-d86, task-j05.  
+**Design:** Sections 6.3, 17.3.3, 17.3.4 and 17.4 (amended).
+
+**Why** ([milestone 2's notes](../tip-0003-m2-notes.md#the-projections-share-of-the-disk) have the readings). A command cost the disk 50 KiB where etcd's costs 11, most of it the projection's durable commits. And at low load a write waited for two journal syncs, one after the other.
+
+**Implement.**
+- **An execution's record shares the next acceptance's sync,** and a read no longer waits for its commit: it reads the snapshot with the groups in flight over it. Only where results are released at execution.
+- **A group takes 256 records or 1 MiB,** what was queued while the last one synced. The journal writes zeroes ahead of its data, so that a sync changes no metadata and costs one device write.
+- **A projection commit takes 128 records or waits 20 ms,** and is made durable every 2 s, not every 100 ms. Execution waits once 4,096 records or 32 MiB are owed.
+- **The journals keep the disk.** A projection's sync goes out in pieces in file order (`coord-writeback`), voters on one machine take turns, a local image is written at a pace, and an idle projection is made durable off the domain's thread.
+
+**Acceptance:** The fault kit crashes the journal at every operation with the zeroes among them. No vote waits longer for the hold. A result that waits for the journal keeps its group from reads. After `kill -9` under load a voter replays at most 2 s of its journal and serves as soon as before. The disaster recovery runbook says what a stopped voter's own store can lack.
+
+**Review boundary:** When records are journaled, committed and made durable. What is journaled doesn't change, nor what a barrier reports, nor when a vote is durable.
+
+<a id="task-d201"></a>
+### task-d201: TIP-0003 F6: executed history in files of its own
+
+**Prerequisites:** task-d200, task-d117, task-d194.  
+**Design:** [Section 17.17](../design/tuplesky-design.md#s17-17), point 3 (amended).
+
+**Why.** Three rows of every executed command, and the event log, were most of what a voter wrote to its projection, and each local image copied all of it again. Only a peer that catches up, a read at an older revision or a late watch reads them.
+
+**Implement.** Task-d117's step 4, without the history digest in the floor's root, which changes every node's root at once. The recovery map holds history until 4,096 positions or 8 MiB have gathered. A thread of its own then writes them once, to a segment that never changes, and a row leaves the map only when a durable segment has the same value. Reads lay the map over the segments. A local image names the segments below its boundary. What a frame ballot decided is moved to the history by its log's rows (task-d194), so a segment ends where those have been moved to, and nothing is written twice.
+
+**Acceptance:** Verus proves the layers' reads: a row is the newest layer's, and a tombstone hides those below. Crashes at every operation of a segment's and a pointer's publication leave a store that opens with all it had. A missing or damaged segment is refused, by name. A copy of a node that names the same checkpoints takes none of its segments, and no pointer is journaled over a missing one. The kill test compacts while it kills, and every version kept is read back. A test for each part of the rule for frame rows fails without it.
+
+**Compatibility.** Store format 7 and local image format 3. A store of an earlier build is refused at start.
+
+**Review boundary:** Where executed history and events are kept. Shared checkpoints, state roots and the wire don't change.
 
 <a id="task-d204"></a>
 ### task-d204: Never forget a link that a connection is entering
@@ -3160,6 +3227,48 @@ The report is wrong wherever it is read, so more than a stopped campaign is poss
 **Acceptance:** Verus proves the changed log, voter and count, and rejects the mutants: a dropped digest that is wrong, a position that shifts, a command dropped before it is decided or durable. The simulators of the machine, the whole voter and the switch pass with voters that keep few commands, and each reaches the path from a store. The store's tests move the rows in one step, and a donor serves what a frame ballot decided. Memory stops growing with the payloads of the log, and throughput and p99 don't get worse.
 
 **Review boundary:** The log's memory, its rows and who serves the old ones. Not in it: restores and reinstalls, `coordd`'s trimming and a change of voters.
+
+<a id="task-d195"></a>
+### task-d195: TIP-0003 F5: restores, and voters that come back
+
+**Prerequisites:** task-d194.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 8. What building it found is in [its notes](../tip-0003-f5-notes.md#restores-and-voters-that-come-back).
+
+**Why.** A checkpoint has no payload of what frame ballots decided, so two voters with the same state give different ones. Two voters with empty stores beside a restored one elect themselves and serve an empty state while it is up ([#512](https://github.com/tuplesky/tuplesky/issues/512)). And a voter that was away holds all that it missed in memory before it takes any of it.
+
+**Implement.** An export reads the payloads of what was executed from the frame log's rows, in either place, and writes them as a command by command has them. A voter that has its ballot's Sync counts as led, and a candidate gives up when its majority knows of less than some voter executed. A part of a log says whether its sender knows it to be decided. The voter that asked learns such a part once the next one confirms its digest.
+
+**Acceptance:** Voters that executed the same commands have the same state root in every test of the daemon's voters, however each command was decided, and the old export fails that. A voter that starts from a checkpoint past the log's start joins the log and leads it. `coordd`'s test of a restored voter beside two empty ones passes in the measured build, and a sound domain never comes to the refusal in the switch simulator. A voter that lacks a decided log holds one part of it at a time.
+
+**Review boundary:** Exports, the two election rules and how a log is fetched. Not in it: a way for `coordd` to install a peer's checkpoint into a voter.
+
+<a id="task-d196"></a>
+### task-d196: TIP-0003 F5: the end of a configuration in a frame ballot
+
+**Prerequisites:** task-d195, task-56, task-57.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), rule 13. What building it found is in [its notes](../tip-0003-f5-notes.md#a-change-of-voters).
+
+**Why.** The libraries for a change of voters fence the old ones and select what may have been decided from their per-command reports. A frame ballot has no such reports. And a voter in one goes on after any seal, since nothing in its rules knows of it.
+
+**Implement.** One of the service's own commands ends a configuration, and nothing goes after it in the log: a leader proposes nothing, a follower takes nothing ahead, and a leader answers no reads. Its entry shows that it is the end by an admission that no other has. A store tells the end that it executed, and from it the stance and the terminal state that the certificate, the installs and the activation of a change by command take. The store's index forgets where a frame log started once its row is gone ([#520](https://github.com/tuplesky/tuplesky/issues/520)).
+
+**Acceptance:** Verus proves for any number of voters and ballots that nothing is decided after a decided end, and that no read which comes after it is answered. The code refines that, and mutants that drop the rule for a leader or a follower are rejected. The model holds, and fails without each part of the rule. A simulator's row ends the configuration while leaders crash or are cut off, and the model accepts its traces. In the daemon's tests a configuration ends with one voter down, three new voters start from the certified state, go on by command and then by frame, and end in turn. A per-command ballot refuses the end.
+
+**Review boundary:** The rule, its evidence and the libraries. Not in it: who asks for the end, how a checkpoint gets to the next voters, and who starts them, which `coordd` has for neither kind of ballot.
+
+<a id="task-d197"></a>
+### task-d197: TIP-0003 F5: a feature turns frame ballots on
+
+**Prerequisites:** task-d196, task-d99.  
+**Design:** [TIP-0003](../tip-0003-perf2.md), Section 7. What building it found is in [its notes](../tip-0003-f5-notes.md#the-feature).
+
+**Why.** Only a build made to measure could decide by frame, since a domain couldn't be kept that way. Now it can.
+
+**Implement.** `Feature::FrameLog` and its prepare marker, which rest on `BatchedRound`. A leader whose store has it active campaigns once more and leads a frame ballot. A voter takes part once it has prepared. The leader activates a feature only once every voter has answered that feature's own prepare. `coordd` opens a store that has a frame log if it names the feature or the marker. The measured build and `COORDD_FRAMES_AFTER` go.
+
+**Acceptance:** `coordctl feature activate frame-log` takes a running domain to frame ballots with no restart, and is refused before what it rests on. What was written before is read after, through restarts of one voter and of all. A backup of such a domain restores every voter of another. The kill test, on real disks and on LazyFS, kills by command, through the switch and by frame. Jepsen passes with the activation under load.
+
+**Review boundary:** The feature, the driver's count of answers and `coordd`. Not in it: the feature on by default for new domains, which is F6.
 
 <a id="task-d45"></a>
 ### task-d45: Measure a command's cost on every node, and gate on it
@@ -4184,6 +4293,7 @@ The change, in two steps:
     - **A wider hold** (64 records, 10 ms; two runs a side) took followers to 99.7 and 100.6 µs a command (24 and 32 commands a commit). It isn't the default, because at 120 callers neither `ok`/s nor p99 was better in two runs. The runner's pair can read it by configuration.
     - **Review's pairs (#234):** −4.9% and −6.4% of the servers at 30 callers on the bar's mix, from 4 commands a commit; nothing measurable at 120, or with writes only, from 7 or more. The gain follows the commit size it starts from, as #233's model does (77.6 µs a command at 3 a commit, 67.4 at 8, 61.2 at 30). No get waited longer, and #229's acceptance held with the hold on.
     - **The default stays 32 records and 5 ms.** Under load the count lends, and the time is rarely reached; a wider hold starts from commits already large. Look again after task-d113: by order a commit's own cost is a larger share of a command (#233's model: 51.9 µs at 3 a commit, 35.5 at 8, 29.8 at 30), so the hold and its width are worth more then. Review's reading on #238 checked the width again with the hold's ends counted: 64 records and 10 ms saved nothing, and cost 5 to 11% of completions.
+    - **128 records and 20 ms since reads at execution.** A leader's reads no longer ask for its commits (Section 6.3), which is what kept a wider hold from paying. Section 17.3 has the reading.
   - **What each ask is pinned by (#234 review's controls, closed in the follow-up):** each call site has a test that fails with it taken out.
     - **A read held at the barrier** (`pump_reads`): `a_read_held_at_the_barrier_asks_for_the_held_commit` (`coord-daemon` `reads.rs`).
     - **A release published again:** `a_release_waiting_to_be_published_again_asks_for_the_held_commit` (`repair.rs`).

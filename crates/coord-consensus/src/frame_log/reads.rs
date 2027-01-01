@@ -129,7 +129,7 @@ proof fn lemma_far(h: Seq<World>, b: Ballot, i: int, j: int, v: Voter)
 
 /// Nobody had gone on to a higher ballot, as a majority, when a confirmed read
 /// came.
-proof fn lemma_not_over(
+pub proof fn lemma_not_over(
     cfg: Config,
     h: Seq<World>,
     b: Ballot,

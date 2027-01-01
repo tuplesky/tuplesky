@@ -25,7 +25,7 @@ use crate::frames::machine::{BATCH_UPDATES, Limits};
 use crate::frames::replica::{Replica, ReplicaConfig};
 use crate::frames::rows::{entries_key, log_key};
 use crate::frames::voter::is_above;
-use crate::frames::wire::{FrameMessage, LogEntry, Place};
+use crate::frames::wire::{FrameMessage, LogEntry, Place, transition_of};
 use crate::leader::{NoLayout, first_log};
 use crate::messages::ProtocolMessage;
 use crate::phase::Phase;
@@ -109,9 +109,9 @@ impl FrameStep {
 /// What a follower has of frame ballots.
 #[derive(Debug, Default)]
 pub(super) struct FrameStart {
-    /// Every voter reads a frame ballot's messages, so its reports say how far it
-    /// executed.
-    tells: bool,
+    /// It takes part in frame ballots: its reports say how far it executed, and it
+    /// takes a frame ballot's Sync.
+    takes_part: bool,
     /// It leads by frame.
     leads: bool,
     /// What the others reported to its campaign beside their pages.
@@ -171,10 +171,16 @@ const fn said(report: &FrameMessage) -> Option<(ExecutionPosition, Ballot, Optio
 }
 
 impl Follower {
-    /// Whether every configured voter reads a frame ballot's messages. Then this
-    /// replica's reports say how far it executed.
-    pub const fn set_frame_reports(&mut self, on: bool) {
-        self.first_frame.tells = on;
+    /// Whether it takes part in frame ballots, which it does once its own store is
+    /// closed to a build that can't. Its reports say how far it executed, and it takes a
+    /// frame ballot's Sync. Until then it is as a voter of such a build.
+    pub const fn set_takes_part_by_frame(&mut self, on: bool) {
+        self.first_frame.takes_part = on;
+    }
+
+    /// The same. One with a frame log of its own does whatever it was told.
+    const fn takes_part_by_frame(&self) -> bool {
+        self.first_frame.takes_part || self.first_frame.parked.is_some()
     }
 
     /// Whether its campaigns lead by frame.
@@ -472,8 +478,8 @@ impl Follower {
 
     /// Say to the candidate `to` how far this replica executed.
     pub(super) fn tell_executed(&mut self, to: PeerId, ballot: Ballot) {
-        let tells = self.first_frame.tells || self.is_parked();
-        let Some(boot) = self.boot.filter(|_| tells) else {
+        let takes_part = self.takes_part_by_frame();
+        let Some(boot) = self.boot.filter(|_| takes_part) else {
             return;
         };
         let (label, log) = match self.first_frame.parked.as_ref() {
@@ -485,12 +491,14 @@ impl Follower {
             },
             None => (self.ballots.synced(), None),
         };
+        let executed = self.learner.executed_through();
         let report = FrameMessage::Report {
             ballot,
             replica: self.config.identity.replica,
             store: self.ballots.identity().store,
             label,
-            executed: self.learner.executed_through(),
+            executed,
+            heard: self.behind_voters.map_or(executed, |at| at.max(executed)),
             log,
         };
         let context = self.ballots.context(boot, ballot, LocalJournalSeq::ZERO);
@@ -516,6 +524,7 @@ impl Follower {
             ballot,
             replica,
             store,
+            heard,
             ref log,
             ..
         } = message
@@ -530,6 +539,9 @@ impl Follower {
         {
             return Vec::new();
         }
+        // That stays so when this campaign is over, and whoever this voter promises next
+        // may never hear from the one that executed it.
+        self.hear_executed(heard);
         let Some(campaign) = self.campaign.as_mut().filter(|c| c.ballot() == ballot) else {
             return Vec::new();
         };
@@ -562,6 +574,14 @@ impl Follower {
         effects
     }
 
+    /// A voter executed through `executed`: it said so, or another that heard it did.
+    fn hear_executed(&mut self, executed: ExecutionPosition) {
+        if executed > self.learner.executed_through() {
+            let ahead = self.behind_voters.map_or(executed, |at| at.max(executed));
+            self.behind_voters = Some(ahead);
+        }
+    }
+
     /// A candidate goes by the log that this voter was in, and asks for its parts.
     fn answer_part(&mut self, to: PeerId, after: ExecutionPosition, log: Place) -> Vec<Effect> {
         let parked = self.first_frame.parked.as_ref();
@@ -582,6 +602,11 @@ impl Follower {
 
     /// A frame ballot's Sync, which its leader says again until it is acknowledged.
     fn on_frame_sync(&mut self, from: PeerId, sync: FrameMessage) -> Vec<Effect> {
+        if !self.takes_part_by_frame() {
+            // It writes no row of a frame log. The leader sends the Sync again.
+            self.rejections.push(FollowerRejection::NotPrepared);
+            return Vec::new();
+        }
         if let Some(campaign) = unheard_campaign(from.replica, &sync, &self.ballots.promised()) {
             // It heard nothing of the candidate. It promises first, and takes the
             // Sync when that comes again.
@@ -598,6 +623,8 @@ impl Follower {
         {
             return Vec::new();
         }
+        // Its leader executed that far.
+        self.hear_executed(start.position);
         self.first_frame.sync = Some(FrameStep::Install {
             ballot,
             start,
@@ -691,6 +718,11 @@ impl Follower {
             }
         }
         if let Some(start) = newest.1 {
+            if !self.takes_part_by_frame() {
+                // Its store may have no row of a frame log, and a selection by command
+                // would leave out what that ballot decided. Another voter has to lead.
+                return Way::Wait;
+            }
             return self.goes_by_log(newest.0, start);
         }
         if !self.catch_up.running.is_empty() || self.furthest().is_some() {
@@ -770,10 +802,20 @@ impl Follower {
         }
         match log_of(decision, &self.table, &self.history.payloads) {
             Ok(entries) => {
+                let start = self.learner.executed_through();
+                let end = start.get().saturating_add(entries.len() as u64);
+                if let Ok(known) = ExecutionPosition::new(end)
+                    && let Some(executed) = self.behind_voters.filter(|at| *at > known)
+                {
+                    self.rejections
+                        .push(FollowerRejection::LacksExecuted { known, executed });
+                    self.campaign = None;
+                    return true;
+                }
                 self.first_frame.step = Some(FrameStep::First {
                     ballot: decision.ballot,
                     source: decision.source_ballot,
-                    start: self.learner.executed_through(),
+                    start,
                     entries,
                     counted: decision.counted.clone(),
                 });
@@ -822,6 +864,9 @@ pub(crate) fn unheard_campaign(
 }
 
 /// The log of the selection, with every command's bytes.
+///
+/// It has no end of a configuration (rule 13). A frame ballot's leader puts one last in
+/// its own log, and here it would stand among the others.
 fn log_of(
     decision: &SyncDecision,
     table: &CommandTable,
@@ -835,7 +880,80 @@ fn log_of(
         let payload = payloads.get(&entry.command);
         let payload = payload.filter(|p| p.admission_digest() == entry.admission);
         let payload = payload.ok_or(NoLayout::Unnamed(entry.command))?;
+        if transition_of(payload).is_some() {
+            return Err(NoLayout::End(entry.command));
+        }
         Ok(LogEntry::Command(payload.clone()))
     };
     log.into_iter().map(entry).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use coord_types::ids::{ConfigurationEpoch, NamespaceId, RequestSequence};
+    use coord_types::logical_v1::{CanonicalOperation, LogicalRequest, PutOp};
+
+    use super::*;
+    use crate::leader::CONSERVATIVE_KEY;
+
+    fn epoch(n: u64) -> ConfigurationEpoch {
+        ConfigurationEpoch::new(n).unwrap()
+    }
+
+    /// The first log of a selection with one command that has the payload.
+    fn first(operation: CanonicalOperation) -> (CommandId, Result<Vec<LogEntry>, NoLayout>) {
+        let mut logical = LogicalRequest::new(NamespaceId([5; 16]), operation);
+        logical.canonicalize();
+        let payload = PayloadRecordV1 {
+            retry_key: coord_types::RetryKey {
+                cluster_id: coord_types::ids::ClusterId([1; 16]),
+                domain_id: coord_types::ids::DomainId([2; 16]),
+                session_id: coord_types::ids::SessionId([0; 16]),
+                client_instance_id: coord_types::ids::ClientInstanceId([0; 16]),
+                request_sequence: RequestSequence::new(1).unwrap(),
+            },
+            logical: logical.canonical_bytes().unwrap(),
+            admission: None,
+            ack_through: 0,
+        };
+        let command = CommandId::from_canonical(&payload.retry_key, &payload.logical);
+        let mut table = CommandTable::with_capacity(4);
+        let keys = alloc::vec![CONSERVATIVE_KEY.to_vec()];
+        table
+            .initialize(command, payload.admission_digest(), keys)
+            .unwrap();
+        let ballot = Ballot {
+            epoch: epoch(1),
+            number: 1,
+            leader: ReplicaId([1; 16]),
+        };
+        let decision = SyncDecision {
+            ballot,
+            source_ballot: ballot,
+            entries: BTreeMap::new(),
+            reproposed: BTreeSet::from([command]),
+            counted: BTreeMap::new(),
+            nothing: BTreeSet::new(),
+        };
+        let payloads = BTreeMap::from([(command, payload)]);
+        (command, log_of(&decision, &table, &payloads))
+    }
+
+    /// No voter takes one along from a log that it left, and none comes by command.
+    #[test]
+    fn a_first_log_has_no_end_of_a_configuration() {
+        let put = CanonicalOperation::Put(PutOp {
+            key: b"k".to_vec(),
+            value: Vec::new(),
+            lease: None,
+            prev_kv: false,
+        });
+        assert_eq!(first(put).1.map(|log| log.len()), Ok(1));
+        let (end, log) = first(CanonicalOperation::EndConfiguration {
+            from: epoch(1),
+            to: epoch(2),
+            subject: Digest32([7; 32]),
+        });
+        assert_eq!(log, Err(NoLayout::End(end)));
+    }
 }

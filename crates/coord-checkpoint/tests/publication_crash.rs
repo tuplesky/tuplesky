@@ -86,7 +86,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use coord_checkpoint::local::{InstallLocalLimits, LocalLimits, install_local};
 use coord_checkpoint::store::LocalCheckpointStore;
-use coord_checkpoint::{LocalBaseline, attach_at_baseline};
+use coord_checkpoint::{LocalBaseline, StoreError, attach_at_baseline};
 use coord_checkpoint_faultkit as ckit;
 use coord_core::effect::{BootId, PersistBatch, StoreUpdate};
 use coord_core::outbox::BarrierAllocator;
@@ -96,6 +96,8 @@ use coord_journal_faultkit as jkit;
 use coord_journal_raft_engine::{JournalIdentity, JournalOptions, RaftEngineJournal};
 use coord_redb_faultkit as rkit;
 use coord_storage::JournaledDomain;
+use coord_storage::compaction::events_cursor_at;
+use coord_storage::history::events::EventAt;
 use coord_storage::journaled::{
     DomainStatus, DurableCadence, JournalLimits, JournaledError, JournaledStore, Submission,
     TransitionKind,
@@ -123,9 +125,26 @@ const STEPS: u64 = 5;
 /// supersedes the first, so its reclaim and its purge have something to
 /// remove.
 const PUBLISH_AFTER: [u64; 2] = [2, 4];
+/// The positions a segment of executed history holds (task-d117, step 4):
+/// the first is due after step 2, and the second after step 4 with the
+/// first again, since steps 3 and 4 change records it holds. So the second
+/// publication also lets go of a segment's superseded file.
+const SEGMENT_POSITIONS: u64 = 2;
+/// The steps whose commit a compaction's batch rides in, which has been past
+/// every event row before the last step's and keeps them all: they go from
+/// the event log to the projection there (task-d117, step 4), and the log
+/// lets go of its segment. The first falls before the second publication,
+/// the second after it. No row a reader sees changes, whether or not a crash
+/// leaves the batch.
+const COMPACTED: [u64; 2] = [4, 5];
 
 fn images_root() -> PathBuf {
     PathBuf::from("/node/checkpoints")
+}
+
+fn checkpoints_on(fs: Arc<ckit::FaultFs>) -> Result<LocalCheckpointStore, StoreError> {
+    let store = LocalCheckpointStore::open_on(&images_root(), fs)?;
+    Ok(store.cutting_history_at(SEGMENT_POSITIONS))
 }
 
 fn inc() -> ReplicaIncarnation {
@@ -168,6 +187,35 @@ fn kv_key(step: u64) -> Vec<u8> {
     format!("key-{step}").into_bytes()
 }
 
+/// What a voter records of the step's command: taken in at the step, so
+/// that its execution moves it to `decided_v1`, with the first step's
+/// decided again at the third and the second's deleted at the fourth.
+fn dependency_updates(step: u64) -> Vec<StoreUpdate> {
+    use coord_consensus::rows::{dependency_delete, dependency_update};
+    let epoch = ConfigurationEpoch::ZERO;
+    let record = |step: u64, phase| coord_consensus::CommandRecord {
+        phase,
+        deps: Vec::new(),
+        keys: vec![kv_key(step)],
+        payload: Some(Digest32([0x5; 32])),
+        paths: Vec::new(),
+        path: Digest32([0x6; 32]),
+        synced_seq: None,
+    };
+    let taken = record(step, coord_consensus::Phase::Commit);
+    let mut updates = vec![dependency_update(epoch, &command(step), &taken).unwrap()];
+    match step {
+        3 => {
+            let mut again = record(1, coord_consensus::Phase::Commit);
+            again.deps = vec![command(2)];
+            updates.push(dependency_update(epoch, &command(1), &again).unwrap());
+        }
+        4 => updates.push(dependency_delete(epoch, &command(2))),
+        _ => {}
+    }
+    updates
+}
+
 fn event_key(step: u64) -> Vec<u8> {
     coord_storage::codecs::event_key(KvRevision::new(step).unwrap(), 0)
 }
@@ -206,8 +254,9 @@ fn update(collection: Collection, key: Vec<u8>, value: Vec<u8>) -> StoreUpdate {
 /// Every row the steps write, through the recovery map (task-d117), in
 /// collection and key order. The stamp's and the baseline's own rows
 /// (`meta_v1`, `checkpoint_v1`) are left out: they say where the node is,
-/// not what it holds, and differ with where a boot started. So is the
-/// tails' kept mark, which names the map's stamp (task-d116).
+/// not what it holds, and differ with where a boot started. So are each
+/// key's tails (task-d116), which a store that lowered a record they can't
+/// follow holds stale until its next attach.
 fn rows<J: coord_journal_api::engine::JournalEngine, E: LocalEngine>(
     store: &JournaledStore<J, E>,
 ) -> Rows {
@@ -230,8 +279,7 @@ fn rows<J: coord_journal_api::engine::JournalEngine, E: LocalEngine>(
                 )
                 .unwrap();
             for row in &page.rows {
-                if collection == Collection::ProtocolV1
-                    && row.key == coord_storage::tails::kept_key()
+                if collection == Collection::ProtocolV1 && coord_storage::tails::in_region(&row.key)
                 {
                     continue;
                 }
@@ -274,6 +322,9 @@ struct Boot {
     /// Each publication's window of each device's operations, from the
     /// end of the setup: `(first, last)`, both inclusive.
     windows: Vec<[(u64, u64); 3]>,
+    /// Likewise for each writing of segments, none of which is inside a
+    /// publication.
+    segments: Vec<[(u64, u64); 3]>,
     /// Each device's counted operations from the end of the setup to the
     /// end of the workload.
     total: [u64; 3],
@@ -332,11 +383,13 @@ fn submit_step(store: &mut Store, barriers: &mut BarrierAllocator, step: u64) ->
         batch: PersistBatch {
             barrier: barriers.allocate(),
             base: None,
-            updates: vec![update(
+            updates: std::iter::once(update(
                 Collection::ProtocolV1,
                 protocol_key(step),
                 vec![step as u8; 24],
-            )],
+            ))
+            .chain(dependency_updates(step))
+            .collect(),
         },
     });
     let Some(base) = store.application_base(A) else {
@@ -432,8 +485,8 @@ fn workload(
         if let Some(cadence) = replay {
             store.replay_projection(cadence).unwrap();
         }
-        store.attach(A, shard(), engine).unwrap();
-        let checkpoints = LocalCheckpointStore::open_on(&images_root(), image_fs).unwrap();
+        let checkpoints = checkpoints_on(image_fs).unwrap();
+        attach_at_baseline(&mut store, &checkpoints, A, shard(), engine).unwrap();
         let mut domain = JournaledDomain::new(store, A, ballot()).unwrap();
         boot.setup = kits.ops();
         match fault {
@@ -462,6 +515,14 @@ fn workload(
         for step in 1..=STEPS {
             boot.attempted = step;
             boot.step_starts.push(kits.journal.log().len());
+            if COMPACTED.contains(&step) {
+                let cursor = events_cursor_at(EventAt {
+                    revision: step - 1,
+                    ordinal: 0,
+                });
+                let store = domain.store_mut();
+                store.queue_maintenance(A, vec![cursor.unwrap()]).unwrap();
+            }
             if !submit_step(domain.store_mut(), &mut barriers, step) {
                 break;
             }
@@ -473,6 +534,19 @@ fn workload(
             boot.acked = step;
             if fault.is_none() {
                 boot.after.push(rows(domain.store()));
+            }
+            // As the history thread does, inline.
+            if let Some(job) = domain.history_job() {
+                let before = kits.ops();
+                let taken = domain.take_history(job.run());
+                let after = kits.ops();
+                boot.segments.push(std::array::from_fn(|d| {
+                    (before[d] - boot.setup[d] + 1, after[d] - boot.setup[d])
+                }));
+                if power.load(Ordering::SeqCst) {
+                    break;
+                }
+                taken.expect("unfaulted segments are written");
             }
             if PUBLISH_AFTER.contains(&step) {
                 let before = kits.ops();
@@ -641,8 +715,7 @@ fn recover(
     if let Some(cadence) = replay {
         store.replay_projection(cadence).unwrap();
     }
-    let checkpoints = LocalCheckpointStore::open_on(&images_root(), images)
-        .map_err(|e| format!("the images: {e}"))?;
+    let checkpoints = checkpoints_on(images).map_err(|e| format!("the images: {e}"))?;
     let baseline = store
         .recovery_baseline(A)
         .map_err(|e| format!("the baseline: {e:?}"))?;
@@ -904,6 +977,11 @@ fn probe(replay: Option<DurableCadence>) -> Boot {
     let (boot, _) = workload(&dir.path().join("journal"), replay, None, None);
     assert_eq!(boot.acked, STEPS, "the workload runs to the end unfaulted");
     assert_eq!(boot.windows.len(), PUBLISH_AFTER.len());
+    assert_eq!(
+        boot.segments.len(),
+        4,
+        "executed history's segments are written twice, and the event log's"
+    );
     assert!(boot.published.is_some());
     boot
 }
@@ -928,7 +1006,7 @@ fn publication_matrix(replay: Option<DurableCadence>) {
     // stands to the selected baseline: equal, behind, and with none.
     let mut at_baseline = [0u64; 3];
     let mut points: Vec<(Device, u64)> = Vec::new();
-    for window in &reference.windows {
+    for window in reference.windows.iter().chain(&reference.segments) {
         for (d, device) in DEVICES.iter().enumerate() {
             let (first, last) = window[d];
             points.extend((first..=last).map(|k| (*device, k)));
@@ -1098,7 +1176,9 @@ fn a_crash_at_every_step_of_a_publication_under_replay_leaves_a_baseline_that_lo
 fn a_sync_the_image_device_lied_about_is_caught() {
     for replay in [None, Some(replay())] {
         let reference = probe(replay);
-        let syncs: Vec<u64> = {
+        // Each sync's ordinal, and whether it is of a segment of history or
+        // of their directory.
+        let syncs: Vec<(u64, bool)> = {
             let dir = tempfile::tempdir().unwrap();
             let (boot, kits) = workload(&dir.path().join("journal"), replay, None, None);
             kits.images
@@ -1106,15 +1186,19 @@ fn a_sync_the_image_device_lied_about_is_caught() {
                 .iter()
                 .filter(|op| !matches!(op, ckit::Op::Rejected | ckit::Op::Failed))
                 .enumerate()
-                .filter(|(_, op)| matches!(op, ckit::Op::Sync { .. } | ckit::Op::DirSync { .. }))
-                .map(|(i, _)| i as u64 + 1)
-                .filter(|&n| n > boot.setup[2])
-                .map(|n| n - boot.setup[2])
+                .filter_map(|(i, op)| match op {
+                    ckit::Op::Sync { path } | ckit::Op::DirSync { path } => {
+                        Some((i as u64 + 1, path.contains("/history-")))
+                    }
+                    _ => None,
+                })
+                .filter(|&(n, _)| n > boot.setup[2])
+                .map(|(n, history)| (n - boot.setup[2], history))
                 .collect()
         };
         assert!(!syncs.is_empty());
-        let mut caught = 0;
-        for &k in &syncs {
+        let mut caught = [0; 2];
+        for &(k, history) in &syncs {
             let dir = tempfile::tempdir().unwrap();
             let journal_dir = dir.path().join("journal");
             let (boot, kits) = workload(
@@ -1128,14 +1212,18 @@ fn a_sync_the_image_device_lied_about_is_caught() {
             let (images, _) = kits.images.crash_image(ckit::Tail::None);
             let recovered = recover(&journal_dir, projection, images, replay);
             if check(&reference.after, &boot, &recovered).is_err() {
-                caught += 1;
+                caught[usize::from(history)] += 1;
             }
         }
         eprintln!(
-            "lying image syncs ({}): caught {caught} of {}",
+            "lying syncs ({}): caught {} of {} of the images and {} of {} of the segments",
             if replay.is_some() { "replay" } else { "strict" },
-            syncs.len()
+            caught[0],
+            syncs.iter().filter(|(_, history)| !history).count(),
+            caught[1],
+            syncs.iter().filter(|(_, history)| *history).count(),
         );
-        assert!(caught > 0, "no lie about an image's sync was caught");
+        assert!(caught[0] > 0, "no lie about an image's sync was caught");
+        assert!(caught[1] > 0, "no lie about a segment's sync was caught");
     }
 }

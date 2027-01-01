@@ -41,7 +41,9 @@
 //! [`JournaledStore`]: coord_storage::journaled::JournaledStore
 
 use core::cell::Cell;
+use core::f64::consts::LN_2;
 use core::fmt;
+use core::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use coord_journal_api::JournalEngine;
@@ -49,6 +51,7 @@ use coord_journal_api::RecordOrigin;
 use coord_journal_api::frontier::CheckpointPointerV1;
 use coord_journal_api::stream::{ShardId, StorageStreamId};
 use coord_storage::JournaledDomain;
+use coord_storage::history::{HistoryImageV1, HistoryJob, HistoryWritten, ImageSegments};
 use coord_storage::journaled::{
     JournaledError, JournaledStore, PublishPhases, Published, RecoveryImage,
 };
@@ -169,6 +172,32 @@ impl From<JournaledError> for BaselineError {
     }
 }
 
+/// How fast an image's chunks go to the disk: `bytes_a_second` at first,
+/// and twice as fast after every `doubles_every`.
+///
+/// Nobody waits for an image, and at the disk's own speed its chunks leave
+/// the journal's syncs, which every write waits for, next to nothing. The
+/// rate grows because the snapshot is held meanwhile: an image far larger
+/// than the first rate allows for still ends in tens of seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImagePace {
+    /// The first rate.
+    pub bytes_a_second: NonZeroU64,
+    /// How long until it has doubled.
+    pub doubles_every: Duration,
+}
+
+impl ImagePace {
+    /// How long after its start an image may have `written` bytes on the
+    /// disk.
+    fn due(&self, written: u64) -> Duration {
+        // `r * 2^(t / d)` over time is `(2^(t / d) - 1) * r * d / ln 2` bytes.
+        let doubles = self.doubles_every.as_secs_f64().max(1e-9);
+        let scale = self.bytes_a_second.get() as f64 * doubles / LN_2;
+        Duration::from_secs_f64(doubles * (written as f64 / scale).ln_1p() / LN_2)
+    }
+}
+
 /// A publication whose snapshot is pinned and whose image is still to
 /// be produced (task-d51).
 ///
@@ -178,12 +207,25 @@ impl From<JournaledError> for BaselineError {
 /// is produced, and a deadline bounds how long that may take.
 pub struct Pinned<V> {
     view: GatedView<V>,
+    /// What the view's rows of executed history and of the event log lie
+    /// over (task-d117, step 4).
+    history: HistoryImageV1,
+    /// The segments that names.
+    segments: ImageSegments,
     origin: RecordOrigin,
     represented: LocalJournalSeq,
     pin: Duration,
+    pace: Option<ImagePace>,
 }
 
 impl<V: OrderedRead> Pinned<V> {
+    /// Hold the image's chunks to `pace`, where there is one.
+    #[must_use]
+    pub fn paced(mut self, pace: Option<ImagePace>) -> Self {
+        self.pace = pace;
+        self
+    }
+
     /// The sequence the image will represent (`C` once published).
     pub fn represented(&self) -> LocalJournalSeq {
         self.represented
@@ -208,12 +250,25 @@ impl<V: OrderedRead> Pinned<V> {
         deadline: Option<Instant>,
     ) -> Result<Written, BaselineError> {
         let started = Instant::now();
+        let mut written = 0;
         let (chunks, abandoned) = {
             let bounded = Bounded::new(self.view.view(), deadline);
-            let chunks =
-                images.stream_chunks(&bounded, self.origin, self.represented, limits, || {
+            let chunks = images.stream_chunks(
+                &bounded,
+                &self.history,
+                self.origin,
+                self.represented,
+                limits,
+                |bytes| {
+                    written += bytes as u64;
+                    if let Some(pace) = &self.pace {
+                        let due = started + pace.due(written);
+                        let until = deadline.map_or(due, |deadline| due.min(deadline));
+                        std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                    }
                     bounded.check().map_err(LocalError::from)
-                });
+                },
+            );
             (chunks, bounded.exceeded.get())
         };
         // Nothing reads the snapshot past the last chunk, so the engine
@@ -227,10 +282,12 @@ impl<V: OrderedRead> Pinned<V> {
             Err(StreamedError::Export(e)) => return Err(e.into()),
             Err(StreamedError::Image(e)) => return Err(e.into()),
         };
+        self.segments.are_files().map_err(JournaledError::Engine)?;
         // The files' writes are inside the export's time now; `export`
         // is the rest of it, so the two still add up to the step.
         Ok(Written {
             pointer: image.pointer,
+            segments: self.segments,
             pin: self.pin,
             export: took.saturating_sub(image.write),
             write: image.write,
@@ -240,13 +297,15 @@ impl<V: OrderedRead> Pinned<V> {
 
 /// An image written and not yet selected: what [`Pinned::write`] hands
 /// back to the thread that owns the store.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Written {
     /// The pointer that would select it.
     pub pointer: CheckpointPointerV1,
+    /// The segments it names, whose files stay while they are held.
+    pub segments: ImageSegments,
     /// How long the pin took.
     pub pin: Duration,
-    /// How long producing the image took.
+    /// How long producing the image took, and waiting where it was paced.
     pub export: Duration,
     /// How long writing it took.
     pub write: Duration,
@@ -255,7 +314,7 @@ pub struct Written {
 /// An image whose pointer is queued for the store's journal worker
 /// (task-d66): what [`LocalBaseline::queue_local`] hands back, and what
 /// [`LocalBaseline::take_local`] turns into the publication.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct QueuedPointer {
     /// The image whose pointer is queued.
     pub written: Written,
@@ -370,6 +429,18 @@ pub trait LocalBaseline {
     /// pointer is taken back; `None` while that group waits or is out.
     fn take_local(&mut self, queued: &QueuedPointer) -> Option<Result<Publication, BaselineError>>;
 
+    /// Segments of executed history that are due to be written (task-d117,
+    /// step 4), if any are and none is being: a job for another thread.
+    /// [`LocalBaseline::take_history`] takes what it wrote.
+    fn history_job(&mut self) -> Option<HistoryJob>;
+
+    /// Take what the last [`LocalBaseline::history_job`] wrote. If it
+    /// failed, its rows stay in memory and are due again.
+    fn take_history(
+        &mut self,
+        written: Result<HistoryWritten, EngineError>,
+    ) -> Result<(), BaselineError>;
+
     /// Run the publication cycle once, every step on this thread.
     ///
     /// `Ok(None)` when there is nothing new to represent, as for
@@ -403,14 +474,17 @@ pub fn attach_at_baseline<J: JournalEngine, E: LocalEngine>(
     shard: ShardId,
     engine: E,
 ) -> Result<StorageStreamId, BaselineError> {
+    let segments = images.segments(store.identity(), domain)?;
     let image = match store.recovery_baseline(domain)? {
         // `load` checks the image against its pointer; one not pinned at
         // what it represents is an invalid image, as `load` reports one.
         Some(pointer) => images
             .load(&pointer)?
-            .recovery_image()
+            .recovery_image(Some(segments))
             .map_err(|e| BaselineError::Image(StoreError::Invalid(e)))?,
-        None => RecoveryImage::initial(),
+        None => RecoveryImage::initial()
+            .keep_history_in(segments, &HistoryImageV1::default())
+            .map_err(JournaledError::Engine)?,
     };
     Ok(store.attach_with_image(domain, shard, engine, image)?)
 }
@@ -484,11 +558,15 @@ where
             .ok_or(BaselineError::Unattached)?
             .recovery_snapshot()?;
         let represented = view.meta().stamp.journal_seq();
+        let (view, history, segments) = view.for_image();
         Ok(Some(Pinned {
             view,
+            history,
+            segments,
             origin,
             represented,
             pin: started.elapsed(),
+            pace: None,
         }))
     }
 
@@ -519,6 +597,9 @@ where
         if self.store().origin(domain) != Some(written.pointer.origin) {
             return Err(BaselineError::Superseded);
         }
+        // The image's segments stay from here on: the pointer may be in the
+        // journal whatever the append says.
+        hold_segments(self, &written)?;
         // Step 3 and step 4, in that order and inside the journal.
         let published = self
             .store_mut()
@@ -535,9 +616,23 @@ where
         if self.store().origin(domain) != Some(written.pointer.origin) {
             return Err(BaselineError::Superseded);
         }
+        hold_segments(self, &written)?;
         self.store_mut()
             .queue_checkpoint(domain, &written.pointer)?;
         Ok(QueuedPointer { written })
+    }
+
+    fn history_job(&mut self) -> Option<HistoryJob> {
+        let domain = self.domain();
+        self.store_mut().history_job(domain)
+    }
+
+    fn take_history(
+        &mut self,
+        written: Result<HistoryWritten, EngineError>,
+    ) -> Result<(), BaselineError> {
+        let domain = self.domain();
+        Ok(self.store_mut().take_history(domain, written)?)
     }
 
     fn take_local(&mut self, queued: &QueuedPointer) -> Option<Result<Publication, BaselineError>> {
@@ -549,6 +644,16 @@ where
                 .map_err(BaselineError::from),
         )
     }
+}
+
+/// Keep the segments the image `written` names.
+fn hold_segments<J: JournalEngine, E: LocalEngine>(
+    domain: &mut JournaledDomain<J, E>,
+    written: &Written,
+) -> Result<(), JournaledError> {
+    let of = domain.domain();
+    let (at, segments) = (written.pointer.represented, written.segments.clone());
+    domain.store_mut().hold_history(of, at, segments)
 }
 
 /// The publication of the image `written`, its pointer published.
@@ -565,5 +670,30 @@ fn publication(written: &Written, published: Published) -> Publication {
             journal: published.phases,
             reclaim: Duration::ZERO,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image's rate starts where it is told to and doubles: a small
+    /// image takes its bytes at the first rate, and one of 100 GB is still
+    /// written well inside the minute it may hold its snapshot.
+    #[test]
+    fn a_paced_image_starts_slowly_and_ends_in_time() {
+        let pace = ImagePace {
+            bytes_a_second: NonZeroU64::new(16 << 20).unwrap(),
+            doubles_every: Duration::from_secs(5),
+        };
+        let seconds = |bytes: u64| pace.due(bytes).as_secs_f64();
+        assert_eq!(pace.due(0), Duration::ZERO);
+        assert!((seconds(1 << 20) - 1.0 / 16.0).abs() < 0.001);
+        // Five seconds in, it is at twice the rate.
+        let five = (5.0 * f64::from(16 << 20) / LN_2) as u64;
+        assert!((seconds(five) - 5.0).abs() < 0.001);
+        assert!((seconds(five + (32 << 20)) - 6.0).abs() < 0.07);
+        assert!(seconds(100 << 30) < 50.0);
+        assert!(seconds(u64::MAX).is_finite());
     }
 }
