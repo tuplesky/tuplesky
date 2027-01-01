@@ -138,9 +138,12 @@ for it.
   nothing by it: a voter that restarts gets them from the quorum. A backup
   taken from the stopped store does. The disaster recovery runbook now says
   what to ask the voter before you stop it.
-- **Turning it off.** `append_hold_ms = 0` in `[journal]`. The default, 20,
-  is the longest a record waits when no write comes and nothing asks for
-  it.
+- **Turning the hold off.** `append_hold_ms = 0` in `[journal]`. The default,
+  20, is the longest a record waits when no write comes and nothing asks for
+  it. A read is answered without waiting for the record either way.
+- **Going back to an earlier build:** take `append_hold_ms` and the next
+  entry's `zero_ahead_bytes` out of the configuration first. That build
+  refuses a setting it doesn't know.
 
 ## After alpha.2: a journal sync that costs one device write
 
@@ -169,6 +172,9 @@ A leader journals about three records a write, so 64 held about 21 writes.
 - **What to expect.** With a disk whose sync takes 5 ms, writes only at 120
   callers completed 5 to 14% more. Other loads, and faster disks, change
   little: their syncs were not full.
+- **No setting brings the old bounds back.** Nor is there one for how many
+  commits may wait for the projection, for the pieces that its syncs are
+  written in, or for the pace at which a checkpoint is written.
 
 ## After alpha.2: larger projection commits
 
