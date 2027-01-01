@@ -65,12 +65,12 @@ pub struct Limits {
     #[serde(default)]
     pub checkpoint_after_seconds: Option<u64>,
     /// Executed commands a segment of history holds at most (task-d117,
-    /// step 4), 1 to 65,536, and so how many a voter keeps in memory
+    /// step 4), 1,024 to 65,536, and so how many a voter keeps in memory
     /// before it writes the next. Unset, 4,096.
     ///
     /// A local setting: a store reads segments of any size. Fewer is less
-    /// memory and a file, with its syncs, more often; the tests cut them
-    /// small, to kill a voter while it writes one.
+    /// memory and a file, with its syncs, more often; the tests, whose build
+    /// takes 1, cut them small, to kill a voter while it writes one.
     #[serde(default)]
     pub history_segment_positions: Option<u64>,
     /// Commands a voter's command table holds at once (task-d05): the
@@ -233,6 +233,12 @@ pub const MIN_COMMAND_TABLE_CAPACITY: usize = 32;
 /// than written (task-d20, measured by
 /// `the_largest_table_gives_a_sync_that_fits_a_row_and_a_frame`).
 pub const MAX_COMMAND_TABLE_CAPACITY: usize = coord_consensus::MAX_TABLE_CAPACITY;
+
+/// The least `limits.history_segment_positions` may be in a build that
+/// ships. An image names every segment in a manifest of 1 MiB at most, and a
+/// full one ends the images: with nothing compacted, after some 60,000 times
+/// this many writes.
+pub const MIN_HISTORY_SEGMENT_POSITIONS: u64 = 1_024;
 
 /// The most `limits.history_segment_positions` may be: every one of them
 /// waits in memory for its segment.
@@ -1233,12 +1239,16 @@ impl Config {
                 max: MAX_COMMAND_TABLE_CAPACITY as u64,
             });
         }
+        let least = match build {
+            Build::Test => 1,
+            Build::Release => MIN_HISTORY_SEGMENT_POSITIONS,
+        };
         if let Some(positions) = self.limits.history_segment_positions
-            && !(1..=MAX_HISTORY_SEGMENT_POSITIONS).contains(&positions)
+            && !(least..=MAX_HISTORY_SEGMENT_POSITIONS).contains(&positions)
         {
             return Err(ConfigError::OutOfRange {
                 field: "limits.history_segment_positions",
-                min: 1,
+                min: least,
                 max: MAX_HISTORY_SEGMENT_POSITIONS,
             });
         }
@@ -1482,13 +1492,18 @@ allow_insecure_loopback = {allow}
     #[test]
     fn the_history_segments_size_is_bounded() {
         let mut config = with_renewal(true);
-        for (positions, valid) in [(0, false), (1, true), (65_536, true), (65_537, false)] {
-            config.limits.history_segment_positions = Some(positions);
-            assert_eq!(
-                config.validate_as(Build::Test).is_ok(),
-                valid,
-                "{positions}"
-            );
+        for (build, least) in [(Build::Test, 1), (Build::Release, 1_024)] {
+            let bounds = [(least - 1, false), (least, true)];
+            for (positions, valid) in bounds.into_iter().chain([(65_536, true), (65_537, false)]) {
+                config.limits.history_segment_positions = Some(positions);
+                // A release build refuses the fixture's issuer too.
+                let refused = matches!(
+                    config.validate_as(build),
+                    Err(ConfigError::OutOfRange { field, .. })
+                        if field == "limits.history_segment_positions"
+                );
+                assert_eq!(!refused, valid, "{build:?} {positions}");
+            }
         }
     }
 

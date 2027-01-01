@@ -42,6 +42,7 @@ use coord_session::{
     AuthorizationBarrier, BindError, BindingConfig, BoundFrontend, Delivered, Ingress, PolicyError,
     PolicySource, StorePolicySource, ViewPolicySource,
 };
+use coord_storage::JournaledError;
 use coord_storage::history::HistoryWritten;
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, Persistence};
@@ -4839,7 +4840,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     /// a thread has written, or start it on those that are due. Neither is
     /// waited for. A failure is said and tried again: the rows stay in
     /// memory, in the journal and in the images, so nothing is lost by it,
-    /// and memory grows until one succeeds.
+    /// and memory grows until one succeeds. None will where a segment that
+    /// has to be written again is damaged, so that stops the voter.
     fn keep_history(&mut self) {
         let store = self.backing.applier_mut().store_mut();
         let taken = match self.history.out.take() {
@@ -4855,6 +4857,15 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             })),
             None => Ok(()),
         };
+        if let Err(BaselineError::Journal(JournaledError::Engine(e))) = &taken
+            && e.class == ErrorClass::Corrupt
+            && self.stopping.is_none()
+        {
+            self.stopping = Some(Stopping::Failed(format!(
+                "this voter cannot write its history: {e}; this voter stops"
+            )));
+            return;
+        }
         let now = std::time::Instant::now();
         let started = taken.map_err(|e| e.to_string()).and_then(|()| {
             if self.history.not_before.is_some_and(|at| now < at) {
@@ -12717,6 +12728,32 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     assert!(said.contains("not journaled"), "{said}");
                 }
                 other => panic!("the voter does not stop: {other:?}"),
+            }
+        }
+
+        /// A segment of history that is damaged stays so, and no later one
+        /// is written: the voter stops. Any other failure is tried again.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_damaged_segment_of_history_stops_the_voter() {
+            use coord_store_api::engine::{EngineError, ErrorClass};
+            let (leader, _commits) = held_leader(Duration::from_secs(3600));
+            let mut domain = domain(leader, collector());
+            for (class, stops) in [(ErrorClass::Io, false), (ErrorClass::Corrupt, true)] {
+                let failed = Err(EngineError::new(class, "a test's failure"));
+                let writer = std::thread::spawn(move || failed);
+                while !writer.is_finished() {
+                    std::thread::yield_now();
+                }
+                domain.history.out = Some(writer);
+                domain.keep_history();
+                assert!(domain.history.out.is_none(), "{class:?}");
+                match &domain.stopping {
+                    None => assert!(!stops, "{class:?} does not stop the voter"),
+                    Some(super::super::Stopping::Failed(said)) => {
+                        assert!(stops && said.contains("a test's failure"), "{said}");
+                    }
+                    other => panic!("{class:?}: {other:?}"),
+                }
             }
         }
 
