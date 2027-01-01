@@ -19,6 +19,7 @@ coord-journal-api.workspace = true
 coord-store-api.workspace = true
 coord-storage.workspace = true
 coord-storage-redb.workspace = true
+coord-writeback.workspace = true
 serde = { workspace = true, features = ["std"] }
 postcard.workspace = true
 

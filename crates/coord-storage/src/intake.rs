@@ -432,8 +432,10 @@ pub struct IntakeIndex {
     /// The executed part (step 2): each kept `execution_v1` row, as the
     /// command's prefix and the position.
     executed: Executed,
-    /// Where the frame log starts, if there is one (TIP-0003): the positions
-    /// past it have their payloads in its entries rows.
+    /// Where the frame log starts, while there is one (TIP-0003): the positions
+    /// past it have their payloads in its entries rows. A store is one
+    /// configuration's: the next one's voters each start from an installed
+    /// checkpoint, which has none of these rows.
     log_start: Option<u64>,
     /// The journal sequence of the last commit published into it.
     stamp: u64,
@@ -449,19 +451,6 @@ impl IntakeIndex {
     /// row keyed by command, which is what the format before this one
     /// wrote.
     pub fn build<V: OrderedRead>(view: &V, stamp: u64) -> Result<Self, EngineError> {
-        Self::build_through(view, stamp, None)
-    }
-
-    /// [`IntakeIndex::build`], with the executed part holding only the
-    /// executed rows at or below `executed_through`: the index at a local
-    /// image's stamp, built over a projection that may be ahead of it
-    /// (task-d117, step 2). Executed rows are only ever added above the
-    /// frontier, so those are the rows the projection held at the image.
-    pub fn build_through<V: OrderedRead>(
-        view: &V,
-        stamp: u64,
-        executed_through: Option<ExecutionPosition>,
-    ) -> Result<Self, EngineError> {
         let recorded = view.get(Collection::MetaV1.id(), meta_fields::FORMAT_VERSION)?;
         if let Some(recorded) = &recorded
             && recorded.as_slice() != format_version_bytes()
@@ -471,8 +460,8 @@ impl IntakeIndex {
                 format!(
                     "store format {} is not this build's ({}): a store of another layout \
                      is not converted (task-d113 keyed the dependency rows by intake order; \
-                     task-d105 writes no history rows; task-d117 keeps the protocol rows in \
-                     memory)",
+                     task-d105 writes no history rows; task-d117 keeps the protocol rows and \
+                     executed history out of it)",
                     describe(recorded),
                     STORE_FORMAT_VERSION
                 ),
@@ -502,8 +491,9 @@ impl IntakeIndex {
                     ),
                 )),
                 ProtocolKey::Other => {
-                    let start = log_row(key, Some(value))?.map(|log| log.start.position.get());
-                    index.log_start = first(index.log_start, start);
+                    if let Some(log) = log_row(key, Some(value))? {
+                        index.log_start = Some(log.start.position.get());
+                    }
                     Ok(())
                 }
             }
@@ -521,9 +511,6 @@ impl IntakeIndex {
         })?;
         scan_all(view, Collection::ExecutionV1, |key, value| {
             let position = position_of(key)?;
-            if executed_through.is_some_and(|through| position > through) {
-                return Ok(());
-            }
             let record = decode_execution(value)?;
             index
                 .executed
@@ -648,7 +635,7 @@ impl IntakeIndex {
         for e in delta.executed_added {
             self.executed.insert(e);
         }
-        self.log_start = first(self.log_start, delta.log_start);
+        self.log_start = delta.log_start.unwrap_or(self.log_start);
         self.stamp = stamp;
     }
 
@@ -688,10 +675,14 @@ fn scan_all<V: OrderedRead>(
     }
 }
 
+fn is_log_key(key: &[u8]) -> bool {
+    key.len() == 9 && key[8] == LOG_TAG
+}
+
 /// The frame log's log row, if this is one.
 fn log_row(key: &[u8], value: Option<&[u8]>) -> Result<Option<LogRowV1>, EngineError> {
     match value {
-        Some(value) if key.len() == 9 && key[8] == LOG_TAG => Ok(Some(decode_log(value)?)),
+        Some(value) if is_log_key(key) => Ok(Some(decode_log(value)?)),
         _ => Ok(None),
     }
 }
@@ -727,14 +718,6 @@ fn move_executed(
     Ok(writes)
 }
 
-/// The first of two starts: an epoch's log goes on where the one before ends.
-fn first(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        _ => a.or(b),
-    }
-}
-
 fn describe(recorded: &[u8]) -> String {
     match <[u8; 4]>::try_from(recorded) {
         Ok(bytes) => u32::from_be_bytes(bytes).to_string(),
@@ -758,8 +741,9 @@ pub struct IndexDelta {
     pub(crate) recovery: crate::recovery_map::RecoveryDelta,
     executed_added: BTreeSet<(u64, u64)>,
     executed_removed: BTreeSet<(u64, u64)>,
-    /// The start of a frame log whose log row this writes.
-    log_start: Option<u64>,
+    /// Where the frame log starts once this is committed, if this writes its log
+    /// row or deletes it.
+    log_start: Option<Option<u64>>,
     /// The stamp of the index it was made over, which
     /// [`IntakeIndex::publish`] checks in debug builds.
     base: u64,
@@ -1166,6 +1150,12 @@ impl<'a> Assigner<'a> {
         }))
     }
 
+    /// Whether the store has a frame log that starts before `position`.
+    fn is_past_log_start(&self, position: ExecutionPosition) -> bool {
+        let start = self.delta.log_start.unwrap_or(self.base.log_start);
+        start.is_some_and(|start| position.get() > start)
+    }
+
     /// Whether a frame ballot decided what executed at `position` (TIP-0003), given what
     /// `decided_v1` has there. Then a row of the log has the command, among others, and
     /// no record of its own takes that row's place.
@@ -1175,8 +1165,7 @@ impl<'a> Assigner<'a> {
         decided: Option<&[u8]>,
         read: &mut impl FnMut(CollectionId, &[u8]) -> Result<Option<Vec<u8>>, EngineError>,
     ) -> Result<bool, EngineError> {
-        let log = first(self.base.log_start, self.delta.log_start);
-        if log.is_none_or(|start| position.get() <= start) {
+        if !self.is_past_log_start(position) {
             return Ok(false);
         }
         match decided {
@@ -1216,11 +1205,16 @@ impl<'a> Assigner<'a> {
         }
         match parse(&update.key) {
             ProtocolKey::Other => {
-                let Some(log) = log_row(&update.key, update.value.as_deref())? else {
+                if !is_log_key(&update.key) {
+                    return Ok(Assigned::AsIs);
+                }
+                let log = log_row(&update.key, update.value.as_deref())?;
+                // A voter that leaves its log deletes the row, and what it executes from
+                // then on is by command again.
+                self.delta.log_start = Some(log.map(|log| log.start.position.get()));
+                let Some(log) = log else {
                     return Ok(Assigned::AsIs);
                 };
-                let start = Some(log.start.position.get());
-                self.delta.log_start = first(self.delta.log_start, start);
                 if log.from == log.start {
                     return Ok(Assigned::AsIs);
                 }
@@ -1430,8 +1424,7 @@ impl<'a> Assigner<'a> {
                 writes.extend(self.move_decided(&command, position, read)?);
                 return Ok(Assigned::Writes(writes));
             }
-            let log = first(self.base.log_start, self.delta.log_start);
-            if log.is_some_and(|start| position.get() > start) {
+            if self.is_past_log_start(position) {
                 // Its payload is in the frame log's entries row, which is
                 // kept, so it is not written a second time.
                 self.delta.execute((prefix(&command), position.get()));

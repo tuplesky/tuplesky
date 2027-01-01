@@ -65,6 +65,7 @@ use coord_journal_api::stream::ShardId;
 use coord_journal_faultkit as jkit;
 use coord_journal_raft_engine::{JournalIdentity, JournalOptions, RaftEngineJournal};
 use coord_redb_faultkit as rkit;
+use coord_storage::history::events::EventAt;
 use coord_storage::journaled::{
     DomainStatus, DurableCadence, JournalLimits, JournaledStore, Submission, TransitionKind,
 };
@@ -88,9 +89,10 @@ const STEPS: u64 = 4;
 /// (task-d114): queued before it, it goes with its records.
 const GC_STEP: u64 = 3;
 
-/// The GC batch: step 1's event row deleted, and a cursor written, as
-/// `plan_gc`'s batches are. It is not journaled, so a replay never
-/// writes it: a crash keeps all of it or none.
+/// The GC batch: step 1's event row deleted, step 2's kept, and the cursor
+/// past both, as `plan_gc`'s batches are. It is not journaled, so a replay
+/// never writes it: a crash keeps all of it or none. Step 2's row goes from
+/// the event log to the projection in its commit (task-d117, step 4).
 fn gc_batch() -> Vec<StoreUpdate> {
     vec![
         StoreUpdate {
@@ -98,9 +100,16 @@ fn gc_batch() -> Vec<StoreUpdate> {
             key: event_key(1),
             value: None,
         },
-        update(Collection::MetaV1, b"d114_crash_cursor".to_vec(), vec![1]),
+        coord_storage::compaction::events_cursor_at(EventAt {
+            revision: GC_STEP,
+            ordinal: 0,
+        })
+        .unwrap(),
     ]
 }
+
+/// The GC batch's cursor.
+const CURSOR: &[u8] = coord_storage::compaction::EVENTS_GC_FIELD;
 
 /// `rows` as the journal's replay leaves them, with the GC batch laid
 /// over it.
@@ -110,11 +119,8 @@ fn with_gc_batch(replayed: &Rows) -> Rows {
         .filter(|(c, k, _)| !(*c == Collection::EventsV1.id().0 && *k == event_key(1)))
         .cloned()
         .collect();
-    out.push((
-        Collection::MetaV1.id().0,
-        b"d114_crash_cursor".to_vec(),
-        vec![1],
-    ));
+    let cursor = gc_batch().pop().unwrap();
+    out.push((cursor.collection.0, cursor.key, cursor.value.unwrap()));
     out.sort();
     out
 }
@@ -498,7 +504,7 @@ fn check_steps(rows: &Rows, boot: &Boot, case: &str) {
     };
     // Step 1's event row is the GC batch's to delete (task-d114): gone
     // with it when the batch's cursor is there.
-    let gc_kept = has(Collection::MetaV1, b"d114_crash_cursor");
+    let gc_kept = has(Collection::MetaV1, CURSOR);
     for step in 1..=boot.acked.max(boot.durable) {
         for (collection, key) in [
             (Collection::ProtocolV1, protocol_key(step)),
@@ -587,7 +593,7 @@ fn composed_matrix(replay: Option<DurableCadence>) {
                 // none of it.
                 let gc_kept = recovered
                     .iter()
-                    .any(|(c, k, _)| *c == Collection::MetaV1.id().0 && k == b"d114_crash_cursor");
+                    .any(|(c, k, _)| *c == Collection::MetaV1.id().0 && k == CURSOR);
                 if gc_kept {
                     let mut sorted = recovered.clone();
                     sorted.sort();

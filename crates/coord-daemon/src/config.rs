@@ -64,6 +64,15 @@ pub struct Limits {
     /// replay a restart does, which is at most an interval's records.
     #[serde(default)]
     pub checkpoint_after_seconds: Option<u64>,
+    /// Executed commands a segment of history holds at most (task-d117,
+    /// step 4), 1,024 to 65,536, and so how many a voter keeps in memory
+    /// before it writes the next. Unset, 4,096.
+    ///
+    /// A local setting: a store reads segments of any size. Fewer is less
+    /// memory and a file, with its syncs, more often; the tests, whose build
+    /// takes 1, cut them small, to kill a voter while it writes one.
+    #[serde(default)]
+    pub history_segment_positions: Option<u64>,
     /// Commands a voter's command table holds at once (task-d05): the
     /// ones it still owes work on, and the executed ones it has not
     /// retired yet.
@@ -225,6 +234,16 @@ pub const MIN_COMMAND_TABLE_CAPACITY: usize = 32;
 /// `the_largest_table_gives_a_sync_that_fits_a_row_and_a_frame`).
 pub const MAX_COMMAND_TABLE_CAPACITY: usize = coord_consensus::MAX_TABLE_CAPACITY;
 
+/// The least `limits.history_segment_positions` may be in a build that
+/// ships. An image names every segment in a manifest of 1 MiB at most, and a
+/// full one ends the images: with nothing compacted, after some 60,000 times
+/// this many writes.
+pub const MIN_HISTORY_SEGMENT_POSITIONS: u64 = 1_024;
+
+/// The most `limits.history_segment_positions` may be: every one of them
+/// waits in memory for its segment.
+pub const MAX_HISTORY_SEGMENT_POSITIONS: u64 = 65_536;
+
 const fn default_command_table_capacity() -> usize {
     DEFAULT_COMMAND_TABLE_CAPACITY
 }
@@ -238,6 +257,7 @@ impl Default for Limits {
             max_live_subscriptions: 4096,
             checkpoint_after_records: None,
             checkpoint_after_seconds: None,
+            history_segment_positions: None,
             command_table_capacity: default_command_table_capacity(),
             max_admitted_per_second: default_max_admitted_per_second(),
             max_domain_admitted_per_second: None,
@@ -264,9 +284,8 @@ pub struct MetricsConfig {
 
 /// The process's async runtime (task-d91).
 ///
-/// coordd's network, timers and serve loop run on tokio's multi-thread
-/// runtime; the domain loop and the store workers are threads of their
-/// own and are not counted here. Set, it is the count, whatever
+/// coordd's domain loop runs on the main thread, and its network and timers
+/// on tokio's worker threads. Set, `worker_threads` is the count, whatever
 /// `TOKIO_WORKER_THREADS` says. Unset, tokio chooses: that variable's
 /// count where it is set, as the Jepsen job sets it, and otherwise a
 /// worker a core. On one host with every voter sharing its cores that runs
@@ -274,12 +293,19 @@ pub struct MetricsConfig {
 /// cut the voters' CPU a command by 12 to 27%, with latency lower too,
 /// almost all of it the workers' parking, wake-ups and stealing. The
 /// default stays tokio's until a node with cores of its own is read.
+///
+/// Zero is no workers: the main thread runs the network and the timers too,
+/// between the domain loop's passes, and a frame costs no wake-up of
+/// another thread. That is the cheapest a voter runs, for one with about a
+/// core to itself. It is also all of the core a voter's loop and network
+/// can use, so a node with several idle cores keeps workers. The journal
+/// and the projection have threads of their own either way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
-    /// Worker threads of the runtime. Zero is refused.
+    /// Worker threads of the runtime; zero runs it on the main thread.
     #[serde(default)]
-    pub worker_threads: Option<std::num::NonZeroUsize>,
+    pub worker_threads: Option<usize>,
 }
 
 /// How this node's frontend serves a current read (task-d50; design
@@ -492,18 +518,26 @@ pub struct JournalConfig {
     #[serde(default = "one_shard")]
     pub shards: u16,
     /// Under [`JOURNAL_REPLAY_PROFILE`], working projection commits at
-    /// most between durable ones. Ignored under the strict profile.
+    /// most between durable ones. Ignored under the strict profile. The
+    /// default leaves the cadence to
+    /// [`JournalConfig::projection_durable_ms`] under any load a voter
+    /// carries.
     #[serde(default = "projection_durable_commits")]
     pub projection_durable_commits: u32,
     /// Under [`JOURNAL_REPLAY_PROFILE`], journal records at most applied
-    /// by working commits between durable ones: what a crash makes the
-    /// next start replay.
+    /// by working commits between durable ones. A crash makes the next
+    /// start replay them, and with them what the projection was still owed:
+    /// 4,096 records or 32 MiB at most. The default is how many records a
+    /// voter journals between checkpoints at the least, which a start may
+    /// have to read anyway.
     #[serde(default = "projection_durable_records")]
     pub projection_durable_records: u32,
     /// Under [`JOURNAL_REPLAY_PROFILE`], milliseconds at most a working
     /// commit waits for a durable one, busy or idle: half way the next
     /// commit is asked to be durable, and a domain that has made none by
-    /// the end is synced by its own loop.
+    /// the end is synced by its own loop. A durable commit writes each page
+    /// changed since the last one once, so a longer interval costs a command
+    /// fewer bytes and device writes, and a start after a crash more replay.
     #[serde(default = "projection_durable_ms")]
     pub projection_durable_ms: u64,
     /// Journal records a projection commit waits for before it goes out
@@ -519,6 +553,21 @@ pub struct JournalConfig {
     /// commit (task-d86), under either profile. Zero holds nothing.
     #[serde(default = "projection_commit_ms")]
     pub projection_commit_ms: u64,
+    /// Milliseconds at most the records of executed commands wait for the
+    /// append of an acceptance, to share its sync, when nothing else is to
+    /// be journaled ([`coord_storage::AppendHold`]). Anything that waits
+    /// for one of them sends it at once. Zero holds nothing: each
+    /// execution's append goes out as soon as the journal is free, and the
+    /// next command's acceptance waits for its sync.
+    #[serde(default = "append_hold_ms")]
+    pub append_hold_ms: u64,
+    /// Bytes of zeroes the journal keeps written past the end of its data,
+    /// inside what it preallocated: an append that lands on them changes
+    /// no block's state, so its sync waits for no commit of the file
+    /// system's own journal. Zero writes none, for a file system that
+    /// never overwrites in place, where they only cost their writes.
+    #[serde(default = "zero_ahead_bytes")]
+    pub zero_ahead_bytes: u32,
 }
 
 impl JournalConfig {
@@ -538,26 +587,48 @@ impl JournalConfig {
             )
         })
     }
+
+    /// How long an append of executions alone is held for a larger one,
+    /// or `None` where [`JournalConfig::append_hold_ms`] is zero.
+    pub fn append_hold(&self) -> Option<coord_storage::AppendHold> {
+        (self.append_hold_ms > 0).then(|| coord_storage::AppendHold {
+            records: APPEND_HOLD_RECORDS,
+            wait: std::time::Duration::from_millis(self.append_hold_ms),
+        })
+    }
 }
 
 fn projection_commit_records() -> u32 {
-    32
+    128
 }
 
 fn projection_commit_ms() -> u64 {
-    5
+    20
+}
+
+/// The records of executions that wait for an acceptance's append, at
+/// most: a journal group's worth goes out by itself.
+const APPEND_HOLD_RECORDS: core::num::NonZeroU32 =
+    core::num::NonZeroU32::new(32).expect("not zero");
+
+fn append_hold_ms() -> u64 {
+    20
+}
+
+fn zero_ahead_bytes() -> u32 {
+    128 * 1024
 }
 
 fn projection_durable_commits() -> u32 {
-    64
+    1024
 }
 
 fn projection_durable_records() -> u32 {
-    4096
+    65_536
 }
 
 fn projection_durable_ms() -> u64 {
-    100
+    2000
 }
 
 fn journal_engine() -> String {
@@ -1168,6 +1239,19 @@ impl Config {
                 max: MAX_COMMAND_TABLE_CAPACITY as u64,
             });
         }
+        let least = match build {
+            Build::Test => 1,
+            Build::Release => MIN_HISTORY_SEGMENT_POSITIONS,
+        };
+        if let Some(positions) = self.limits.history_segment_positions
+            && !(least..=MAX_HISTORY_SEGMENT_POSITIONS).contains(&positions)
+        {
+            return Err(ConfigError::OutOfRange {
+                field: "limits.history_segment_positions",
+                min: least,
+                max: MAX_HISTORY_SEGMENT_POSITIONS,
+            });
+        }
         if self.limits.max_admitted_per_second == 0 {
             return Err(ConfigError::OutOfRange {
                 field: "limits.max_admitted_per_second",
@@ -1404,6 +1488,25 @@ allow_insecure_loopback = {allow}
         toml::from_str(&text).expect("the fixture parses")
     }
 
+    /// A segment holds a position at least, and no more than memory should.
+    #[test]
+    fn the_history_segments_size_is_bounded() {
+        let mut config = with_renewal(true);
+        for (build, least) in [(Build::Test, 1), (Build::Release, 1_024)] {
+            let bounds = [(least - 1, false), (least, true)];
+            for (positions, valid) in bounds.into_iter().chain([(65_536, true), (65_537, false)]) {
+                config.limits.history_segment_positions = Some(positions);
+                // A release build refuses the fixture's issuer too.
+                let refused = matches!(
+                    config.validate_as(build),
+                    Err(ConfigError::OutOfRange { field, .. })
+                        if field == "limits.history_segment_positions"
+                );
+                assert_eq!(!refused, valid, "{build:?} {positions}");
+            }
+        }
+    }
+
     /// task-d170: no domain rate unless one is named, and a named rate
     /// of zero is refused, as the frontend's is.
     #[test]
@@ -1457,15 +1560,17 @@ allow_insecure_loopback = {allow}
     }
 
     /// The runtime's worker count is tokio's unless a configuration sets
-    /// one, and a configuration can't set none (task-d91).
+    /// one (task-d91), and zero is a count: the main thread alone.
     #[test]
     fn the_runtime_keeps_tokios_worker_count_unless_configured() {
         use super::RuntimeConfig;
         assert_eq!(with_renewal(true).runtime, RuntimeConfig::default());
         assert_eq!(RuntimeConfig::default().worker_threads, None);
         let one: RuntimeConfig = toml::from_str("worker_threads = 1").expect("parses");
-        assert_eq!(one.worker_threads.map(|n| n.get()), Some(1));
-        assert!(toml::from_str::<RuntimeConfig>("worker_threads = 0").is_err());
+        assert_eq!(one.worker_threads, Some(1));
+        let none: RuntimeConfig = toml::from_str("worker_threads = 0").expect("parses");
+        assert_eq!(none.worker_threads, Some(0));
+        assert!(toml::from_str::<RuntimeConfig>("worker_threads = -1").is_err());
         assert!(toml::from_str::<RuntimeConfig>("workers = 1").is_err());
     }
 

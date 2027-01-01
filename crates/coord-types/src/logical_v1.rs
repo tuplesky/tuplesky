@@ -17,8 +17,10 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ValidationError;
+use crate::identity::Digest32;
 use crate::ids::{
-    KvRevision, LeaseAuthorityEpoch, LeaseGeneration, LeaseId, NamespaceId, SessionId,
+    ConfigurationEpoch, KvRevision, LeaseAuthorityEpoch, LeaseGeneration, LeaseId, NamespaceId,
+    SessionId,
 };
 
 /// Semantic limits (Section 19.3). Local scheduling budgets may be lower but
@@ -375,6 +377,23 @@ pub enum CanonicalOperation {
         /// The session to end.
         session: SessionId,
     },
+    /// End a configuration, so that another set of voters goes on from here
+    /// (discriminant 16; TIP-0003, `docs/tip-0003-f5-notes.md`).
+    ///
+    /// The service's own, and only in frame ballots: it is the last command
+    /// of its configuration's log. No voter takes anything after it, so
+    /// once it is decided every voter ends at one place, which is where the
+    /// next configuration starts. It changes no state. A collector takes
+    /// none from a caller.
+    EndConfiguration {
+        /// The configuration that it ends.
+        from: ConfigurationEpoch,
+        /// The one that goes on.
+        to: ConfigurationEpoch,
+        /// Digest that binds the domain, both epochs and the voters to
+        /// come.
+        subject: Digest32,
+    },
 }
 
 /// A canonical logical request: domain-scoped tenant plus operation.
@@ -582,7 +601,8 @@ impl CanonicalOperation {
             // outcome, not a malformed request.
             CanonicalOperation::EstablishLeaseAuthority { .. }
             | CanonicalOperation::ExpireLease { .. }
-            | CanonicalOperation::RetireSession { .. } => {}
+            | CanonicalOperation::RetireSession { .. }
+            | CanonicalOperation::EndConfiguration { .. } => {}
         }
         if cost > limits::MAX_REQUEST_BYTES {
             return Err(ValidationError::RequestTooLarge);

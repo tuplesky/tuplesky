@@ -46,6 +46,16 @@ pub open spec fn has(log: Seq<Entry>, command: CommandId) -> bool {
     exists|i: int| 0 <= i < log.len() && (#[trigger] log[i]).command == command
 }
 
+/// The entry ends its configuration.
+pub open spec fn ends(entry: Entry) -> bool {
+    entry.admission == END_ADMISSION
+}
+
+/// The log has come to its configuration's end.
+pub open spec fn ended(log: Seq<Entry>) -> bool {
+    log.len() > 0 && ends(log.last())
+}
+
 /// The links of two logs at one position have one digest and differ in what
 /// they digest: BLAKE3 failed, on inputs that both logs name.
 pub open spec fn collide_at(start: Digest32, a: Seq<Entry>, b: Seq<Entry>, i: int) -> bool {

@@ -88,6 +88,10 @@ pub struct JournalOptions {
     /// the oldest and deletes them. Its suggestions to compact streams are
     /// never acted on.
     pub purge_threshold_bytes: u64,
+    /// Zeroes kept written past an append file's data, so a group's sync
+    /// changes no block's state ([`TailGuard`](crate::guard::TailGuard)'s
+    /// writer). Zero writes none.
+    pub zero_ahead_bytes: usize,
     /// Recovery mode.
     pub recovery: RecoveryPolicy,
     /// How many recent receipts to keep for diagnostics.
@@ -99,6 +103,7 @@ impl Default for JournalOptions {
         JournalOptions {
             target_file_size_bytes: 64 * 1024 * 1024,
             purge_threshold_bytes: 1024 * 1024 * 1024,
+            zero_ahead_bytes: 128 * 1024,
             recovery: RecoveryPolicy::TolerateTailCorruption,
             recent_receipts: 64,
         }
@@ -515,7 +520,8 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
         }
         let existed = existing_ancestor(dir);
         std::fs::create_dir_all(dir)?;
-        let guard = Arc::new(TailGuard::new(file_system.clone()));
+        let guard =
+            Arc::new(TailGuard::new(file_system.clone()).zeroing_ahead(options.zero_ahead_bytes));
         let engine =
             Engine::open_with_file_system(cfg, guard.clone()).map_err(engine_open_error)?;
         sync_created_dirs(&*file_system, dir, existed.as_deref())?;
@@ -580,7 +586,8 @@ impl<F: FileSystem + DirSync> RaftEngineJournal<F> {
         if !has_engine_files(dir)? {
             return Err(OpenError::NotInitialized);
         }
-        let guard = Arc::new(TailGuard::new(file_system.clone()));
+        let guard =
+            Arc::new(TailGuard::new(file_system.clone()).zeroing_ahead(options.zero_ahead_bytes));
         let engine =
             Engine::open_with_file_system(cfg, guard.clone()).map_err(engine_open_error)?;
         // The engine's open can write the last file's header with no sync:

@@ -126,6 +126,12 @@ Longer(a, b) == IF Len(a) >= Len(b) THEN a ELSE b
 Prefixes(l) == {Upto(l, n) : n \in 0..Len(l)}
 \* @type: Seq(Int) => Set(Int);
 In(l) == {l[i] : i \in DOMAIN l}
+\* The commands that end the configuration: one is its log's last (rule 13). Only a
+\* bound or a trace that puts some of its own here has any.
+\* @type: Set(Int);
+Ends == {}
+\* @type: Seq(Int) => Bool;
+Ended(l) == Len(l) > 0 /\ l[Len(l)] \in Ends
 \* @type: Int => Seq(Int);
 Full(v) == acc[v] \o tail[v]
 \* @type: Int => Seq(Int);
@@ -200,11 +206,13 @@ Follows(v, b) ==
     lab[v] = b /\ (prom[v] = b \/ ("vote-late" \in Broken /\ prom[v] > b))
 
 \* The leader puts a command at its log's end. The frame may leave at once
-\* (rule 2): its own copy is durable later (`LeaderDurable`).
+\* (rule 2): its own copy is durable later (`LeaderDurable`). Nothing goes after
+\* the configuration's end (rule 13).
 Propose(b, c) ==
     LET l == LeaderOf(b) IN
     /\ live[b] /\ Follows(l, b)
     /\ c \notin In(plog[b])
+    /\ ~Ended(plog[b]) \/ "propose-after-end" \in Broken
     /\ plog' = [plog EXCEPT ![b] = Append(@, c)]
     /\ acc' = [acc EXCEPT ![l] = Append(plog[b], c)]
     \* Its own vote leaves only once that copy is durable, too.
@@ -244,12 +252,14 @@ Accept(v, b, j) ==
     /\ UNCHANGED <<prom, lab, com, syn, plog, live, camp, rep, told, seen, read, restarts>>
 
 \* A fast-set follower takes a command before the leader's frame (rule 5):
-\* it stands after all it holds, and the vote names that whole log.
+\* it stands after all it holds, and the vote names that whole log. It takes none
+\* after the configuration's end (rule 13).
 PreAccept(v, b, c) ==
     /\ FastPath
     /\ v \in FastSet(b) \ {LeaderOf(b)}
     /\ syn[b].on /\ Follows(v, b)
     /\ c \notin In(Full(v))
+    /\ ~Ended(Full(v)) \/ "tail-after-end" \in Broken
     /\ tail' = [tail EXCEPT ![v] = Append(@, c)]
     /\ fack' = Counting([fack EXCEPT ![b][v] = @ \union {Append(Full(v), c)}], plog, aack, live)
     /\ UNCHANGED <<prom, lab, acc, dlen, com, syn, plog, live, camp, rep, aack, told, seen, read, restarts>>
@@ -420,9 +430,12 @@ Restart(v) ==
 ----------------------------------------------------------------------------
 (* Reads (rule 12) *)
 
+\* A leader whose log has come to the configuration's end answers none (rule 13).
+MayAnswer(b) == ~Ended(plog[b]) \/ "read-after-end" \in Broken
+
 ReadArrive(b) ==
     /\ ReadAt # "none" /\ read.st = 0
-    /\ live[b] /\ Follows(LeaderOf(b), b)
+    /\ live[b] /\ Follows(LeaderOf(b), b) /\ MayAnswer(b)
     /\ LET l == LeaderOf(b)
            at == CASE ReadAt = "end" -> Len(plog[b])
                    [] ReadAt = "commit" /\ "read-early" \in Broken -> com[l]
@@ -439,6 +452,7 @@ ReadConfirm(v) ==
 ReadAnswer ==
     /\ read.st = 1
     /\ Cardinality(read.oks) >= Maj \/ "read-alone" \in Broken
+    /\ MayAnswer(read.b)
     /\ LET l == LeaderOf(read.b) IN
        /\ lab[l] = read.b /\ com[l] >= read.at
        /\ read' = [read EXCEPT !.st = 2, !.got = Committed(l)]
@@ -480,7 +494,16 @@ Once == \A v \in Voters : \A i, j \in DOMAIN acc[v] : acc[v][i] = acc[v][j] => i
 LabelTrue == \A v \in Voters : Comparable(acc[v], plog[lab[v]]) \/ IsPrefix(acc[v], seen)
 \* A read returns everything that was answered before it came.
 ReadsSeeAnswered == read.st = 2 => IsPrefix(read.need, read.got)
-Safety == OneLog /\ SyncComplete /\ OneOrder /\ ExecutedDecided /\ Once /\ ReadsSeeAnswered
+\* Nothing is decided after the configuration's end, so what a voter executed through
+\* it is all that this configuration ever decides.
+NothingAfterEnd ==
+    Ends # {} =>
+        \A b \in Ballots : \A x \in DecidedAt(b) : \A i \in DOMAIN x : x[i] \in Ends => i = Len(x)
+\* Once a voter executed the end, the next configuration may write what no voter of
+\* this one hears of. A read that comes after that gets no answer here.
+ReadsBeforeEnd == read.st = 2 => ~Ended(read.need)
+Safety == /\ OneLog /\ SyncComplete /\ OneOrder /\ ExecutedDecided /\ Once /\ ReadsSeeAnswered
+          /\ NothingAfterEnd /\ ReadsBeforeEnd
 
 \* No majority is ever stuck: from its voters' reports as they stand, some
 \* selection takes in all that was decided, whoever knows of it. Every byte of

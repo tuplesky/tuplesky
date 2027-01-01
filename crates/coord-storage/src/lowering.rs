@@ -10,8 +10,9 @@ use coord_store_api::seq::StoreSeq;
 use coord_types::identity::{Digest32, HashDomain};
 use coord_types::ids::{ConfigurationEpoch, ExecutionPosition};
 
+use crate::history::events::EventAt;
 use crate::intake::{Assigned, Assigner};
-use crate::recovery_map::{RecoveryDelta, diverted};
+use crate::recovery_map::{RecoveryDelta, RecoveryMap, diverted};
 use serde::{Deserialize, Serialize};
 
 /// Digest of one batch bound to its guard context.
@@ -79,11 +80,13 @@ impl ExecutionFrontier {
         }
     }
 
-    fn encode(&self) -> Result<Vec<u8>, EngineError> {
+    /// The row it is stored as.
+    pub fn encode(&self) -> Result<Vec<u8>, EngineError> {
         StoreEnvelopeV1::encode_value(FRONTIER_RECORD_KIND, 1, self, "frontier encode")
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
+    /// Read back what [`Self::encode`] gave.
+    pub fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
         let env = StoreEnvelopeV1::decode(bytes)?;
         if env.record_kind != FRONTIER_RECORD_KIND || env.schema_version != 1 {
             return Err(EngineError::new(
@@ -244,10 +247,10 @@ enum Mode {
     #[default]
     Projection,
     /// The recovery map's rows (protocol rows, pending payloads, the retry
-    /// window) to the recovery map, the rest to the projection.
+    /// window, executed history) to the recovery map, the rest to the
+    /// projection.
     Diverting,
-    /// The recovery map's rows (protocol rows, pending payloads, the retry
-    /// window) to the recovery map, and nothing else: the records between the local image and the
+    /// The recovery map's rows to the recovery map, and nothing else: the records between the local image and the
     /// projection's stamp, whose other rows the projection holds already
     /// (Section 17.17, boot step 5).
     MemoryOnly,
@@ -296,10 +299,27 @@ impl Lowered {
         }
     }
 
-    /// The changes to the recovery map lowered so far, taken.
-    pub fn take_recovery(&mut self) -> RecoveryDelta {
+    /// The changes to the recovery map lowered so far, taken: `map` is the
+    /// one they were lowered over, whose event log begins at `events_from`
+    /// after them.
+    pub(crate) fn take_recovery(
+        &mut self,
+        map: &RecoveryMap,
+        events_from: EventAt,
+    ) -> Result<RecoveryDelta, EngineError> {
         let base = RecoveryDelta::over(0);
-        std::mem::replace(&mut self.recovery, base)
+        std::mem::replace(&mut self.recovery, base).staged(map, events_from)
+    }
+
+    /// The row under `key` as this commit left it, if it is the recovery
+    /// map's and the commit changed it.
+    pub(crate) fn recovery_row(
+        &self,
+        collection: CollectionId,
+        key: &[u8],
+    ) -> Option<Option<Vec<u8>>> {
+        let row = self.recovery.row(collection, key)?;
+        Some(row.map(<[u8]>::to_vec))
     }
 
     /// Lower the record at `seq` as [`lower_record`] does, reading `base`
@@ -333,20 +353,13 @@ impl Lowered {
             };
             if self.mode != Mode::MemoryOnly {
                 assigner.observe_kv(update, |key| overlay(update.collection, key))?;
-            } else if update.collection == Collection::ExecutedV1.id() && update.value.is_none() {
-                // Memory-only, the executed rows are read at `M`, after
-                // every record lowered here: a command un-executed between
-                // would read as never executed to the records before it
-                // (#d117 review). No writer deletes an executed row, so
-                // a record that does is refused rather than guessed at.
-                return Err(EngineError::new(
-                    ErrorClass::Corrupt,
-                    "a record between the local image and the projection un-executes a command",
-                ));
             }
             let assigned = assigner.assign(seq, ordinal, update, overlay)?;
             match assigned {
-                Assigned::AsIs => self.keep(update.clone()),
+                Assigned::AsIs => {
+                    under_a_position(update)?;
+                    self.keep(update.clone());
+                }
                 Assigned::Key(key) => self.keep(StoreUpdate {
                     collection: update.collection,
                     key,
@@ -355,6 +368,7 @@ impl Lowered {
                 Assigned::Skip => {}
                 Assigned::Writes(writes) => {
                     for write in writes {
+                        under_a_position(&write)?;
                         self.keep(write);
                     }
                 }
@@ -373,7 +387,7 @@ impl Lowered {
     /// Rows under other keys never depend on where a meta row stands, so
     /// the commit leaves the same rows; the key index saw every one of
     /// them as it was assigned, before it got here.
-    fn keep(&mut self, update: StoreUpdate) {
+    pub(crate) fn keep(&mut self, update: StoreUpdate) {
         match self.mode {
             Mode::Projection => {}
             Mode::Diverting | Mode::MemoryOnly if diverted(update.collection) => {
@@ -408,6 +422,20 @@ impl Lowered {
     pub fn updates(&self) -> &[StoreUpdate] {
         &self.writes
     }
+}
+
+/// A row of executed history is under its command's position, and nothing
+/// else is kept as one (task-d117, step 4).
+fn under_a_position(update: &StoreUpdate) -> Result<(), EngineError> {
+    if crate::history::column(update.collection).is_some()
+        && crate::recovery_map::position(&update.key).is_none()
+    {
+        return Err(EngineError::new(
+            ErrorClass::Corrupt,
+            "a row of executed history that is not under a position",
+        ));
+    }
+    Ok(())
 }
 
 /// Lower one update into the transaction, under its own key.

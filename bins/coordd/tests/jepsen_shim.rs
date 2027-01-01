@@ -74,6 +74,34 @@ async fn ask(session: &mut Session, codec: &Codec, line: Value) -> Value {
     protocol::answer(session, codec, &line).await
 }
 
+/// Wait until the store of the voter in `directory` holds `revision`, by
+/// its `coordctl state digest`.
+async fn stored(directory: &std::path::Path, revision: u64) {
+    let socket = directory.join("admin.sock");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let socket = socket.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            coordctl::admin::request(&socket, "state digest", Duration::from_secs(20))
+        })
+        .await
+        .expect("the request ran")
+        .expect("the node answered");
+        assert!(answer.ok, "{}", answer.text);
+        let mut words = answer.text.split_whitespace();
+        let held = words
+            .by_ref()
+            .find(|word| *word == "revision")
+            .and_then(|_| words.next()?.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("a digest names its revision: {}", answer.text));
+        if held >= revision {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{revision}: {}", answer.text);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Every function of the line protocol, through a voter that is not the
 /// genesis leader.
 #[tokio::test(flavor = "multi_thread")]
@@ -609,7 +637,15 @@ async fn a_successor_serves_exactly_what_the_backup_held() {
         assert_eq!(answer["type"], "ok", "{answer}");
     }
 
-    // So all that was answered is in voter 1's backup.
+    // Voter 1 has answered all of it, and an answer doesn't wait for its
+    // voter's own store (`ReleaseAtExecution`). What `state digest` reads
+    // is what a backup of that store holds, so all of it is there once the
+    // digest is at this revision, as the disaster recovery runbook has it.
+    let list = json!({"f": "group-list", "key": 1});
+    let listed = ask(&mut old, &codec, list.clone()).await;
+    let answered = listed["value"]["revision"].as_u64().expect("a revision");
+    assert!(answered > revisions[1], "{listed}");
+    stored(&provisioned.voters[0].directory, answered).await;
     drop(daemons.remove(0));
     let backup = dir.join("backup");
     let said = run(
@@ -621,7 +657,7 @@ async fn a_successor_serves_exactly_what_the_backup_held() {
         .find_map(|word| word.strip_prefix("revision="))
         .and_then(|revision| revision.parse().ok())
         .expect("a recovery point");
-    assert!(boundary > revisions[1], "{said}");
+    assert_eq!(boundary, answered, "{said}");
     // And what the others go on to acknowledge isn't.
     let third = &provisioned.voters[2];
     daemons.push(
@@ -658,7 +694,6 @@ async fn a_successor_serves_exactly_what_the_backup_held() {
     let [a, b] = revisions[..] else {
         unreachable!()
     };
-    let list = json!({"f": "group-list", "key": 1});
     let mut last = boundary;
     for voter in 0..3 {
         let mut new = Session::open(&dir.join("successor"), voter, 1, timing())
