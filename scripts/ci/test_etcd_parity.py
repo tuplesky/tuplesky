@@ -54,6 +54,15 @@ def reading(of, ratio=1.0, single=1.0, latency=1.0):
     return runs
 
 
+class Settings(unittest.TestCase):
+    def test_the_summary_names_a_build_or_a_setting_that_is_not_the_default(self):
+        plain = parity.render(facts(), reading(facts()))
+        self.assertNotIn("TupleSky: ", plain)
+        self.assertEqual(parity.render(facts(build="", worker_threads=None), reading(facts())), plain)
+        said = parity.render(facts(build="PGO build", worker_threads=0), reading(facts()))
+        self.assertIn("TupleSky: PGO build, `[runtime] worker_threads = 0`. ", said)
+
+
 class Reading(unittest.TestCase):
     def test_both_benches_reports_read_the_same(self):
         ours = parity.read_bench(bench("contended-transaction", lambda p: p), WINDOW)
