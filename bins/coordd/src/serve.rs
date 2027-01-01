@@ -3474,7 +3474,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     }
                 }
                 taken += 1;
-                if !drains_on(taken, self.flush_due(), began.elapsed()) || self.owes_a_check() {
+                if !self.goes_on(taken, began.elapsed()) {
                     break;
                 }
                 let peer_ready = self.plane.as_ref().is_some_and(|p| p.transport.has_event());
@@ -3490,6 +3490,12 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 };
             }
         }
+    }
+
+    /// Whether a pass that has handled `taken` events over `spent` handles
+    /// another that is ready.
+    fn goes_on(&self, taken: u32, spent: std::time::Duration) -> bool {
+        drains_on(taken, self.flush_due(), spent) && !self.owes_a_check()
     }
 
     /// Whether what an event left has to be looked at before the next one
@@ -12816,9 +12822,24 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                 nothing: Default::default(),
             };
             domain.on_peer_plane(&api, from_two(ProtocolMessage::Sync(sync)));
-            assert!(domain.owes_a_check(), "the pass goes on past a halt");
+            assert!(domain.owes_a_check(), "the halt is not seen");
+            assert!(!domain.goes_on(1, Duration::ZERO), "the pass goes on");
             let _ = domain.turn(&api).await.expect("a turn");
             assert!(domain.cycle_halt.is_some(), "the turn says why");
+        }
+
+        /// A pass ends at an event that makes a flush due, and the flush comes
+        /// before the next event: here for a voter that has owed one for a run of
+        /// events.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_pass_stops_where_a_flush_is_due() {
+            let (leader, _commits, collector) = leader_at_a_full_queue();
+            let mut domain = domain(leader, collector);
+            assert!(voter(&mut domain).owes_flush());
+            domain.since_flush = super::super::FLUSH_EVENTS - 1;
+            assert!(domain.goes_on(1, Duration::ZERO), "no flush is due yet");
+            domain.since_flush += 1;
+            assert!(!domain.goes_on(1, Duration::ZERO), "a flush is due");
         }
 
         /// A segment of history that is damaged stays so, and no later one
