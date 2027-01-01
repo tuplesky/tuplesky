@@ -1271,8 +1271,8 @@ pub struct Established {
 }
 
 /// Most commands one execution group applies before it is lowered
-/// (task-d47). Half the journal group's 64 records, so the protocol's
-/// batches queued with them still fit beside them in one append.
+/// (task-d47). An eighth of the journal group's 256 records, so the
+/// protocol's batches queued with them still fit beside them in one append.
 const GROUP_COMMANDS: usize = 32;
 
 /// Queued batches past which execution lowers what is queued before it
@@ -1281,10 +1281,19 @@ const GROUP_COMMANDS: usize = 32;
 const GROUP_QUEUE_ROOM: usize = 128;
 
 /// Durable records a pipelined store may owe its projection before
-/// execution waits for the materializer (task-d52): four journal groups.
-/// Past it the learner is held, not dropped: the domain thread drains the
-/// commit out, and the next group is planned over what it committed.
-const PIPELINE_RECORDS: usize = 256;
+/// execution waits for the materializer (task-d52). Past it the learner is
+/// held, not dropped: the domain thread waits for the commit out, and the
+/// next group is planned over what it committed.
+///
+/// It bounds memory, and is not meant to bind while the projection keeps
+/// up, because the domain thread serves nobody while it waits. So it is
+/// many commits (`projection_commit_records` is 128): a durable commit on a
+/// slow disk can take a tenth of a second, and a voter journals about three
+/// records a command meanwhile.
+const PIPELINE_RECORDS: usize = 4096;
+
+/// The bytes of those records, for commands with large values.
+const PIPELINE_BYTES: usize = 32 << 20;
 
 impl<P: Persistence> Node<P> {
     /// A node over `machine` and `applier`, publishing to `frontend`.
@@ -2237,6 +2246,7 @@ impl<P: Persistence> Node<P> {
             return;
         }
         self.release_at_execution = on;
+        self.applier.release_at_execution(on);
         self.release_held = if on {
             self.machine().unexecuted()
         } else {
@@ -3480,6 +3490,9 @@ impl<P: Persistence> Node<P> {
                 if self.applier.store().appending() {
                     self.lower_once(next, Lowering::Await)?;
                 }
+                // Executions' records held for the next acceptance's
+                // group are what takes the room.
+                self.applier.store_mut().request_append();
                 self.lower_once(next, Lowering::Journal)?;
             } else {
                 self.lower_once(next, Lowering::Lower)?;
@@ -3584,6 +3597,7 @@ impl<P: Persistence> Node<P> {
             // application batch is never refused as the queue is full.
             if self.grouped && self.applier.store().queued() >= GROUP_QUEUE_ROOM {
                 out.absorb(self.close_group(&mut held, ballot)?);
+                self.applier.store_mut().request_append();
                 out.absorb(self.flush(ballot)?);
             }
             let grouping = self.grouped && self.applier.begin_group();
@@ -3601,6 +3615,7 @@ impl<P: Persistence> Node<P> {
                     // submitted.
                     Err(coord_storage::ApplyError::GroupFull) => {
                         out.absorb(self.close_group(&mut held, ballot)?);
+                        self.applier.store_mut().request_append();
                         out.absorb(self.flush(ballot)?);
                         continue;
                     }
@@ -3649,7 +3664,11 @@ impl<P: Persistence> Node<P> {
             if grouping && (self.release_at_execution || self.by_frame()) {
                 Self::release_executed(&mut effects, &mut out, self.frontend, &self.release_held)?;
             }
-            self.release_held.remove(&command);
+            // A command held to its group's release is one no read may see
+            // before then either.
+            if self.release_held.remove(&command) {
+                self.applier.withhold_group();
+            }
             self.release.applied(&command, std::time::Instant::now());
             self.stamp_learned();
             // At a floor boundary the view is exactly the command's: the
@@ -3732,7 +3751,8 @@ impl<P: Persistence> Node<P> {
     /// store as each command executed. Everything else it led to is held
     /// until the projection has committed through it ([`Node::settle`]). Execution
     /// goes on meanwhile, planning over the groups in flight. Past
-    /// `PIPELINE_RECORDS` owed it waits for them.
+    /// `PIPELINE_RECORDS` or `PIPELINE_BYTES` owed it waits for the commit
+    /// out.
     fn close_group(
         &mut self,
         held: &mut Vec<Effect>,
@@ -3779,10 +3799,28 @@ impl<P: Persistence> Node<P> {
         };
         out.absorb(self.release_through_settled(ballot)?);
         out.absorb(self.release_journaled(ballot)?);
-        if self.applier.store().unmaterialized() > PIPELINE_RECORDS {
-            out.absorb(self.drain(ballot)?);
+        while self.projection_behind() {
+            let applier = &mut self.applier;
+            let (through, taken) =
+                Self::measured(self.recorder.as_deref(), Stage::Materialization, || {
+                    applier.await_commit()
+                })
+                .map_err(Self::group_error)?;
+            out.absorb(self.release_through(through, ballot)?);
+            // The projection refuses its commits. Every group is waited
+            // for, which fails if they do not materialize.
+            if taken == 0 {
+                out.absorb(self.drain(ballot)?);
+                break;
+            }
         }
         Ok(out)
+    }
+
+    /// Whether the projection is owed more than execution goes on over.
+    fn projection_behind(&self) -> bool {
+        let store = self.applier.store();
+        store.unmaterialized() > PIPELINE_RECORDS || store.unmaterialized_bytes() > PIPELINE_BYTES
     }
 
     /// Take back what a pipelined store's materializer has committed and
@@ -3833,12 +3871,15 @@ impl<P: Persistence> Node<P> {
     /// the journal reaches, and a group out is in no frontier until it is
     /// taken back.
     pub fn flush_journaled(&mut self, ballot: &Ballot) -> Result<Outbound, DriveError> {
+        // Executions held for a larger append are queued too.
+        self.applier.store_mut().request_append();
         let mut out = self.flush(ballot)?;
         while self.applier.store().appending() {
             let mut next = Vec::new();
             self.lower_once(&mut next, Lowering::Await)?;
             self.unreleased = true;
             out.absorb(self.carry_out(next, ballot)?);
+            self.applier.store_mut().request_append();
             out.absorb(self.flush(ballot)?);
         }
         if self.applier.pipelined() {

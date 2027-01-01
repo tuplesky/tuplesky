@@ -498,18 +498,26 @@ pub struct JournalConfig {
     #[serde(default = "one_shard")]
     pub shards: u16,
     /// Under [`JOURNAL_REPLAY_PROFILE`], working projection commits at
-    /// most between durable ones. Ignored under the strict profile.
+    /// most between durable ones. Ignored under the strict profile. The
+    /// default leaves the cadence to
+    /// [`JournalConfig::projection_durable_ms`] under any load a voter
+    /// carries.
     #[serde(default = "projection_durable_commits")]
     pub projection_durable_commits: u32,
     /// Under [`JOURNAL_REPLAY_PROFILE`], journal records at most applied
-    /// by working commits between durable ones: what a crash makes the
-    /// next start replay.
+    /// by working commits between durable ones. A crash makes the next
+    /// start replay them, and with them what the projection was still owed:
+    /// 4,096 records or 32 MiB at most. The default is how many records a
+    /// voter journals between checkpoints at the least, which a start may
+    /// have to read anyway.
     #[serde(default = "projection_durable_records")]
     pub projection_durable_records: u32,
     /// Under [`JOURNAL_REPLAY_PROFILE`], milliseconds at most a working
     /// commit waits for a durable one, busy or idle: half way the next
     /// commit is asked to be durable, and a domain that has made none by
-    /// the end is synced by its own loop.
+    /// the end is synced by its own loop. A durable commit writes each page
+    /// changed since the last one once, so a longer interval costs a command
+    /// fewer bytes and device writes, and a start after a crash more replay.
     #[serde(default = "projection_durable_ms")]
     pub projection_durable_ms: u64,
     /// Journal records a projection commit waits for before it goes out
@@ -525,6 +533,21 @@ pub struct JournalConfig {
     /// commit (task-d86), under either profile. Zero holds nothing.
     #[serde(default = "projection_commit_ms")]
     pub projection_commit_ms: u64,
+    /// Milliseconds at most the records of executed commands wait for the
+    /// append of an acceptance, to share its sync, when nothing else is to
+    /// be journaled ([`coord_storage::AppendHold`]). Anything that waits
+    /// for one of them sends it at once. Zero holds nothing: each
+    /// execution's append goes out as soon as the journal is free, and the
+    /// next command's acceptance waits for its sync.
+    #[serde(default = "append_hold_ms")]
+    pub append_hold_ms: u64,
+    /// Bytes of zeroes the journal keeps written past the end of its data,
+    /// inside what it preallocated: an append that lands on them changes
+    /// no block's state, so its sync waits for no commit of the file
+    /// system's own journal. Zero writes none, for a file system that
+    /// never overwrites in place, where they only cost their writes.
+    #[serde(default = "zero_ahead_bytes")]
+    pub zero_ahead_bytes: u32,
 }
 
 impl JournalConfig {
@@ -544,26 +567,48 @@ impl JournalConfig {
             )
         })
     }
+
+    /// How long an append of executions alone is held for a larger one,
+    /// or `None` where [`JournalConfig::append_hold_ms`] is zero.
+    pub fn append_hold(&self) -> Option<coord_storage::AppendHold> {
+        (self.append_hold_ms > 0).then(|| coord_storage::AppendHold {
+            records: APPEND_HOLD_RECORDS,
+            wait: std::time::Duration::from_millis(self.append_hold_ms),
+        })
+    }
 }
 
 fn projection_commit_records() -> u32 {
-    32
+    128
 }
 
 fn projection_commit_ms() -> u64 {
-    5
+    20
+}
+
+/// The records of executions that wait for an acceptance's append, at
+/// most: a journal group's worth goes out by itself.
+const APPEND_HOLD_RECORDS: core::num::NonZeroU32 =
+    core::num::NonZeroU32::new(32).expect("not zero");
+
+fn append_hold_ms() -> u64 {
+    20
+}
+
+fn zero_ahead_bytes() -> u32 {
+    128 * 1024
 }
 
 fn projection_durable_commits() -> u32 {
-    64
+    1024
 }
 
 fn projection_durable_records() -> u32 {
-    4096
+    65_536
 }
 
 fn projection_durable_ms() -> u64 {
-    100
+    2000
 }
 
 fn journal_engine() -> String {

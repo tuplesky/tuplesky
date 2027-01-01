@@ -105,7 +105,7 @@ pub use handoff::{
     published_certificate, read_installs, record_install, record_local_install, select_certificate,
 };
 pub use maintain::{
-    BaselineError, LocalBaseline, Phases, Pinned, Publication, QueuedPointer, Written,
+    BaselineError, ImagePace, LocalBaseline, Phases, Pinned, Publication, QueuedPointer, Written,
     attach_at_baseline, reclaim_local,
 };
 pub use store::{

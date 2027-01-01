@@ -87,15 +87,13 @@ struct World {
 
 impl World {
     fn with_domains(domains: &[DomainId]) -> Self {
-        let mut store = JournaledStore::open(
-            ModelJournal::new(),
-            CLUSTER,
-            REPLICA,
-            inc(),
-            BOOT,
-            JournalLimits::default(),
-        )
-        .unwrap();
+        World::with_limits(domains, JournalLimits::default())
+    }
+
+    fn with_limits(domains: &[DomainId], limits: JournalLimits) -> Self {
+        let mut store =
+            JournaledStore::open(ModelJournal::new(), CLUSTER, REPLICA, inc(), BOOT, limits)
+                .unwrap();
         for domain in domains {
             store.attach(*domain, shard(), ModelEngine::new()).unwrap();
         }
@@ -346,10 +344,33 @@ fn one_synced_group_write_carries_every_queued_batch_of_each_stream() {
     assert_eq!(world.store.frontiers(B).unwrap().durable(), seq(3));
 }
 
+/// While an append is out a domain's queue fills, to its bound at most, and
+/// the next group carries all of it: how many share a sync follows the load.
+#[test]
+fn a_full_queue_goes_in_one_group() {
+    let mut world = World::new();
+    let full = JournalLimits::default().max_queued_per_domain;
+    for n in 0..full {
+        world.protocol(A, ballot(1), promise(1 + n as u64));
+    }
+    let report = world.store.append_pending().unwrap();
+    assert_eq!((report.appends, report.journaled), (1, full));
+    assert_eq!(world.store.queued(A), 0);
+}
+
 #[test]
 fn a_group_takes_what_its_bounds_allow_and_leaves_the_rest_queued() {
-    let mut world = World::new();
-    let limit = GroupLimits::DEFAULT.max_records;
+    let limit = 64;
+    let mut world = World::with_limits(
+        &[A],
+        JournalLimits {
+            group: GroupLimits {
+                max_records: limit,
+                ..GroupLimits::DEFAULT
+            },
+            ..JournalLimits::default()
+        },
+    );
     let barriers: Vec<BarrierId> = (0..limit + 6)
         .map(|n| world.protocol(A, ballot(1), promise(1 + n as u64)))
         .collect();
@@ -385,7 +406,10 @@ fn a_group_takes_what_its_bounds_allow_and_leaves_the_rest_queued() {
 #[test]
 fn a_record_over_the_group_budget_takes_the_bounded_large_record_path_alone() {
     let mut world = World::with_domains(&[A, B]);
-    let big = vec![kv_update(b"big", &vec![0x5a; 400 * 1024])];
+    let big = vec![kv_update(
+        b"big",
+        &vec![0x5a; GroupLimits::DEFAULT.max_bytes],
+    )];
     let large = world.protocol(A, ballot(1), big);
     let small = world.protocol(B, ballot(1), promise(1));
     let report = world.store.append_pending().unwrap();
@@ -580,7 +604,10 @@ fn a_late_old_ballot_completion_updates_bookkeeping_but_never_authorizes_a_new_v
     // Over the ordinary group budget, so it is appended alone and the
     // transition behind it stays queued (task-d47 groups the rest).
     let mut large = promise(7);
-    large.push(kv_update(b"big", &vec![0x5a; 400 * 1024]));
+    large.push(kv_update(
+        b"big",
+        &vec![0x5a; GroupLimits::DEFAULT.max_bytes],
+    ));
     let old = world.protocol(A, ballot(7), large);
     // A second old-ballot transition is queued but not submitted yet.
     let queued = world.protocol(A, ballot(7), promise(7));

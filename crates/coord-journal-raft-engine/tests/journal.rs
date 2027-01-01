@@ -1267,3 +1267,66 @@ fn the_failpoint_hook_sees_every_write_and_sync() {
     );
     assert_eq!(read_all(&journal, streams[0].id).len(), 1);
 }
+
+/// The zeroes ahead of an append go past the data in a file that was opened
+/// again too, whose writer starts at the file's end and not at its beginning.
+/// One that counted from zero would come back from the zeroes to the wrong
+/// place, and write the next group over earlier ones.
+#[test]
+fn a_reopened_file_is_appended_to_past_its_data() {
+    let cases = [
+        (4_096, 700, 1 << 20),
+        (128 << 10, 30_000, 1 << 20),
+        (4_096, 700, 9_000),
+        (1, 100, 1 << 20),
+    ];
+    for (zero_ahead_bytes, size, target_file_size_bytes) in cases {
+        let options = JournalOptions {
+            zero_ahead_bytes,
+            target_file_size_bytes,
+            ..options()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (dir, left) = (root.path().join("journal"), root.path().join("left"));
+        let mut journal = RaftEngineJournal::create(&dir, identity(), &options).unwrap();
+        let mut allocator = StreamAllocator::new();
+        let shard = ShardId::new(0).unwrap();
+        let mapping = allocator.allocate(key(1), shard).unwrap();
+        journal
+            .persist_mapping(allocator.high_water(), &mapping)
+            .unwrap();
+        let mut stream = Stream {
+            id: mapping.stream,
+            origin: origin(1, mapping.stream),
+            seq: LocalJournalSeq::ZERO,
+            digest: GENESIS_PREDECESSOR,
+        };
+        let mut expected = Vec::new();
+        for n in 0..42 {
+            let records = stream.next(vec![transition(n as u8, size + n % 7 * 37)]);
+            expected.extend(records.clone());
+            let group = group(vec![(barrier(n as u64 + 1), stream.id, records)]);
+            journal.append_group(&group).unwrap();
+            if n % 7 < 6 {
+                continue;
+            }
+            if n % 2 == 0 {
+                drop(journal);
+            } else {
+                // As a kill leaves it: nothing cut, the zeroes and all.
+                std::fs::create_dir(&left).unwrap();
+                for file in std::fs::read_dir(&dir).unwrap() {
+                    let file = file.unwrap();
+                    std::fs::copy(file.path(), left.join(file.file_name())).unwrap();
+                }
+                drop(journal);
+                std::fs::remove_dir_all(&dir).unwrap();
+                std::fs::rename(&left, &dir).unwrap();
+            }
+            journal = RaftEngineJournal::open_existing(&dir, identity(), &options).unwrap();
+            let read = read_all(&journal, stream.id);
+            let case = (zero_ahead_bytes, size, target_file_size_bytes);
+            assert!(read == expected, "{case:?} after {n}");
+        }
+    }
+}

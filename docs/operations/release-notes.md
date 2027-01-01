@@ -61,6 +61,100 @@ majority of its voters up (task-d179).
   second time and has executed nothing in between, so the domain elects a
   leader a few seconds later than otherwise.
 
+## After alpha.2: the projection is made durable every 2 s
+
+Under the default profile, `journaled-replay-v1`, a voter's projection
+commits reach the disk together, on a cadence. It was 100 ms and is now 2 s
+(`projection_durable_ms`, with `projection_durable_commits` at 1,024 and
+`projection_durable_records` at 65,536). Each page changed in between is
+written once, so a write costs the device about a third fewer bytes and two
+thirds fewer writes. The larger syncs go to the device in pieces of 256 KiB,
+so that journal syncs get through between them.
+
+- **What to expect.** More throughput and a lower p99 where writes run into
+  the disk's limit of writes or bytes a second, as cloud volumes have. With
+  five voters sharing a disk capped at 19,700 writes a second, 30 writers
+  completed 12% more, with p99 at about 21 ms from 27.
+- **What it costs.** After a crash the voter replays up to 2 s of its journal
+  into the projection, 65,536 records and what the projection was behind at
+  most: about 40 ms for 1,800 records. No acknowledged write depends on the
+  projection. Memory does not change, and the projection's file is 5 to 12%
+  larger.
+- **Going back.** `projection_durable_ms = 100`,
+  `projection_durable_commits = 64` and `projection_durable_records = 4096`
+  in `[journal]`. A configuration that names them keeps its values, and
+  `journaled-strict-v1` ignores all three.
+
+## After alpha.2: one journal sync a write at low load
+
+A voter journals each write twice, once when it accepts it and once when it
+has executed it. At low load each had a sync of its own, so the next write
+waited for two, and a read after a write for one. The execution's record now
+waits for the next write's and shares its sync, and a read no longer waits
+for it.
+
+- **What to expect.** On a disk whose sync takes 5 ms, one caller's writes
+  took 6.3 ms at the median, from 11.3, and its reads after writes 0.5 ms,
+  from 5.1. Loads that keep the journal busy already shared syncs, and
+  change little.
+- **When.** Once the domain has activated `release-at-execution`. Until then
+  a result waits for the execution's record, and nothing is held.
+- **What a stopped voter's own store can lack.** The last 20 ms of writes it
+  answered, where that was the time of one sync before. The cluster loses
+  nothing by it: a voter that restarts gets them from the quorum. A backup
+  taken from the stopped store does. The disaster recovery runbook now says
+  what to ask the voter before you stop it.
+- **Turning the hold off.** `append_hold_ms = 0` in `[journal]`. The default,
+  20, is the longest a record waits when no write comes and nothing asks for
+  it. A read is answered without waiting for the record either way.
+- **Going back to an earlier build:** take `append_hold_ms` and the next
+  entry's `zero_ahead_bytes` out of the configuration first. That build
+  refuses a setting it doesn't know.
+
+## After alpha.2: a journal sync that costs one device write
+
+A journal file's blocks were allocated and never written until an append
+reached them, and the first write to a block makes ext4 or XFS commit a
+change of its own before the sync returns. The journal now writes 128 KiB of
+zeroes ahead of its data, so an append overwrites blocks that are already
+written.
+
+- **What to expect.** On ext4, a small append's sync took about one device
+  write, from 1.5, and a 30 KB append's one, from 2.4. With a disk whose sync
+  takes 5 ms, 30 mixed callers completed 9 to 14% more, with p99 at about 15
+  ms from 18. On fast disks, one caller completed about 9% more.
+- **What it costs.** Up to about 1.6 times the bytes written to the journal's
+  device. `write_bytes` in `/proc/<pid>/io` can grow by much more than that:
+  the kernel counts a whole large page each time an append touches one. The
+  device's own counters show what is written.
+- **Turning it off.** `zero_ahead_bytes = 0` in `[journal]`, for a file
+  system that never overwrites in place, such as btrfs or ZFS.
+
+## After alpha.2: more writes share a journal sync under load
+
+One journal sync carries up to 256 records or 1 MiB, from 64 and 256 KiB.
+A leader journals about three records a write, so 64 held about 21 writes.
+
+- **What to expect.** With a disk whose sync takes 5 ms, writes only at 120
+  callers completed 5 to 14% more. Other loads, and faster disks, change
+  little: their syncs were not full.
+- **No setting brings the old bounds back.** Nor is there one for how many
+  commits may wait for the projection, for the pieces that its syncs are
+  written in, or for the pace at which a checkpoint is written.
+
+## After alpha.2: larger projection commits
+
+A projection commit now waits for 128 records or 20 ms, or less when
+something that reads the projection asks. It was 32 and 5.
+
+- **What to expect.** Less CPU a write under load: 10% less with writes only
+  at 120 callers. Latency and memory stay as they were.
+- **What can be up to 20 ms behind** the journal, from 5: a catch-up page
+  served, a retained result read by a retry, a watch's replay. Reads and open
+  watches ask for what they need, as before.
+- **The old hold:** `projection_commit_records = 32` and
+  `projection_commit_ms = 5` in `[journal]`.
+
 ## After alpha.2: a connection attempt no longer goes unanswered now and then
 
 With a few hundred connections open, one attempt in several thousand got no
