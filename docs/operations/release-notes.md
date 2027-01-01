@@ -16,7 +16,8 @@ LAN none of them was felt.
   frame ballot the follower had no use for it, and was sent the log again
   from there: with 16 KiB values, two and a half times as much as the log
   has. Frames now go out in order, and a lost packet's data is sent again
-  before what follows it.
+  before what follows it. One can still come a moment before the frame it
+  follows, and the follower keeps it until then.
 - **Requests from a region.** A node had 64 writes at a time on their way
   to a leader elsewhere, and as many results on their way back: some 300 a
   second at 100 ms. Both are 512 now. A client's connection still has 64
