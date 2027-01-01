@@ -253,14 +253,15 @@ class Etcd:
         ports = free_ports(2 * a.voters)
         self.clients = [f"https://127.0.0.1:{p}" for p in ports[: a.voters]]
         peers = [f"https://127.0.0.1:{p}" for p in ports[a.voters :]]
-        cluster = ",".join(f"n{i}={u}" for i, u in enumerate(peers))
+        # Numbered from 1, as the servers' disks are (`one`).
+        cluster = ",".join(f"n{i}={u}" for i, u in enumerate(peers, 1))
         env = dict(os.environ, **{k: v for k, v in self.settings.items() if k.isupper()})
-        for i in range(a.voters):
+        for i, (client, peer) in enumerate(zip(self.clients, peers), 1):
             tls = [f"--{p}{k}={state}/{v}" for p in ("", "peer-") for k, v in
                    (("cert-file", "member.pem"), ("key-file", "member.key"), ("trusted-ca-file", "ca.pem"))]
             argv = [str(self.bins / "etcd"), f"--name=n{i}", f"--data-dir={state}/n{i}",
-                    f"--listen-client-urls={self.clients[i]}", f"--advertise-client-urls={self.clients[i]}",
-                    f"--listen-peer-urls={peers[i]}", f"--initial-advertise-peer-urls={peers[i]}",
+                    f"--listen-client-urls={client}", f"--advertise-client-urls={client}",
+                    f"--listen-peer-urls={peer}", f"--initial-advertise-peer-urls={peer}",
                     f"--initial-cluster={cluster}", "--initial-cluster-state=new", "--client-cert-auth",
                     "--peer-client-cert-auth", "--log-level=error", *tls]
             self.members.append(subprocess.Popen(pinned(a.server_cpus, argv), env=env, stderr=subprocess.STDOUT,
@@ -333,6 +334,9 @@ def one(a, round_, name, side, run_dir, state):
         mem = [memory(p) for p in pids]
         if client.returncode:
             raise NoReading(f"the client failed: {(run_dir / 'client.log').read_text()[-2000:].strip()}")
+        for i in range(1, a.voters + 1) if a.disks else ():
+            if not any((a.disks / str(i) / "store").iterdir()):
+                raise NoReading(f"server {i} kept nothing on its disk")
     finally:
         # The last metrics line is printed after the load.
         time.sleep(1.2 if isinstance(side, TupleSky) else 0)
@@ -368,13 +372,17 @@ def one(a, round_, name, side, run_dir, state):
     return reading
 
 
+NONE = "–"
+
+
 def paired(readings, name, reference, value):
-    """`value` against the reference's of the same round: mean and range."""
+    """`value` against the reference's of the same round: mean and range. A
+    round whose reference did nothing has no ratio."""
     of = {r["round"]: value(r) for r in readings if r["side"] == reference}
-    ratios = [value(r) / of[r["round"]] for r in readings if r["side"] == name and r["round"] in of]
-    if not ratios or name == reference:
+    ratios = [value(r) / of[r["round"]] for r in readings if r["side"] == name and of.get(r["round"])]
+    if name == reference:
         return ""
-    return f"{statistics.mean(ratios):.2f}x ({min(ratios):.2f}–{max(ratios):.2f})"
+    return f"{statistics.mean(ratios):.2f}x ({min(ratios):.2f}–{max(ratios):.2f})" if ratios else NONE
 
 
 def table(readings, order, reference):
@@ -392,7 +400,9 @@ def table(readings, order, reference):
         rate = mean(rows, lambda r: r["ops_per_s"])
         cells = [name, f"{rate:,.0f}", paired(readings, name, reference, lambda r: r["ops_per_s"])]
         for k in kinds:
-            cells.append(" / ".join(f"{mean(rows, lambda r: r['latency_ms'][k][q]):.1f}" for q in ("p50", "p99")))
+            # A client reports no kind of operation that it never completed.
+            having = [r["latency_ms"][k] for r in rows if k in r["latency_ms"]]
+            cells.append(" / ".join(f"{mean(having, lambda of: of[q]):.1f}" for q in ("p50", "p99")) if having else NONE)
         cells += [f"{mean(rows, lambda r: r['server_us_per_op']):.0f}", f"{mean(rows, lambda r: r['client_us_per_op']):.0f}",
                   " / ".join(f"{mean(rows, lambda r: r['memory_mib'][m]):.0f}" for m in ("rss", "hwm", "pss")),
                   str(sum(r["not_completed"] for r in rows))]
