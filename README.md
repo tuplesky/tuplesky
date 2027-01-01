@@ -21,7 +21,8 @@ and how to read one of its runs, and
 [Jepsen tests](docs/operations/jepsen.md) for the native client a Jepsen test
 drives and what it has found.
 What changes for an operator from one build to the next is in the
-[release notes](docs/operations/release-notes.md).
+[release notes](docs/operations/release-notes.md), and what a release ships in
+[releases](docs/operations/releases.md).
 
 ```text
 cargo xtask check-tools --install   # pinned cargo-deny, cargo-nextest, mermaid-cli
