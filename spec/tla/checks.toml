@@ -2503,3 +2503,106 @@ config = "bounds/start-three-commands.cfg"
 parallel = true
 minutes = 90
 expect = "holds"
+
+# One client's sequence window, spec/tla/ClientWindow.tla. The first five
+# run the rules that shut a client out for good, in the order in which the
+# code had them; `client-renew` and `client-renew-reads` run today's.
+
+[[check]]
+name = "client-no-ack"
+set = "pr"
+tool = "tlc"
+module = "ClientWindow"
+config = "bounds/client-no-ack.cfg"
+parallel = false
+minutes = 5
+seconds = 2
+expect = "violates:CanWrite"
+
+[[check]]
+name = "client-burst"
+set = "pr"
+tool = "tlc"
+module = "ClientWindow"
+config = "bounds/client-burst.cfg"
+parallel = false
+minutes = 5
+seconds = 2
+expect = "violates:CanWrite"
+
+[[check]]
+name = "client-reads"
+set = "pr"
+tool = "tlc"
+module = "ClientWindow"
+config = "bounds/client-reads.cfg"
+parallel = false
+minutes = 5
+seconds = 2
+expect = "violates:CanWrite"
+
+[[check]]
+name = "client-giveup"
+set = "pr"
+tool = "tlc"
+module = "ClientWindow"
+config = "bounds/client-giveup.cfg"
+parallel = false
+minutes = 5
+seconds = 2
+expect = "violates:CanWrite"
+
+[[check]]
+name = "client-slow"
+set = "pr"
+tool = "tlc"
+module = "ClientWindow"
+config = "bounds/client-slow.cfg"
+parallel = false
+minutes = 5
+seconds = 2
+expect = "violates:CanWrite"
+
+[[check]]
+name = "client-renew"
+set = "pr"
+tool = "tlc"
+module = "ClientWindow"
+config = "bounds/client-renew.cfg"
+parallel = true
+minutes = 5
+seconds = 15
+expect = "holds"
+
+[[check]]
+name = "client-renew-reads"
+set = "pr"
+tool = "tlc"
+module = "ClientWindow"
+config = "bounds/client-renew-reads.cfg"
+parallel = true
+minutes = 5
+seconds = 10
+expect = "holds"
+
+[[check]]
+name = "client-renewed"
+set = "pr"
+tool = "tlc"
+module = "ClientWindow"
+config = "bounds/client-renewed.cfg"
+parallel = false
+minutes = 5
+seconds = 2
+expect = "violates:OneInstance"
+
+[[check]]
+name = "client-refused"
+set = "pr"
+tool = "tlc"
+module = "ClientWindow"
+config = "bounds/client-refused.cfg"
+parallel = true
+minutes = 5
+seconds = 30
+expect = "holds"
