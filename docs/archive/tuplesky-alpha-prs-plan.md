@@ -2883,7 +2883,7 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 **Prerequisites:** task-31.  
 **Design:** [Section 11.3](../design/tuplesky-design.md#s11-3) (amended).
 
-**Why.** The full run for TIP-0003 F6 failed once in the kill test: a pair of voters didn't answer a read. Repeated on many runners, the test failed in about one run in 500, each time with a link that carried one way. Both voters of a pair dial, and the connection that loses leaves the link while the one that stays enters it. The newcomer looked the link up, the loser then forgot it as idle, and the newcomer was put into a link that was no longer in the table. That voter read what came in and could send nothing back (`NotConnected`). The other voter still had the connection, so it closed every redial. Where the two were all that was left of three, no leader was elected.
+**Why.** The full run for TIP-0003 F6 failed once in the kill test: two voters didn't answer a read. Repeated on the fork's runners, the test stalled like that once more, and the logs showed a link that carried one way. Both voters of a pair dial, and the connection that loses leaves the link while the one that stays enters it. The newcomer looked the link up, the loser then forgot it as idle, and the newcomer was put into a link that was no longer in the table. That voter read what came in and could send nothing back (`NotConnected`). The other voter still had the connection, so it closed every redial. Where the two were all that was left of three, no leader was elected.
 
 **Implement.** A connection is put into its link, and an idle link is forgotten, with the table locked. The table is a type of its own that allows nothing else.
 
