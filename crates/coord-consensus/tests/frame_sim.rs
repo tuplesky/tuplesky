@@ -1843,9 +1843,9 @@ fn a_crash_after_each_write() {
     };
     for n in [3, 5] {
         let (mut runs, mut led, mut staged) = (0, 0, 0);
-        // The last two have small limits, and voters that lack much of a Sync. Where
-        // the followers count votes, only 14 has such voters among five.
-        for seed in [1, 3, 8, 14] {
+        // The last two have small limits, and voters that lack much of a Sync, whoever
+        // counts the votes.
+        for seed in [1, 3, 32, 38] {
             for voter in 0..n {
                 for heard in [false, true] {
                     // Until a run ends before the voter has written so much.
