@@ -39,7 +39,7 @@ use proof::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
-broadcast use laws;
+broadcast use {laws, crate::commands::proof::lemma_agrees};
 
 } // verus!
 /// Which learning predicates a replica applies (design Section 18.3:
@@ -250,10 +250,25 @@ impl Learner {
 /// What the learner commits.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Learner {
+    /// Whether the votes counted for `command` decide it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires are_sets(votes@),
+        ensures r == (learned_as(self@.mode, votes@, *command) is Some),
+    ))]
+    pub(crate) fn has_learned(&self, votes: &CommandMap<VoteSet>, command: &CommandId) -> bool {
+        match votes.get(command) {
+            Some(set) => learned_in_mode(self.mode, set).is_some(),
+            None => false,
+        }
+    }
+
     /// Commit every accepted command whose learning predicate holds and
     /// whose dependencies are committed; repeat while progress is made.
     /// Returns the commands committed. Fast and slow learning yield the
     /// same dependencies (the leader's); only the evidence differs.
+    ///
+    /// Looks at the commands of `among` only, or at every accepted one:
+    /// see [`Learner::commit_learned_where`].
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
@@ -267,19 +282,21 @@ impl Learner {
             notes_fast(old(self)@, votes@, r@, final(self)@.fast),
             forall|i: int| 0 <= i < r@.len()
                 ==> learned_as(old(self)@.mode, votes@, #[trigger] r@[i]) is Some,
-            forall|c: CommandId| #[trigger] final(table)@.committable(c)
+            forall|c: CommandId| #[trigger] final(table)@.committable(c) && looked_at(among, c)
                 ==> learned_as(old(self)@.mode, votes@, c) is None,
     ))]
     pub(crate) fn commit_learned(
         &mut self,
         table: &mut CommandTable,
         votes: &CommandMap<VoteSet>,
+        among: Option<&[CommandId]>,
     ) -> Vec<CommandId> {
         self.commit_learned_where(
             table,
             votes,
             #[cfg_attr(verus_keep_ghost, verus_spec(r: bool => ensures r))]
             |_c: &CommandId| true,
+            among,
         )
     }
 
@@ -289,6 +306,13 @@ impl Learner {
     /// proposal (task-d89): a follower's acknowledgement can arrive
     /// before it, and a fast quorum counted over a volatile proposal is
     /// one a restarted leader's report would deny.
+    ///
+    /// A caller that knows which accepted commands are learned and wait
+    /// only on a dependency passes them as `among`, and the pass costs
+    /// those rather than all that is in flight. What it commits is
+    /// checked the same either way, each command's evidence and its
+    /// dependencies, so a list that misses one leaves that one for a pass
+    /// over every command (`None`) and commits nothing it should not.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             old(self).inv(),
@@ -304,7 +328,7 @@ impl Learner {
             forall|i: int| 0 <= i < r@.len()
                 ==> eligible.ensures((&#[trigger] r@[i],), true)
                     && learned_as(old(self)@.mode, votes@, r@[i]) is Some,
-            forall|c: CommandId| #[trigger] final(table)@.committable(c)
+            forall|c: CommandId| #[trigger] final(table)@.committable(c) && looked_at(among, c)
                 ==> eligible.ensures((&c,), false)
                     || learned_as(old(self)@.mode, votes@, c) is None,
     ))]
@@ -313,11 +337,26 @@ impl Learner {
         table: &mut CommandTable,
         votes: &CommandMap<VoteSet>,
         eligible: E,
+        among: Option<&[CommandId]>,
     ) -> Vec<CommandId> {
         let mut committed: Vec<CommandId> = Vec::new();
+        // The commands at ACCEPT, not every vote set held: executed ones
+        // keep theirs until the history sweep, and a pass over them costs
+        // the history rather than the change (task-d46). Taken once: a
+        // commit takes a command out of ACCEPT and brings none in.
+        let every: Vec<CommandId>;
+        let candidates: &[CommandId] = match among {
+            Some(listed) => listed,
+            None => {
+                every = table.in_accept();
+                every.as_slice()
+            }
+        };
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(commits_all(table@, table@, committed@));
+            assert forall|c: CommandId| accepted(table@).contains(c) && looked_at(among, c)
+                implies #[trigger] candidates@.contains(c) by {}
         }
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
@@ -332,15 +371,11 @@ impl Learner {
                 forall|i: int| 0 <= i < committed@.len()
                     ==> eligible.ensures((&#[trigger] committed@[i],), true)
                         && learned_as(old(self)@.mode, votes@, committed@[i]) is Some,
+                forall|c: CommandId| accepted(table@).contains(c) && looked_at(among, c)
+                    ==> #[trigger] candidates@.contains(c),
             decreases accepted(table@).len(),
         ))]
         loop {
-            // The commands at ACCEPT, not every vote set held: executed
-            // ones keep theirs until the history sweep, and a pass over
-            // them costs the history rather than the change (task-d46).
-            // The same commands as filtering the vote sets by phase, in
-            // the same order.
-            let candidates = table.in_accept();
             #[cfg(verus_keep_ghost)]
             proof_decl! {
                 let ghost began = table@;
@@ -360,6 +395,7 @@ impl Learner {
                     forall|i: int| 0 <= i < committed@.len()
                         ==> eligible.ensures((&#[trigger] committed@[i],), true)
                             && learned_as(old(self)@.mode, votes@, committed@[i]) is Some,
+                    accepted(table@).subset_of(accepted(began)),
                     progressed ==> accepted(table@).len() < accepted(began).len(),
                     !progressed ==> table@ == began,
                     !progressed ==> forall|i: int| 0 <= i < iter.index()
@@ -367,7 +403,7 @@ impl Learner {
                             || eligible.ensures((&candidates@[i],), false)
                             || learned_as(old(self)@.mode, votes@, candidates@[i]) is None,
             ))]
-            for candidate in &candidates {
+            for candidate in candidates {
                 if !eligible(candidate) {
                     continue;
                 }
@@ -379,6 +415,11 @@ impl Learner {
                     Some(by) => by,
                     None => continue,
                 };
+                // A listed command may have left ACCEPT since: committed
+                // in this pass, or by a frontier or a Sync.
+                if !matches!(table.phase_of(candidate), Some(Phase::Accept)) {
+                    continue;
+                }
                 #[cfg(verus_keep_ghost)]
                 proof_decl! {
                     let ghost before = table@;
@@ -405,9 +446,11 @@ impl Learner {
             if !progressed {
                 #[cfg(verus_keep_ghost)]
                 proof! {
-                    assert forall|c: CommandId| #[trigger] table@.committable(c) implies
+                    assert forall|c: CommandId| #[trigger] table@.committable(c)
+                        && looked_at(among, c) implies
                         eligible.ensures((&c,), false)
                             || learned_as(old(self)@.mode, votes@, c) is None by {
+                        assert(accepted(table@).contains(c));
                         assert(candidates@.contains(c));
                     }
                 }

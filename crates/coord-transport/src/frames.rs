@@ -156,6 +156,8 @@ async fn ended(recv: &mut RecvStream) -> Result<(), FrameError> {
 pub(crate) struct FrameStream<'a> {
     recv: RecvStream,
     reader: FrameReader,
+    /// What one read is taken into: as long as the longest so far asked
+    /// for. Most frames are a few hundred bytes, on a stream of their own.
     buf: Vec<u8>,
     arrivals: &'a Arrivals,
     budget: Option<(&'a Budget, Lane)>,
@@ -171,7 +173,7 @@ impl<'a> FrameStream<'a> {
         FrameStream {
             recv,
             reader: FrameReader::new(),
-            buf: vec![0u8; CHUNK],
+            buf: Vec::new(),
             arrivals,
             budget,
         }
@@ -292,6 +294,9 @@ impl<'a> FrameStream<'a> {
     /// false at the stream's end.
     async fn fill(&mut self, len: usize) -> Result<bool, FrameError> {
         let want = (len - self.reader.pending()).clamp(1, CHUNK);
+        if self.buf.len() < want {
+            self.buf.resize(want, 0);
+        }
         let buf = &mut self.buf[..want];
         match self.arrivals.read(&mut self.recv, buf).await {
             Ok(0) => Ok(false),

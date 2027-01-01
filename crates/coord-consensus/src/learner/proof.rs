@@ -99,6 +99,14 @@ pub open spec fn learned_as(mode: LearningMode, votes: Votes, c: CommandId) -> O
     }
 }
 
+/// A pass looked at `c`: it was listed, or every accepted command was.
+pub open spec fn looked_at(among: Option<&[CommandId]>, c: CommandId) -> bool {
+    match among {
+        Some(listed) => listed@.contains(c),
+        None => true,
+    }
+}
+
 /// `fast` is what it was, with those of `committed` that the fast predicate
 /// learned.
 pub open spec fn notes_fast(
@@ -128,6 +136,7 @@ pub(in crate::learner) proof fn lemma_commits_one_more(
     ensures
         commits_all(first, after, gone.push(c)),
         accepted(after).len() < accepted(before).len(),
+        accepted(after).subset_of(accepted(before)),
 {
     let more = gone.push(c);
     assert(more.drop_last() =~= gone);
