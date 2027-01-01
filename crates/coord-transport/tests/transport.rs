@@ -1731,6 +1731,70 @@ async fn both_ends_may_dial_and_the_pair_still_holds_one_link() {
     }
 }
 
+/// The same, over and over on a busy machine: whatever order the tasks of an
+/// endpoint run in, the connection that stays is the one each end sends on.
+///
+/// The end whose dial loses takes the other's connection in and puts its own
+/// away at the same time. A link that was looked up by the one and then
+/// forgotten as idle by the other held a connection that was read and that
+/// nothing could send on, while the far end kept it and refused every redial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_link_taken_while_the_losing_dial_leaves_it_is_sent_on() {
+    let rounds: usize = std::env::var("DIAL_ROUNDS")
+        .map_or(Ok(20), |n| n.parse())
+        .unwrap();
+    let f = Arc::new(fixture(&[PeerRole::Voter, PeerRole::Voter]));
+    let mut pairs = tokio::task::JoinSet::new();
+    for pair in 0..16 {
+        let f = f.clone();
+        pairs.spawn(async move {
+            for round in 0..rounds {
+                let (mut a, mut b) = (bind(&f, 0), bind(&f, 1));
+                let dial = async |from: &Transport, to: &Transport, to_id: &TestIdentity| {
+                    let addr = to.local_addr().unwrap();
+                    let (role, lane) = (PeerRole::Voter, Lane::Control);
+                    let _ = from
+                        .connect(
+                            addr,
+                            &to_id.name,
+                            role,
+                            Some(inc(1)),
+                            lane,
+                            to_id.expected(),
+                        )
+                        .await;
+                };
+                tokio::join!(dial(&a, &b, &f.ids[1]), dial(&b, &a, &f.ids[0]));
+                let until = tokio::time::Instant::now() + Duration::from_secs(2);
+                let linked = |a: &Transport, b: &Transport| {
+                    (
+                        a.linked(r(1), inc(1), Lane::Control),
+                        b.linked(r(0), inc(1), Lane::Control),
+                    )
+                };
+                // Both, and still so once the losing dial has gone.
+                let mut steady = 0;
+                while steady < 10 && tokio::time::Instant::now() < until {
+                    let quiet = Duration::from_millis(5);
+                    let _ = timeout(quiet, a.next_event()).await;
+                    let _ = timeout(quiet, b.next_event()).await;
+                    steady = match linked(&a, &b) {
+                        (true, true) => steady + 1,
+                        _ => 0,
+                    };
+                }
+                assert_eq!(linked(&a, &b), (true, true), "pair {pair}, round {round}");
+                // Their sockets go with them.
+                let soon = Duration::from_millis(200);
+                tokio::join!(a.shutdown(soon), b.shutdown(soon));
+            }
+        });
+    }
+    while let Some(pair) = pairs.join_next().await {
+        pair.unwrap();
+    }
+}
+
 /// A listener that serves one plane offers that plane's ALPN and no
 /// other.
 ///

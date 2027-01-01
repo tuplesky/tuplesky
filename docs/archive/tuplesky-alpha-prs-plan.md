@@ -2877,6 +2877,20 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** Benchmarks, a workflow and documentation. No change to what a voter runs.
 
+<a id="task-d204"></a>
+### task-d204: Never forget a link that a connection is entering
+
+**Prerequisites:** task-31.  
+**Design:** [Section 11.3](../design/tuplesky-design.md#s11-3) (amended).
+
+**Why.** The full run for TIP-0003 F6 failed once in the kill test: two voters didn't answer a read. Repeated on the fork's runners, the test stalled like that once more, and the logs showed a link that carried one way. Both voters of a pair dial, and the connection that loses leaves the link while the one that stays enters it. The newcomer looked the link up, the loser then forgot it as idle, and the newcomer was put into a link that was no longer in the table. That voter read what came in and could send nothing back (`NotConnected`). The other voter still had the connection, so it closed every redial. Where the two were all that was left of three, no leader was elected.
+
+**Implement.** A connection is put into its link, and an idle link is forgotten, with the table locked. The table is a type of its own that allows nothing else.
+
+**Acceptance:** A test of the table in which a link is left while it is entered, and one on real endpoints in which two voters dial each other at once, again and again. The first fails every time with the old order, the second after some 5,000 dials.
+
+**Review boundary:** The transport's link table. No change to a message, to which of two connections stays or to what decides a command.
+
 <a id="task-d178"></a>
 ### task-d178: Write a carried row as the Sync marker in flight leaves it
 
