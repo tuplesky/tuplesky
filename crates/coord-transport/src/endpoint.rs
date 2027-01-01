@@ -1658,7 +1658,7 @@ pub struct Transport {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
     events: [mpsc::Receiver<Emitted>; 4],
-    lane_transport: [Arc<quinn::TransportConfig>; 4],
+    dials: lane::DialConfigs,
     socket_buffers: crate::udp::SocketBuffers,
 }
 
@@ -1675,7 +1675,7 @@ pub struct Transport {
 pub struct Dialer {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
-    lane_transport: [Arc<quinn::TransportConfig>; 4],
+    dials: lane::DialConfigs,
 }
 
 impl Dialer {
@@ -1702,7 +1702,7 @@ impl Dialer {
             return Err(TransportError::CredentialExpired);
         }
         let mut config = quinn::ClientConfig::new(tls);
-        config.transport_config(self.lane_transport[lane.index()].clone());
+        config.transport_config(self.dials.get(lane, local_role));
         let connecting = self
             .endpoint
             .connect_with(config, addr, server_name)
@@ -2003,17 +2003,7 @@ impl Transport {
             &local.key,
             &limits,
         )?;
-        // Whoever this endpoint dials serves: it is no client.
-        let lane_config = |i: usize| {
-            let floor = lane::window_floor(Lane::ALL[i], PeerRole::Voter, &limits);
-            lane::transport_config(&limits.lanes[i], &limits, floor).map_err(TransportError::Tls)
-        };
-        let lane_transport: [Arc<quinn::TransportConfig>; 4] = [
-            lane_config(0)?,
-            lane_config(1)?,
-            lane_config(2)?,
-            lane_config(3)?,
-        ];
+        let dials = lane::DialConfigs::new(&limits).map_err(TransportError::Tls)?;
 
         // Which principal this endpoint dials as. The peer plane is
         // always the node itself; an API-class dial may be somebody
@@ -2058,7 +2048,7 @@ impl Transport {
         // A fallback only: every dial here names its configuration
         // (`Dialer::connect`), so a renewal need not replace this one.
         let mut default_client = quinn::ClientConfig::new(client_tls[1].clone());
-        default_client.transport_config(lane_transport[Lane::Control.index()].clone());
+        default_client.transport_config(dials.get(Lane::Control, PeerRole::Voter));
         endpoint.set_default_client_config(default_client);
 
         let depth = limits.event_queue.max(1);
@@ -2112,7 +2102,7 @@ impl Transport {
             endpoint,
             shared,
             events: [rx0, rx1, rx2, rx3],
-            lane_transport,
+            dials,
             socket_buffers,
         })
     }
@@ -2338,7 +2328,7 @@ impl Transport {
         Dialer {
             endpoint: self.endpoint.clone(),
             shared: self.shared.clone(),
-            lane_transport: self.lane_transport.clone(),
+            dials: self.dials.clone(),
         }
     }
 

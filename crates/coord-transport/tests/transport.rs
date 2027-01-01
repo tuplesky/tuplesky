@@ -287,10 +287,16 @@ async fn voters_negotiate_roles_and_exchange_frames_with_bound_provenance() {
 
 /// A node keeps the window of its links to the other nodes above
 /// [`coord_transport::WINDOW_FLOOR`], on the lanes that carry the protocol:
-/// whoever dialed, since an accepted connection gets it with its `Hello`.
+/// whoever dialed, since an accepted connection gets it with its `Hello`. A
+/// client's link has it at neither end.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_nodes_links_have_the_window_floor_at_both_ends() {
-    let f = fixture(&[PeerRole::Voter, PeerRole::Voter, PeerRole::Frontend]);
+    let f = fixture(&[
+        PeerRole::Voter,
+        PeerRole::Voter,
+        PeerRole::Frontend,
+        PeerRole::Client,
+    ]);
     let node = || Limits {
         window_floor: coord_transport::WINDOW_FLOOR,
         ..limits()
@@ -304,19 +310,24 @@ async fn a_nodes_links_have_the_window_floor_at_both_ends() {
         drained(&mut a).await;
         drained(&mut b).await;
     }
-    frontend
-        .connect(
-            a.local_addr().unwrap(),
-            &f.ids[0].name,
-            PeerRole::Frontend,
-            None,
-            Lane::Unary,
-            f.ids[0].expected(),
-        )
-        .await
-        .expect("the collector connected");
-    drained(&mut a).await;
-    let readings = [a.path_readings(), b.path_readings()].concat();
+    // A client has none at its own end either, whatever limits it was given.
+    let client = bind_with(&f, 3, node());
+    for (caller, role) in [(&frontend, PeerRole::Frontend), (&client, PeerRole::Client)] {
+        caller
+            .connect(
+                a.local_addr().unwrap(),
+                &f.ids[0].name,
+                role,
+                None,
+                Lane::Unary,
+                f.ids[0].expected(),
+            )
+            .await
+            .expect("the caller connected");
+        drained(&mut a).await;
+    }
+    let of = [&a, &b, &frontend, &client].map(Transport::path_readings);
+    let readings = of.concat();
     let mut seen: Vec<_> = readings
         .iter()
         .map(|p| (p.lane, p.accepted, p.cwnd >= coord_transport::WINDOW_FLOOR))
@@ -327,6 +338,8 @@ async fn a_nodes_links_have_the_window_floor_at_both_ends() {
         [
             (Lane::Control, false, true),
             (Lane::Control, true, true),
+            (Lane::Unary, false, false), // The client's own end.
+            (Lane::Unary, false, true),
             (Lane::Unary, true, true),
             (Lane::Bulk, false, false),
             (Lane::Bulk, true, false),
