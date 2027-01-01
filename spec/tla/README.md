@@ -1271,7 +1271,8 @@ gets further ahead than one admission can make up for is refused for good.
 **What it checks:** `CanWrite`. Once everything in flight has executed or is lost, one
 of the client's next writes is admitted. It is an invariant, not a temporal property:
 every state leads to one with nothing in flight, and from there the client's writes
-are the only steps. `NothingLost` says that the domain never retires a request that
+are the only steps. The invariant follows them one by one, and after a refusal the client
+goes on as the model's own step has it (`Heard`). `NothingLost` says that the domain never retires a request that
 the client may still present again.
 
 **What it leaves out:** consensus, other clients, retries of one request, and the
@@ -1290,9 +1291,11 @@ These rules shut a client out. The code had each of them in turn:
 | `client-slow` | The same. | One request is slow, and the others go on. No outage is needed. |
 
 With today's rules a client that is refused goes on as a new client instance, whose
-floor starts at zero. `client-renew` (requests given up) and `client-renew-reads`
-(three at once, with reads) hold, and `client-renewed` is the witness that a client does
-renew. `client-refused` holds too, with another rule in its place: that a refused
-request's acknowledgement moves the floor as well. The code doesn't have that one. It
-changes what every voter computes, so a running domain could only go over to it with
-all its voters at once.
+floor starts at zero. `client-renew` (requests given up) and `client-renew-reads` (three
+at once, with reads) hold, and `client-renewed` is the witness that a client does renew.
+`client-renew-keepseq` shows that `CanWrite` can fail here as well: its new instance
+goes on with the old one's sequence, which is past its window from the start, so it is
+refused again and again. `client-refused` holds too, with another rule in its place:
+that a refused request's acknowledgement moves the floor as well. The code doesn't have
+that one. It changes what every voter computes, so a running domain could only go over
+to it with all its voters at once.

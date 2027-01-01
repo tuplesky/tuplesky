@@ -2905,8 +2905,8 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** The transport's link table. No change to a message, to which of two connections stays or to what decides a command.
 
-<a id="task-d205"></a>
-### task-d205: An API server's edge comes back after its window refuses it
+<a id="task-d206"></a>
+### task-d206: An API server's edge comes back after its window refuses it
 
 **Prerequisites:** task-12, task-46.  
 **Design:** [Section 6.5](../design/tuplesky-design.md#s6-5) (amended).
@@ -2915,7 +2915,7 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Implement.** At the first such refusal the edge goes on under a new client instance and issues the refused operation once more. A call takes its sequence once it has a place to send the request from. Voters don't change: a refusal that moved the floor would have a voter with the change and one without compute different state.
 
-**Acceptance:** Backend tests of an outage, of a slow request and of a queue of two windows, each of which fails without the change. A test in `coord-storage` of the boundary with the real limits. A model of one client and its window, in which the client can write again once everything in flight has executed or is lost. It fails with the earlier rules and holds with the new ones.
+**Acceptance:** Backend tests of an outage, of a slow request and of a queue of two windows, each of which fails without the change. A test in `coord-storage` of the boundary with the real limits. A model of one client and its window, in which the client can write again once everything in flight has executed or is lost. It fails with the earlier rules and with a new instance that keeps the old one's sequence, and holds with the new rules. A backend test in which a call resolves with one place in the pool.
 
 **Review boundary:** The Kine backend and client, and a model. No change to a message, to what a voter computes or to `coord-sdk`, whose client has the same fault.
 

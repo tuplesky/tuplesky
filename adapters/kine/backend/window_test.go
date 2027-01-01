@@ -138,3 +138,17 @@ func TestAQueueLongerThanTheWindowIsNotRefused(t *testing.T) {
 		t.Errorf("by client instance: refused %v, executed %v", refused, executed)
 	}
 }
+
+// A call whose outcome is not known yet gives its slot back before it asks
+// again. If it kept the slot, calls that hold all of them would each wait
+// for one that none gives back.
+func TestACallResolvesInASlotOfItsOwn(t *testing.T) {
+	br := startBridge(t, bridgeOptions{maxStreams: 1, frameTimeout: 2 * time.Second})
+	br.domain.PendingOnce.Store(true)
+	if _, err := br.backend.Create(ctxT(t), "/registry/pending", []byte("v"), 0); err != nil {
+		t.Fatalf("a create that is pending at first: %v", err)
+	}
+	if br.domain.PendingOnce.Load() {
+		t.Fatal("no request was answered as pending")
+	}
+}

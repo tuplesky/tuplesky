@@ -31,6 +31,9 @@ CONSTANTS
     \* and one the code doesn't have, which would do instead of "renew" but
     \* changes what every voter computes:
     \*   "refused" a refused request's acknowledgement moves the floor too
+    \* and one that would be wrong:
+    \*   "keepseq" with "renew", the new instance goes on with the old one's
+    \*             sequence, and doesn't start at 1
     Rules,
     \* What can happen: "giveup", a client stops waiting for an answer;
     \* "read", it also reads.
@@ -88,17 +91,26 @@ Send(r) ==
     /\ next' = next + 1
     /\ UNCHANGED <<inst, floor>>
 
-\* f executes, and the client hears of it if it still waits. The first
-\* refusal that it hears of ends its instance (`renewInstance`).
+\* The instance and the next sequence of a client that hears what became of
+\* its request f at a floor of fl, where they were i and n. The first refusal
+\* that it hears of ends its instance (`renewInstance`).
+Heard(i, n, fl, f) ==
+    IF "renew" \in Rules /\ Refused(fl, f)
+    THEN <<i + 1, IF "keepseq" \in Rules THEN n ELSE 1>>
+    ELSE <<i, n>>
+
+\* f executes, and the client hears of it if it still waits. What it hears
+\* of an instance that it has left changes nothing.
 Execute(f) ==
     LET w == [inst |-> f.inst, seq |-> f.seq]
-        renews == /\ "renew" \in Rules /\ Refused(floor[f.inst], f)
-                  /\ w \in waiting /\ f.inst = inst /\ inst < MaxInst
+        h == IF w \in waiting /\ f.inst = inst
+             THEN Heard(inst, next, floor[inst], f) ELSE <<inst, next>>
+        then == IF h[1] <= MaxInst THEN h ELSE <<inst, next>>
     IN  /\ floor' = [floor EXCEPT ![f.inst] = After(@, f)]
         /\ waiting' = waiting \ {w}
         /\ net' = net \ {f}
-        /\ inst' = IF renews THEN inst + 1 ELSE inst
-        /\ next' = IF renews THEN 1 ELSE next
+        /\ inst' = then[1]
+        /\ next' = then[2]
 
 \* The caller's deadline passed. Its frame may be lost or execute later.
 GiveUp(w) ==
@@ -126,19 +138,21 @@ NothingLost == \A w \in waiting : w.seq > floor[w.inst]
 \* The write with sequence s of a client that waits for nothing else.
 Write(s) == [seq |-> s, ack |-> IF "ack" \in Rules THEN s - 1 ELSE 0, read |-> FALSE]
 
-\* One of such a client's next n writes from s is admitted. One that is
-\* refused under "renew" is issued again, as its new instance's first.
-RECURSIVE Admitted(_, _, _)
-Admitted(fl, s, n) ==
+\* One of such a client's next n writes is admitted, the first of them with
+\* sequence s of instance i, whose floor is fl. After a refusal the client goes
+\* on with what Execute gives it too (Heard), and a new instance's floor is 0.
+RECURSIVE Admitted(_, _, _, _)
+Admitted(i, fl, s, n) ==
     /\ n > 0
     /\ \/ InWindow(fl, Write(s))
-       \/ "renew" \in Rules /\ InWindow(0, Write(1))
-       \/ Admitted(After(fl, Write(s)), s + 1, n - 1)
+       \/ LET h == Heard(i, s + 1, fl, Write(s))
+          IN  Admitted(h[1], IF h[1] = i THEN After(fl, Write(s)) ELSE 0,
+                       h[2], n - 1)
 
 \* Progress after an outage: once everything in flight has executed or is
 \* lost, the client can write again. Checked only there, since what is in
 \* flight may still move the floor. Every state leads to such a one.
-CanWrite == net = {} => Admitted(floor[inst], next, MaxSeq)
+CanWrite == net = {} => Admitted(inst, floor[inst], next, MaxSeq)
 
 \* Not true under "renew": the run that breaks it shows a client renewed.
 OneInstance == inst = 1

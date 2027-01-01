@@ -2675,6 +2675,17 @@ seconds = 10
 expect = "holds"
 
 [[check]]
+name = "client-renew-keepseq"
+set = "pr"
+tool = "tlc"
+module = "ClientWindow"
+config = "bounds/client-renew-keepseq.cfg"
+parallel = false
+minutes = 5
+seconds = 2
+expect = "violates:CanWrite"
+
+[[check]]
 name = "client-renewed"
 set = "pr"
 tool = "tlc"

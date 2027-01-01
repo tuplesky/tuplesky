@@ -63,6 +63,8 @@ type bridgeOptions struct {
 	session *[16]byte
 	// frameTimeout bounds one exchange with the domain (0: 3s).
 	frameTimeout time.Duration
+	// maxStreams is the client's request streams at once (0: its default).
+	maxStreams int
 	// resolveAttempts bounds an unknown outcome's resolutions (0: 3).
 	resolveAttempts int
 	// noStart skips Start.
@@ -111,7 +113,7 @@ func startBridge(t *testing.T, opts bridgeOptions) *bridge {
 	if frameTimeout == 0 {
 		frameTimeout = 3 * time.Second
 	}
-	native := client.New(domain.Addr(), client.Config{TLS: tlsConf, Tokens: tokens, Cluster: [16]byte{1}, Domain: [16]byte{2}, FrameTimeout: frameTimeout})
+	native := client.New(domain.Addr(), client.Config{TLS: tlsConf, Tokens: tokens, Cluster: [16]byte{1}, Domain: [16]byte{2}, FrameTimeout: frameTimeout, Limits: client.PoolLimits{MaxStreams: opts.maxStreams}})
 	br := &bridge{domain: domain}
 	be, err := backend.New(backend.Config{
 		Client:                 native,
