@@ -277,7 +277,7 @@ jobs:
             exit 0
           fi
           tags=(--tag "$name:$TAG")
-          # `latest` is the newest release that is public and not a preview.
+          # `latest` is the last release that was published at once and is no preview.
           if [[ "$RELEASE" == publish && "$PRERELEASE" == false ]]; then tags+=(--tag "$name:latest"); fi
           scripts/build/image.sh "$RUNNER_TEMP/release" "$TAG" "$COMMIT" --push "${tags[@]}" \
             --metadata-file "$RUNNER_TEMP/image.json"

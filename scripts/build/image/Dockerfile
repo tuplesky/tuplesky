@@ -11,4 +11,7 @@ COPY ${TARGETARCH}/doc/ /usr/share/doc/tuplesky/
 # Owned by the image's user, and so is a new volume mounted here.
 COPY --chown=65532:65532 state/ /var/lib/tuplesky/
 WORKDIR /var/lib/tuplesky
+# A voter has nothing to do before it ends, and handles no signal. As a container's
+# first process it would not end on SIGTERM, but wait to be killed for 10 s or more.
+STOPSIGNAL SIGKILL
 ENTRYPOINT ["/usr/local/bin/coordd"]
