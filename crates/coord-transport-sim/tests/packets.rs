@@ -1113,8 +1113,11 @@ fn the_window_floor_is_for_the_lanes_of_the_protocol_between_nodes() {
         (PeerRole::Voter, Lane::Bulk),
         (PeerRole::Frontend, Lane::Watch),
     ] {
-        let (accepted, _) = window(role, lane);
-        assert!(accepted < WINDOW_FLOOR, "{role:?} on {lane:?}: {accepted}");
+        let (accepted, dialed) = window(role, lane);
+        assert!(
+            accepted < WINDOW_FLOOR && dialed < WINDOW_FLOOR,
+            "{role:?} on {lane:?}: {accepted}, {dialed}"
+        );
     }
 }
 

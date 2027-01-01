@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use coord_core::event::PeerProvenance;
 use coord_sim::rng::NamedStreams;
+use coord_transport::lane::DialConfigs;
 use coord_transport::{
     ALPN_API, ALPN_PEER, BoundIdentity, Budget, BudgetError, Class, CloseCode, CloseReason,
     FairQueue, IdentityBinder, Lane, LaneLimits, Limits, QueueError, Queued, lane_of_hello,
@@ -282,7 +283,7 @@ struct Node {
     addr: SocketAddr,
     endpoint: Endpoint,
     client_tls: [Arc<QuicClientConfig>; 2],
-    lane_transport: [Arc<quinn_proto::TransportConfig>; 4],
+    dials: DialConfigs,
     connections: BTreeMap<ConnectionHandle, Conn>,
     conn_events: BTreeMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
     inbound: VecDeque<(u64, u64, SocketAddr, BytesMut)>,
@@ -347,18 +348,13 @@ impl Node {
         server.max_early_data_size = 0;
         let quic_server = QuicServerConfig::try_from(server).expect("quic server");
         let limits = config.limits;
-        let lane_config = |l: &LaneLimits, floor: u64| {
-            coord_transport::lane::transport_config(l, &limits, floor).expect("lane config")
-        };
-        let lane_transport = Lane::ALL.map(|lane| {
-            lane_config(
-                &limits.lanes[lane.index()],
-                window_floor(lane, PeerRole::Voter, &limits),
-            )
-        });
+        let accepted = LaneLimits::floor(&limits.lanes);
+        let accepted =
+            coord_transport::lane::transport_config(&accepted, &limits, 0).expect("lane config");
+        let dials = DialConfigs::new(&limits).expect("lane configs");
         let mut server_config = quinn_proto::ServerConfig::with_crypto(Arc::new(quic_server));
         server_config
-            .transport_config(lane_config(&LaneLimits::floor(&limits.lanes), 0))
+            .transport_config(accepted)
             .migration(false)
             .max_incoming(limits.max_connections);
         let client_for = |alpn: &[u8]| {
@@ -390,7 +386,7 @@ impl Node {
             addr: node_addr(id),
             endpoint,
             client_tls,
-            lane_transport,
+            dials,
             connections: BTreeMap::new(),
             conn_events: BTreeMap::new(),
             inbound: VecDeque::new(),
@@ -1200,7 +1196,7 @@ impl PacketWorld {
             Class::Peer => node.client_tls[1].clone(),
         };
         let mut config = quinn_proto::ClientConfig::new(tls);
-        config.transport_config(node.lane_transport[lane.index()].clone());
+        config.transport_config(node.dials.get(lane, local_role));
         let (ch, conn) = node
             .endpoint
             .connect(now, config, remote, server_name)

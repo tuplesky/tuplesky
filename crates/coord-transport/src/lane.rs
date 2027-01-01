@@ -95,12 +95,48 @@ pub fn lane_of_hello(hello: &HelloV1) -> Result<Lane, LaneError> {
 /// What a loss may not cut the congestion window of a link below
 /// ([`Limits::window_floor`]): a lane that carries the protocol has the floor, at
 /// both ends. A watch or a bulk transfer sends as much as the path takes, so a
-/// floor could hold more in a full queue than the path can carry. And a client's
-/// link is not between a domain's nodes: `other` is the other end's role.
-pub fn window_floor(lane: Lane, other: PeerRole, limits: &Limits) -> u64 {
-    match (lane, other) {
+/// floor could hold more in a full queue than the path can carry. And a link that a
+/// client dialled is not between a domain's nodes, which both ends know from
+/// `dialler`, the role it was dialled as.
+pub fn window_floor(lane: Lane, dialler: PeerRole, limits: &Limits) -> u64 {
+    match (lane, dialler) {
         (_, PeerRole::Client) | (Lane::Watch | Lane::Bulk, _) => 0,
         (Lane::Control | Lane::Unary, _) => limits.window_floor,
+    }
+}
+
+/// The transport configurations of what an endpoint dials, by lane and by the
+/// role it dials as ([`window_floor`]).
+#[derive(Clone)]
+pub struct DialConfigs {
+    node: [Arc<quinn::TransportConfig>; 4],
+    client: [Arc<quinn::TransportConfig>; 4],
+}
+
+impl DialConfigs {
+    /// Those under `limits`, or what QUIC can't take of them.
+    pub fn new(limits: &Limits) -> Result<Self, String> {
+        let dialled_as = |role| -> Result<[Arc<quinn::TransportConfig>; 4], String> {
+            let of = |lane: Lane| {
+                let floor = window_floor(lane, role, limits);
+                transport_config(&limits.lanes[lane.index()], limits, floor)
+            };
+            let [control, unary, watch, bulk] = Lane::ALL.map(of);
+            Ok([control?, unary?, watch?, bulk?])
+        };
+        Ok(DialConfigs {
+            node: dialled_as(PeerRole::Voter)?,
+            client: dialled_as(PeerRole::Client)?,
+        })
+    }
+
+    /// The one for a `lane` connection dialled as `dialler`.
+    pub fn get(&self, lane: Lane, dialler: PeerRole) -> Arc<quinn::TransportConfig> {
+        let configs = match dialler {
+            PeerRole::Client => &self.client,
+            _ => &self.node,
+        };
+        configs[lane.index()].clone()
     }
 }
 
