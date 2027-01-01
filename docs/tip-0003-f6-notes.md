@@ -132,3 +132,26 @@ A first run on an EPYC 7763 and a Xeon 6975P-C read the same for 64, 128 and 256
 - **Longer paths** need more: at 140 ms a window of 64 KiB is 470 KB/s. The floor is a
   setting for that reason (`COORDD_WINDOW_FLOOR`), and could follow the round trip
   ([#529](https://github.com/tuplesky/tuplesky/issues/529)).
+
+## The kill test: two faults that look alike
+
+The full run of all parts failed once in
+`voters_killed_mid_write_keep_every_answer_under_replay`. The test was repeated on the
+fork's runners, 4 to 12 at a time:
+
+| Build | Runs | Failures |
+|---|---|---|
+| before | 2,221 | 6 |
+| with both changes below, 8 and 12 at a time | 2,000 | 0 |
+
+In each of the six logs a voter redials another and is refused (`connection lost`).
+
+- **One is a race** between two dials of a pair, which left a link one way until it aged out.
+  It is on `main` and in alpha.2, and task-d204 fixes it. It takes some 5,000 pairs of dials
+  to see it once.
+- **Five end after 5 s.** A voter that is killed and restarted at once is refused while
+  the other, with the lower ID, holds its connection to the dead process
+  ([#533](https://github.com/tuplesky/tuplesky/issues/533)). It may then take the lead from a
+  healthy leader. The test asked each leader once for a feature, and the next leader knew
+  nothing of it. The test now asks again. The refusal itself is as before.
+- **Telling them apart:** only the first goes on for longer than the idle timeout.
