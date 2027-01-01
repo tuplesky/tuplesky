@@ -166,6 +166,18 @@ pub enum Op {
         /// Length that landed.
         len: usize,
     },
+    /// A write of `len` zeroes at `offset` to `file`: the adapter's own,
+    /// ahead of the appends that will use those bytes
+    /// ([`coord_journal_raft_engine::guard::GuardedWriter`]), and part of
+    /// none. The engine never writes a buffer of zeroes.
+    Zeroes {
+        /// File name.
+        file: String,
+        /// Offset.
+        offset: u64,
+        /// Length that landed.
+        len: usize,
+    },
     /// A length change of `file` (truncate, or an allocation that grew it).
     SetLen {
         /// File name.
@@ -808,10 +820,19 @@ impl Write for FaultWriter {
             .lock()
             .unwrap()
             .write(self.offset, &buf[..landed]);
-        shared.record(Op::Write {
-            file: self.handle.file.clone(),
-            offset: self.offset,
-            len: landed,
+        let (file, offset) = (self.handle.file.clone(), self.offset);
+        shared.record(if buf.iter().all(|&b| b == 0) {
+            Op::Zeroes {
+                file,
+                offset,
+                len: landed,
+            }
+        } else {
+            Op::Write {
+                file,
+                offset,
+                len: landed,
+            }
         });
         self.offset += landed as u64;
         shared.end(n);

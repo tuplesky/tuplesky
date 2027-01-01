@@ -41,7 +41,9 @@
 //! [`JournaledStore`]: coord_storage::journaled::JournaledStore
 
 use core::cell::Cell;
+use core::f64::consts::LN_2;
 use core::fmt;
+use core::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use coord_journal_api::JournalEngine;
@@ -169,6 +171,32 @@ impl From<JournaledError> for BaselineError {
     }
 }
 
+/// How fast an image's chunks go to the disk: `bytes_a_second` at first,
+/// and twice as fast after every `doubles_every`.
+///
+/// Nobody waits for an image, and at the disk's own speed its chunks leave
+/// the journal's syncs, which every write waits for, next to nothing. The
+/// rate grows because the snapshot is held meanwhile: an image far larger
+/// than the first rate allows for still ends in tens of seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImagePace {
+    /// The first rate.
+    pub bytes_a_second: NonZeroU64,
+    /// How long until it has doubled.
+    pub doubles_every: Duration,
+}
+
+impl ImagePace {
+    /// How long after its start an image may have `written` bytes on the
+    /// disk.
+    fn due(&self, written: u64) -> Duration {
+        // `r * 2^(t / d)` over time is `(2^(t / d) - 1) * r * d / ln 2` bytes.
+        let doubles = self.doubles_every.as_secs_f64().max(1e-9);
+        let scale = self.bytes_a_second.get() as f64 * doubles / LN_2;
+        Duration::from_secs_f64(doubles * (written as f64 / scale).ln_1p() / LN_2)
+    }
+}
+
 /// A publication whose snapshot is pinned and whose image is still to
 /// be produced (task-d51).
 ///
@@ -181,9 +209,17 @@ pub struct Pinned<V> {
     origin: RecordOrigin,
     represented: LocalJournalSeq,
     pin: Duration,
+    pace: Option<ImagePace>,
 }
 
 impl<V: OrderedRead> Pinned<V> {
+    /// Hold the image's chunks to `pace`, where there is one.
+    #[must_use]
+    pub fn paced(mut self, pace: Option<ImagePace>) -> Self {
+        self.pace = pace;
+        self
+    }
+
     /// The sequence the image will represent (`C` once published).
     pub fn represented(&self) -> LocalJournalSeq {
         self.represented
@@ -208,10 +244,17 @@ impl<V: OrderedRead> Pinned<V> {
         deadline: Option<Instant>,
     ) -> Result<Written, BaselineError> {
         let started = Instant::now();
+        let mut written = 0;
         let (chunks, abandoned) = {
             let bounded = Bounded::new(self.view.view(), deadline);
             let chunks =
-                images.stream_chunks(&bounded, self.origin, self.represented, limits, || {
+                images.stream_chunks(&bounded, self.origin, self.represented, limits, |bytes| {
+                    written += bytes as u64;
+                    if let Some(pace) = &self.pace {
+                        let due = started + pace.due(written);
+                        let until = deadline.map_or(due, |deadline| due.min(deadline));
+                        std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                    }
                     bounded.check().map_err(LocalError::from)
                 });
             (chunks, bounded.exceeded.get())
@@ -246,7 +289,7 @@ pub struct Written {
     pub pointer: CheckpointPointerV1,
     /// How long the pin took.
     pub pin: Duration,
-    /// How long producing the image took.
+    /// How long producing the image took, and waiting where it was paced.
     pub export: Duration,
     /// How long writing it took.
     pub write: Duration,
@@ -489,6 +532,7 @@ where
             origin,
             represented,
             pin: started.elapsed(),
+            pace: None,
         }))
     }
 
@@ -565,5 +609,30 @@ fn publication(written: &Written, published: Published) -> Publication {
             journal: published.phases,
             reclaim: Duration::ZERO,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image's rate starts where it is told to and doubles: a small
+    /// image takes its bytes at the first rate, and one of 100 GB is still
+    /// written well inside the minute it may hold its snapshot.
+    #[test]
+    fn a_paced_image_starts_slowly_and_ends_in_time() {
+        let pace = ImagePace {
+            bytes_a_second: NonZeroU64::new(16 << 20).unwrap(),
+            doubles_every: Duration::from_secs(5),
+        };
+        let seconds = |bytes: u64| pace.due(bytes).as_secs_f64();
+        assert_eq!(pace.due(0), Duration::ZERO);
+        assert!((seconds(1 << 20) - 1.0 / 16.0).abs() < 0.001);
+        // Five seconds in, it is at twice the rate.
+        let five = (5.0 * f64::from(16 << 20) / LN_2) as u64;
+        assert!((seconds(five) - 5.0).abs() < 0.001);
+        assert!((seconds(five + (32 << 20)) - 6.0).abs() < 0.07);
+        assert!(seconds(100 << 30) < 50.0);
+        assert!(seconds(u64::MAX).is_finite());
     }
 }

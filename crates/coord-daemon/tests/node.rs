@@ -1056,6 +1056,59 @@ fn lowering_in_groups_a_group_that_would_overfill_the_queue_in_bytes_is_lowered_
     );
 }
 
+/// A queue filled by executions' records held for the next acceptance's
+/// group sends them when that acceptance finds no room, rather than refuse
+/// it, which would stop the voter.
+#[test]
+fn a_queue_filled_by_held_executions_makes_room_for_an_acceptance() {
+    let boot = BootId([12; 16]);
+    let limits = JournalLimits {
+        max_queued_bytes_per_domain: 24 * 1024,
+        ..JournalLimits::default()
+    };
+    let mut node = journaled_lone_leader_within(boot, limits);
+    let (materializer, commits) = coord_storage::ManualMaterializer::new();
+    let (appender, appends) = coord_storage::ManualAppender::new();
+    let store = node.applier_mut().store_mut().store_mut();
+    store.pipeline(Box::new(materializer)).unwrap();
+    store.pipeline_journal(Box::new(appender)).unwrap();
+    store.hold_appends(coord_storage::AppendHold {
+        records: std::num::NonZeroU32::new(8).unwrap(),
+        wait: std::time::Duration::from_secs(3600),
+    });
+    node.set_release_at_execution(true);
+    node.on_event(
+        Event::Boot {
+            boot_id: boot,
+            incarnation: inc(),
+        },
+        &ballot(),
+    )
+    .expect("boot");
+    node.lower_in_groups();
+    let admit = |node: &mut Node<JournaledDomain<ModelJournal, ModelEngine>>, sequence, bytes| {
+        node.on_event(
+            Event::Admitted(admitted_putting(sequence, vec![7; bytes])),
+            &ballot(),
+        )
+    };
+    admit(&mut node, 1, 9 * 1024).expect("admitted");
+    for _ in 0..8 {
+        if node.executed == 1 {
+            break;
+        }
+        node.flush(&ballot()).expect("flushed");
+        while appends.run() || commits.run() {
+            node.flush(&ballot()).expect("taken back");
+        }
+        node.stage(&ballot()).expect("staged");
+        node.finish(&ballot()).expect("handed off");
+    }
+    assert_eq!(node.executed, 1);
+    assert_eq!(node.applier().store().queued(), 1, "its record is held");
+    admit(&mut node, 2, 18 * 1024).expect("the held record made room");
+}
+
 /// Lowering in groups, a proposal goes to the voters only once the flush
 /// has made its own record journal-durable (task-d47).
 ///
@@ -1190,6 +1243,78 @@ fn releases_in(frames: &[Vec<u8>]) -> usize {
                 .is_some_and(|frame| frame.kind == coord_collector::KIND_RELEASE)
         })
         .count()
+}
+
+/// A projection commit that takes as long as hundreds of commands holds
+/// none of them: they execute, are journaled and answered over what the
+/// projection is owed, and the domain thread waits for nothing.
+#[test]
+fn pipelined_execution_goes_on_while_one_projection_commit_takes_hundreds_of_commands() {
+    let mut node = grouped_lone_leader(BootId([31; 16]));
+    let handle = pipeline(&mut node);
+    let base = node.applier().store().materialized_through().unwrap();
+    for from in (1..=300).step_by(3) {
+        let (_, frames) = admit_and_flush(&mut node, from..=from + 2);
+        assert_eq!(releases_in(&frames), 3);
+        assert_eq!(handle.waiting(), 1, "the first commit is still out");
+    }
+    assert!(node.applier().store().unmaterialized() > 512);
+    assert_eq!(
+        node.applier().store().materialized_through().unwrap(),
+        base,
+        "nobody ran the commit"
+    );
+    while handle.run() {
+        node.settle(&ballot()).expect("settled");
+    }
+    assert_eq!(node.applier().store().unmaterialized(), 0);
+    assert_eq!(node.applier().store().unmaterialized_bytes(), 0);
+    assert_eq!(node.awaiting_materialization(), 0);
+}
+
+/// Owed too much, execution waits for the commit out and for no more than
+/// that: what was journaled after it is still owed, within the bound.
+#[test]
+fn pipelined_past_the_bytes_it_may_owe_execution_waits_for_the_commit_out() {
+    const BOUND: usize = 32 << 20;
+    let mut node = grouped_lone_leader(BootId([32; 16]));
+    let handle = pipeline(&mut node);
+    let through = |node: &Node<JournaledDomain<ModelJournal, ModelEngine>>| {
+        node.applier().store().materialized_through().unwrap()
+    };
+    let mut base = through(&node);
+    let mut waited = None;
+    for sequence in 1..=80 {
+        if sequence == 12 {
+            // The commit out from here on carries what the first eleven
+            // commands journaled behind the first.
+            assert!(handle.run());
+            node.settle(&ballot()).expect("settled");
+            base = through(&node);
+        }
+        let value = vec![sequence as u8; 512 << 10];
+        let mut out = node
+            .on_event(
+                Event::Admitted(admitted_putting(sequence, value)),
+                &ballot(),
+            )
+            .expect("admitted");
+        out.absorb(node.flush(&ballot()).expect("flushed"));
+        out.absorb(node.stage(&ballot()).expect("staged"));
+        out.absorb(node.flush(&ballot()).expect("flushed"));
+        out.absorb(node.finish(&ballot()).expect("finished"));
+        let owed = node.applier().store().unmaterialized_bytes();
+        assert!(owed <= BOUND, "{owed} bytes owed after command {sequence}");
+        // Nobody ran a commit, so only a wait can have moved it.
+        if through(&node) > base {
+            waited = Some((sequence, owed));
+            break;
+        }
+    }
+    let (sequence, owed) = waited.expect("eighty commands owe more than the bound");
+    assert!(sequence > 12, "waited after {sequence} commands");
+    assert!(owed > 0, "waited for more than the commit out");
+    assert_eq!(handle.waiting(), 1, "what is still owed was lent at once");
 }
 
 /// Pipelined (task-d52), a group's results go out once the group is in

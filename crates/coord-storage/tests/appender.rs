@@ -19,7 +19,7 @@ use coord_journal_api::stream::ShardId;
 use coord_storage::journaled::{
     DomainStatus, JournalLimits, JournaledStore, Submission, TransitionKind,
 };
-use coord_storage::{ManualAppendHandle, ManualAppender, ThreadAppender};
+use coord_storage::{AppendHold, ManualAppendHandle, ManualAppender, ThreadAppender};
 use coord_store_testkit::journal::{AppendScript, ModelJournal};
 use coord_store_testkit::model::ModelEngine;
 use coord_types::ids::*;
@@ -527,4 +527,168 @@ fn a_fence_takes_an_append_out_back_before_it_tests_what_is_queued() {
     world.store.flush().unwrap();
     assert_eq!(world.store.status(A), Some(DomainStatus::Ready));
     assert_eq!(world.store.unmaterialized(A), 0);
+}
+
+/// A world whose appends of executions alone are held for `wait` or
+/// `records`, results released at execution.
+fn holding(records: u32, wait: Duration) -> (World, ManualAppendHandle<ModelJournal>) {
+    let (mut world, handle) = World::lending();
+    world.store.hold_appends(AppendHold {
+        records: std::num::NonZeroU32::new(records).unwrap(),
+        wait,
+    });
+    world.store.hold_executions(true);
+    (world, handle)
+}
+
+/// A wait no test reaches.
+const LONG: Duration = Duration::from_secs(3600);
+
+/// An execution's record alone waits for the next acceptance and goes in
+/// its group, ahead of it and under its one sync; what each reports is as
+/// it would be in groups of their own.
+#[test]
+fn an_execution_waits_for_the_next_acceptance_and_shares_its_sync() {
+    let (mut world, handle) = holding(8, LONG);
+    let appends = world.store.cost().appends;
+    let execution = world.apply(1, 1);
+    let report = world.store.append().unwrap();
+    assert!(report.events.is_empty());
+    assert!(!world.store.appending(), "nothing waits for it");
+    assert!(world.store.append_held());
+    assert!(world.store.append_due().is_some());
+    assert_eq!(world.store.queued(A), 1, "and it is not dropped");
+
+    let acceptance = world.queue(1)[0];
+    assert!(!world.store.append_held(), "a vote waits for this one");
+    assert_eq!(world.store.append_due(), None);
+    world.store.append().unwrap();
+    assert!(handle.run());
+    let report = world.store.append().unwrap();
+    assert_eq!(durable(&report.events), vec![execution, acceptance]);
+    assert_eq!(
+        world.store.cost().appends - appends,
+        1,
+        "one synced append for the two"
+    );
+    world.store.flush().unwrap();
+    assert_eq!(kv_rows(&world.store), reference_kv(2));
+}
+
+/// An acceptance is never held, whatever is queued before it, and neither
+/// is an execution while a result waits for its record.
+#[test]
+fn only_an_execution_nothing_waits_for_is_held() {
+    let (mut world, handle) = holding(8, LONG);
+    world.queue(1);
+    assert!(!world.store.append_held());
+    world.store.append().unwrap();
+    assert!(world.store.appending());
+    assert!(handle.run());
+    world.store.take_back_append().unwrap();
+
+    world.store.hold_executions(false);
+    world.apply(1, 1);
+    assert!(!world.store.append_held(), "its result waits for it");
+    world.store.append().unwrap();
+    assert!(world.store.appending());
+}
+
+/// The hold ends at its bound of records, and at its bound of time.
+#[test]
+fn a_held_execution_goes_out_at_either_bound() {
+    let (mut world, handle) = holding(3, LONG);
+    world.apply(1, 1);
+    world.apply(1, 2);
+    world.store.append().unwrap();
+    assert!(!world.store.appending(), "two are held");
+    world.apply(1, 3);
+    world.store.append().unwrap();
+    assert!(world.store.appending(), "three go out");
+    assert!(handle.run());
+    world.store.take_back_append().unwrap();
+    assert_eq!(world.store.queued(A), 0);
+
+    let wait = Duration::from_millis(30);
+    let (mut world, _handle) = holding(8, wait);
+    let before = std::time::Instant::now();
+    world.apply(1, 1);
+    let due = world.store.append_due().expect("held");
+    assert!(due >= before + wait && due <= std::time::Instant::now() + wait);
+    std::thread::sleep(wait * 2);
+    assert!(!world.store.append_held());
+    assert_eq!(
+        world.store.append_due(),
+        Some(due),
+        "still due, for a caller that wakes then"
+    );
+    world.store.append().unwrap();
+    assert!(world.store.appending(), "it goes out at its time");
+}
+
+/// Whatever waits for what the journal or the projection holds ends the
+/// hold: an ask for the append, or for a projection commit, which takes a
+/// record only once it is journaled. The ask reaches what was queued when
+/// it was made and no further.
+#[test]
+fn an_ask_ends_the_hold_for_what_is_queued() {
+    type Ask = fn(&mut World);
+    let asks: [Ask; 2] = [
+        |w| w.store.request_append(),
+        |w| w.store.request_projection_commit(),
+    ];
+    for ask in asks {
+        let (mut world, handle) = holding(8, LONG);
+        // Asked with nothing queued: nothing is owed, so what comes after
+        // is held.
+        ask(&mut world);
+        let first = world.apply(1, 1);
+        assert!(world.store.append_held());
+        ask(&mut world);
+        assert!(!world.store.append_held());
+        world.store.append().unwrap();
+        assert!(handle.run());
+        let report = world.store.append().unwrap();
+        assert_eq!(durable(&report.events), vec![first]);
+        world.apply(1, 2);
+        assert!(world.store.append_held(), "the ask was spent");
+    }
+}
+
+/// An ask made while an append is out stands for what is queued behind it.
+#[test]
+fn an_ask_behind_an_append_that_is_out_stands() {
+    let (mut world, handle) = holding(8, LONG);
+    world.queue(1);
+    world.store.append().unwrap();
+    let execution = world.apply(1, 1);
+    world.store.request_append();
+    assert!(handle.run());
+    world.store.append().unwrap();
+    assert!(world.store.appending(), "the asked execution goes out");
+    assert!(handle.run());
+    let report = world.store.append().unwrap();
+    assert_eq!(durable(&report.events), vec![execution]);
+}
+
+/// A boot that ends with an execution held recovers without it, as one
+/// that ends with its append out and not run does: the journal is the
+/// record, and the command is executed again from the decision.
+#[test]
+fn a_held_execution_is_not_in_the_journal() {
+    let (mut world, handle) = holding(8, LONG);
+    world.queue(1);
+    world.store.append().unwrap();
+    assert!(handle.run());
+    world.store.append().unwrap();
+    let durable_head = world.store.frontiers(A).unwrap().durable();
+    world.apply(1, 1);
+    world.store.append().unwrap();
+    assert_eq!(world.store.frontiers(A).unwrap().durable(), durable_head);
+    let refused = world.store.append_pending().unwrap();
+    assert_eq!(
+        refused.events.len(),
+        1,
+        "an append on the caller's thread takes it: only `append` holds"
+    );
 }

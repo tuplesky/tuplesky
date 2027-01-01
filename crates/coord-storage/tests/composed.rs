@@ -1507,3 +1507,41 @@ fn the_reference_worker_applies_one_command_at_a_time() {
     assert!(!applier.begin_group());
     assert!(!applier.in_group());
 }
+
+/// A group that is disclosed behind one that is withheld and not in the
+/// journal is not readable: a view of it would hold the withheld group's
+/// rows too, or miss them.
+#[test]
+fn a_disclosed_group_behind_a_withheld_one_is_not_readable() {
+    let commands = group_workload();
+    let mut applier = journaled();
+    support::stage_all(applier.store_mut(), &commands);
+    let (appender, appends) = coord_storage::ManualAppender::new();
+    let (materializer, _commits) = coord_storage::ManualMaterializer::new();
+    let store = applier.store_mut().store_mut();
+    store.pipeline_journal(Box::new(appender)).unwrap();
+    store.pipeline(Box::new(materializer)).unwrap();
+    applier.release_at_execution(true);
+    let committed = applier.settle().expect("settled");
+    assert_eq!(applier.readable_through(), Some(committed));
+
+    let mut groups = Vec::new();
+    for (withheld, (command, record)) in [true, false].into_iter().zip(&commands) {
+        assert!(applier.begin_group());
+        applier.apply(*command, record).expect("applied");
+        if withheld {
+            applier.withhold_group();
+        }
+        groups.push(applier.hand_off_group().expect("handed off").expect("one"));
+        let readable = applier.readable_through();
+        assert_eq!(readable, Some(committed), "withheld: {withheld}");
+    }
+
+    // Once the withheld one is in the journal, both are.
+    assert!(appends.run());
+    let lowered = Persistence::finish_append(applier.store_mut()).expect("taken back");
+    for event in &lowered.events {
+        applier.note_journaled(event);
+    }
+    assert_eq!(applier.readable_through(), Some(groups[1]));
+}
