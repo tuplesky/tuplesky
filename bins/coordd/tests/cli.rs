@@ -10054,7 +10054,8 @@ fn event_segments(checkpoints: &Path) -> Vec<String> {
 /// absolute path, as when a backup or an upgrade is rehearsed on one. While
 /// the node runs the copy is refused, and the node's history segments stay:
 /// each put is still there at the next start. With checkpoints of its own
-/// the copy is backed up.
+/// the copy is backed up. While the node is stopped it is backed up over the
+/// node's, and the node starts after it.
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_of_a_node_takes_no_segment_from_it() {
@@ -10118,6 +10119,14 @@ async fn a_copy_of_a_node_takes_no_segment_from_it() {
             for part in ["state", "journal", "checkpoints"] {
                 copy_contents(&dir.join(part), &copy.join(part));
             }
+        }
+        if round == 1 {
+            // Nothing refuses the copy while the node is stopped, so its
+            // backup has to leave the node's files alone.
+            named(&theirs, of(&copy), of(&dir));
+            let out = copy.join("out-of-a-stopped-node");
+            let taken = run(&theirs, &["backup", "--out", out.to_str().expect("utf-8")]);
+            assert_eq!(taken.code, Some(0), "{}", taken.err);
         }
     }
 }

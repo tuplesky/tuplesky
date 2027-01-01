@@ -1061,7 +1061,11 @@ fn main() -> ExitCode {
             placed.incarnation,
             |engine| backup_pin(engine, &config, &placed),
         )
-        .and_then(|opened| opened.attach_checked(|engine| backup_pin(engine, &config, &placed)));
+        .and_then(|opened| {
+            opened
+                .leaving_segments()
+                .attach_checked(|engine| backup_pin(engine, &config, &placed))
+        });
         return match opened {
             Ok(storage) => {
                 let origin = coord_checkpoint::export::CheckpointOrigin {

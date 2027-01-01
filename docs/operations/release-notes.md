@@ -60,7 +60,7 @@ keeps to the projection and removes the files before them.
   an absolute path, a copy's configuration names the node's own files. The
   copy is then refused while the node runs, `coordd backup` on it included.
   Don't start it while the node is stopped either: it would remove the files
-  that its own checkpoint doesn't name.
+  that its own checkpoint doesn't name. `coordd backup` removes none.
 - **Setting it.** `history_segment_positions` in `[limits]`, the commands or
   revisions a file holds at most: 4,096 by default, from 1,024 to 65,536.
   Fewer is less memory and more files. A checkpoint can name about
