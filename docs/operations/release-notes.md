@@ -201,6 +201,10 @@ the timers on the main thread, between the domain loop's passes.
 - **When not.** A voter with several idle cores. One core is then all that its
   loop and its network can use. The journal and the projection have threads
   of their own either way.
+- **When it stops,** its last answers may not go out. Their callers see an
+  unknown outcome, as after a lost connection, and ask again.
+- **Going back to an earlier build:** take the setting out first. That build
+  refuses the configuration.
 - **The default is unchanged:** a worker a core, or `TOKIO_WORKER_THREADS`.
 
 ## After alpha.2: a voter that cannot catch up is marked for replacement
