@@ -350,13 +350,13 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d172"></a>[task-d172](../archive/tuplesky-alpha-prs-plan.md#task-d172) | Slow the domain while a voter catches up, for a bounded time | task-d170, task-d25 |
 | <a id="task-d173"></a>[task-d173](../archive/tuplesky-alpha-prs-plan.md#task-d173) | Mark a voter that ran its catch-up reserve out for replacement | task-d172, task-d25 |
 | <a id="task-d174"></a>[task-d174](../archive/tuplesky-alpha-prs-plan.md#task-d174) | Compare with TLS etcd with the clients on their own CPUs | task-63, task-d45 |
-| <a id="task-d198"></a>[task-d198](../archive/tuplesky-alpha-prs-plan.md#task-d198) | TIP-0003 F6: less CPU in a voter's loop and network | task-d115, task-d91 |
-| <a id="task-d203"></a>[task-d203](../archive/tuplesky-alpha-prs-plan.md#task-d203) | TIP-0003 F6: a loss no longer slows a link that is not full | task-d70 |
 | <a id="task-d199"></a>[task-d199](../archive/tuplesky-alpha-prs-plan.md#task-d199) | TIP-0003 F6: a lab that compares builds with TLS etcd | task-d174 |
+| <a id="task-d206"></a>[task-d206](../archive/tuplesky-alpha-prs-plan.md#task-d206) | TIP-0003 F6: releases ship programs built with a profile, and an image | task-d198, task-d199 |
+| <a id="task-d198"></a>[task-d198](../archive/tuplesky-alpha-prs-plan.md#task-d198) | TIP-0003 F6: less CPU in a voter's loop and network | task-d115, task-d91 |
 | <a id="task-d200"></a>[task-d200](../archive/tuplesky-alpha-prs-plan.md#task-d200) | TIP-0003 F6: fewer and larger writes to the journal and the projection | task-d198, task-d86, task-j05 |
 | <a id="task-d201"></a>[task-d201](../archive/tuplesky-alpha-prs-plan.md#task-d201) | TIP-0003 F6: executed history in files of its own | task-d200, task-d117, task-d194 |
+| <a id="task-d203"></a>[task-d203](../archive/tuplesky-alpha-prs-plan.md#task-d203) | TIP-0003 F6: a loss no longer slows a link that is not full | task-d70 |
 | <a id="task-d202"></a>[task-d202](../archive/tuplesky-alpha-prs-plan.md#task-d202) | TIP-0003 F6: new domains decide by frame | task-d197, task-d201 |
-| <a id="task-d205"></a>[task-d205](../archive/tuplesky-alpha-prs-plan.md#task-d205) | TIP-0003 F6: releases ship programs built with a profile, and an image | task-d199 |
 | <a id="task-d204"></a>[task-d204](../archive/tuplesky-alpha-prs-plan.md#task-d204) | Never forget a link that a connection is entering | task-31 |
 | <a id="task-d178"></a>[task-d178](../archive/tuplesky-alpha-prs-plan.md#task-d178) | Write a carried row as the Sync marker in flight leaves it | task-d11, task-d90 |
 | <a id="task-d179"></a>[task-d179](../archive/tuplesky-alpha-prs-plan.md#task-d179) | End a voter's wait for one ahead that is lost | task-d10, task-d33, task-d81 |

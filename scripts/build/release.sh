@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build what a release ships for this machine's architecture (task-d205).
+# Build what a release ships for this machine's architecture (task-d206).
 #
 #   scripts/build/release.sh OUT_DIR VERSION
 #
