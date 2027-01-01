@@ -26,6 +26,11 @@ pays, and where. Milestone 2's readings
 | Storage | `--state` on the runner's disk, or `--disks` with one of `scripts/bench/slow-disk.sh`'s for each server, whose every flush takes a fixed time | syncs an operation waits for |
 | Network | `--rtt-ms`, between any two servers and not between a client and its server; `--loss` | round trips an operation waits for |
 
+`--loss` drops packets of the loopback, whose MTU is 65,536 bytes. A message of
+etcd's is one packet there, and one chance to be lost. QUIC cuts the same message
+into datagrams of about 1,450 bytes, as a network would cut both. So with large
+messages etcd loses less here than it would between machines.
+
 The `perf-lab` workflow runs all three on GitHub's Intel, AMD and arm64
 machines and names the CPU model beside each table.
 
