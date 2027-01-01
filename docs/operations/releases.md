@@ -31,14 +31,16 @@ tar -xzf "tuplesky-$tag-linux-$arch.tar.gz"
 
 ## Using the image
 
-It has glibc, libgcc, the CA certificates and the two programs. There is no shell in it, and
-it runs as user 65532. `coordd` is its entry point:
+It has glibc, libgcc, the CA certificates and the two programs, 21 MB to download. There is no
+shell in it, and it runs as user 65532. `coordd` is its entry point:
 
 ```bash
 docker run --network host \
   --volume /etc/tuplesky:/etc/tuplesky:ro --volume tuplesky:/var/lib/tuplesky \
   ghcr.io/tuplesky/tuplesky:vX.Y.Z --config /etc/tuplesky/coordd.toml
 ```
+
+A new node needs the same once with `init` at the end.
 
 - **State:** `/var/lib/tuplesky` is the working directory, which a relative
   `state_directory` is under. A new named volume there belongs to the image's user. A
@@ -57,7 +59,7 @@ The `release` workflow does all of it, from the Actions tab or through the API
 
 1. **Try it.** With `dry_run` and `release: draft` it checks the tag, builds and tries
    everything, and publishes nothing. It takes a commit of any branch, so a change to the
-   build can be tried before it is merged. About half an hour.
+   build can be tried before it is merged. About a quarter of an hour.
 2. **Make it.** The same without `dry_run`. The jobs go from what can be done again to what
    can't: the builds, the image, the tag, the release. If one fails, "Re-run failed jobs"
    goes on from there.
