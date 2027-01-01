@@ -102,6 +102,17 @@ impl ImageSegments {
     pub(crate) fn under(history: &History, events: &events::EventLog) -> Self {
         ImageSegments([history, events.revisions()].map(|log| log.segments().clone()))
     }
+
+    /// Whether every one is still a file: an image that names one which is not
+    /// would be refused when it is needed, with the journal below it retired.
+    pub fn are_files(&self) -> Result<(), EngineError> {
+        self.0
+            .iter()
+            .try_for_each(|segments| match segments.store() {
+                Some(store) => store.has(&segments.names()),
+                None => Ok(()),
+            })
+    }
 }
 
 /// The segments under each local image a crash now may boot from, by the
@@ -418,7 +429,14 @@ impl History {
             last = last.min(moved.max(last.saturating_sub(MOVES_WITHIN)));
         }
         let held = (last + 1).saturating_sub(first);
-        if held == 0 || held < store.positions() && self.bytes < SEGMENT_BYTES {
+        if held == 0 {
+            return None;
+        }
+        // Their part of the bytes, as if each position had as many: those held
+        // back must not make a segment of every few positions due.
+        let past = u128::from(executed.last()? - first) + 1;
+        let bytes = self.bytes as u128 * u128::from(held) / past;
+        if held < store.positions() && bytes < SEGMENT_BYTES as u128 {
             return None;
         }
         // Whatever is still in memory under them lies over a segment. Before
@@ -677,6 +695,63 @@ mod tests {
         drop(imaged);
         assert_eq!(files.list().unwrap().len(), 2);
         assert!(write(&store, 10..=11, 0, value).is_err());
+    }
+
+    /// The names of the segments `positions` positions of `len` bytes a row
+    /// end up in, the last ones still in memory, when the frame log's rows
+    /// are here through `moved`.
+    fn cut_into(positions: u64, len: usize, moved: Option<u64>) -> (Vec<SegmentName>, History) {
+        let (_, store) = store();
+        let mut history = History::over(Segments::in_store(store));
+        for position in 1..=positions {
+            history.put(EXECUTION, position, Some(&vec![position as u8; len]));
+            history.settle_a_commit(1);
+            if let Some(job) = history.due_through(moved) {
+                history.install(job.run().unwrap()).unwrap();
+            }
+        }
+        (history.segments().names(), history)
+    }
+
+    /// Large rows are cut by their bytes into more segments rather than
+    /// larger ones.
+    #[test]
+    fn a_segment_ends_with_the_bytes_it_may_hold() {
+        let len = SEGMENT_BYTES / 64;
+        let (names, history) = cut_into(400, len, None);
+        assert_eq!(names.len(), 6, "{names:?}");
+        for name in &names {
+            assert_eq!(name.last + 1 - name.first, 64, "{name:?}");
+        }
+        for position in 1..=400 {
+            let row = history.row(EXECUTION, position).unwrap().unwrap();
+            assert_eq!(row, vec![position as u8; len], "{position}");
+        }
+        // And the same of rows that waited, as they do for a write that failed.
+        let mut late = History::over(Segments::in_store(store().1));
+        for position in 1..=400 {
+            let row = history.row(EXECUTION, position).unwrap();
+            late.put(EXECUTION, position, row.as_deref());
+        }
+        late.write_due().unwrap();
+        assert_eq!(late.segments().names(), names);
+    }
+
+    /// The positions held back behind a frame log that stopped moving have
+    /// more bytes than a segment. Those before them are still cut into
+    /// segments as large as any.
+    #[test]
+    fn rows_held_back_do_not_make_the_segments_before_them_small() {
+        let len = 2 * SEGMENT_BYTES / MOVES_WITHIN as usize;
+        let (names, history) = cut_into(4 * MOVES_WITHIN, len, Some(10));
+        assert!(history.bytes() < MOVES_WITHIN_BYTES, "{}", history.bytes());
+        let positions = MOVES_WITHIN / 2;
+        for name in &names {
+            let held = name.last + 1 - name.first;
+            assert!(held * 10 > positions * 9, "{name:?} of {}", names.len());
+        }
+        let in_segments = names.last().unwrap().last;
+        assert!(in_segments >= 2 * MOVES_WITHIN, "{in_segments}");
     }
 
     #[test]

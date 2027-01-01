@@ -78,7 +78,12 @@ keeps to the projection and removes the files before them.
 - **A new store format.** 7, from 6, and 3, from 2, for a voter's own
   checkpoints. A store written by an earlier build is refused at start, as at
   the format changes before this one: a domain starts fresh, or is restored
-  from a backup.
+  from a backup. The store is not harmed, and the earlier build still runs it.
+  The message names the store's format, or, where the voter has made a
+  checkpoint, calls it damaged and says that its format isn't one this build
+  reads.
+- **Take the backup first, with the old `coordd`.** This one doesn't open the
+  store to take it.
 - **What to expect.** Fewer bytes to the disk, the more so the longer a load
   runs, since each checkpoint copied the whole history. On nine CI runners
   with five voters each on one disk, 30 writers' p99 went from 25 ms to 15
@@ -89,11 +94,20 @@ keeps to the projection and removes the files before them.
   versions go with compaction, and the others stay as long as the history
   does.
 - **The files belong to the checkpoint.** A voter whose latest checkpoint
-  names a file that is missing or damaged refuses to start and says which.
-  Copy the checkpoints directory whole or not at all.
+  names a file that is missing, or damaged in a part that a start reads,
+  refuses to start and says which. Damage elsewhere is found when that part is
+  read, and the voter stops if it has to write it again. Copy the checkpoints
+  directory whole or not at all.
+- **A copy of a node needs its own `state.checkpoints`.** If that setting is
+  an absolute path, a copy's configuration names the node's own files. The
+  copy is then refused while the node runs, `coordd backup` on it included.
+  Don't start it while the node is stopped either: it would remove the files
+  that its own checkpoint doesn't name.
 - **Setting it.** `history_segment_positions` in `[limits]`, the commands or
-  revisions a file holds at most, 4,096 by default. Fewer is less memory and
-  more files.
+  revisions a file holds at most: 4,096 by default, from 1,024 to 65,536.
+  Fewer is less memory and more files. A checkpoint can name about
+  100,000, which at 4,096 is some 200 million writes with nothing compacted.
+  Past that none is made, and the journal grows.
 
 ## After alpha.2: the projection is made durable every 2 s
 

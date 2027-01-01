@@ -80,11 +80,13 @@ impl ExecutionFrontier {
         }
     }
 
-    fn encode(&self) -> Result<Vec<u8>, EngineError> {
+    /// The row it is stored as.
+    pub fn encode(&self) -> Result<Vec<u8>, EngineError> {
         StoreEnvelopeV1::encode_value(FRONTIER_RECORD_KIND, 1, self, "frontier encode")
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
+    /// Read back what [`Self::encode`] gave.
+    pub fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
         let env = StoreEnvelopeV1::decode(bytes)?;
         if env.record_kind != FRONTIER_RECORD_KIND || env.schema_version != 1 {
             return Err(EngineError::new(

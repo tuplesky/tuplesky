@@ -1102,22 +1102,23 @@ impl RecoveryImage {
     /// attached domain keeps those it writes. A segment missing or damaged is
     /// refused: its rows are in no journal.
     ///
-    /// Every other file there is removed: a crash left it, of a segment no
-    /// image names, whose rows the image or the journal above it holds.
+    /// Every other file there is removed, once all of these are open: a crash
+    /// left it, of a segment no image names, whose rows the image or the
+    /// journal above it holds. A start that is refused removes nothing.
     pub fn keep_history_in(
         mut self,
         store: Arc<SegmentStore>,
         history: &HistoryImageV1,
     ) -> Result<Self, EngineError> {
         let events = store.of_events();
-        store.remove_others(&history.segments)?;
-        events.remove_others(&history.events.over.segments)?;
-        let segments = Segments::open(store, &history.segments)?;
-        let events = Segments::open(events, &history.events.over.segments)?;
+        let segments = Segments::open(store.clone(), &history.segments)?;
+        let revisions = Segments::open(events.clone(), &history.events.over.segments)?;
         self.map = self
             .map
             .over_history(segments, &history.deleted)?
-            .over_events(events, &history.events);
+            .over_events(revisions, &history.events);
+        store.remove_others(&history.segments)?;
+        events.remove_others(&history.events.over.segments)?;
         Ok(self)
     }
 

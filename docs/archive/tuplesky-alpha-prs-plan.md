@@ -2938,7 +2938,7 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Implement.** Task-d117's step 4, without the history digest in the floor's root, which changes every node's root at once. The recovery map holds history until 4,096 positions or 8 MiB have gathered. A thread of its own then writes them once, to a segment that never changes, and a row leaves the map only when a durable segment has the same value. Reads lay the map over the segments. A local image names the segments below its boundary. What a frame ballot decided is moved to the history by its log's rows (task-d194), so a segment ends where those have been moved to, and nothing is written twice.
 
-**Acceptance:** Verus proves the layers' reads: a row is the newest layer's, and a tombstone hides those below. Crashes at every operation of a segment's and a pointer's publication leave a store that opens with all it had. A missing or damaged segment is refused, by name. The kill test compacts while it kills, and every version kept is read back. A test for each part of the rule for frame rows fails without it.
+**Acceptance:** Verus proves the layers' reads: a row is the newest layer's, and a tombstone hides those below. Crashes at every operation of a segment's and a pointer's publication leave a store that opens with all it had. A missing or damaged segment is refused, by name. A copy of a node that names the same checkpoints takes none of its segments, and no pointer is journaled over a missing one. The kill test compacts while it kills, and every version kept is read back. A test for each part of the rule for frame rows fails without it.
 
 **Compatibility.** Store format 7 and local image format 3. A store of an earlier build is refused at start.
 

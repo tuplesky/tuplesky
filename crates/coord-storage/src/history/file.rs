@@ -9,7 +9,7 @@
 //! a write (`coord-checkpoint`'s `publication_crash`).
 #![cfg_attr(verus_keep_ghost, verus::trusted)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::ops::Range;
@@ -533,6 +533,28 @@ impl SegmentStore {
             }
         }
         Ok(removed)
+    }
+
+    /// Whether every segment `named` is a file here.
+    pub(super) fn has(&self, named: &[SegmentName]) -> Result<(), EngineError> {
+        if named.is_empty() {
+            return Ok(());
+        }
+        let files: BTreeSet<String> = self
+            .files
+            .list()
+            .map_err(|e| {
+                EngineError::new(ErrorClass::Io, format!("the history segments' files: {e}"))
+            })?
+            .into_iter()
+            .collect();
+        match named.iter().find(|name| !files.contains(&name.file())) {
+            None => Ok(()),
+            Some(gone) => Err(corrupt(format!(
+                "history segment {}: its file is gone",
+                gone.file()
+            ))),
+        }
     }
 
     fn kept(&self) -> std::sync::MutexGuard<'_, VecDeque<Kept>> {

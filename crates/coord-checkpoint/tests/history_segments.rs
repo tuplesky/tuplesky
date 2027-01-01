@@ -15,6 +15,8 @@ use std::sync::Arc;
 use coord_checkpoint::local::LocalLimits;
 use coord_checkpoint::store::LocalCheckpointStore;
 use coord_checkpoint::{BaselineError, LocalBaseline, attach_at_baseline};
+use coord_consensus::rows::encode_dependency;
+use coord_consensus::{CommandRecord, Phase};
 use coord_core::effect::{BootId, PersistBatch, StoreUpdate};
 use coord_core::outbox::BarrierAllocator;
 use coord_journal_api::stream::ShardId;
@@ -23,13 +25,15 @@ use coord_redb_faultkit as rkit;
 use coord_state::{KvEntry, KvEventKind};
 use coord_storage::JournaledDomain;
 use coord_storage::codecs;
-use coord_storage::compaction::{GcBudget, GcDriver, GcTurn};
+use coord_storage::compaction::{EVENTS_GC_FIELD, GcBudget, GcDriver, GcTurn};
 use coord_storage::journaled::{
     DurableCadence, JournalLimits, JournaledStore, Submission, TransitionKind,
 };
 use coord_storage::kv_index::KvIndex;
 use coord_storage_redb::RedbEngine;
-use coord_store_api::engine::{EngineError, ErrorClass, OrderedRead, ScanRequest};
+use coord_store_api::engine::{
+    EngineError, ErrorClass, LocalEngine, OrderedRead, ScanRequest, SnapshotSource, WriteTxn,
+};
 use coord_store_api::registry::{Collection, meta_fields};
 use coord_types::CommandId;
 use coord_types::identity::Digest32;
@@ -76,12 +80,39 @@ impl Node {
         let mut files: Vec<PathBuf> = std::fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| name(path).starts_with("history-"))
+            .filter(|path| name(path).starts_with("history-") && path.is_dir())
             .flat_map(|dir| std::fs::read_dir(dir).unwrap())
             .map(|entry| entry.unwrap().path())
             .collect();
         files.sort();
         files
+    }
+
+    /// Its projection as the last boot left it, or a new one.
+    fn engine(&mut self) -> RedbEngine {
+        let left = self.projection.crash_image(self.tail);
+        let new = left.is_empty();
+        let (backend, projection) = rkit::FaultBackend::new(left, rkit::FaultPlan::default());
+        self.projection = projection;
+        if new {
+            RedbEngine::create_on_backend(backend, 4 << 20).unwrap()
+        } else {
+            RedbEngine::from_backend(backend, 4 << 20).unwrap()
+        }
+    }
+
+    /// Put `rows` into its projection while it is down, or delete them, past
+    /// every rule of a store.
+    fn edit(&mut self, rows: impl IntoIterator<Item = (Collection, Vec<u8>, Option<Vec<u8>>)>) {
+        let mut engine = self.engine();
+        let mut tx = engine.begin_write().unwrap();
+        for (collection, key, value) in rows {
+            match value {
+                Some(value) => tx.put(collection.id(), &key, &value).unwrap(),
+                None => tx.delete(collection.id(), &key).unwrap(),
+            }
+        }
+        tx.commit_durable().unwrap();
     }
 
     /// Start it: `coordd`'s order, the journal and then the projection,
@@ -99,14 +130,7 @@ impl Node {
         } else {
             RaftEngineJournal::open_existing(&root, identity, &options).unwrap()
         };
-        let left = self.projection.crash_image(self.tail);
-        let (backend, projection) = rkit::FaultBackend::new(left, rkit::FaultPlan::default());
-        self.projection = projection;
-        let engine = if self.boots == 1 {
-            RedbEngine::create_on_backend(backend, 4 << 20).unwrap()
-        } else {
-            RedbEngine::from_backend(backend, 4 << 20).unwrap()
-        };
+        let engine = self.engine();
         let incarnation = ReplicaIncarnation::new(1).unwrap();
         let limits = JournalLimits::default();
         let mut store =
@@ -273,6 +297,17 @@ impl Boot {
         published.unwrap().expect("something to represent");
     }
 
+    /// [`Self::publish`] as a voter does it: the pointer is queued. The flush
+    /// of the command at `next` makes the projection durable, and the one
+    /// after it carries the pointer.
+    fn publish_queued(&mut self, next: u64) {
+        let pinned = self.domain.pin_local().unwrap().expect("something new");
+        let written = pinned.write(&self.images, &LocalLimits::default(), None);
+        let queued = self.domain.queue_local(written.unwrap()).unwrap();
+        self.execute(next..=next + 1);
+        self.domain.take_local(&queued).expect("taken").unwrap();
+    }
+
     /// Rows of executed history in memory.
     fn in_memory(&self) -> usize {
         let reader = self.domain.store().reader(A).unwrap();
@@ -389,16 +424,26 @@ fn a_replay_keeps_no_more_in_memory_than_a_running_node() {
 /// not while the published image names it: a crash boots from that image.
 #[test]
 fn a_segment_written_again_stays_until_no_image_names_it() {
+    a_segment_written_again_stays(Boot::publish, 5);
+}
+
+/// The same of an image whose pointer a voter's journal worker appends.
+#[test]
+fn a_segment_written_again_stays_until_no_queued_image_names_it() {
+    a_segment_written_again_stays(|boot| boot.publish_queued(5), 7);
+}
+
+fn a_segment_written_again_stays(publish: impl FnOnce(&mut Boot), next: u64) {
     let mut node = Node::new();
     let mut boot = node.start().unwrap();
     boot.execute(1..=4);
     assert_eq!(boot.write_segments(), 1);
-    boot.publish();
+    publish(&mut boot);
     let [first] = &node.segments()[..] else {
         panic!("one segment");
     };
     boot.delete_payload(2);
-    boot.execute(5..=8);
+    boot.execute(next..=8);
     assert_eq!(boot.write_segments(), 1);
     // The views of the commits before keep their files too: many more,
     // so that only the image does.
@@ -414,6 +459,187 @@ fn a_segment_written_again_stays_until_no_image_names_it() {
     boot.publish();
     boot.execute(31..=50);
     assert!(!first.exists(), "nothing names it");
+}
+
+/// A copy of a node that names the same checkpoint directory has another
+/// process's segments before it, which its own image does not name. It is
+/// refused, and removes none of them.
+#[test]
+fn another_process_over_the_same_segments_is_refused() {
+    let mut node = Node::new();
+    let mut boot = node.start().unwrap();
+    boot.execute(1..=9);
+    assert_eq!(boot.write_segments(), 1);
+    drop(boot);
+    // What a lock in this process would be if it were another's: taken on
+    // another open of the file.
+    let root = std::fs::read_dir(node.dir.path().join("checkpoints")).unwrap();
+    let lock = root
+        .map(|entry| entry.unwrap().path())
+        .find(|path| name(path).starts_with("history-") && name(path).ends_with(".lock"))
+        .expect("a lock file");
+    let other = std::fs::File::open(&lock).unwrap();
+    other.try_lock().unwrap();
+    let files = node.segments();
+    let Err(refused) = node.start() else {
+        panic!("started beside another process");
+    };
+    assert!(
+        format!("{refused}").contains("another process holds"),
+        "{refused}"
+    );
+    assert_eq!(node.segments(), files);
+    // And the other way around, once it has ended.
+    drop(other);
+    let boot = node.start().unwrap();
+    boot.check(9);
+    let other = std::fs::File::open(&lock).unwrap();
+    assert!(other.try_lock().is_err(), "held while it runs");
+}
+
+/// A start that is refused leaves the files as they are, for whoever looks
+/// into it: one may be the missing segment under another name.
+#[test]
+fn a_refused_start_removes_no_segment() {
+    let mut node = Node::new();
+    let mut boot = node.start().unwrap();
+    boot.execute(1..=6);
+    assert_eq!(boot.write_segments(), 1);
+    boot.publish();
+    drop(boot);
+    let [segment] = &node.segments()[..] else {
+        panic!("one segment");
+    };
+    let aside = segment.with_extension("aside");
+    std::fs::rename(segment, &aside).unwrap();
+    assert!(node.start().is_err());
+    std::fs::rename(&aside, segment).expect("still there");
+    node.start().unwrap().check(6);
+}
+
+/// An image that names a segment whose file is gone is not published: the
+/// journal still has what it has, and the image before stays.
+#[test]
+fn no_image_is_published_over_a_segment_that_is_gone() {
+    let mut node = Node::new();
+    let mut boot = node.start().unwrap();
+    boot.execute(1..=6);
+    boot.publish();
+    assert_eq!(boot.write_segments(), 1);
+    boot.execute(7..=7);
+    for path in node.segments() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let limits = LocalLimits::default();
+    let refused = boot.domain.publish_local(&boot.images, &limits);
+    assert!(refused.is_err(), "{refused:?}");
+    drop(boot);
+    node.start().unwrap().check(7);
+}
+
+/// The decided record of the command at `at`, which depends on none.
+fn decided(at: u64) -> Vec<u8> {
+    let record = CommandRecord {
+        phase: Phase::Commit,
+        deps: Vec::new(),
+        keys: vec![b"key".to_vec()],
+        payload: Some(Digest32([at as u8; 32])),
+        paths: vec![(b"key".to_vec(), Digest32([2; 32]))],
+        path: Digest32([3; 32]),
+        synced_seq: None,
+    };
+    codecs::decided_value(1u64.to_be_bytes(), &encode_dependency(&record).unwrap())
+}
+
+/// A restore writes the history of a backup into a projection with no journal
+/// yet (task-59). The first boot takes all three of a command's rows.
+#[test]
+fn a_restored_history_is_read_with_every_row_of_its_commands() {
+    let mut node = Node::new();
+    let rows = (1..=9u64).flat_map(|at| {
+        let record = codecs::ExecutionRecordV1 {
+            command: command(at),
+            executed: codecs::ExecutedRecordV1 {
+                position: ExecutionPosition::new(at).unwrap(),
+                revision: None,
+                result_digest: Digest32([at as u8; 32]),
+            },
+        };
+        let execution = codecs::encode_execution(&record).unwrap();
+        [
+            (Collection::ExecutionV1, execution),
+            (Collection::PayloadV1, payload(at)),
+            (Collection::DecidedV1, decided(at)),
+        ]
+        .map(|(collection, value)| (collection, at.to_be_bytes().to_vec(), Some(value)))
+    });
+    node.edit(rows);
+    let check = |boot: &Boot| {
+        boot.check(9);
+        let gated = boot.domain.store().reader(A).unwrap();
+        let snapshot = gated.recovery_snapshot().unwrap();
+        for at in 1..=9u64 {
+            let row = snapshot
+                .view()
+                .get(Collection::DecidedV1.id(), &at.to_be_bytes());
+            assert_eq!(row.unwrap(), Some(decided(at)), "{at}");
+        }
+    };
+    let boot = node.start().unwrap();
+    check(&boot);
+    drop(boot);
+    assert!(!node.segments().is_empty(), "the rows go to segments");
+    check(&node.start().unwrap());
+}
+
+/// The image of a log that compaction moved on leaves the rows before it to
+/// the projection. One that no longer has them is not that image's.
+#[test]
+fn a_projection_without_the_event_rows_left_to_it_is_refused() {
+    let mut node = Node::new();
+    let mut boot = node.start().unwrap();
+    let mut events = Events::default();
+    let mut driver = GcDriver::new(GcBudget::default());
+    for at in 1..=20 {
+        let mut updates = events.write(at, &mut |n| at % n);
+        if at == 15 {
+            updates.push(StoreUpdate {
+                collection: Collection::MetaV1.id(),
+                key: meta_fields::RETENTION_FLOOR.to_vec(),
+                value: Some(codecs::encode_counter(10).unwrap()),
+            });
+        }
+        boot.execute_with(at, updates);
+        driver.turn(&mut boot.domain).unwrap();
+    }
+    let reader = boot.domain.store().reader(A).unwrap();
+    let from = reader.recovery_map().events().from().revision;
+    assert!(from >= 10, "{from}");
+    boot.publish();
+    drop(reader);
+    drop(boot);
+    drop(node.start().unwrap());
+    let engine = node.engine();
+    let snapshot = engine.reader().snapshot().unwrap();
+    let rows = |collection: Collection| {
+        let all = ScanRequest::all(1000, 1 << 20);
+        let page = snapshot.scan_page(collection.id(), &all).unwrap();
+        page.rows
+            .into_iter()
+            .map(move |row| (collection, row.key, None))
+    };
+    let cursors = rows(Collection::MetaV1).filter(|(_, key, _)| key.as_slice() == EVENTS_GC_FIELD);
+    let gone: Vec<_> = rows(Collection::EventsV1).chain(cursors).collect();
+    drop((snapshot, engine));
+    assert!(gone.len() > 1, "{gone:?}");
+    node.edit(gone);
+    let Err(refused) = node.start() else {
+        panic!("started without the rows its image left to the projection");
+    };
+    assert!(
+        format!("{refused}").contains("fewer event rows"),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -541,6 +767,15 @@ impl Events {
         }
         for (at, row) in &there {
             assert_eq!(self.rows.get(at), Some(row), "{case}: {at:?}");
+            // And each by its key, next to one that isn't there.
+            let of = |(revision, ordinal)| {
+                let key = codecs::event_key(KvRevision::new(revision).unwrap(), ordinal);
+                gated.view().get(Collection::EventsV1.id(), &key).unwrap()
+            };
+            let record = codecs::decode_event(&of(*at).expect("one row")).unwrap();
+            assert_eq!(record.key, row.0, "{case}: {at:?}");
+            assert_eq!(record.entry.map(|entry| entry.value[0]), row.1, "{case}");
+            assert_eq!(of((at.0, 9)), None, "{case}: {at:?}");
         }
         for at in self.rows.range((self.floor, 0)..).map(|(at, _)| at) {
             assert!(there.contains_key(at), "{case}: {at:?} above the floor");

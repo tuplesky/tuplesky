@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use coord_core::effect::StoreUpdate;
 use coord_store_api::engine::{Direction, EngineError, OrderedRead, ScanRequest};
@@ -159,11 +159,41 @@ pub(crate) struct Collected {
     pub(crate) from: EventAt,
 }
 
+/// The rows of the revision that one was last asked of: a compaction and a
+/// read at an older revision ask for a wide one's rows each by its key.
+#[derive(Debug, Default)]
+struct Unpacked(Mutex<Option<Revision>>);
+
+/// A revision, and its rows by ordinal.
+type Revision = (u64, BTreeMap<u32, Vec<u8>>);
+
+impl Unpacked {
+    /// Nobody reads a file while holding it.
+    fn lock(&self) -> MutexGuard<'_, Option<Revision>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A copy finds its own.
+impl Clone for Unpacked {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// It says nothing the log doesn't.
+impl PartialEq for Unpacked {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// The event rows from where it begins on.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EventLog {
     from: EventAt,
     revisions: History,
+    unpacked: Unpacked,
 }
 
 /// Revisions let go of for each that comes, once a segment holds them.
@@ -183,6 +213,7 @@ impl EventLog {
         EventLog {
             from: image.from.max(self.from),
             revisions,
+            unpacked: Unpacked::default(),
         }
     }
 
@@ -221,6 +252,7 @@ impl EventLog {
         let with = |revisions| EventLog {
             from: self.from,
             revisions,
+            unpacked: Unpacked::default(),
         };
         let settled = self.revisions.settled();
         let alone = settled.tail_alone();
@@ -232,12 +264,22 @@ impl EventLog {
         let Some(at) = EventAt::of_key(key).ok().filter(|at| *at >= self.from) else {
             return Ok(None);
         };
+        if let Some((revision, rows)) = &*self.unpacked.lock()
+            && *revision == at.revision
+        {
+            return Ok(rows.get(&at.ordinal).cloned());
+        }
         let Some(packed) = self.revisions.row(EXECUTION, at.revision)? else {
             return Ok(None);
         };
         let rows = unpack(&packed)?;
         let row = rows.iter().find(|(ordinal, _)| *ordinal == at.ordinal);
-        Ok(row.map(|(_, row)| row.to_vec()))
+        let row = row.map(|(_, row)| row.to_vec());
+        if rows.len() > 1 {
+            let rows = rows.into_iter().map(|(at, row)| (at, row.to_vec()));
+            *self.unpacked.lock() = Some((at.revision, rows.collect()));
+        }
+        Ok(row)
     }
 
     /// Hand `each` the rows between `lower` and `upper` in the order of
@@ -344,6 +386,7 @@ impl EventLog {
 
     /// Take the revisions a commit changed, as [`Self::stage`] left them.
     pub(crate) fn publish(&mut self, revisions: Revisions) {
+        self.unpacked = Unpacked::default();
         // Several times what comes, as executed history has several rows a
         // command: the next segment isn't written until the last one's rows
         // are gone, so at the rate they come the log would only grow.
