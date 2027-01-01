@@ -76,7 +76,7 @@ backup must have:
 coordctl state --socket <state_directory>/admin.sock digest
 ```
 
-It holds `backup.json` (the backup manifest, which you will read), the
+The backup holds `backup.json` (its manifest, which you will read), the
 artifact's own manifest and its chunks, and it is never written over an
 existing one. Every `coordd` invocation names its configuration with
 `--config` before the subcommand; the flags of the subcommand come after

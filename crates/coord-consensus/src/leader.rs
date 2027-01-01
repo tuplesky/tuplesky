@@ -1256,7 +1256,8 @@ impl Leader {
             return Vec::new();
         }
         // Nothing is lost for good to a command the list missed: the next
-        // pass looks at every accepted one ([`Leader::learn`]).
+        // pass, whatever brings it, looks at every accepted one
+        // ([`Leader::learn`]).
         self.to_learn = None;
         let call = self.resend_calls;
         self.resend_calls += 1;
@@ -1935,9 +1936,10 @@ impl Leader {
     ///
     /// What is committed doesn't rest on the list: the pass checks each
     /// command's votes, proposal and dependencies. A command missing from
-    /// it would only wait for the next pass over all of them, which each
-    /// re-send makes the next one ([`Leader::resend_unvoted`]). Debug
-    /// builds check at every pass that none is missing.
+    /// it would only wait for a pass over all of them: the first that a
+    /// vote, a storage event or an execution brings after a re-send
+    /// ([`Leader::resend_unvoted`]). Debug builds check at every pass that
+    /// none is missing.
     fn learn(&mut self) {
         if self.to_learn.as_ref().is_none_or(|c| !c.is_empty()) {
             let committed = voting::learn(
@@ -4340,6 +4342,75 @@ mod tests {
         assert_eq!(row.phase, Phase::Accept);
         assert_eq!(leader.table.phase_of(&c), Some(Phase::Accept));
         assert!(leader.own_adoptions.contains_key(&accept.barrier));
+    }
+
+    /// A proposal over a prerequisite at PRE-ACCEPT, durable, with its
+    /// prerequisite decided since: what is left is its late acceptance.
+    fn proposed_over_a_prerequisite() -> (Leader, CommandId) {
+        let mut leader = booted();
+        let (_, held) = request(9);
+        let keys = vec![CONSERVATIVE_KEY.to_vec()];
+        let table = &mut leader.table;
+        table.initialize(held, Digest32([7; 32]), keys).unwrap();
+        let (frame, c) = request(1);
+        let proposed = leader.propose(&frame, None);
+        let [batch] = persisted(&proposed).try_into().unwrap();
+        leader.step(journaled(batch.barrier, 1));
+        assert_eq!(leader.table.phase_of(&c), Some(Phase::PreAccept));
+        leader.table.accept(held, Vec::new()).unwrap();
+        leader.table.commit(held).unwrap();
+        (leader, c)
+    }
+
+    fn journaled(barrier_id: BarrierId, at: u64) -> Event {
+        Event::Storage(StorageEvent::JournalDurable {
+            barrier_id,
+            journal_seq: LocalJournalSeq::new(at).unwrap(),
+        })
+    }
+
+    /// The votes can decide a command before its leader has accepted it. The
+    /// next learning pass after the acceptance commits it.
+    #[test]
+    fn a_late_acceptance_is_learned_from_the_votes_already_there() {
+        let (mut leader, c) = proposed_over_a_prerequisite();
+        let p = leader.proposal(&c).unwrap();
+        let fast = FastAck {
+            replica: r(1),
+            ballot: leader.config.quorum.ballot(),
+            command: c,
+            deps: p.deps.clone(),
+            paths: p.paths.clone(),
+            path: p.path,
+            admission: p.admission,
+            seqnum: None,
+        };
+        leader.collect(r(1), Vote::Fast(fast));
+        assert!(leader.history.votes[&c].learned().is_some());
+        assert_ne!(leader.table.phase_of(&c), Some(Phase::Commit));
+        let _ = leader.advance_pending();
+        leader.learn();
+        assert_eq!(leader.table.phase_of(&c), Some(Phase::Commit));
+    }
+
+    /// After a late acceptance, the leader's own vote can be the one that
+    /// completes the quorum: its batch being durable is then all that says
+    /// so.
+    #[test]
+    fn the_leaders_own_late_vote_completes_a_quorum() {
+        let (mut leader, c) = proposed_over_a_prerequisite();
+        let accepted = leader.advance_pending();
+        let [accept] = persisted(&accepted).try_into().unwrap();
+        let slow = SlowAck {
+            replica: r(1),
+            ballot: leader.config.quorum.ballot(),
+            command: c,
+            admission: leader.proposal(&c).unwrap().admission,
+        };
+        leader.collect(r(1), Vote::Slow(slow));
+        assert_eq!(leader.table.phase_of(&c), Some(Phase::Accept));
+        leader.step(journaled(accept.barrier, 2));
+        assert_eq!(leader.table.phase_of(&c), Some(Phase::Commit));
     }
 
     #[test]
