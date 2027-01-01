@@ -28,7 +28,9 @@ impl<K: Eq + Hash, L> Links<K, L> {
         self.0.lock().unwrap().get(key).cloned()
     }
 
-    /// The link of `key`, `new` if there is none.
+    /// The link of `key`, `new` if there is none, for its budgets. It may be
+    /// forgotten as soon as it is returned, so a connection goes in through
+    /// [`Links::enter`].
     pub(crate) fn get_or(&self, key: K, new: impl FnOnce() -> L) -> Arc<L> {
         self.enter(key, new, Arc::clone)
     }
