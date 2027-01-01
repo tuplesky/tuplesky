@@ -64,7 +64,9 @@ pub use frames::{
 };
 pub use gate::{BIND_REFUSED, BIND_UNAVAILABLE, BindCheck, BindGate};
 pub use identity::{BindError, BoundIdentity, IdentityBinder, role_class};
-pub use lane::{Lane, LaneError, LaneLimits, lane_of_hello, role_lanes};
+pub use lane::{
+    CLIENT_STREAM_WINDOW, Lane, LaneError, LaneLimits, SendOrder, lane_of_hello, role_lanes,
+};
 pub use sched::{Datagrams, FairQueue, LaneStats, PeerTraffic, QueueError, Queued, WaitStats};
 pub use udp::{BufferGrant, SocketBuffers};
 

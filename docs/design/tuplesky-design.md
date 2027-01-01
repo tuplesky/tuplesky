@@ -1748,6 +1748,7 @@ Every resource a node holds for a domain has a stated limit, and the limit belon
 | Application | Stored history | the revisions above the replicated compaction floor (task-14) |
 | Single message | Frame | per class: API 3 MiB, protocol evidence 4 MiB, watch, observer and collector evidence 8 MiB and 64 KiB, snapshot 1 MiB and 64 KiB, configuration 256 KiB, negotiation and read fence 64 KiB |
 | Queue | Transport lanes | per lane and group: control 256, unary 64, bulk 64, watch 16 frames, and the queued bytes above; 1,024 events per lane to the runtime, and the receive budget above |
+| Queue | Requests in flight | 64 on a client's connection; 512 on that of a frontend or a collector, which carries a region's requests to the leader, and as many results back. The bytes are bounded as the transport's are |
 | Queue | Storage writer | one batch of at most 8 MiB |
 | Temporary files | Checkpoint images | one image being written beside the published one, under a pending name; a crash's leftovers and every superseded image are removed at the next reclaim |
 | Rate | Admission | `limits.max_admitted_per_second` new requests per frontend, a second's worth as a burst; a retry of an outstanding request takes nothing |

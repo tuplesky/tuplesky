@@ -37,8 +37,8 @@ use coord_core::event::PeerProvenance;
 use coord_sim::rng::NamedStreams;
 use coord_transport::{
     ALPN_API, ALPN_PEER, BoundIdentity, Budget, BudgetError, Class, CloseCode, CloseReason,
-    FairQueue, IdentityBinder, Lane, LaneLimits, Limits, QueueError, Queued, lane_of_hello,
-    role_class, role_lanes,
+    FairQueue, IdentityBinder, Lane, LaneLimits, Limits, QueueError, Queued, SendOrder,
+    lane_of_hello, role_class, role_lanes,
 };
 use coord_transport_testkit::TestIdentity;
 use coord_types::ids::{ClusterId, DomainId, ReplicaId, ReplicaIncarnation};
@@ -260,6 +260,8 @@ struct Conn {
     /// Frames waiting for stream credit, in the production round-robin
     /// queue with the lane's depth and group bounds.
     pending_opens: FairQueue,
+    /// The order the streams of a peer lane are sent in.
+    order: SendOrder,
     /// Bytes this destination may hold in flight (checked, as production
     /// checks, before a frame is admitted).
     budget: Budget,
@@ -274,7 +276,6 @@ struct Node {
     addr: SocketAddr,
     endpoint: Endpoint,
     client_tls: [Arc<QuicClientConfig>; 2],
-    lane_transport: [Arc<quinn_proto::TransportConfig>; 4],
     connections: BTreeMap<ConnectionHandle, Conn>,
     conn_events: BTreeMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
     inbound: VecDeque<(u64, u64, SocketAddr, BytesMut)>,
@@ -342,15 +343,9 @@ impl Node {
         let lane_config = |l: &LaneLimits| {
             coord_transport::lane::transport_config(l, &limits).expect("lane config")
         };
-        let lane_transport = [
-            lane_config(&limits.lanes[0]),
-            lane_config(&limits.lanes[1]),
-            lane_config(&limits.lanes[2]),
-            lane_config(&limits.lanes[3]),
-        ];
         let mut server_config = quinn_proto::ServerConfig::with_crypto(Arc::new(quic_server));
         server_config
-            .transport_config(lane_config(&LaneLimits::floor(&limits.lanes)))
+            .transport_config(lane_config(&LaneLimits::floor(&limits.lanes, None)))
             .migration(false)
             .max_incoming(limits.max_connections);
         let client_for = |alpn: &[u8]| {
@@ -382,7 +377,6 @@ impl Node {
             addr: node_addr(id),
             endpoint,
             client_tls,
-            lane_transport,
             connections: BTreeMap::new(),
             conn_events: BTreeMap::new(),
             inbound: VecDeque::new(),
@@ -452,6 +446,7 @@ impl Node {
                                     control_recv: None,
                                     readers: BTreeMap::new(),
                                     pending_writes: VecDeque::new(),
+                                    order: SendOrder::new(),
                                     pending_opens: FairQueue::new(
                                         self.limits.lanes[0].queue_depth,
                                         self.limits.lanes[0].max_groups,
@@ -878,7 +873,7 @@ impl Node {
         granted.dedup();
         let ack = MessageV1::HelloAck(HelloAckV1 {
             capabilities: BoundedVec::new(granted.clone()).expect("bounded"),
-            max_inflight: self.limits.max_inflight,
+            max_inflight: self.limits.inflight(bound.role),
         })
         .encode()
         .expect("ack");
@@ -889,7 +884,7 @@ impl Node {
             collector_of: bound.collector_of,
             capabilities: granted,
         };
-        let limits = self.limits.lanes[lane.index()];
+        let limits = self.limits.lane(lane, bound.role);
         let c = self.connections.get_mut(&ch).expect("connection");
         c.conn
             .set_max_concurrent_streams(Dir::Uni, VarInt::from_u32(limits.max_uni_streams));
@@ -1021,6 +1016,9 @@ impl Node {
             let Some(id) = c.conn.streams().open(dir) else {
                 break;
             };
+            if c.class != Some(Class::Api) {
+                let _ = c.conn.send_stream(id).set_priority(c.order.priority());
+            }
             let queued = c.pending_opens.pop().expect("not empty");
             c.pending_writes.push_back((id, queued.frame, true));
         }
@@ -1184,7 +1182,13 @@ impl PacketWorld {
             Class::Peer => node.client_tls[1].clone(),
         };
         let mut config = quinn_proto::ClientConfig::new(tls);
-        config.transport_config(node.lane_transport[lane.index()].clone());
+        config.transport_config(
+            coord_transport::lane::transport_config(
+                &node.limits.lane(lane, local_role),
+                &node.limits,
+            )
+            .map_err(coord_transport::TransportError::Tls)?,
+        );
         let (ch, conn) = node
             .endpoint
             .connect(now, config, remote, server_name)
@@ -1209,6 +1213,7 @@ impl PacketWorld {
                 control_recv: None,
                 readers: BTreeMap::new(),
                 pending_writes: VecDeque::new(),
+                order: SendOrder::new(),
                 pending_opens: FairQueue::new(
                     node.limits.lanes[lane.index()].queue_depth,
                     node.limits.lanes[lane.index()].max_groups,

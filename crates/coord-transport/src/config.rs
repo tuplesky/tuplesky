@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use coord_types::ids::{ClusterId, DomainId, ReplicaId};
+use coord_types::wire_v1::PeerRole;
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::budget::BudgetLimits;
-use crate::lane::LaneLimits;
+use crate::lane::{Lane, LaneLimits};
 
 /// ALPN of the native API plane (clients, trusted frontends, Kine
 /// collectors). Not a registered standard.
@@ -109,6 +110,17 @@ pub struct Limits {
     pub event_queue: usize,
     /// Unary requests a peer may keep in flight (`HelloAck.max_inflight`).
     pub max_inflight: u32,
+    /// The same for a node that asks on behalf of many callers, a frontend
+    /// or a collector: the streams it may have open on its one connection
+    /// to the leader, and the leader to it.
+    ///
+    /// A request holds its stream until it is answered, a round trip and
+    /// the domain's own, and what the leader sends back holds one for a
+    /// round trip. So this over that time is the most a region can write:
+    /// at the 64 a client has, some 300 a second from 100 ms away. The end
+    /// that sends has no more open than [`BudgetLimits::max_opens`], and no
+    /// more bytes in them than its budget for the destination.
+    pub forwarded_requests: u32,
     /// Per-lane stream limits, windows and queues (task-31).
     pub lanes: [LaneLimits; 4],
     /// Shared destination and node byte budgets (task-31).
@@ -351,6 +363,7 @@ impl Default for Limits {
             retry: true,
             event_queue: 1024,
             max_inflight: 64,
+            forwarded_requests: 512,
             lanes: LaneLimits::DEFAULTS,
             budget: BudgetLimits::default(),
             stream_frames: 64,
@@ -367,6 +380,26 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// The limits of `lane` for a connection that a `dialer` opened, at
+    /// either end: the lane's, with the streams of a node that asks for
+    /// many callers ([`Limits::forwarded_requests`]).
+    pub fn lane(&self, lane: Lane, dialer: PeerRole) -> LaneLimits {
+        let mut limits = self.lanes[lane.index()];
+        if lane == Lane::Unary && dialer.may_submit_for_clients() {
+            limits.max_bidi_streams = limits.max_bidi_streams.max(self.forwarded_requests);
+        }
+        limits
+    }
+
+    /// The unary requests a `role` is told it may keep in flight.
+    pub fn inflight(&self, role: PeerRole) -> u32 {
+        if role.may_submit_for_clients() {
+            self.max_inflight.max(self.forwarded_requests)
+        } else {
+            self.max_inflight
+        }
+    }
+
     /// The limits a domain node's endpoints run under, on both planes
     /// (task-d82).
     ///

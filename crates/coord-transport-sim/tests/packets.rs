@@ -807,6 +807,127 @@ fn stream(
     }
 }
 
+/// Two voters joined by a control lane that voter 0 dialed, over a link of
+/// `delay` ticks each way.
+fn far_apart(f: &Fixture, seed: u8, delay: u64) -> PacketWorld {
+    let (mut w, expected) = registered_world(f, seed, Limits::default());
+    w.set_default_faults(LinkFaults {
+        delay_min: delay,
+        delay_max: delay,
+        ..LinkFaults::default()
+    });
+    w.connect(
+        0,
+        1,
+        PeerRole::Voter,
+        Some(inc()),
+        Lane::Control,
+        "node-1",
+        expected[1].clone(),
+    )
+    .unwrap();
+    assert!(w.run_until(20_000, |w| w.connections(0) == 1 && w.connections(1) == 1));
+    w
+}
+
+/// Queue a frame of each of these lengths from `from` to `to`, its number
+/// first in it.
+fn queue(w: &mut PacketWorld, from: usize, to: u8, lengths: &[usize]) {
+    for (i, len) in lengths.iter().enumerate() {
+        let mut payload = vec![0xa0; *len];
+        payload[0] = i as u8;
+        w.send(
+            from,
+            r(to),
+            inc(),
+            Lane::Control,
+            DOMAIN,
+            evidence_frame(&payload).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+/// The numbers of the first `n` frames `node` gets, as they come.
+fn numbers(w: &mut PacketWorld, node: usize, n: usize) -> Vec<u8> {
+    let mut got = Vec::new();
+    assert!(
+        w.run_until(60_000, |w| w
+            .visible_outcome()
+            .iter()
+            .filter(|((at, _, _), _)| *at == node)
+            .map(|(_, frames)| frames.len())
+            .sum::<usize>()
+            >= n),
+        "{n} frames arrive"
+    );
+    for e in w.take_events(node) {
+        if let SimEvent::PeerFrame { payload, .. } = e {
+            got.push(payload[0]);
+        }
+    }
+    got
+}
+
+/// Each frame here is a stream of its own. QUIC would send a packet of
+/// each in turn, and every short frame would arrive while the long ones
+/// before it were still coming. A follower can do nothing with a frame of
+/// the log that arrives before the one it follows.
+#[test]
+fn a_short_frame_does_not_overtake_a_long_one_before_it() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut w = far_apart(&f, 21, 40);
+    let lengths = [200_000, 100, 200_000, 100, 20_000, 200_000, 100, 100];
+    for (from, to) in [(0, 1), (1, 0)] {
+        queue(&mut w, from, to, &lengths);
+        assert_eq!(
+            numbers(&mut w, usize::from(to), lengths.len()),
+            (0..lengths.len() as u8).collect::<Vec<_>>(),
+            "from {from} to {to}"
+        );
+    }
+}
+
+/// The first frame's first packet is lost with two megabytes queued behind
+/// it. It is sent again as soon as it is known to be lost, before the rest
+/// of what is queued: at the end of the queue it would arrive last.
+#[test]
+fn what_was_lost_of_a_frame_is_sent_before_the_frames_after_it() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut w = far_apart(&f, 22, 40);
+    let mut lengths = vec![4_000];
+    lengths.extend([100_000; 20]);
+    w.drop_next(0, 1, 1);
+    queue(&mut w, 0, 1, &lengths);
+    let got = numbers(&mut w, 1, lengths.len());
+    assert_eq!(w.datagrams().1, 1, "one packet was lost");
+    let at = got.iter().position(|n| *n == 0).unwrap();
+    assert!(
+        at <= 2,
+        "the first frame arrived after {at} others: {got:?}"
+    );
+}
+
+/// A frame as long as the log's longest crosses a path that has carried as
+/// much before in one go, not a stream window at a time with a round trip
+/// for each.
+#[test]
+fn a_long_frame_does_not_wait_for_the_stream_window() {
+    const DELAY: u64 = 40;
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut w = far_apart(&f, 23, DELAY);
+    // The congestion window opens over these.
+    for _ in 0..6 {
+        queue(&mut w, 1, 0, &[1_000_000]);
+        numbers(&mut w, 0, 1);
+    }
+    let start = w.tick();
+    queue(&mut w, 1, 0, &[1_000_000]);
+    numbers(&mut w, 0, 1);
+    let took = w.tick() - start;
+    assert!(took < 4 * DELAY, "it took {took} ms, {DELAY} each way");
+}
+
 /// A link whose delay jitters reorders datagrams and loses none (#98's
 /// +jitter10 cell, here in virtual time). At QUIC's thresholds the
 /// sender calls lost what is only late, cuts its window for it, and
