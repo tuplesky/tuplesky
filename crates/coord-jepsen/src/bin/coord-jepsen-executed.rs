@@ -12,8 +12,11 @@
 //! the rows around it on every voter show where their orders split, or,
 //! when the orders agree, where one command's results differ.
 //!
-//! With `--last`, only the highest executed position, for a test's
-//! summary of how far each voter got.
+//! A store of format 7 (task-d117, step 4) keeps them in segments beside
+//! this file and in the journal. It says so, and prints none.
+//!
+//! With `--last`, only the highest executed position, of a store of any
+//! format, for a test's summary of how far each voter got.
 //!
 //! It writes nothing itself, but opening a store that was not closed (a
 //! killed voter's, a crash image) lets `redb` repair it in place, so give
@@ -26,7 +29,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use coord_storage::lowering::ExecutionFrontier;
+use coord_store_api::registry::meta_fields;
+use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 
 #[derive(Parser)]
 #[command(
@@ -51,6 +56,8 @@ struct Cli {
 const EXECUTED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("executed_v1");
 /// Executed rows by position, in a store of format 3 (task-d113, step 2).
 const EXECUTION: TableDefinition<&[u8], &[u8]> = TableDefinition::new("execution_v1");
+/// The store's metadata, by field name.
+const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta_v1");
 
 /// One executed command: its position, its revision (if it wrote), the
 /// first 4 bytes of its result digest and its id, both as hex.
@@ -61,9 +68,31 @@ struct Row {
     command: String,
 }
 
-fn rows(store: &PathBuf) -> Result<Vec<Row>, String> {
-    let db = Database::open(store).map_err(|e| format!("cannot open {}: {e}", store.display()))?;
+/// The store at `path`, and a snapshot of it, which is readable for as long as
+/// the store is open.
+fn read(path: &PathBuf) -> Result<(Database, ReadTransaction), String> {
+    let db = Database::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let tx = db.begin_read().map_err(|e| format!("cannot read: {e}"))?;
+    Ok((db, tx))
+}
+
+/// The highest executed position, or 0 when nothing executed.
+fn last_position(tx: &ReadTransaction) -> Result<u64, String> {
+    let table = tx
+        .open_table(META)
+        .map_err(|e| format!("no meta_v1 table: {e}"))?;
+    let frontier = table
+        .get(meta_fields::EXECUTION_FRONTIER)
+        .map_err(|e| format!("cannot read the frontier: {e}"))?;
+    let Some(frontier) = frontier else {
+        return Ok(0);
+    };
+    let frontier = ExecutionFrontier::decode(frontier.value())
+        .map_err(|e| format!("cannot decode the frontier: {e}"))?;
+    Ok(frontier.execution_position.get())
+}
+
+fn rows(tx: &ReadTransaction) -> Result<Vec<Row>, String> {
     let mut rows = Vec::new();
     // Format 2 or older: `executed_v1`, keyed by command. A store of format
     // 3 may hold the table, empty, or not at all.
@@ -98,13 +127,15 @@ fn rows(store: &PathBuf) -> Result<Vec<Row>, String> {
             });
         }
     }
+    let last = last_position(tx)?;
+    if rows.is_empty() && last > 0 {
+        return Err(format!(
+            "this store executed {last} commands and has no row of them: one of format 7 \
+             keeps them in the history files under its checkpoints and in its journal"
+        ));
+    }
     rows.sort_by_key(|r| r.position);
     Ok(rows)
-}
-
-/// The highest executed position, or 0 when nothing executed.
-fn last_position(rows: &[Row]) -> u64 {
-    rows.iter().map(|r| r.position).max().unwrap_or(0)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -131,17 +162,21 @@ fn select<'a>(rows: &'a [Row], around: Option<&str>, span: u64) -> Vec<(&'a Row,
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let rows = match rows(&cli.store) {
-        Ok(rows) => rows,
+    let read = read(&cli.store).and_then(|(_db, tx)| {
+        if cli.last {
+            println!("{}", last_position(&tx)?);
+            return Ok(None);
+        }
+        rows(&tx).map(Some)
+    });
+    let rows = match read {
+        Ok(Some(rows)) => rows,
+        Ok(None) => return ExitCode::SUCCESS,
         Err(why) => {
             println!("{why}");
             return ExitCode::FAILURE;
         }
     };
-    if cli.last {
-        println!("{}", last_position(&rows));
-        return ExitCode::SUCCESS;
-    }
     let selected = select(&rows, cli.around.as_deref(), cli.span);
     if let (Some(prefix), true) = (&cli.around, selected.is_empty()) {
         println!(
@@ -194,13 +229,14 @@ mod tests {
 
     /// A store of format 3 keeps its executed rows in `execution_v1` by
     /// position (task-d113, step 2), and one of format 2 in `executed_v1`
-    /// by command: both read the same.
+    /// by command: both read the same. One of format 7 has none here, and
+    /// each says how far it executed.
     #[test]
-    fn both_store_formats_give_the_rows_by_position() {
+    fn the_store_formats_give_the_rows_by_position() {
         let dir =
             std::env::temp_dir().join(format!("coord-jepsen-executed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for format in [2, 3] {
+        for format in [2, 3, 7] {
             let path = dir.join(format!("format-{format}.redb"));
             let _ = std::fs::remove_file(&path);
             let db = Database::create(&path).unwrap();
@@ -209,8 +245,21 @@ mod tests {
                 // A format-3 store may hold `executed_v1`, empty.
                 let mut executed = tx.open_table(EXECUTED).unwrap();
                 let mut execution = tx.open_table(EXECUTION).unwrap();
+                let frontier = ExecutionFrontier {
+                    execution_position: record(2).position,
+                    ..ExecutionFrontier::INITIAL
+                };
+                let mut meta = tx.open_table(META).unwrap();
+                meta.insert(
+                    meta_fields::EXECUTION_FRONTIER,
+                    frontier.encode().unwrap().as_slice(),
+                )
+                .unwrap();
                 for (position, byte) in [(2u64, 0xbb), (1, 0xaa)] {
                     let c = command(byte);
+                    if format == 7 {
+                        continue;
+                    }
                     if format == 2 {
                         let value =
                             coord_storage::codecs::encode_executed(&record(position)).unwrap();
@@ -235,7 +284,16 @@ mod tests {
             }
             tx.commit().unwrap();
             drop(db);
-            let read = rows(&path).unwrap();
+            let (_db, tx) = read(&path).unwrap();
+            assert_eq!(last_position(&tx), Ok(2), "format {format}");
+            if format == 7 {
+                let Err(why) = rows(&tx) else {
+                    panic!("rows of a store that has none");
+                };
+                assert!(why.contains("history files"), "{why}");
+                continue;
+            }
+            let read = rows(&tx).unwrap();
             let got: Vec<(u64, String)> = read
                 .iter()
                 .map(|r| (r.position, r.command.clone()))
@@ -246,7 +304,6 @@ mod tests {
                 "format {format}"
             );
             assert_eq!(read[0].digest, "01010101", "format {format}");
-            assert_eq!(last_position(&read), 2, "format {format}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -261,15 +318,6 @@ mod tests {
         assert_eq!(
             picked,
             vec![(8, false), (9, false), (10, true), (11, false), (12, false)]
-        );
-    }
-
-    #[test]
-    fn last_is_the_highest_position_or_zero() {
-        assert_eq!(last_position(&[]), 0);
-        assert_eq!(
-            last_position(&[row(3, "aa"), row(9, "bb"), row(4, "cc")]),
-            9
         );
     }
 

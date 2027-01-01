@@ -628,6 +628,43 @@ fn show(path: &Path) -> String {
     path.display().to_string()
 }
 
+impl FaultFs {
+    /// Take the entry `path` out of its directory.
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        let (parent, name) = self.shared.tree.lock().unwrap().parent(path)?;
+        let Begun::Run(n) = self.shared.begin()? else {
+            return Ok(());
+        };
+        self.shared
+            .tree
+            .lock()
+            .unwrap()
+            .change(parent, Change::Remove(name));
+        self.shared.end(n, Op::Remove { path: show(path) });
+        Ok(())
+    }
+
+    /// Read the file `path`'s bytes, as the process sees them.
+    fn bytes<T>(&self, path: &Path, read: impl FnOnce(&[u8]) -> io::Result<T>) -> io::Result<T> {
+        if self
+            .shared
+            .failing_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| path.starts_with(p))
+        {
+            return Err(io::Error::from_raw_os_error(EIO));
+        }
+        let tree = self.shared.tree.lock().unwrap();
+        let ino = tree.lookup(path).ok_or_else(not_found)?;
+        let Node::File { volatile, .. } = &tree.nodes[ino] else {
+            return Err(io::Error::from(io::ErrorKind::IsADirectory));
+        };
+        read(volatile)
+    }
+}
+
 impl ImageFs for FaultFs {
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         let mut at = std::path::PathBuf::from("/");
@@ -655,20 +692,10 @@ impl ImageFs for FaultFs {
         if self.shared.halted() {
             return Ok(());
         }
-        let (parent, name) = self.shared.tree.lock().unwrap().parent(path)?;
         if !self.is_dir(path) {
             return Err(not_found());
         }
-        let Begun::Run(n) = self.shared.begin()? else {
-            return Ok(());
-        };
-        self.shared
-            .tree
-            .lock()
-            .unwrap()
-            .change(parent, Change::Remove(name));
-        self.shared.end(n, Op::Remove { path: show(path) });
-        Ok(())
+        self.remove(path)
     }
 
     fn write_synced(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -838,23 +865,37 @@ impl ImageFs for FaultFs {
     }
 
     fn read_bounded(&self, path: &Path, bound: u64) -> io::Result<Vec<u8>> {
-        if self
-            .shared
-            .failing_reads
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| path.starts_with(p))
-        {
-            return Err(io::Error::from_raw_os_error(EIO));
+        self.bytes(path, |bytes| {
+            let take = usize::try_from(bound.saturating_add(1)).unwrap_or(usize::MAX);
+            Ok(bytes[..bytes.len().min(take)].to_vec())
+        })
+    }
+
+    fn file_len(&self, path: &Path) -> io::Result<u64> {
+        self.bytes(path, |bytes| Ok(bytes.len() as u64))
+    }
+
+    fn read_range(&self, path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.bytes(path, |bytes| {
+            usize::try_from(offset)
+                .ok()
+                .and_then(|from| bytes.get(from..from.checked_add(len)?))
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+        })
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        if self.shared.halted() {
+            return Ok(());
         }
-        let tree = self.shared.tree.lock().unwrap();
-        let ino = tree.lookup(path).ok_or_else(not_found)?;
-        let Node::File { volatile, .. } = &tree.nodes[ino] else {
+        if !self.exists(path) {
+            return Err(not_found());
+        }
+        if self.is_dir(path) {
             return Err(io::Error::from(io::ErrorKind::IsADirectory));
-        };
-        let take = usize::try_from(bound.saturating_add(1)).unwrap_or(usize::MAX);
-        Ok(volatile[..volatile.len().min(take)].to_vec())
+        }
+        self.remove(path)
     }
 
     fn exists(&self, path: &Path) -> bool {

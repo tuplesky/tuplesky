@@ -42,8 +42,11 @@ use coord_session::{
     AuthorizationBarrier, BindError, BindingConfig, BoundFrontend, Delivered, Ingress, PolicyError,
     PolicySource, StorePolicySource, ViewPolicySource,
 };
+use coord_storage::JournaledError;
+use coord_storage::history::HistoryWritten;
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, Persistence};
+use coord_store_api::{EngineError, ErrorClass};
 use coord_transport::{Responder, Transport, TransportEvent};
 use coord_types::ids::{NamespaceId, ReplicaId, SessionId};
 use coord_types::wire_v1::{Frame, MessageV1, decode};
@@ -1035,6 +1038,9 @@ pub struct Domain<P: Persistence> {
     frontend: Frontend,
     /// This node's own recovery baseline, where it keeps one.
     housekeeping: Option<Housekeeping>,
+    /// Segments of executed history being written off this thread, and
+    /// when to try again after a failure (task-d117, step 4).
+    history: HistoryWriter,
     /// When a durable projection commit is next asked for under the
     /// replay-backed profile (task-j06). `None` under the strict profile.
     durable_projection: Option<DurableTurns>,
@@ -2120,6 +2126,36 @@ impl Job {
     }
 }
 
+/// The thread writing segments of executed history (task-d117, step 4). Not
+/// the checkpoint's: an image is paced over many seconds, and the rows wait
+/// in memory for their segment.
+#[derive(Default)]
+struct HistoryWriter {
+    out: Option<std::thread::JoinHandle<Result<HistoryWritten, EngineError>>>,
+    /// A write failed: none before this.
+    not_before: Option<std::time::Instant>,
+    /// When the last write began.
+    began: Option<std::time::Instant>,
+}
+
+impl HistoryWriter {
+    /// How long the write that begins `now` may take: three quarters of the
+    /// time since the last one began. The rows of a segment take that long to
+    /// come, so the writes keep up with them, and the disk gets a segment's
+    /// megabytes spread over most of the time until the next. At its own
+    /// speed, the segments of five voters on one disk, each due at the same
+    /// position, added half to the p99 of a write.
+    fn over(&mut self, now: std::time::Instant) -> std::time::Duration {
+        match self.began.replace(now) {
+            Some(began) => (now - began) * 3 / 4,
+            None => std::time::Duration::MAX,
+        }
+    }
+}
+
+/// How long after a failed write of history's segments the next is tried.
+const HISTORY_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Run step 5 on a thread of its own: removing an image is a directory
 /// tree's worth of unlinks and a sync, tens of milliseconds at 65,536
 /// records, and nothing on the domain thread waits for it.
@@ -2175,6 +2211,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             backing,
             frontend,
             housekeeping: None,
+            history: HistoryWriter::default(),
             durable_projection: None,
             gc: coord_storage::compaction::GcDriver::default(),
             plane: None,
@@ -4784,6 +4821,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             store.request_durable_projection();
         }
         self.collect();
+        self.keep_history();
         let Some(mut housekeeping) = self.housekeeping.take() else {
             return;
         };
@@ -4799,6 +4837,64 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     fn collect(&mut self) {
         if let Err(e) = self.gc.turn(self.backing.applier_mut().store_mut()) {
             eprintln!("the GC pass failed: {e}");
+        }
+    }
+
+    /// The turn of executed history and the event log (task-d117, step 4): take the segments
+    /// a thread has written, or start it on those that are due. Neither is
+    /// waited for. A failure is said and tried again: the rows stay in
+    /// memory, in the journal and in the images, so nothing is lost by it,
+    /// and memory grows until one succeeds. None will where a segment that
+    /// has to be written again is damaged, so that stops the voter.
+    fn keep_history(&mut self) {
+        let store = self.backing.applier_mut().store_mut();
+        let taken = match self.history.out.take() {
+            Some(out) if !out.is_finished() => {
+                self.history.out = Some(out);
+                return;
+            }
+            Some(out) => store.take_history(out.join().unwrap_or_else(|_| {
+                Err(EngineError::new(
+                    ErrorClass::Io,
+                    "the thread writing them panicked",
+                ))
+            })),
+            None => Ok(()),
+        };
+        if let Err(BaselineError::Journal(JournaledError::Engine(e))) = &taken
+            && e.class == ErrorClass::Corrupt
+            && self.stopping.is_none()
+        {
+            self.stopping = Some(Stopping::Failed(format!(
+                "this voter cannot write its history: {e}; this voter stops"
+            )));
+            return;
+        }
+        let now = std::time::Instant::now();
+        let started = taken.map_err(|e| e.to_string()).and_then(|()| {
+            if self.history.not_before.is_some_and(|at| now < at) {
+                return Ok(());
+            }
+            self.history.not_before = None;
+            let Some(job) = store.history_job() else {
+                return Ok(());
+            };
+            let writer = std::thread::Builder::new().name("history".into());
+            let over = self.history.over(now);
+            match writer.spawn(move || job.run_over(over)) {
+                Ok(out) => {
+                    self.history.out = Some(out);
+                    Ok(())
+                }
+                Err(e) => {
+                    let e = EngineError::new(ErrorClass::Io, format!("no thread for them: {e}"));
+                    store.take_history(Err(e)).map_err(|e| e.to_string())
+                }
+            }
+        });
+        if let Err(e) = started {
+            self.history.not_before = Some(now + HISTORY_RETRY);
+            eprintln!("this node could not write segments of its history: {e}");
         }
     }
 
@@ -8726,6 +8822,19 @@ mod tests {
         assert_eq!((housekeeping.floor, housekeeping.done), (60, (0, 2)));
         assert_eq!(housekeeping.pace, None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A write of history's segments takes less than the time their rows took
+    /// to come, so the rows in memory don't pile up behind it.
+    #[test]
+    fn historys_segments_are_written_as_fast_as_their_rows_come() {
+        use std::time::{Duration, Instant};
+        let mut writer = super::HistoryWriter::default();
+        let start = Instant::now();
+        assert_eq!(writer.over(start), Duration::MAX);
+        let second = Duration::from_secs(1);
+        assert_eq!(writer.over(start + second), second * 3 / 4);
+        assert_eq!(writer.over(start + second * 3), second * 3 / 2);
     }
 
     /// Five voters that start within a moment of each other take turns a
@@ -12710,6 +12819,32 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             assert!(domain.owes_a_check(), "the pass goes on past a halt");
             let _ = domain.turn(&api).await.expect("a turn");
             assert!(domain.cycle_halt.is_some(), "the turn says why");
+        }
+
+        /// A segment of history that is damaged stays so, and no later one
+        /// is written: the voter stops. Any other failure is tried again.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_damaged_segment_of_history_stops_the_voter() {
+            use coord_store_api::engine::{EngineError, ErrorClass};
+            let (leader, _commits) = held_leader(Duration::from_secs(3600));
+            let mut domain = domain(leader, collector());
+            for (class, stops) in [(ErrorClass::Io, false), (ErrorClass::Corrupt, true)] {
+                let failed = Err(EngineError::new(class, "a test's failure"));
+                let writer = std::thread::spawn(move || failed);
+                while !writer.is_finished() {
+                    std::thread::yield_now();
+                }
+                domain.history.out = Some(writer);
+                domain.keep_history();
+                assert!(domain.history.out.is_none(), "{class:?}");
+                match &domain.stopping {
+                    None => assert!(!stops, "{class:?} does not stop the voter"),
+                    Some(super::super::Stopping::Failed(said)) => {
+                        assert!(stops && said.contains("a test's failure"), "{said}");
+                    }
+                    other => panic!("{class:?}: {other:?}"),
+                }
+            }
         }
 
         /// A stop a path recorded ends the loop at the top of its next
