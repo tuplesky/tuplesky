@@ -1526,9 +1526,7 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
 * for the TupleSky job, one row per voter from its `coordd.log`: boots,
   the position it last recovered at, the highest position it executed by
   the end (read from its store by `coord-jepsen-executed --last`, so a
-  voter left behind shows even when its log says nothing; a store of
-  format 3, task-d113's step 2, keeps its executed rows in `execution_v1`
-  by position, which the tool reads when `executed_v1` holds none), its last role,
+  voter left behind shows even when its log says nothing), its last role,
   its highest ballot, and its stops, panics, `HalfInitialized`,
   `IncompatibleAccepted`, `CandidateBehind`, `BehindVoters`,
   `Backpressure`, `ProposalRepublished`, and "cannot reach" on the peer
@@ -1610,8 +1608,9 @@ days.
 When a voter stops on a command (`release-record-mismatch(..)`,
 `incompatible-admission(..)` or `recovery-cycle(..)`):
 
-* the job prints every voter's `executed_v1` rows within 8 positions of
-  it, as `position revision digest command` (the digest is the result
+* the job prints every voter's executed rows within 8 positions of it
+  (a store of format 7 keeps them outside its `domain.redb`, and the tool
+  says so instead: #530), as `position revision digest command` (the digest is the result
   digest's first 4 bytes), with `coord-jepsen-executed`, a test-only
   binary in `coord-jepsen`. Where the voters' orders split is then in the
   job log, and so is the case where they agree and one command's results
