@@ -2894,7 +2894,7 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 <a id="task-d205"></a>
 ### task-d205: TIP-0003 F6: releases ship programs built with a profile, and an image
 
-**Prerequisites:** task-d198, task-d199.  
+**Prerequisites:** task-d199.  
 **Design:** Section 22.3 (no change).
 
 **Why.** The comparison with etcd is of a `coordd` built with a profile of itself. Two releases shipped sources alone, and the usual command builds a slower one.
