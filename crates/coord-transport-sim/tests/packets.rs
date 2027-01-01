@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use coord_transport::{
     BoundIdentity, CloseReason, Congestion, Lane, Limits, Reordering, SendError, TransportError,
-    evidence_frame,
+    WINDOW_FLOOR, evidence_frame,
 };
 use coord_transport_sim::{LinkFaults, NodeConfig, PacketWorld, SimEvent};
 use coord_transport_testkit::{TestBinder, TestCa, TestIdentity};
@@ -827,8 +827,10 @@ fn a_jittered_link_that_loses_nothing_is_not_called_lossy_when_loss_is_by_time()
         ..LinkFaults::default()
     };
     let frames = 1000;
+    // Without the window's floor, which hides most of what a cut costs.
     let thresholds = |reordering| Limits {
         reordering,
+        window_floor: 0,
         ..Limits::node()
     };
     let quic = steady(&f, 2, jitter, thresholds(Reordering::QUIC), frames);
@@ -877,9 +879,11 @@ fn at_one_percent_loss_bbr_carries_a_steady_load_that_cubic_falls_behind() {
         loss_ppm: 10_000,
         ..LinkFaults::default()
     };
+    // The controllers alone: with the window's floor, CUBIC carries it too.
     let controller = |congestion| Limits {
         congestion,
         reordering: Reordering::BY_TIME,
+        window_floor: 0,
         ..Limits::node()
     };
     // Enough frames that CUBIC's cuts outlast its slow start at every seed
@@ -895,6 +899,223 @@ fn at_one_percent_loss_bbr_carries_a_steady_load_that_cubic_falls_behind() {
         bbr.ticks * 2 <= cubic.ticks,
         "BBR moves the frames at least twice as soon: {bbr:?} against {cubic:?}"
     );
+}
+
+/// How late frames were, and what the link and the sender's QUIC counted.
+#[derive(Debug)]
+struct Late {
+    /// The delay beyond the link's own after which 99 of 100 frames had come,
+    /// with all before them.
+    p99: u64,
+    sent: u64,
+    lost: u64,
+}
+
+/// Voter 0 offers voter 1 a frame of `size` bytes each `every` milliseconds,
+/// whatever became of those before, until it offered `frames`.
+fn late(
+    f: &Fixture,
+    faults: LinkFaults,
+    window_floor: u64,
+    (every, size, frames): (u64, usize, usize),
+) -> Late {
+    let limits = Limits {
+        window_floor,
+        ..Limits::node()
+    };
+    let (mut w, expected) = registered_world(f, 2, limits);
+    w.set_default_faults(faults);
+    w.connect(
+        0,
+        1,
+        PeerRole::Voter,
+        Some(inc()),
+        Lane::Control,
+        "node-1",
+        expected[1].clone(),
+    )
+    .unwrap();
+    assert!(w.run_until(20_000, |w| w.connections(0) == 1 && w.connections(1) == 1));
+    let start = w.tick();
+    let mut queued = 0;
+    let mut came = BTreeMap::new();
+    while came.len() < frames {
+        // What the lane's queue refuses is offered again the next millisecond.
+        while queued < frames && start + queued as u64 * every <= w.tick() {
+            let mut bytes = vec![0xa0; size];
+            bytes[..8].copy_from_slice(&(queued as u64).to_be_bytes());
+            let frame = evidence_frame(&bytes).unwrap();
+            if w.send(0, r(1), inc(), Lane::Control, DOMAIN, frame)
+                .is_err()
+            {
+                break;
+            }
+            queued += 1;
+        }
+        for e in w.take_events(1) {
+            if let SimEvent::PeerFrame { payload, .. } = e {
+                let n = u64::from_be_bytes(payload[..8].try_into().unwrap());
+                came.insert(n, w.tick());
+            }
+        }
+        let next = w.tick() + 1;
+        assert!(next < start + 600_000, "every frame arrives");
+        w.advance_to(next);
+    }
+    // A log takes a frame only after those before it.
+    let mut whole = 0;
+    let mut late: Vec<u64> = came
+        .iter()
+        .map(|(n, at)| {
+            whole = whole.max(*at);
+            whole - (start + n * every) - faults.delay_min
+        })
+        .collect();
+    late.sort_unstable();
+    let path = w.path_stats(0)[0];
+    Late {
+        p99: late[late.len() * 99 / 100],
+        sent: path.sent_packets,
+        lost: path.lost_packets,
+    }
+}
+
+/// A link between two voters that is far from full loses a packet now and then.
+/// CUBIC cuts its window for each loss and widens it only while it is filled, so
+/// the frames fall seconds behind. Over [`WINDOW_FLOOR`] a frame is late by about
+/// what it takes to send it again.
+#[test]
+fn a_link_that_loses_packets_stays_on_time_over_the_window_floor() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let lossy = LinkFaults {
+        delay_min: 20,
+        delay_max: 20,
+        loss_ppm: 10_000,
+        ..LinkFaults::default()
+    };
+    // 500 KB a second: 20 KB a round trip.
+    let load = (2, 1000, 3000);
+    let without = late(&f, lossy, 0, load);
+    let with = late(&f, lossy, WINDOW_FLOOR, load);
+    assert!(without.lost > 0 && with.lost > 0, "{without:?}, {with:?}");
+    assert!(
+        with.p99 <= 120 && with.p99 * 4 <= without.p99,
+        "within three round trips, and a quarter as late at most: {with:?} against {without:?}"
+    );
+}
+
+/// The floor does not flood a path that is full. Offered a fifth more than it
+/// carries, a link of 10 Mbit/s with a short queue drops about as little as
+/// without a floor. Four times the floor is more than the path and its queue
+/// hold, and a good part of what is sent is dropped.
+#[test]
+fn a_full_link_loses_little_more_for_the_window_floor() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    for queue in [20 * 1024, 64 * 1024] {
+        let full = LinkFaults {
+            delay_min: 20,
+            delay_max: 20,
+            rate: 1250,
+            queue,
+            ..LinkFaults::default()
+        };
+        let load = (1, 1500, 4000);
+        let with = late(&f, full, WINDOW_FLOOR, load);
+        assert!(
+            with.lost * 100 <= with.sent * 3,
+            "a queue of {queue} bytes drops at most 3%: {with:?}"
+        );
+        let wider = late(&f, full, 4 * WINDOW_FLOOR, load);
+        assert!(
+            wider.lost * 100 >= wider.sent * 20,
+            "a queue of {queue} bytes drops a fifth and more over a wider floor: {wider:?}"
+        );
+    }
+}
+
+/// A link that carries nothing for a second and a half starts over from the
+/// controller's own window, as QUIC asks, and has the floor again once a packet
+/// got through.
+#[test]
+fn the_window_floor_is_off_after_persistent_congestion_until_the_path_carries_again() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let (mut w, expected) = registered_world(&f, 2, Limits::node());
+    let link = LinkFaults {
+        delay_min: 20,
+        delay_max: 20,
+        ..LinkFaults::default()
+    };
+    w.set_default_faults(link);
+    w.connect(
+        0,
+        1,
+        PeerRole::Voter,
+        Some(inc()),
+        Lane::Control,
+        "node-1",
+        expected[1].clone(),
+    )
+    .unwrap();
+    assert!(w.run_until(20_000, |w| w.connections(0) == 1 && w.connections(1) == 1));
+    let start = w.tick();
+    let mut least = [u64::MAX; 3];
+    for ms in 0..4_000 {
+        if ms == 500 {
+            w.set_default_faults(LinkFaults { cut: true, ..link });
+        }
+        if ms == 2_000 {
+            w.set_default_faults(link);
+        }
+        if ms % 10 == 0 {
+            let frame = evidence_frame(&[0xa0; 1000]).unwrap();
+            let _ = w.send(0, r(1), inc(), Lane::Control, DOMAIN, frame);
+        }
+        let phase = match ms {
+            0..2_000 => 0,
+            2_000..3_500 => 1,
+            _ => 2,
+        };
+        least[phase] = least[phase].min(w.path_stats(0)[0].cwnd);
+        w.advance_to(start + ms + 1);
+    }
+    assert!(
+        least[0] >= WINDOW_FLOOR && least[1] < WINDOW_FLOOR / 8 && least[2] >= WINDOW_FLOOR,
+        "before, as the link comes back, and after: {least:?}"
+    );
+}
+
+/// The floor is for what carries the protocol between a domain's nodes: at both
+/// ends of a voter's control lane and of a collector's unary lane, and neither
+/// for a client nor for a bulk transfer.
+#[test]
+fn the_window_floor_is_for_the_lanes_of_the_protocol_between_nodes() {
+    let window = |role: PeerRole, lane: Lane| {
+        let f = fixture(&[PeerRole::Voter, role]);
+        let (mut w, expected) = registered_world(&f, 2, Limits::node());
+        let incarnation = (role == PeerRole::Voter).then(inc);
+        w.connect(1, 0, role, incarnation, lane, "node-0", expected[0].clone())
+            .unwrap();
+        assert!(w.run_until(20_000, |w| w.connections(0) == 1 && w.connections(1) == 1));
+        (w.path_stats(0)[0].cwnd, w.path_stats(1)[0].cwnd)
+    };
+    for (role, lane) in [
+        (PeerRole::Voter, Lane::Control),
+        (PeerRole::Frontend, Lane::Unary),
+    ] {
+        let (accepted, dialed) = window(role, lane);
+        assert!(
+            accepted >= WINDOW_FLOOR && dialed >= WINDOW_FLOOR,
+            "{role:?} on {lane:?}: {accepted}, {dialed}"
+        );
+    }
+    for (role, lane) in [
+        (PeerRole::Client, Lane::Unary),
+        (PeerRole::Voter, Lane::Bulk),
+        (PeerRole::Frontend, Lane::Watch),
+    ] {
+        let (accepted, _) = window(role, lane);
+        assert!(accepted < WINDOW_FLOOR, "{role:?} on {lane:?}: {accepted}");
+    }
 }
 
 /// With loss called by time alone, the peer is asked to take no special
