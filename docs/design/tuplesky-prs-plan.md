@@ -2,7 +2,7 @@
 
 **Status:** Index of the plan. The task specifications are in two files, one for open work and one for finished work.  
 **Companion:** [TupleSky implementation design](tuplesky-design.md).  
-**Scope:** 287 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
+**Scope:** 288 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
 
 | File | What it holds |
 |---|---|
@@ -351,6 +351,7 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d173"></a>[task-d173](../archive/tuplesky-alpha-prs-plan.md#task-d173) | Mark a voter that ran its catch-up reserve out for replacement | task-d172, task-d25 |
 | <a id="task-d174"></a>[task-d174](../archive/tuplesky-alpha-prs-plan.md#task-d174) | Compare with TLS etcd with the clients on their own CPUs | task-63, task-d45 |
 | <a id="task-d198"></a>[task-d198](../archive/tuplesky-alpha-prs-plan.md#task-d198) | TIP-0003 F6: less CPU in a voter's loop and network | task-d115, task-d91 |
+| <a id="task-d204"></a>[task-d204](../archive/tuplesky-alpha-prs-plan.md#task-d204) | Never forget a link that a connection is entering | task-31 |
 | <a id="task-d178"></a>[task-d178](../archive/tuplesky-alpha-prs-plan.md#task-d178) | Write a carried row as the Sync marker in flight leaves it | task-d11, task-d90 |
 | <a id="task-d179"></a>[task-d179](../archive/tuplesky-alpha-prs-plan.md#task-d179) | End a voter's wait for one ahead that is lost | task-d10, task-d33, task-d81 |
 | <a id="task-d180"></a>[task-d180](../archive/tuplesky-alpha-prs-plan.md#task-d180) | TIP-0003 F1: the frame log's rules as proved code, without a caller | None |
