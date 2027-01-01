@@ -2,7 +2,7 @@
 
 What a domain in frame ballots needs to be kept: memory and restarts that don't grow
 with its log, checkpoints, reinstalls and changes of voters
-([TIP-0003](tip-0003-perf2.md), Section 8). **Being built.** The first two parts are there.
+([TIP-0003](tip-0003-perf2.md), Section 8). **Being built.** All but the last part are there.
 
 ## The parts
 
@@ -12,9 +12,11 @@ with its log, checkpoints, reinstalls and changes of voters
    a checkpoint of a domain in frame ballots, a voter that starts from one, a restored
    domain's first frame ballot ([#512](https://github.com/tuplesky/tuplesky/issues/512)),
    and one that lacks much of the log. [Below](#restores-and-voters-that-come-back).
-3. **Trimming:** what of a frame ballot can go below a floor. Its log's rows stay, as
-   every other payload does.
-4. **A change of voters** out of a frame ballot, and the next configuration's first one.
+3. **Trimming:** nothing to build. A trim deletes the records of commands decided by
+   command below a floor. A frame log has none, and its rows stay, as every other payload
+   does.
+4. **A change of voters** ([task-d196](archive/tuplesky-alpha-prs-plan.md#task-d196)) out of
+   a frame ballot, and the next configuration's first one. [Below](#a-change-of-voters).
 5. **A build that knows the feature,** in place of the measured one.
 
 `coordd` itself trims nothing yet and changes no voters, in ballots of either kind (that
@@ -245,3 +247,91 @@ LazyFS killed a voter in 27 of 32 rounds, and all 1,724 answered puts were read 
 every quorum. `coordd`'s own tests in the measured build, with the switch after 5 s, now
 fail in one place only: the test that waits for ballot 1, a number that the switch has used
 by then. The restored voter beside two empty ones passed 16 times out of 16.
+
+## A change of voters
+
+By command, a change of voters fences a majority of the old ones, asks each for what may
+have been decided, selects from that, and certifies the one state that a majority of them
+reports. In a frame ballot the log does all of it but the last step.
+
+### The end is a command
+
+The leader puts the end of the configuration into the log, as the last thing in it
+([rule 13](tip-0003-perf2.md#changing-the-voters)). Once that is decided:
+
+- **Every voter ends at the same place.** One that is behind gets there by the log, as it
+  gets everything else. So its report says what every other's does.
+- **It is the fence.** No ballot of the old configuration decides anything after it, so no
+  voter needs a seal of its own. A majority of the old voters still has to say that they
+  executed it.
+- **It is the selection.** By command, a coordinator selects from the reports of a majority,
+  and each voter reports one state, once. Two coordinators that asked different majorities
+  could leave no state with a majority. Here nobody selects.
+
+`LogEnd` reads it from an old voter's store: the change, the place, and from them the
+stance and the terminal state that the libraries for a change by command take. From there
+on it is the same: a certificate, installs, an activation. The digest of the log stands
+where the digest of the selection does.
+
+- **It names no floor.** Voters publish floors one by one, so two reports could differ in
+  theirs. The next configuration starts from a checkpoint at the end, which no floor is
+  past.
+- **An entry shows by its admission that it is the end.** Commands of the service have no
+  admission facts, and shared one marker. The end has its own. So a voter that has only
+  names, and the proof, can see that a log has ended. No row and no message changed.
+- **It has to come before any build knows the feature.** A voter without the rule would go
+  on after the end.
+
+### The next configuration
+
+- **Its voters have stores of their own.** Each installs the old one's checkpoint at the end,
+  and takes over nothing else: no promise, no log. That holds for a voter of both, too. So
+  a store has one configuration's log, or none ([#520](https://github.com/tuplesky/tuplesky/issues/520)).
+- **It starts with an election,** by command, as any domain whose stores have a history.
+  Its first frame ballot is the one of [Section 7](tip-0003-perf2.md#7-starting-it-in-a-running-domain).
+  The log starts after the old one's end.
+- **A client that got no answer asks it again.** The state has what the old one executed for
+  it, so the command isn't executed twice.
+
+### What it showed
+
+- **The store kept where a log started after the log was gone.** A voter that leaves its log
+  deletes the row that says so. The store's index took the first start it ever saw, until a
+  restart. It then took a command that has no payload anywhere, past that place, for one of
+  the log's, and not for damage.
+- **A follower took the service's commands ahead.** `coordd` only asks a leader, so it never
+  happened. With the end it would have mattered: the follower takes nothing after it.
+- **An end that was not decided got out of its log.** A review found it. A voter that was
+  alone in the first frame ballot reports its log to a candidate by command, and takes the
+  payloads along when it goes back. The end went with them. Then a ballot by command executed
+  it with others after it, or the next first log had it somewhere in the middle. Now it stays
+  where it is. A ballot by command never orders one, so no voter's copy of it can have
+  counted for a decision. The proof and the model start after the first frame ballot, and
+  can't see this. The switch simulator has a row for it now.
+- **The simulator's reads hid the case that matters.** A read at a leader that is cut off
+  waited there for good, and no second one came. Whether one that comes after the end is
+  refused was never asked. Reads give up now in that row.
+
+### What is not there
+
+`coordd` changes no voters, by command or by frame. Nothing asks for the end, nothing moves
+the checkpoint, and nothing starts the next voters. All of that is
+[planned for after the beta](design/tuplesky-prs-plan.md) for both kinds of ballot. This part
+is the rule, its proof, and the libraries.
+
+### Evidence
+
+- **Proof:** `theorem_end` and `theorem_read_before_the_end`, for any number of voters,
+  ballots and crashes, and the code's steps refine them. Four mutants, one for each way to
+  add to a log, in the design and in the code.
+- **Model:** `frame-end`, and `frame-end-reads` in the weekly set. Three runs leave out a part
+  of the rule, and each fails for it.
+- **Simulator:** row 25 ends the configuration while commands still come and the leader
+  crashes or is cut off, often with two leaders that end it for different voters. In
+  4,000 runs 480 reads came to a leader that did not know of the end yet, and none was
+  answered. The model accepts the traces, and refuses them without either guard.
+- **On the way to the first frame ballot:** `switch_sim`'s row 10 asks a voter that is alone
+  in its frame ballot for the end. In 200 runs 50 of them left the log again, and 13 were
+  decided. It fails if the end goes along in the report or among the payloads.
+- **Daemon:** the last configuration ends in a frame ballot with a voter down. Three new ones
+  start from the certified state, go on by command, then by frame, restart, and end in turn.

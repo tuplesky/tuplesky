@@ -187,6 +187,8 @@ pub enum Outcome {
         /// What was rejected.
         reason: RejectionReason,
     },
+    /// The configuration ended.
+    ConfigurationEnded,
 }
 
 /// Why a chosen command was rejected at execution. Every case is a

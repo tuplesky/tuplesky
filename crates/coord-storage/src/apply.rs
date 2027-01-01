@@ -1267,6 +1267,7 @@ impl<P: Persistence> Applier<P> {
             CanonicalOperation::EstablishLeaseAuthority { .. }
                 | CanonicalOperation::ExpireLease { .. }
                 | CanonicalOperation::RetireSession { .. }
+                | CanonicalOperation::EndConfiguration { .. }
         )
     }
 

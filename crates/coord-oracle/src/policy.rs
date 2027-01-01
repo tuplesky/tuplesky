@@ -242,7 +242,8 @@ impl PolicyOracle {
             // any permission is consulted.
             CanonicalOperation::EstablishLeaseAuthority { .. }
             | CanonicalOperation::ExpireLease { .. }
-            | CanonicalOperation::RetireSession { .. } => Vec::new(),
+            | CanonicalOperation::RetireSession { .. }
+            | CanonicalOperation::EndConfiguration { .. } => Vec::new(),
         }
     }
 
