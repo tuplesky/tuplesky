@@ -1121,6 +1121,16 @@ impl Opened {
             }
             after
         };
+        // Nothing refuses this start any more, so the segments that a crash
+        // left beside its history can go. A refused one leaves them all: an
+        // operator who named the wrong journal starts again with the right one,
+        // whose image may name them.
+        store
+            .remove_leftovers(domain_id)
+            .map_err(|e| StoreError::Refused {
+                root: show(&checkpoint_root),
+                reason: format!("what a crash left of history segments could not be removed: {e}"),
+            })?;
 
         // A transition's ballot is in the epoch of the configuration its base
         // names. The number and leader here are only what a process that

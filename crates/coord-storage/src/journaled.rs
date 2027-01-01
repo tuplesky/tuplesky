@@ -1102,23 +1102,19 @@ impl RecoveryImage {
     /// attached domain keeps those it writes. A segment missing or damaged is
     /// refused: its rows are in no journal.
     ///
-    /// Every other file there is removed, once all of these are open: a crash
-    /// left it, of a segment no image names, whose rows the image or the
-    /// journal above it holds. A start that is refused removes nothing.
+    /// Every other file there stays until the start has gone through
+    /// ([`JournaledStore::remove_leftovers`]).
     pub fn keep_history_in(
         mut self,
         store: Arc<SegmentStore>,
         history: &HistoryImageV1,
     ) -> Result<Self, EngineError> {
-        let events = store.of_events();
-        let segments = Segments::open(store.clone(), &history.segments)?;
-        let revisions = Segments::open(events.clone(), &history.events.over.segments)?;
+        let revisions = Segments::open(store.of_events(), &history.events.over.segments)?;
+        let segments = Segments::open(store, &history.segments)?;
         self.map = self
             .map
             .over_history(segments, &history.deleted)?
             .over_events(revisions, &history.events);
-        store.remove_others(&history.segments)?;
-        events.remove_others(&history.events.over.segments)?;
         Ok(self)
     }
 
@@ -1956,6 +1952,23 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             return Err(e);
         }
         Ok(stream)
+    }
+
+    /// Remove the files beside `domain`'s segments of executed history and of
+    /// its event log that none of them is: a crash left them, of segments no
+    /// image names, whose rows the image or the journal above it has. Returns
+    /// how many.
+    ///
+    /// The caller's to ask once its start has passed every check, so that a
+    /// start that is refused removes nothing: with another journal than the
+    /// node's, or none, its own image's segments look like leftovers.
+    pub fn remove_leftovers(&self, domain: DomainId) -> Result<usize, JournaledError> {
+        let state = self
+            .domains
+            .get(&domain)
+            .ok_or(JournaledError::UnknownDomain)?;
+        let segments = state.gate.recovery().segments();
+        Ok(segments.remove_leftovers()?)
     }
 
     /// Carry this domain's stream forward to this incarnation after an

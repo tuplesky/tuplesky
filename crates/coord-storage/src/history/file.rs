@@ -9,7 +9,7 @@
 //! a write (`coord-checkpoint`'s `publication_crash`).
 #![cfg_attr(verus_keep_ghost, verus::trusted)]
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::ops::Range;
@@ -343,6 +343,9 @@ pub struct SegmentStore {
     /// The most positions a segment holds.
     positions: u64,
     kept: Mutex<VecDeque<Kept>>,
+    /// The files of the segments that are open, whoever names them, and how
+    /// often each is.
+    open: Mutex<BTreeMap<String, usize>>,
     /// Its domain is no longer attached: another attach may be over the
     /// same files, and nothing more is written or removed here.
     closed: AtomicBool,
@@ -367,6 +370,7 @@ impl SegmentStore {
             origin,
             positions: positions.max(1),
             kept: Mutex::new(VecDeque::new()),
+            open: Mutex::new(BTreeMap::new()),
             closed: AtomicBool::new(false),
             writing: Mutex::new(Duration::ZERO),
         })
@@ -423,8 +427,10 @@ impl SegmentStore {
         self.files
             .store(&name.file(), &bytes, *writing)
             .map_err(|e| Self::failed(&name, "write", &e))?;
+        // Open before another may write, or remove what is not open.
+        let segment = self.open(name);
         drop(writing);
-        self.open(name)
+        segment
     }
 }
 
@@ -494,6 +500,7 @@ impl SegmentStore {
         if at != blocks_end {
             return Err(damaged("its length"));
         }
+        *self.opened().entry(file).or_default() += 1;
         Ok(Arc::new(Segment {
             store: self.clone(),
             index,
@@ -514,21 +521,25 @@ impl SegmentStore {
         Self::cut_at(files, origin, self.positions)
     }
 
-    /// Remove every file but those `named`: what a crash left of segments
-    /// no image names. Their rows are the image's, or the journal's above
-    /// it, and are written again.
-    pub(crate) fn remove_others(&self, named: &[SegmentName]) -> Result<usize, EngineError> {
+    /// Remove every file but those of the segments that are open: what a crash
+    /// left of segments no image names. Their rows are the image's, or the
+    /// journal's above it, and the replay has written them again.
+    pub(crate) fn remove_leftovers(&self) -> Result<usize, EngineError> {
         let io = |e: io::Error| {
             EngineError::new(ErrorClass::Io, format!("the history segments' files: {e}"))
         };
-        let named: BTreeSet<String> = named.iter().map(SegmentName::file).collect();
+        // So no file is there of a segment that is written and not open yet.
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         let mut removed = 0;
         for file in self.files.list().map_err(io)? {
             if file.starts_with(EVENTS) {
                 // The event log's store's to say.
                 continue;
             }
-            if !named.contains(&file) {
+            if !self.opened().contains_key(&file) {
                 self.files.remove(&file).map_err(io)?;
                 removed += 1;
             }
@@ -556,6 +567,11 @@ impl SegmentStore {
                 gone.file()
             ))),
         }
+    }
+
+    fn opened(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, usize>> {
+        // A count is whole whenever the lock is free.
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn kept(&self) -> std::sync::MutexGuard<'_, VecDeque<Kept>> {
@@ -593,9 +609,17 @@ impl fmt::Debug for Segment {
 
 impl Drop for Segment {
     fn drop(&mut self) {
+        let file = self.index.name.file();
         if *self.superseded.get_mut() && !self.store.closed.load(Ordering::Acquire) {
-            // A file left behind is removed at the next open.
-            let _ = self.store.files.remove(&self.index.name.file());
+            // A file left behind is removed after the next start.
+            let _ = self.store.files.remove(&file);
+        }
+        let mut open = self.store.opened();
+        if let Some(times) = open.get_mut(&file) {
+            *times -= 1;
+            if *times == 0 {
+                open.remove(&file);
+            }
         }
     }
 }

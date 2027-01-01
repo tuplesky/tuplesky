@@ -10268,6 +10268,62 @@ async fn a_copy_of_a_node_takes_no_segment_from_it() {
     }
 }
 
+/// A node started over another journal than its own, as with a disk that is not
+/// mounted, is refused and keeps its history segments: with its own journal it
+/// starts again.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_refused_over_another_journal_takes_no_segment() {
+    let dir = workspace("segments-over-another-journal");
+    let ca = credentials(&dir, 1, coord_types::wire_v1::PeerRole::Voter);
+    genesis_of(&dir, 1, Some(&ca.node_spki));
+    let ring = sts_keys(&dir);
+    let path = config_only(&dir);
+    checkpoint_after(&path, 150);
+    assert_eq!(run(&path, &["init"]).code, Some(0));
+    let journals = [dir.join("journal"), dir.join("another"), dir.join("own")];
+    let [journal, another, own] = &journals;
+    copy_contents(journal, another);
+
+    let put = async |node: &Running, caller: &Caller, seq: u64| {
+        let frame = caller.put_acking(seq, b"k", b"v", seq - 1);
+        ask(&caller.connection, &frame)
+            .await
+            .unwrap_or_else(|| panic!("put {seq}\n{}", node.said()));
+    };
+    let node = start(&path);
+    let caller = Caller::bind(&node, &ca, &ring, [0x5a; 16]).await;
+    for seq in 1..=125 {
+        put(&node, &caller, seq).await;
+    }
+    assert!(node.waits_to_say("retired=true"), "{}", node.said());
+    drop(node);
+    let segments = || {
+        let mut names = event_segments(&dir.join("checkpoints"));
+        names.sort();
+        names
+    };
+    let before = segments();
+    assert!(!before.is_empty());
+
+    std::fs::rename(journal, own).expect("its own aside");
+    std::fs::rename(another, journal).expect("another's in its place");
+    let refused = run(&path, &[]);
+    assert_ne!(refused.code, Some(0), "{}", refused.out);
+    assert!(
+        refused.err.contains("past the journal's durable head"),
+        "{}",
+        refused.err
+    );
+    assert_eq!(segments(), before);
+
+    std::fs::rename(journal, another).expect("aside");
+    std::fs::rename(own, journal).expect("its own back");
+    let node = start(&path);
+    let caller = Caller::bind(&node, &ca, &ring, [0x5a; 16]).await;
+    put(&node, &caller, 126).await;
+}
+
 /// Voters killed with `SIGKILL` at seeded points among the journal's and
 /// the projection's writes lose no answered put (task-j05 step 6).
 ///

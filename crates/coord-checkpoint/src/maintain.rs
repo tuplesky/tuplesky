@@ -486,7 +486,9 @@ pub fn attach_at_baseline<J: JournalEngine, E: LocalEngine>(
             .keep_history_in(segments, &HistoryImageV1::default())
             .map_err(JournaledError::Engine)?,
     };
-    Ok(store.attach_with_image(domain, shard, engine, image)?)
+    let stream = store.attach_with_image(domain, shard, engine, image)?;
+    store.remove_leftovers(domain)?;
+    Ok(stream)
 }
 
 /// Step 5: remove the images `publication` supersedes, and record what
