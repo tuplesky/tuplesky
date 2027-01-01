@@ -30,6 +30,7 @@ pub mod io_hook;
 pub mod lifecycle;
 pub mod manifest;
 pub mod migrate;
+mod paced;
 
 pub use engine::{RedbEngine, RedbReader, RedbView, RedbWrite};
 pub use lifecycle::{

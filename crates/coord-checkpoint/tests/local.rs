@@ -744,11 +744,11 @@ fn two_streamed_exports_at_one_position_do_not_share_their_files() {
     };
     let mut inner = None;
     let outer = store
-        .write_streamed(&view, origin(3), seq(41), &one_row_chunks, || {
+        .write_streamed(&view, origin(3), seq(41), &one_row_chunks, |_| {
             if inner.is_none() {
                 inner = Some(
                     store
-                        .write_streamed(&view, origin(3), seq(41), &LocalLimits::default(), || {
+                        .write_streamed(&view, origin(3), seq(41), &LocalLimits::default(), |_| {
                             Ok(())
                         })
                         .expect("the inner export is written"),

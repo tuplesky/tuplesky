@@ -98,6 +98,8 @@ struct Shared {
     snapshot_errors: VecDeque<ErrorClass>,
     /// Fail the next `begin_write`.
     fail_begin_write: bool,
+    /// Fail the next `sync_working`.
+    fail_sync: bool,
     /// Fail a write transaction's Nth `put`/`delete` (1 = the first).
     fail_write_at: Option<usize>,
     /// Writes seen since the current transaction opened.
@@ -171,6 +173,11 @@ impl ModelEngine {
         self.shared.lock().unwrap().fail_begin_write = true;
     }
 
+    /// Fail the next `sync_working`: nothing becomes durable by it.
+    pub fn inject_sync_error(&self) {
+        self.shared.lock().unwrap().fail_sync = true;
+    }
+
     /// Fail the `nth` write (put or delete) of the next transaction,
     /// counting from one. Lowering an update and writing the projection
     /// metadata are both writes, so this reaches every pre-commit step.
@@ -184,6 +191,7 @@ impl ModelEngine {
     pub fn clear_injected_faults(&self) {
         let mut s = self.shared.lock().unwrap();
         s.fail_begin_write = false;
+        s.fail_sync = false;
         s.fail_write_at = None;
         s.writes_in_txn = 0;
         s.snapshot_errors.clear();
@@ -638,6 +646,12 @@ impl LocalEngine for ModelEngine {
 
     fn sync_working(&mut self) -> Result<(), CommitFailure> {
         let mut s = self.shared.lock().unwrap();
+        if std::mem::take(&mut s.fail_sync) {
+            return Err(CommitFailure::Indeterminate(EngineError::new(
+                ErrorClass::Io,
+                "injected: sync_working",
+            )));
+        }
         if !s.working_txns.is_empty() {
             s.working_txns.clear();
             s.durable = s.visible.clone();

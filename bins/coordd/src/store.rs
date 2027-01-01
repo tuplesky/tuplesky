@@ -619,7 +619,10 @@ pub fn open_storage_with(
     arm_projection_kill_point();
     let journal_root = root_path(&config.state_directory, &config.journal.root);
     let identity = JournalIdentity { cluster, replica };
-    let options = JournalOptions::default();
+    let options = JournalOptions {
+        zero_ahead_bytes: config.journal.zero_ahead_bytes as usize,
+        ..JournalOptions::default()
+    };
 
     let journal_error = |e: JournalOpenError| match e {
         JournalOpenError::AlreadyInitialized => StoreError::AlreadyInitialized {
@@ -775,6 +778,12 @@ pub fn open_storage_with(
                 root: show(&journal_root),
                 reason: format!("{e}"),
             })?;
+    }
+
+    // An append of executions alone waits for an acceptance's, whose sync
+    // it then shares, once the domain releases results at execution.
+    if let Some(hold) = config.journal.append_hold() {
+        store.hold_appends(hold);
     }
 
     let checkpoint_root = root_path(&config.state_directory, &config.state.checkpoints);

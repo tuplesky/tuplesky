@@ -156,6 +156,111 @@ fn a_failed_write_never_acknowledges_and_loses_nothing_acknowledged() {
     }
 }
 
+/// Where the zeroes ahead of the appends go: past the end of the group
+/// just written and inside what the engine preallocated, so never over a
+/// byte a group holds, and before that group's sync, so the groups that
+/// land on them write no block for the first time. With none asked for,
+/// none are written.
+#[test]
+fn zeroes_go_only_past_the_data_and_the_groups_after_land_on_them() {
+    // About three of the workload's groups a step.
+    let options = JournalOptions {
+        zero_ahead_bytes: 4096,
+        ..options()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (fs, shared) = FaultFs::new(FaultPlan::default());
+    workload_with(&dir.path().join("j"), fs, &shared, &options);
+    // Of each file: the end of its data, of its zeroes, and its length.
+    let mut files: std::collections::BTreeMap<String, (u64, u64, u64)> = Default::default();
+    let mut landed = 0;
+    let log = shared.log();
+    for (i, op) in log.iter().enumerate() {
+        match op {
+            Op::SetLen { file, len } => files.entry(file.clone()).or_default().2 = *len,
+            Op::Write { file, offset, len } => {
+                let (data, zeroed, _) = files.entry(file.clone()).or_default();
+                assert_eq!(*offset, *data, "operation {i} of {log:?}");
+                *data = offset + *len as u64;
+                landed += usize::from(*data <= *zeroed);
+            }
+            Op::Zeroes { file, offset, len } => {
+                let (data, zeroed, length) = files.entry(file.clone()).or_default();
+                let end = offset + *len as u64;
+                assert_eq!(
+                    *offset, *data,
+                    "operation {i} is not past the data: {log:?}"
+                );
+                assert!(end <= *length, "operation {i} grew the file: {log:?}");
+                assert!(*data > *zeroed, "operation {i} wrote zeroes early: {log:?}");
+                assert!(
+                    matches!(&log[i + 1], Op::Sync { file: synced } if synced == file),
+                    "operation {i} is not under its group's sync: {log:?}"
+                );
+                *zeroed = end;
+            }
+            _ => {}
+        }
+    }
+    assert!(landed >= 4, "{landed} groups landed on zeroes: {log:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (fs, shared) = FaultFs::new(FaultPlan::default());
+    let none = JournalOptions {
+        zero_ahead_bytes: 0,
+        ..options
+    };
+    workload_with(&dir.path().join("j"), fs, &shared, &none);
+    let log = shared.log();
+    assert!(
+        !log.iter().any(|op| matches!(op, Op::Zeroes { .. })),
+        "{log:?}"
+    );
+}
+
+/// A failed write of zeroes ahead of the appends fails nothing: they are
+/// part of no group, so the call whose turn they fell in is answered on its
+/// own bytes, and what it acknowledged is there after a crash. EIO after a
+/// part of them, one refusal for want of space and a device that stays
+/// full, each with the process going on and with a crash at the fault.
+#[test]
+fn a_failed_write_of_zeroes_fails_no_append() {
+    let ops = census();
+    let zeroes: Vec<u64> = (1u64..)
+        .zip(&ops)
+        .filter(|(_, op)| matches!(op, Op::Zeroes { .. }))
+        .map(|(n, _)| n)
+        .collect();
+    assert!(!zeroes.is_empty(), "the workload writes no zeroes ahead");
+    for n in zeroes {
+        let faults = [
+            ("EIO", Some(n), None),
+            ("one ENOSPC", None, Some((n, n))),
+            ("ENOSPC from there on", None, Some((n, u64::MAX))),
+        ];
+        for (fault, fail_write_at, enospc) in faults {
+            for tail in [None, Some(Tail::None), Some(Tail::SeededSectors(n))] {
+                let plan = FaultPlan {
+                    fail_write_at,
+                    fail_write_prefix: 512,
+                    enospc,
+                    crash_after: tail.map(|_| n),
+                    ..FaultPlan::default()
+                };
+                let case = format!("{fault} at the zeroes of {n}, then {tail:?}");
+                let (shared, acked) = run(plan, tail, &case);
+                assert!(shared.log().contains(&Op::Failed), "{case}: not reached");
+                let c = acked
+                    .call_at(n)
+                    .unwrap_or_else(|| panic!("{case}: fell inside no call"));
+                // After a crash the call's own sync never ran, so it is
+                // not counted (`Shared::is_frozen`).
+                assert!(tail.is_some() || c.ok, "{case}: the {} call failed", c.what);
+            }
+        }
+    }
+}
+
 /// ENOSPC at every write, truncation and allocation, over two windows.
 ///
 /// The pinned engine answers a log write's ENOSPC by truncating the file,
