@@ -10,7 +10,8 @@ use std::sync::Arc;
 use coord_types::wire_v1::{HelloV1, PeerRole};
 use quinn::VarInt;
 
-use crate::config::{Congestion, Limits};
+use crate::config::Limits;
+use crate::floor;
 
 /// One traffic lane of a peer link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -88,6 +89,54 @@ pub fn lane_of_hello(hello: &HelloV1) -> Result<Lane, LaneError> {
         Ok(lane)
     } else {
         Err(LaneError::NotAdmitted(lane))
+    }
+}
+
+/// What a loss may not cut the congestion window of a link below
+/// ([`Limits::window_floor`]): a lane that carries the protocol has the floor, at
+/// both ends. A watch or a bulk transfer sends as much as the path takes, so a
+/// floor could hold more in a full queue than the path can carry. And a link that a
+/// client dialled is not between a domain's nodes, which both ends know from
+/// `dialler`, the role it was dialled as.
+pub fn window_floor(lane: Lane, dialler: PeerRole, limits: &Limits) -> u64 {
+    match (lane, dialler) {
+        (_, PeerRole::Client) | (Lane::Watch | Lane::Bulk, _) => 0,
+        (Lane::Control | Lane::Unary, _) => limits.window_floor,
+    }
+}
+
+/// The transport configurations of what an endpoint dials, by lane and by the
+/// role it dials as ([`window_floor`]).
+#[derive(Clone)]
+pub struct DialConfigs {
+    node: [Arc<quinn::TransportConfig>; 4],
+    client: [Arc<quinn::TransportConfig>; 4],
+}
+
+impl DialConfigs {
+    /// Those under `limits`, or what QUIC can't take of them.
+    pub fn new(limits: &Limits) -> Result<Self, String> {
+        let dialled_as = |role| -> Result<[Arc<quinn::TransportConfig>; 4], String> {
+            let of = |lane: Lane| {
+                let floor = window_floor(lane, role, limits);
+                transport_config(&limits.lanes[lane.index()], limits, floor)
+            };
+            let [control, unary, watch, bulk] = Lane::ALL.map(of);
+            Ok([control?, unary?, watch?, bulk?])
+        };
+        Ok(DialConfigs {
+            node: dialled_as(PeerRole::Voter)?,
+            client: dialled_as(PeerRole::Client)?,
+        })
+    }
+
+    /// The one for a `lane` connection dialled as `dialler`.
+    pub fn get(&self, lane: Lane, dialler: PeerRole) -> Arc<quinn::TransportConfig> {
+        let configs = match dialler {
+            PeerRole::Client => &self.client,
+            _ => &self.node,
+        };
+        configs[lane.index()].clone()
     }
 }
 
@@ -210,19 +259,16 @@ impl LaneLimits {
 
 /// The QUIC transport configuration of a lane: the lane's stream limits
 /// and windows, and the endpoint's keep-alive and idle timeout, loss
-/// thresholds, congestion controller, initial round trip, and the
-/// acknowledgement cadence asked of the peer, if any (task-d70).
+/// thresholds, congestion controller over a window of `window_floor` bytes at
+/// least, initial round trip, and the acknowledgement cadence asked of the peer,
+/// if any (task-d70).
 pub fn transport_config(
     lane: &LaneLimits,
     limits: &Limits,
+    window_floor: u64,
 ) -> Result<Arc<quinn::TransportConfig>, String> {
     let reordering = limits.reordering;
-    let congestion: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> =
-        match limits.congestion {
-            Congestion::Cubic => Arc::new(quinn::congestion::CubicConfig::default()),
-            Congestion::Bbr => Arc::new(quinn::congestion::BbrConfig::default()),
-            Congestion::NewReno => Arc::new(quinn::congestion::NewRenoConfig::default()),
-        };
+    let congestion = floor::factory(limits.congestion, window_floor);
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_uni_streams(VarInt::from_u32(lane.max_uni_streams))
@@ -253,6 +299,12 @@ pub fn transport_config(
 
 fn varint(v: u64) -> Result<VarInt, String> {
     VarInt::from_u64(v).map_err(|e| e.to_string())
+}
+
+/// Gives an accepted connection its [`window_floor`], once its lane and role are
+/// known. `controller` is a copy of the connection's own.
+pub fn set_window_floor(controller: Box<dyn quinn::congestion::Controller>, floor: u64) {
+    floor::set(controller, floor);
 }
 
 /// Apply a lane's limits to an accepted connection (the acceptor learns
