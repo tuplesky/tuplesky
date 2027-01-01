@@ -186,8 +186,34 @@ fn decided_nothing_has_a_marker_and_rests_on_release_at_execution() {
     for feature in Feature::ALL {
         if let Some(required) = feature.requires() {
             assert!(!required.is_marker() && !feature.is_marker());
-            assert!(required.requires().is_none(), "one level only");
         }
     }
     assert!(Supported::reported().any(|f| f == Feature::DecidedNothing));
+}
+
+/// TIP-0003's feature: its frozen ids, its marker, and what it rests on, down to
+/// the last.
+#[test]
+fn frame_log_has_a_marker_and_rests_on_the_batched_round() {
+    assert_eq!(Feature::FrameLog.id(), 0x0010);
+    assert_eq!(Feature::FrameLogPrepared.id(), 0x0011);
+    assert_eq!(Feature::FrameLog.name(), "frame-log");
+    assert_eq!(
+        Feature::FrameLog.prepare_marker(),
+        Some(Feature::FrameLogPrepared)
+    );
+    let rests_on = |feature: Feature| std::iter::successors(Some(feature), |f| f.requires());
+    assert_eq!(
+        rests_on(Feature::FrameLog).collect::<Vec<_>>(),
+        [
+            Feature::FrameLog,
+            Feature::BatchedRound,
+            Feature::AnswerOnRelease
+        ]
+    );
+    // No feature rests on itself, however far down.
+    for feature in Feature::ALL {
+        assert!(rests_on(feature).take(Feature::ALL.len()).count() < 4);
+    }
+    assert!(Supported::reported().any(|f| f == Feature::FrameLog));
 }
