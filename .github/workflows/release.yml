@@ -1,6 +1,7 @@
 # Release tags (#313, steps 4 and 6).
 #
-# Creates an annotated tag, and optionally a GitHub release, from the
+# Creates an annotated tag, and optionally a GitHub release with its programs
+# and its container image, from the
 # Actions runner, so nobody pushes a tag by hand. Start it from the
 # Actions tab ("Run workflow") or through the API:
 #
@@ -23,9 +24,18 @@
 # carry→`main` merge commit: `same_tree_as=alpha-rc1` fails the run if
 # `git diff alpha-rc1 <merge commit>` is not empty.
 #
-# `dry_run` runs every check and stops before writing anything. A
+# `dry_run` runs every check, and with `release` every build too, and publishes
+# nothing. It takes a commit of any branch. A
 # release's notes are `docs/operations/release-notes.md` at the tagged
 # commit; a draft release is left for the owner to read and publish.
+#
+# What a release ships (task-d205, docs/operations/releases.md): for x86_64 and
+# for aarch64 an archive with `coordd`, built with a profile of itself, and
+# `coordctl`, and one image of the same programs for both. The jobs go from what
+# can be done again to what can't: the builds, the image, the tag, the release.
+# So a build that fails leaves no tag, and "Re-run failed jobs" goes on from
+# where a run stopped. Only the last three jobs may write, and nothing that
+# they run compiles code.
 #
 # The workflow must be on `main` for GitHub to offer it; it is on the
 # carry too, so the carry→`main` merge commit's tree still equals the
@@ -82,12 +92,13 @@ env:
   CARRY_BRANCH: claude/batch-carry-d90-d99
 
 jobs:
-  tag:
-    name: tag ${{ inputs.tag }}
+  check:
+    name: check ${{ inputs.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions:
-      contents: write
+    outputs:
+      branch: ${{ steps.check.outputs.branch }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -100,6 +111,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           COMMIT: ${{ inputs.commit }}
           SAME_TREE_AS: ${{ inputs.same_tree_as }}
+          DRY_RUN: ${{ inputs.dry_run }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -130,6 +142,10 @@ jobs:
           elif [[ "$kind" == candidate ]] \
             && git merge-base --is-ancestor "$COMMIT" "origin/${CARRY_BRANCH}"; then
             on_branch="$CARRY_BRANCH"
+          fi
+          if [[ -z "$on_branch" && "$DRY_RUN" == true ]]; then
+            on_branch=$(git for-each-ref --contains "$COMMIT" --format='%(refname:lstrip=3)' refs/remotes/origin | head -n 1)
+            echo "::warning::$COMMIT could not be tagged $TAG from ${on_branch:-no branch}; this is a dry run"
           fi
           if [[ -z "$on_branch" ]]; then
             if [[ "$kind" == release ]]; then
@@ -170,14 +186,129 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "OK: $TAG ($kind) on $COMMIT, reachable from $on_branch ($behind behind $head)."
 
-      - name: Create the annotated tag
+      - name: Dry run
+        if: ${{ inputs.dry_run }}
+        run: |
+          echo "Dry run: nothing is published." >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: build (${{ matrix.arch }})
+    needs: check
+    if: ${{ inputs.release != 'none' }}
+    strategy:
+      matrix:
+        include:
+          # The oldest system of the runners: what is built on it runs on newer
+          # ones (release.sh checks how old).
+          - { arch: x86_64, runner: ubuntu-22.04 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ inputs.commit }}
+    steps:
+      # No cache: what ships is built from the sources alone.
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Install the exact Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build, pack and try the programs
+        run: |
+          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+          scripts/build/release.sh "$RUNNER_TEMP/release" "$TAG"
+      - name: Try the image
+        run: |
+          scripts/build/image.sh "$RUNNER_TEMP/release" "$TAG" "$COMMIT" --load --tag tuplesky:try
+          docker run --rm --network none tuplesky:try --help
+          docker run --rm --network none --entrypoint /usr/local/bin/coordctl tuplesky:try --help
+          docker image ls tuplesky:try
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 7
+
+  image:
+    name: image
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    outputs:
+      name: ${{ steps.image.outputs.name }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Fetch the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'release-*' --dir "$RUNNER_TEMP/runs"
+          mkdir "$RUNNER_TEMP/release" && mv "$RUNNER_TEMP"/runs/*/* "$RUNNER_TEMP/release/"
+      - name: Sign in to the registry
         if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+      - name: Make the image for both architectures
+        id: image
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+          RELEASE: ${{ inputs.release }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          name="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker buildx create --use
+          if [[ "$DRY_RUN" == true ]]; then
+            scripts/build/image.sh "$RUNNER_TEMP/release" "$TAG" "$COMMIT" --output type=oci,dest="$RUNNER_TEMP/image.tar"
+            echo "Image, not pushed: $(stat -c %s "$RUNNER_TEMP/image.tar") bytes for both architectures." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          tags=(--tag "$name:$TAG")
+          # `latest` is the newest release that is public and not a preview.
+          if [[ "$RELEASE" == publish && "$PRERELEASE" == false ]]; then tags+=(--tag "$name:latest"); fi
+          scripts/build/image.sh "$RUNNER_TEMP/release" "$TAG" "$COMMIT" --push "${tags[@]}" \
+            --metadata-file "$RUNNER_TEMP/image.json"
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")
+          echo "name=$name:$TAG@$digest" >> "$GITHUB_OUTPUT"
+          echo "Image: \`$name:$TAG@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+  tag:
+    name: tag ${{ inputs.tag }}
+    needs: [check, build, image]
+    # Without a release there is nothing to build, and those two are skipped.
+    if: >-
+      ${{ !inputs.dry_run && !cancelled() && needs.check.result == 'success'
+      && (needs.image.result == 'success' || inputs.release == 'none') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create the annotated tag
         env:
           TAG: ${{ inputs.tag }}
           COMMIT: ${{ inputs.commit }}
           SAME_TREE_AS: ${{ inputs.same_tree_as }}
           MESSAGE: ${{ inputs.message }}
-          BRANCH: ${{ steps.check.outputs.branch }}
+          BRANCH: ${{ needs.check.outputs.branch }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -206,13 +337,28 @@ jobs:
           git cat-file -p "refs/tags/${TAG}"
           echo "Tag created: annotated tag object \`$tag_object\`." >> "$GITHUB_STEP_SUMMARY"
 
+  release:
+    name: release ${{ inputs.tag }}
+    needs: [check, build, image, tag]
+    if: ${{ !cancelled() && needs.tag.result == 'success' && inputs.release != 'none' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
       - name: Create the GitHub release
-        if: ${{ !inputs.dry_run && inputs.release != 'none' }}
         env:
           TAG: ${{ inputs.tag }}
           COMMIT: ${{ inputs.commit }}
           RELEASE: ${{ inputs.release }}
-          PRERELEASE: ${{ steps.check.outputs.prerelease }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+          IMAGE: ${{ needs.image.outputs.name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -220,14 +366,14 @@ jobs:
           if ! git show "${COMMIT}:docs/operations/release-notes.md" > "$notes" 2>/dev/null; then
             echo "TupleSky ${TAG}." > "$notes"
           fi
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'release-*' --dir "$RUNNER_TEMP/runs"
+          mkdir "$RUNNER_TEMP/release" && mv "$RUNNER_TEMP"/runs/*/* "$RUNNER_TEMP/release/"
+          cd "$RUNNER_TEMP/release"
+          sha256sum tuplesky-* > SHA256SUMS
+          printf '\nContainer image: `%s`\n' "$IMAGE" >> "$notes"
           args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "TupleSky ${TAG}" --notes-file "$notes")
           if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease); fi
           if [[ "$RELEASE" == draft ]]; then args+=(--draft); fi
-          url=$(gh release create "$TAG" "${args[@]}")
+          url=$(gh release create "$TAG" "${args[@]}" tuplesky-* SHA256SUMS)
           echo "Release ($RELEASE): $url" >> "$GITHUB_STEP_SUMMARY"
           echo "$url"
-
-      - name: Dry run
-        if: ${{ inputs.dry_run }}
-        run: |
-          echo "Dry run: every check passed, nothing was created." >> "$GITHUB_STEP_SUMMARY"
