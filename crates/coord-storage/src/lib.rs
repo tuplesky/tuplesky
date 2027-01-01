@@ -110,6 +110,7 @@
         feature = "negative-control-late-completion-after-reconcile",
         feature = "negative-control-pointer-before-durable-stamp",
         feature = "negative-control-skip-replay-validation",
+        feature = "negative-control-forget-an-images-segments",
     )
 ))]
 compile_error!("negative-control features are for tests only; a release build refuses them");
@@ -119,6 +120,7 @@ pub mod authorizations;
 pub mod codecs;
 pub mod compaction;
 pub mod cut;
+pub mod history;
 pub mod intake;
 pub mod journaled;
 pub mod kv_index;
@@ -144,10 +146,10 @@ pub use authorizations::AuthorizationCacheStats;
 pub use compaction::{GcBudget, GcPlan, HoldGuard, RetentionHolds, plan_gc};
 pub use cut::{CutOverlay, RecoveryCut};
 pub use journaled::{
-    AppendDone, AppendJob, Appender, AskCause, CutError, DomainStatus, FlushReport, GroupMix,
-    HoldEnds, JournalLimits, JournaledError, JournaledStore, LoweringCost, MaterializeDone,
-    MaterializeJob, Materializer, PublishPhases, PublishThread, Published, Replayed, Submission,
-    SubmitRefused, ThreadClock, ThreadTime, TransitionKind,
+    AppendDone, AppendHold, AppendJob, Appender, AskCause, CutError, DomainStatus, FlushReport,
+    GroupMix, HoldEnds, JournalLimits, JournaledError, JournaledStore, LoweringCost,
+    MaterializeDone, MaterializeJob, Materializer, PublishPhases, PublishThread, Published,
+    Replayed, Submission, SubmitRefused, ThreadClock, ThreadTime, TransitionKind,
 };
 pub use lowering::{GroupDigest, batch_digest};
 pub use materialize::{

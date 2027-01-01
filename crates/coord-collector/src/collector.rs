@@ -1736,6 +1736,13 @@ impl Collector {
             .collect()
     }
 
+    /// Whether [`Collector::half_established`] names anything.
+    pub fn any_half_established(&self) -> bool {
+        self.pending
+            .values()
+            .any(|e| e.held.may_settle_from_record())
+    }
+
     /// Settle `command` from the durable record its execution left
     /// behind on this node (task-c02).
     ///

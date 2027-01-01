@@ -8380,7 +8380,7 @@ every concurrency about three syncs a command on every voter, in series
 on the domain thread. A voter now lowers what is ready together.
 
 - **The journal group** (`JournaledDomain::append`) takes every queued
-  transition of a stream that fits its bounds, 64 records or 256 KiB,
+  transition of a stream that fits its bounds, 256 records or 1 MiB,
   as one raft-engine entry of chained records, synced once. Each record
   keeps its own barrier, sequence and predecessor digest, so
   `JournalDurable` still names each batch, and a vote is still justified
@@ -8624,9 +8624,11 @@ thread journals a group and goes on executing while the group commits.
     rather than being refused (`Frontier::begin_commit`).
   - A commit that fails leaves the gate where it was, and the reader is
     refused as before.
-- **The bound.** Past 256 durable records owed to the projection, the
-  domain thread waits for the commit out (`PIPELINE_RECORDS`). The
-  learner is held there, not dropped.
+- **The bound.** Past 4,096 durable records or 32 MiB owed to the
+  projection, the domain thread waits for the commit out
+  (`PIPELINE_RECORDS`, `PIPELINE_BYTES`). The learner is held there, not
+  dropped. It was 256 records, and waited for everything owed; with
+  commits held for 128 records that bound was met whenever one took long.
 - **What stays on the domain thread.**
   - Execution itself: planning, admission and the retry layer. Only
     the commit moved. It was the part with the syncs, and in the
@@ -9170,8 +9172,9 @@ default, and strict is selected by naming `journaled-strict-v1`.
   database is a durable commit, so a node stopped cleanly loses nothing.
 - **When a commit is durable.** `DurableCadence` makes the next commit
   durable after `commits` working commits or `records` records applied
-  (64 and 4096 by default). `coordd` bounds the time too, at
-  `projection_durable_ms` (100), in two halves: every half interval it
+  (1,024 and 65,536 by default; 64 and 4,096 before "The projection's
+  share of the disk" below). `coordd` bounds the time too, at
+  `projection_durable_ms` (2,000; 100 before), in two halves: every half interval it
   asks for the next commit to be durable, and a request still waiting at
   the next half has met no commit, so the domain is idle and its loop
   makes the projection durable itself (`sync_idle_projections`, one

@@ -1,0 +1,38 @@
+diff --git a/lazyfs/include/lazyfs/lazyfs.hpp b/lazyfs/include/lazyfs/lazyfs.hpp
+index 0ce11d1..78f397f 100644
+--- a/lazyfs/include/lazyfs/lazyfs.hpp
++++ b/lazyfs/include/lazyfs/lazyfs.hpp
+@@ -344,6 +344,11 @@ class LazyFS : public Fusepp::Fuse<LazyFS> {
+ 
+     static int lfs_mkdir (const char* path, mode_t mode);
+ 
++    /**
++     * @brief FUSE mknod, for what is no regular file: a process binds its socket with it.
++     */
++    static int lfs_mknod (const char* path, mode_t mode, dev_t rdev);
++
+     static int lfs_access (const char* path, int mask);
+ 
+     static int lfs_getattr (const char*, struct stat*, struct fuse_file_info*);
+diff --git a/lazyfs/src/lazyfs.cpp b/lazyfs/src/lazyfs.cpp
+index 3a59f01..b67dbf4 100644
+--- a/lazyfs/src/lazyfs.cpp
++++ b/lazyfs/src/lazyfs.cpp
+@@ -1943,6 +1943,17 @@ int LazyFS::lfs_mkdir (const char* path, mode_t mode) {
+     return 0;
+ }
+ 
++int LazyFS::lfs_mknod (const char* path, mode_t mode, dev_t rdev) {
++
++    std::shared_lock<std::shared_mutex> lock (cache_command_lock);
++
++    // A regular file has pages to track, and comes by create.
++    if (S_ISREG (mode))
++        return -ENOSYS;
++
++    return mknod (path, mode, rdev) == -1 ? -errno : 0;
++}
++
+ int LazyFS::lfs_link (const char* from, const char* to) {
+ 
+     this_ ()->trigger_crash_fault ("link", "before", from, to, CLEAR);

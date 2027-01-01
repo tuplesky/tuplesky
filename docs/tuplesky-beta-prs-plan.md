@@ -152,10 +152,10 @@ The 48 open tasks, split out of the [task plan](design/tuplesky-prs-plan.md) on 
 
 ## After beta: voter replacement and held items
 
-The owner put voter replacement outside beta on 2026-12-27, and holds task-d117's step 4 ([#480](https://github.com/tuplesky/tuplesky/issues/480)). What is already on `main`:
+The owner put voter replacement outside beta on 2026-12-27. What is already on `main`:
 
-- **task-d117:** steps 1 to 3. Step 4, executed history in segments, is held.
-- **task-d115:** the design step, [the batching rule](design/tuplesky-batching-rule.md). The frame decision waits for task-d117's step 4, and option 3 and the leader log wait for the owner.
+- **task-d117:** steps 1 to 4, without the history digest of step 4 ([task-d201](archive/tuplesky-alpha-prs-plan.md#task-d201)).
+- **task-d115:** the design step, [the batching rule](design/tuplesky-batching-rule.md). The frame decision is [TIP-0003](tip-0003-perf2.md)'s. Option 3 and the leader log wait for the owner.
 - **task-d27:** the forgetting floor is agreed in `coordd`, off by default. The trim waits for task-d32 and task-d41, and takes in task-d131.
 
 <a id="task-d117"></a>
@@ -179,7 +179,7 @@ Proposal 2 of [the batching rule](design/tuplesky-batching-rule.md#41-proposal-2
 1. **`meta_v1` once a commit.** No format change. Built: `Lowered::keep` writes each `meta_v1` key once a commit, with its last value.
 2. **Live protocol state in the recovery map,** the image's recovery section and the recovery replay. Node-private only. It waits for task-j05's composed matrix (#212) on the carry.
 3. **The retry window in memory,** with the request beside each result. It changes `retry_v1` in the common hash and both images.
-4. **Executed history in segments,** with the history digest in the floor's root in place of `payload_v1` and `execution_v1`.
+4. **Executed history in segments,** with the history digest in the floor's root in place of `payload_v1` and `execution_v1`. Built but for that digest and step 3's request beside each result, which change every node's root at once (task-d201). The event log is kept the same way, which the design step had left in the projection.
 
 **Size** (Section 17.17, point 9, on the batching rule's terms): net about −155 to −165 µs a command over five voters, −0.10 to −0.11 ms an operation locally and −0.14 to −0.15 on the 7763. By step: −0.007, −0.032 to −0.039, −0.033 and −0.028 locally. Every figure is from row counts and the materializer's profile shares, not a pair.
 

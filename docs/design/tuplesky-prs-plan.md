@@ -2,7 +2,7 @@
 
 **Status:** Index of the plan. The task specifications are in two files, one for open work and one for finished work.  
 **Companion:** [TupleSky implementation design](tuplesky-design.md).  
-**Scope:** 289 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
+**Scope:** 296 implementation tasks with stable `task-*` identifiers. Task IDs are not GitHub pull-request or issue numbers.
 
 | File | What it holds |
 |---|---|
@@ -351,7 +351,11 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d173"></a>[task-d173](../archive/tuplesky-alpha-prs-plan.md#task-d173) | Mark a voter that ran its catch-up reserve out for replacement | task-d172, task-d25 |
 | <a id="task-d174"></a>[task-d174](../archive/tuplesky-alpha-prs-plan.md#task-d174) | Compare with TLS etcd with the clients on their own CPUs | task-63, task-d45 |
 | <a id="task-d199"></a>[task-d199](../archive/tuplesky-alpha-prs-plan.md#task-d199) | TIP-0003 F6: a lab that compares builds with TLS etcd | task-d174 |
-| <a id="task-d206"></a>[task-d206](../archive/tuplesky-alpha-prs-plan.md#task-d206) | TIP-0003 F6: releases ship programs built with a profile, and an image | task-d199 |
+| <a id="task-d206"></a>[task-d206](../archive/tuplesky-alpha-prs-plan.md#task-d206) | TIP-0003 F6: releases ship programs built with a profile, and an image | task-d198, task-d199 |
+| <a id="task-d198"></a>[task-d198](../archive/tuplesky-alpha-prs-plan.md#task-d198) | TIP-0003 F6: less CPU in a voter's loop and network | task-d115, task-d91 |
+| <a id="task-d200"></a>[task-d200](../archive/tuplesky-alpha-prs-plan.md#task-d200) | TIP-0003 F6: fewer and larger writes to the journal and the projection | task-d198, task-d86, task-j05 |
+| <a id="task-d201"></a>[task-d201](../archive/tuplesky-alpha-prs-plan.md#task-d201) | TIP-0003 F6: executed history in files of its own | task-d200, task-d117, task-d194 |
+| <a id="task-d203"></a>[task-d203](../archive/tuplesky-alpha-prs-plan.md#task-d203) | TIP-0003 F6: a loss no longer slows a link that is not full | task-d70 |
 | <a id="task-d204"></a>[task-d204](../archive/tuplesky-alpha-prs-plan.md#task-d204) | Never forget a link that a connection is entering | task-31 |
 | <a id="task-d178"></a>[task-d178](../archive/tuplesky-alpha-prs-plan.md#task-d178) | Write a carried row as the Sync marker in flight leaves it | task-d11, task-d90 |
 | <a id="task-d179"></a>[task-d179](../archive/tuplesky-alpha-prs-plan.md#task-d179) | End a voter's wait for one ahead that is lost | task-d10, task-d33, task-d81 |
@@ -370,6 +374,9 @@ The daemon, throughput, recovery and verification tasks (`task-c*` and `task-d*`
 | <a id="task-d192"></a>[task-d192](../archive/tuplesky-alpha-prs-plan.md#task-d192) | TIP-0003 F4: voters of both kinds in one simulator, and the activation | task-d191 |
 | <a id="task-d193"></a>[task-d193](../archive/tuplesky-alpha-prs-plan.md#task-d193) | TIP-0003 F4: a domain switches to frame ballots under Jepsen and on LazyFS | task-d192 |
 | <a id="task-d194"></a>[task-d194](../archive/tuplesky-alpha-prs-plan.md#task-d194) | TIP-0003 F5: what a frame ballot executed leaves memory | task-d193 |
+| <a id="task-d195"></a>[task-d195](../archive/tuplesky-alpha-prs-plan.md#task-d195) | TIP-0003 F5: restores, and voters that come back | task-d194 |
+| <a id="task-d196"></a>[task-d196](../archive/tuplesky-alpha-prs-plan.md#task-d196) | TIP-0003 F5: the end of a configuration in a frame ballot | task-d195, task-56, task-57 |
+| <a id="task-d197"></a>[task-d197](../archive/tuplesky-alpha-prs-plan.md#task-d197) | TIP-0003 F5: a feature turns frame ballots on | task-d196, task-d99 |
 
 ## Gate checklist and deferred work
 

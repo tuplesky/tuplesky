@@ -93,9 +93,15 @@ fn rows() -> Vec<(Collection, Vec<u8>, Vec<u8>)> {
         // The payload of a command it has not executed: a shared
         // checkpoint skips exactly this row, and a local one must not.
         (
-            Collection::PayloadV1,
+            Collection::PendingPayloadV1,
             b"command-unexecuted".to_vec(),
             b"payload".to_vec(),
+        ),
+        // The payload of one it executed at the ninth position.
+        (
+            Collection::PayloadV1,
+            9u64.to_be_bytes().to_vec(),
+            b"executed".to_vec(),
         ),
         (Collection::KvCurrentV1, b"key".to_vec(), b"value".to_vec()),
         (
@@ -149,7 +155,10 @@ fn a_local_image_is_this_nodes_whole_storage() {
     for (collection, key) in [
         (Collection::ProtocolV1, b"promise".as_slice()),
         (Collection::ProtocolV1, b"vote-c1".as_slice()),
-        (Collection::PayloadV1, b"command-unexecuted".as_slice()),
+        (
+            Collection::PendingPayloadV1,
+            b"command-unexecuted".as_slice(),
+        ),
     ] {
         assert!(
             present
@@ -448,13 +457,14 @@ fn an_installed_image_is_the_storage_that_was_pinned() {
     // The protocol rows and pending payloads are the recovery map's, which
     // the attach rebuilds from the image: the projection takes the rest
     // (task-d117, step 2).
-    let image = checkpoint.recovery_image().expect("pinned at C");
+    let image = checkpoint.recovery_image(None).expect("pinned at C");
     assert_eq!(
         rows_written,
         checkpoint.manifest.rows() - image.map.len() as u64
     );
 
-    // The promise is the map's, and the unresolved vote the projection's.
+    // The promise and executed history are the map's, and the projection
+    // holds neither.
     assert_eq!(
         image.map.row(Collection::ProtocolV1.id(), b"promise"),
         Some(&b"ballot-7"[..])
@@ -464,12 +474,14 @@ fn an_installed_image_is_the_storage_that_was_pinned() {
         view.get(Collection::ProtocolV1.id(), b"promise").unwrap(),
         None
     );
+    let ninth = 9u64.to_be_bytes();
+    let payloads = Collection::PayloadV1.id();
+    assert_eq!(view.get(payloads, &ninth).unwrap(), None);
     assert_eq!(
-        view.get(Collection::PayloadV1.id(), b"command-unexecuted")
-            .unwrap(),
-        Some(b"payload".to_vec())
+        image.map.get(payloads, &ninth).unwrap(),
+        Some(b"executed".to_vec())
     );
-    // So are the genesis pin and the store identity (task-d121).
+    // The genesis pin and the store identity are its own (task-d121).
     assert_eq!(
         view.get(Collection::MetaV1.id(), meta_fields::GENESIS_DIGEST)
             .unwrap(),
@@ -744,11 +756,11 @@ fn two_streamed_exports_at_one_position_do_not_share_their_files() {
     };
     let mut inner = None;
     let outer = store
-        .write_streamed(&view, origin(3), seq(41), &one_row_chunks, || {
+        .write_streamed(&view, origin(3), seq(41), &one_row_chunks, |_| {
             if inner.is_none() {
                 inner = Some(
                     store
-                        .write_streamed(&view, origin(3), seq(41), &LocalLimits::default(), || {
+                        .write_streamed(&view, origin(3), seq(41), &LocalLimits::default(), |_| {
                             Ok(())
                         })
                         .expect("the inner export is written"),
