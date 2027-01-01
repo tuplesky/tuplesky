@@ -1658,7 +1658,7 @@ pub struct Transport {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
     events: [mpsc::Receiver<Emitted>; 4],
-    lane_transport: [Arc<quinn::TransportConfig>; 4],
+    dials: lane::DialConfigs,
     socket_buffers: crate::udp::SocketBuffers,
 }
 
@@ -1675,7 +1675,7 @@ pub struct Transport {
 pub struct Dialer {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
-    lane_transport: [Arc<quinn::TransportConfig>; 4],
+    dials: lane::DialConfigs,
 }
 
 impl Dialer {
@@ -1702,7 +1702,7 @@ impl Dialer {
             return Err(TransportError::CredentialExpired);
         }
         let mut config = quinn::ClientConfig::new(tls);
-        config.transport_config(self.lane_transport[lane.index()].clone());
+        config.transport_config(self.dials.get(lane, local_role));
         let connecting = self
             .endpoint
             .connect_with(config, addr, server_name)
@@ -1916,7 +1916,7 @@ fn server_config(
     // limits (credit can only be raised once advertised); the lane
     // declared in `Hello` raises them to its own.
     let floor =
-        lane::transport_config(&accepted_limits(limits), limits).map_err(TransportError::Tls)?;
+        lane::transport_config(&accepted_limits(limits), limits, 0).map_err(TransportError::Tls)?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
     server_config
         .transport_config(floor)
@@ -2003,15 +2003,7 @@ impl Transport {
             &local.key,
             &limits,
         )?;
-        let lane_config = |i: usize| {
-            lane::transport_config(&limits.lanes[i], &limits).map_err(TransportError::Tls)
-        };
-        let lane_transport: [Arc<quinn::TransportConfig>; 4] = [
-            lane_config(0)?,
-            lane_config(1)?,
-            lane_config(2)?,
-            lane_config(3)?,
-        ];
+        let dials = lane::DialConfigs::new(&limits).map_err(TransportError::Tls)?;
 
         // Which principal this endpoint dials as. The peer plane is
         // always the node itself; an API-class dial may be somebody
@@ -2056,7 +2048,7 @@ impl Transport {
         // A fallback only: every dial here names its configuration
         // (`Dialer::connect`), so a renewal need not replace this one.
         let mut default_client = quinn::ClientConfig::new(client_tls[1].clone());
-        default_client.transport_config(lane_transport[Lane::Control.index()].clone());
+        default_client.transport_config(dials.get(Lane::Control, PeerRole::Voter));
         endpoint.set_default_client_config(default_client);
 
         let depth = limits.event_queue.max(1);
@@ -2110,7 +2102,7 @@ impl Transport {
             endpoint,
             shared,
             events: [rx0, rx1, rx2, rx3],
-            lane_transport,
+            dials,
             socket_buffers,
         })
     }
@@ -2336,7 +2328,7 @@ impl Transport {
         Dialer {
             endpoint: self.endpoint.clone(),
             shared: self.shared.clone(),
-            lane_transport: self.lane_transport.clone(),
+            dials: self.dials.clone(),
         }
     }
 
@@ -3592,6 +3584,8 @@ async fn negotiate_incoming(
     // (#312 finding 4).
     if unbound.is_none() {
         lane::apply_to_connection(conn, &shared.limits.lanes[lane.index()]);
+        let floor = lane::window_floor(lane, bound.role, &shared.limits);
+        lane::set_window_floor(conn.congestion_state(), floor);
     }
     // The `HelloAck` is written within the same wait: a caller that grants
     // the control stream no credit would otherwise hold its place past the

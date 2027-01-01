@@ -145,6 +145,12 @@ pub struct Limits {
     /// The congestion controller every connection of this endpoint runs
     /// for what it sends. [`Congestion::Cubic`] by default.
     pub congestion: Congestion,
+    /// What a loss never cuts the congestion window below, in bytes, for
+    /// what this endpoint sends to another node of its domain on a lane that
+    /// carries the protocol ([`crate::lane::window_floor`]). 0, the default,
+    /// leaves it to the controller. A node has [`WINDOW_FLOOR`]
+    /// ([`Limits::node`]).
+    pub window_floor: u64,
     /// The round trip a connection assumes until it has measured one.
     /// `None` keeps quinn's 333 ms (RFC 9002, Section 6.2.2).
     pub initial_rtt: Option<Duration>,
@@ -328,6 +334,29 @@ pub enum Congestion {
     NewReno,
 }
 
+/// The floor under the congestion window of a link between a domain's nodes:
+/// 64 KiB (TIP-0003 F6).
+///
+/// **Why a floor.** Such a link sends less than its window lets it, most of the
+/// time. A controller does not widen a window that is not filled, but cuts it for
+/// every loss, to 0.7 with CUBIC. So a few losses on a path that is not full
+/// leave a window of a few packets, and the next frames wait a round trip for
+/// each windowful. With a log that is decided by frame, a voter's callers all
+/// wait for its one link to the leader. At 40 ms and 0.1% loss those windows
+/// were 5 to 33 KB, and a put's p99 was 162 ms. With the floor it is 85.
+///
+/// **Why this much.** A path of 10 Mbit/s and 40 ms has 50 KB under way, and a
+/// short queue takes the rest of the floor. Offered more than it carries, such a
+/// path loses 0.2 to 1.8% of its packets with this floor, 0.1 to 2.8% without
+/// one, 11 to 46% with 128 KiB and about half or more with 256 KiB (in the
+/// packet simulator, with queues of 20 and 64 KiB). A long path with much to
+/// send has use for more: a node takes another floor from
+/// `COORDD_WINDOW_FLOOR`.
+///
+/// **Where it ends.** A path that loses everything for three probe timeouts has
+/// no floor until a packet gets through again.
+pub const WINDOW_FLOOR: u64 = 64 * 1024;
+
 /// The UDP buffer an endpoint asks for each way by default: 4 MiB,
 /// twenty times the 208 KiB Linux gives a socket by default, at which a
 /// Jepsen run saw each node drop about 200 to 350 datagrams
@@ -359,6 +388,7 @@ impl Default for Limits {
             ack_frequency: Some(AckFrequency::DEFAULT),
             reordering: Reordering::QUIC,
             congestion: Congestion::Cubic,
+            window_floor: 0,
             initial_rtt: None,
             udp_receive_buffer: Some(UDP_BUFFER),
             udp_send_buffer: Some(UDP_BUFFER),
@@ -384,10 +414,14 @@ impl Limits {
     /// do not close. QUIC takes the smaller of the two ends' idle
     /// timeouts, so a link to a peer of an older build, or a caller on
     /// the defaults, runs at this one's.
+    ///
+    /// And its links to the domain's other nodes keep a window of
+    /// [`WINDOW_FLOOR`] through losses.
     pub fn node() -> Self {
         Limits {
             idle_timeout: Duration::from_secs(5),
             keep_alive: Duration::from_secs(1),
+            window_floor: WINDOW_FLOOR,
             ..Limits::default()
         }
     }

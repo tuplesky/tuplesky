@@ -7636,6 +7636,17 @@ fn endpoint(
             ),
         }
     }
+    // What a loss never cuts the congestion window of a link to another node
+    // below: `<bytes>`, 0 for the controller's own least, at most 4 MiB.
+    if let Ok(value) = std::env::var("COORDD_WINDOW_FLOOR") {
+        match window_floor(&value) {
+            Some(floor) => limits.window_floor = floor,
+            None => eprintln!(
+                "COORDD_WINDOW_FLOOR={value:?} is not a whole number of bytes \
+                 up to 4194304: the default floor is kept"
+            ),
+        }
+    }
     // `<milliseconds>`, from 1 to 1000.
     if let Ok(value) = std::env::var("COORDD_INITIAL_RTT") {
         match initial_rtt(&value) {
@@ -7722,6 +7733,13 @@ fn initial_rtt(value: &str) -> Option<std::time::Duration> {
     (1..=1000)
         .contains(&ms)
         .then(|| std::time::Duration::from_millis(ms))
+}
+
+/// A floor under the congestion window written in bytes, up to what a control
+/// lane may have under way. `None` is a malformed value or one above that.
+fn window_floor(value: &str) -> Option<u64> {
+    let bytes: u64 = value.trim().parse().ok()?;
+    (bytes <= coord_transport::LaneLimits::CONTROL.send_window).then_some(bytes)
 }
 
 /// Why the endpoint could not be built.
@@ -10382,6 +10400,12 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
         );
         for refused in ["", "0", "1001", "140ms", "-1", "0.5"] {
             assert_eq!(super::initial_rtt(refused), None, "{refused:?}");
+        }
+        assert_eq!(super::window_floor("0"), Some(0));
+        assert_eq!(super::window_floor(" 262144 "), Some(256 << 10));
+        assert_eq!(super::window_floor("4194304"), Some(4 << 20));
+        for refused in ["", "4194305", "64K", "-1", "1.5"] {
+            assert_eq!(super::window_floor(refused), None, "{refused:?}");
         }
     }
 

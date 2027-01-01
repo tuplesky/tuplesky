@@ -2877,6 +2877,20 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** Benchmarks, a workflow and documentation. No change to what a voter runs.
 
+<a id="task-d203"></a>
+### task-d203: TIP-0003 F6: a loss no longer slows a link that is not full
+
+**Prerequisites:** task-d70.  
+**Design:** [Section 11.4](../design/tuplesky-design.md#s11-4) (amended).
+
+**Why.** With a round trip of 40 ms and 0.1% loss, on two kinds of runner, a put's p99 was 162 ms with frame ballots, 105 in alpha.2 and 113 in etcd. A link between voters sends less than its congestion window lets it. CUBIC doesn't widen a window that isn't filled, but cuts it for every loss, so a few losses leave a window of a few packets. In a frame ballot a voter's callers all wait for its one link to the leader.
+
+**Implement.** A node's links to the other nodes of its domain keep a window of at least 64 KiB, on the control and unary lanes and at both ends. Above that CUBIC decides as before. Watch and bulk lanes and clients' links have no floor. After persistent congestion the floor is off until a packet sent since has arrived. `COORDD_WINDOW_FLOOR` sets another floor, and 0 none.
+
+**Acceptance:** In the packet simulator a link with 1% loss delivers 99 of 100 frames within three round trips of when they were due, and a full link of 10 Mbit/s with a short queue drops at most 3% of its packets. Tests on the real endpoint and in the simulator say which links have the floor. On the same runners a put's p99 is 85 ms.
+
+**Review boundary:** The transport's congestion window. No change to a message or to what decides a command.
+
 <a id="task-d204"></a>
 ### task-d204: Never forget a link that a connection is entering
 
