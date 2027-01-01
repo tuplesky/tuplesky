@@ -157,13 +157,12 @@ impl Domain {
         }
     }
 
-    /// Make every journaled batch of `n` durable and readable.
+    /// Make every journaled batch of `n` durable and readable, unless they are held,
+    /// and tell its driver.
     fn sync(&mut self, n: ReplicaId) {
-        if self.hold.contains(&n) {
-            return;
-        }
+        let held = self.hold.contains(&n);
         let voter = self.voters.get_mut(&n).unwrap();
-        while let Some((barrier, updates)) = voter.pending.pop_front() {
+        while !held && let Some((barrier, updates)) = voter.pending.pop_front() {
             if self.fail_next.remove(&n) {
                 voter.failed.insert(barrier);
                 continue;
@@ -655,6 +654,141 @@ fn the_relay_is_activated_only_after_answer_on_release() {
             set(&[Feature::AnswerOnRelease, Feature::BatchedRound]),
             "voter {n}'s switches"
         );
+    }
+}
+
+/// A voter's support row names all that its build has, so the one that it wrote for
+/// the first feature names the second too. That says nothing of the second's marker,
+/// which keeps an older build off the store: the leader waits until each voter says
+/// that it has it, and asks again for a prepare that was lost.
+#[test]
+fn a_second_feature_waits_for_every_voters_own_marker() {
+    let mut d = Domain::new(3, &[]);
+    assert_eq!(d.activate(1, EP), Ok(Activation::Started));
+    let second = Feature::ReleaseAtExecution;
+    let marked = |d: &Domain, n| d.record(n).is_some_and(|r| r.is_prepared(second));
+
+    d.cut.insert((replica(1), replica(2)));
+    d.hold.insert(replica(3));
+    assert_eq!(d.activate(1, second), Ok(Activation::Started));
+    d.resend(1);
+    assert!(!d.features(1).active().contains(&second));
+    assert!(!marked(&d, 2) && !marked(&d, 3));
+
+    d.cut.clear();
+    d.resend(1);
+    assert!(marked(&d, 2) && !d.features(1).active().contains(&second));
+    assert!(d.features(2).is_prepared(second) && !d.features(3).is_prepared(second));
+
+    d.hold.clear();
+    d.run();
+    for n in 1..=3 {
+        assert_eq!(d.features(n).active(), set(&[EP, second]), "voter {n}");
+    }
+}
+
+/// An answer to the prepare of one feature that comes late says nothing of the next.
+#[test]
+fn a_late_answer_does_not_count_for_the_next_feature() {
+    let mut d = Domain::new(3, &[]);
+    assert_eq!(d.activate(1, EP), Ok(Activation::Started));
+    let second = Feature::ReleaseAtExecution;
+    d.cut.insert((replica(1), replica(2)));
+    d.cut.insert((replica(1), replica(3)));
+    assert_eq!(d.activate(1, second), Ok(Activation::Started));
+    let answers = |d: &Domain, feature: Feature| {
+        [2, 3].map(|n| {
+            let ProtocolMessage::FeatureSupport { epoch, features } = d.features(n).advertisement()
+            else {
+                panic!("not an advertisement");
+            };
+            let feature = feature.id();
+            let answer = ProtocolMessage::FeaturePrepared {
+                feature,
+                epoch,
+                features,
+            };
+            (replica(n), replica(1), answer)
+        })
+    };
+    for (feature, active) in [(EP, false), (second, true)] {
+        let said = answers(&d, feature);
+        d.net.extend(said);
+        d.run();
+        assert_eq!(d.features(1).active().contains(&second), active);
+    }
+}
+
+/// The leader writes no activation before its own marker is durable, nor before the
+/// others' reports are in its own store.
+#[test]
+fn an_activation_waits_for_the_leaders_own_durable_rows() {
+    let mut d = Domain::new(3, &[]);
+    let written = |d: &Domain| d.features(1).counts.activated;
+    // Its own marker is durable, and the others' reports are not.
+    d.cut.insert((replica(2), replica(1)));
+    d.cut.insert((replica(3), replica(1)));
+    assert_eq!(d.activate(1, EP), Ok(Activation::Started));
+    assert!(d.features(1).is_prepared(EP));
+    d.cut.clear();
+    d.hold.insert(replica(1));
+    d.resend(1);
+    assert!(d.features(2).is_prepared(EP) && d.features(3).is_prepared(EP));
+    assert_eq!(written(&d), 0);
+    d.hold.clear();
+    d.run();
+    assert_eq!((written(&d), d.features(3).active()), (1, set(&[EP])));
+
+    // The others' reports, and its own, name the second feature already. Its marker is
+    // not durable.
+    let second = Feature::ReleaseAtExecution;
+    d.hold.insert(replica(1));
+    assert_eq!(d.activate(1, second), Ok(Activation::Started));
+    assert!(d.features(2).is_prepared(second) && d.features(3).is_prepared(second));
+    assert_eq!(written(&d), 1);
+    d.hold.clear();
+    d.run();
+    for n in 1..=3 {
+        assert_eq!(d.features(n).active(), set(&[EP, second]), "voter {n}");
+    }
+}
+
+/// A voter that lost its store after the activation has no marker, and refuses the
+/// record until it has one. The leader's store still has its old report, and asks again.
+#[test]
+fn a_voter_without_its_marker_is_asked_to_prepare_again() {
+    let mut d = Domain::new(3, &[]);
+    assert_eq!(d.activate(1, EP), Ok(Activation::Started));
+    d.voter(3).engine = ModelEngine::new();
+    d.restart(3);
+    assert!(!d.features(3).is_prepared(EP));
+    d.resend(1);
+    d.resend(1);
+    assert!(d.features(3).is_prepared(EP));
+    assert_eq!(d.features(3).active(), set(&[EP]));
+}
+
+/// TIP-0003's frame ballots come after the relay, and so after what that rests on.
+#[test]
+fn frame_ballots_are_activated_only_after_the_batched_round() {
+    let mut d = Domain::new(3, &[]);
+    for (feature, before) in [
+        (Feature::FrameLog, Feature::BatchedRound),
+        (Feature::BatchedRound, Feature::AnswerOnRelease),
+    ] {
+        let refused = Err(ActivateRefusal::Requires { feature, before });
+        assert_eq!(d.activate(1, feature), refused);
+    }
+    let all = [
+        Feature::AnswerOnRelease,
+        Feature::BatchedRound,
+        Feature::FrameLog,
+    ];
+    for feature in all {
+        assert_eq!(d.activate(1, feature), Ok(Activation::Started));
+    }
+    for n in 1..=3 {
+        assert_eq!(d.features(n).active(), set(&all), "voter {n}");
     }
 }
 

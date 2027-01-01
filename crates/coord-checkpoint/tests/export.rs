@@ -25,7 +25,8 @@ use coord_storage::lowering::{DurableMeta, ExecutionFrontier};
 use coord_storage::policy::{bootstrap_session, rule_update};
 use coord_storage_redb::{Generation, OpenOptions, StoreIdentity};
 use coord_store_api::engine::{
-    EngineError, LocalEngine, OrderedRead, RowPage, ScanRequest, SnapshotSource, WriteTxn,
+    CollectionId, EngineError, LocalEngine, OrderedRead, RowPage, ScanRequest, SnapshotSource,
+    WriteTxn,
 };
 use coord_store_api::envelope::AppliedStamp;
 use coord_store_api::registry::{Collection, meta_fields};
@@ -1299,5 +1300,273 @@ fn below_the_floor_the_export_carries_each_keys_newest_put_and_nothing_else() {
     assert_ne!(
         cf.manifest.root, cw.manifest.root,
         "the newest put below the floor is carried"
+    );
+}
+
+/// Where a voter's store has the payloads of what it executed.
+#[derive(Clone, Copy, Debug)]
+enum Learned {
+    /// Every command was decided by command.
+    ByCommand,
+    /// By frame after the second. The store moved so many rows of the log to its history,
+    /// and the first so many commands went by command all the same: the voter executed
+    /// them before it had the log.
+    ByFrame { moved: usize, by_command: u64 },
+    /// Every command, by command. The voter still has a log that no majority installed,
+    /// with other commands at those positions.
+    WithAnotherLog,
+    /// As before, but that log has the same commands, all with their payloads.
+    WithItsPayloads,
+    /// By frame, and the log goes on in staged rows from the third row on. What follows
+    /// that place in the entries rows is of another log.
+    Staged,
+}
+
+/// Command `n` as its log entry. The sixth was decided as nothing.
+fn logged(n: u64) -> coord_consensus::frames::wire::LogEntry {
+    match with_its_payload(n) {
+        entry if n == 6 => coord_consensus::frames::wire::LogEntry::Nothing(entry.command()),
+        entry => entry,
+    }
+}
+
+fn with_its_payload(n: u64) -> coord_consensus::frames::wire::LogEntry {
+    coord_consensus::frames::wire::LogEntry::Command(coord_consensus::PayloadRecordV1 {
+        retry_key: RetryKey {
+            cluster_id: CLUSTER,
+            domain_id: DOMAIN,
+            session_id: SESSION,
+            client_instance_id: CLIENT,
+            request_sequence: RequestSequence::new(n).unwrap(),
+        },
+        logical: format!("logical-{n}").into_bytes(),
+        admission: None,
+        ack_through: 0,
+    })
+}
+
+/// The rows of a voter that executed nine commands. Its log starts at 2, and its rows
+/// follow 2, 5 and 7.
+fn executed_nine(learned: Learned) -> Vec<Row> {
+    use coord_consensus::frames::rows::{EntriesRowV1, LogRowV1, entries_update, log_update};
+    use coord_consensus::frames::rows::{decode_entries, executed_rows, staged_update};
+    use coord_consensus::frames::wire::{LogEntry, Place};
+    let mut rows = Vec::new();
+    let (moved, by_command) = match learned {
+        Learned::ByCommand | Learned::WithAnotherLog | Learned::WithItsPayloads => (0, 9),
+        Learned::ByFrame { moved, by_command } => (moved, by_command),
+        Learned::Staged => (1, 2),
+    };
+    for n in 1..=9 {
+        let at = codecs::position_key(pos(n)).to_vec();
+        let executed = ExecutionRecordV1 {
+            command: logged(n).command(),
+            executed: ExecutedRecordV1 {
+                position: pos(n),
+                revision: None,
+                result_digest: match n {
+                    6 => coord_storage::retry::decided_nothing_digest(),
+                    n => Digest32([n as u8; 32]),
+                },
+            },
+        };
+        let executed = codecs::encode_execution(&executed).unwrap();
+        rows.push((Collection::ExecutionV1, at.clone(), executed));
+        if let (true, LogEntry::Command(payload)) = (n <= by_command, logged(n)) {
+            let payload = coord_consensus::rows::encode_payload(&payload).unwrap();
+            rows.push((Collection::PayloadV1, at, payload));
+        }
+    }
+    if let Learned::ByCommand = learned {
+        return rows;
+    }
+    let ballot = |number| Ballot {
+        epoch: ConfigurationEpoch::new(1).unwrap(),
+        number,
+        leader: ReplicaId([1; 16]),
+    };
+    let start = Place {
+        position: pos(2),
+        digest: Digest32([1; 32]),
+    };
+    // Ten was not executed.
+    let entries: Vec<_> = match learned {
+        Learned::WithAnotherLog => (23..=30).map(logged).collect(),
+        Learned::WithItsPayloads => (3..=10).map(with_its_payload).collect(),
+        _ => (3..=10).map(logged).collect(),
+    };
+    let place = |n: usize| start.after(&entries[..n]).unwrap();
+    let mut protocol = std::collections::BTreeMap::new();
+    let mut put = |update: coord_core::effect::StoreUpdate| {
+        protocol.insert(update.key, update.value.unwrap());
+    };
+    let before = LogRowV1 {
+        label: ballot(1),
+        start,
+        from: start,
+        accepted: place(8),
+        staged: None,
+    };
+    let starts = [0, 3, 5];
+    let ends = [3, 5, 8];
+    for (nth, (from, to)) in starts.into_iter().zip(ends).enumerate() {
+        let staged = matches!(learned, Learned::Staged) && nth == 2;
+        let mut row = EntriesRowV1 {
+            before: place(from).digest,
+            accepted: Some(ballot(1)),
+            entries: entries[from..to].to_vec(),
+        };
+        let after = place(from).position;
+        if staged {
+            put(staged_update(&ballot(1), after, &row).unwrap());
+            row.entries = (13..=15).map(logged).collect();
+        }
+        put(entries_update(ballot(1).epoch, after, &row).unwrap());
+    }
+    let from = place([0, 3, 5, 8][moved]);
+    let now = LogRowV1 {
+        from,
+        staged: matches!(learned, Learned::Staged).then(|| place(5)),
+        ..before
+    };
+    put(log_update(ballot(1).epoch, &now).unwrap());
+    let history = executed_rows(&before, &now, |key| Ok(protocol.get(key).cloned())).unwrap();
+    for (after, row) in history {
+        assert!(!decode_entries(&row).unwrap().entries.is_empty());
+        let key = coord_consensus::frames::rows::entries_key(ballot(1).epoch, after);
+        protocol.remove(&key).unwrap();
+        let first = codecs::position_key(after.checked_next().unwrap()).to_vec();
+        let row = codecs::decided_value(ballot(1).epoch.to_be_bytes(), &row);
+        rows.push((Collection::DecidedV1, first, row));
+    }
+    let protocol = protocol.into_iter();
+    rows.extend(protocol.map(|(key, value)| (Collection::ProtocolV1, key, value)));
+    rows
+}
+
+fn nine_executed(learned: Learned) -> ModelEngine {
+    let mut engine = ModelEngine::new();
+    let mut tx = engine.begin_write().unwrap();
+    for (collection, key, value) in executed_nine(learned) {
+        tx.put(collection.id(), &key, &value).unwrap();
+    }
+    let seq = LocalJournalSeq::new(1).unwrap();
+    DurableMeta {
+        stamp: AppliedStamp::new(StoreSeq::from_journal(seq), Digest32([1; 32])),
+        frontier: ExecutionFrontier {
+            configuration: ConfigurationEpoch::new(1).unwrap(),
+            execution_position: pos(9),
+        },
+    }
+    .write(&mut tx)
+    .unwrap();
+    tx.commit_durable().unwrap();
+    engine
+}
+
+/// The payload of a command that a frame ballot decided is in a row of the voter's log.
+/// An artifact has it as any other, so voters that executed the same commands give the
+/// same artifact, however each of them learned the commands (TIP-0003).
+#[test]
+fn an_artifact_does_not_tell_how_a_command_was_decided() {
+    // With one row a page, and with all.
+    for page_rows in [1, 1024] {
+        let limits = ExportLimits {
+            page_rows,
+            ..ExportLimits::default()
+        };
+        let expected = export(&nine_executed(Learned::ByCommand), &limits);
+        let mut payloads = Vec::new();
+        for row in expected.chunks.iter().flat_map(|chunk| &chunk.rows) {
+            if row.collection == Collection::PayloadV1.id().0 {
+                payloads.push(codecs::position_of(&row.key).unwrap().get());
+            }
+        }
+        assert_eq!(payloads, [1, 2, 3, 4, 5, 7, 8, 9]);
+        let mut others = vec![
+            Learned::Staged,
+            Learned::WithAnotherLog,
+            Learned::WithItsPayloads,
+        ];
+        for moved in 0..=2 {
+            // The voter that executed all of them by command, a nothing with them.
+            others.extend((2..=9).map(|by_command| Learned::ByFrame { moved, by_command }));
+        }
+        for learned in others {
+            let engine = nine_executed(learned);
+            let artifact = export(&engine, &limits);
+            assert_eq!(artifact.manifest, expected.manifest, "{learned:?}");
+            assert_eq!(artifact.chunks, expected.chunks, "{learned:?}");
+            // The count that bounds an export made inline covers it.
+            let view = engine.reader().snapshot().unwrap();
+            let counted =
+                coord_checkpoint::export::common_state_bytes(&view, u64::MAX, &limits).unwrap();
+            let carried: u64 = artifact.manifest.collections.iter().map(|c| c.bytes).sum();
+            assert!(counted >= carried, "{learned:?}: {counted} < {carried}");
+        }
+    }
+}
+
+/// A view that counts what is asked of it.
+struct Counted<'a, V>(&'a V, std::cell::Cell<usize>);
+
+impl<V: OrderedRead> OrderedRead for Counted<'_, V> {
+    fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
+        self.1.set(self.1.get() + 1);
+        self.0.get(collection, key)
+    }
+
+    fn scan_page(
+        &self,
+        collection: CollectionId,
+        request: &ScanRequest,
+    ) -> Result<RowPage, EngineError> {
+        self.1.set(self.1.get() + 1);
+        self.0.scan_page(collection, request)
+    }
+}
+
+/// What `payload_v1` has isn't looked for in a log, one command at a time, by the count
+/// any more than by the export.
+#[test]
+fn the_count_looks_in_a_log_for_what_only_it_has() {
+    let limits = ExportLimits::default();
+    let asked = |learned: Learned| {
+        let engine = nine_executed(learned);
+        let view = engine.reader().snapshot().unwrap();
+        let counted = Counted(&view, std::cell::Cell::new(0));
+        coord_checkpoint::export::common_state_bytes(&counted, u64::MAX, &limits).unwrap();
+        counted.1.get()
+    };
+    let none_of_the_log = asked(Learned::ByFrame {
+        moved: 2,
+        by_command: 9,
+    });
+    let no_log = asked(Learned::ByCommand);
+    // It finds that there is a log, and looks once for the nothing, which has no payload.
+    assert!(
+        none_of_the_log <= no_log + 8,
+        "{none_of_the_log} against {no_log}"
+    );
+}
+
+/// A command that a frame ballot decided is not in the artifact unless the store executed
+/// it, and a position that has no executed row is damage.
+#[test]
+fn an_export_takes_from_a_log_only_what_was_executed() {
+    let limits = ExportLimits::default();
+    let mut engine = nine_executed(Learned::ByFrame {
+        moved: 1,
+        by_command: 2,
+    });
+    let mut tx = engine.begin_write().unwrap();
+    let at = codecs::position_key(pos(4));
+    tx.delete(Collection::ExecutionV1.id(), &at).unwrap();
+    tx.commit_durable().unwrap();
+    let view = engine.reader().snapshot().unwrap();
+    let refused = export_shared(&view, origin(), &limits).unwrap_err();
+    assert!(
+        matches!(&refused, ExportError::Engine(e) if e.class == coord_store_api::engine::ErrorClass::Corrupt),
+        "{refused}"
     );
 }

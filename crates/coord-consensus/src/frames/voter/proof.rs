@@ -268,6 +268,197 @@ pub proof fn lemma_overlap(root: Digest32, acc: Seq<Entry>, p: Seq<Entry>, both:
     }
 }
 
+/// A digest of a frame, or of a log told from `from` on, against the voter's
+/// `log` at the last position that `part` of that and the frame both have.
+pub proof fn lemma_frame_meets(
+    root: Digest32,
+    log: Seq<Entry>,
+    part: Seq<Entry>,
+    p: Seq<Entry>,
+    from: nat,
+    before: Digest32,
+    frame: Seq<Entry>,
+    both: int,
+)
+    requires
+        is_frame(root, p, from, before, frame),
+        starts(part, log),
+        from <= both,
+        both == if from + frame.len() < part.len() {
+            (from + frame.len()) as int
+        } else {
+            part.len() as int
+        },
+    ensures
+        through(before, frame.take(both - from)) == through(root, log.take(both)) ==> agree(
+            part,
+            p.take((from + frame.len()) as int),
+        ) || clash(root, part, p),
+        through(before, frame.take(both - from)) != through(root, log.take(both)) ==> !agree(
+            part,
+            p.take((from + frame.len()) as int),
+        ),
+{
+    lemma_after(root, p, from, before, frame, both - from);
+    assert(log.take(both) =~= part.take(both));
+    lemma_overlap(root, part, p, both, (from + frame.len()) as int);
+}
+
+/// `VoterLog::take_frame`, of a frame that goes on past what is accepted: the
+/// tail agrees with it through `same`, and `log` is what the voter then has.
+pub proof fn lemma_frame_on(
+    held: Held,
+    root: Digest32,
+    p: Seq<Entry>,
+    from: nat,
+    before: Digest32,
+    frame: Seq<Entry>,
+    same: int,
+    log: Seq<Entry>,
+)
+    requires
+        is_frame(root, p, from, before, frame),
+        ({
+            let end = from + frame.len();
+            let full = held.full();
+            &&& agree(held.acc, p.take(end as int))
+            &&& from <= held.acc.len() <= same <= end
+            &&& held.acc.len() < end
+            &&& same <= full.len()
+            &&& forall|j: int| held.acc.len() <= j < same ==> #[trigger] full[j] == frame[j - from]
+            &&& same < end && same < full.len() ==> full[same] != frame[same - from]
+            &&& log == if same < end {
+                full.take(same) + frame.skip(same - from)
+            } else {
+                full
+            }
+        }),
+    ensures
+        held.accepted(p.take((from + frame.len()) as int)) == (Held {
+            acc: log.take((from + frame.len()) as int),
+            durable: from + frame.len(),
+            tail: log.skip((from + frame.len()) as int),
+            ..held
+        }),
+{
+    let end = (from + frame.len()) as int;
+    let full = held.full();
+    let f = p.take(end);
+    assert forall|j: int| from <= j < end implies #[trigger] f[j] == frame[j - from] by {
+        assert(p.subrange(from as int, end)[j - from] == p[j]);
+    }
+    assert forall|j: int| 0 <= j < end implies #[trigger] log.take(end)[j] == f[j] by {
+        if j < held.acc.len() {
+            assert(held.acc[j] == f[j] && full[j] == held.acc[j]);
+        } else if j < same {
+            assert(full[j] == frame[j - from]);
+        }
+    }
+    assert(log.take(end) =~= f);
+    if same == end {
+        assert(starts(f, full)) by {
+            assert forall|j: int| 0 <= j < end implies #[trigger] f[j] == full[j] by {
+                assert(log.take(end)[j] == full[j]);
+            }
+        }
+        assert(log.skip(end) =~= full.skip(end));
+    } else {
+        assert(log.skip(end) =~= Seq::empty());
+        if starts(f, full) {
+            assert(f[same] == full[same]);
+        }
+    }
+}
+
+/// `VoterLog::fits`, where the log that comes starts: `before` is its digest
+/// there.
+pub proof fn lemma_fits_from(
+    root: Digest32,
+    full: Seq<Entry>,
+    com: Seq<Entry>,
+    p: Seq<Entry>,
+    from: nat,
+    before: Digest32,
+    entries: Seq<Entry>,
+)
+    requires
+        is_whole(root, p, from, before, entries),
+        starts(com, full),
+        from <= full.len(),
+    ensures
+        before != through(root, full.take(from as int)) && from <= com.len() ==> !agree(com, p),
+        before == through(root, full.take(from as int)) ==> full.take(from as int) == p.take(
+            from as int,
+        ) || clash(root, full, p),
+{
+    let ours = full.take(from as int);
+    let theirs = p.take(from as int);
+    if before == through(root, ours) {
+        theorem_digest_is_the_log(root, ours, theirs);
+        assert(collide(root, ours, theirs) ==> clash(root, full, p));
+    } else if from <= com.len() && agree(com, p) {
+        assert forall|i: int| 0 <= i < from implies ours[i] == theirs[i] by {
+            assert(com[i] == full[i] && com[i] == p[i]);
+        }
+        assert(ours =~= theirs);
+    }
+}
+
+/// The same, where the shorter of what is decided and the log that comes ends.
+pub proof fn lemma_fits_decided(
+    root: Digest32,
+    full: Seq<Entry>,
+    com: Seq<Entry>,
+    p: Seq<Entry>,
+    from: nat,
+    before: Digest32,
+    entries: Seq<Entry>,
+    both: int,
+)
+    requires
+        is_whole(root, p, from, before, entries),
+        starts(com, full),
+        from <= both,
+        both == if p.len() < com.len() {
+            p.len()
+        } else {
+            com.len()
+        },
+    ensures
+        through(before, entries.take(both - from)) == through(root, full.take(both)) ==> agree(
+            com,
+            p,
+        ) || clash(root, full, p),
+        through(before, entries.take(both - from)) != through(root, full.take(both)) ==> !agree(
+            com,
+            p,
+        ),
+{
+    assert(p.take(p.len() as int) =~= p);
+    lemma_frame_meets(root, full, com, p, from, before, entries, both);
+    if clash(root, com, p) {
+        lemma_clash_longer(root, com, full, p);
+    }
+}
+
+/// The same, if the log that comes starts where nothing is decided.
+pub proof fn lemma_fits_past(full: Seq<Entry>, com: Seq<Entry>, p: Seq<Entry>, from: int)
+    requires
+        starts(com, full),
+        com.len() <= from <= full.len(),
+        from <= p.len(),
+        full.take(from) == p.take(from),
+    ensures
+        agree(com, p),
+{
+    assert forall|i: int| 0 <= i < com.len() implies #[trigger] com[i] == p[i] by {
+        assert(com[i] == full[i]);
+        assert(full.take(from)[i] == full[i]);
+        assert(p.take(from)[i] == p[i]);
+        assert(full.take(from)[i] == p.take(from)[i]);
+    }
+}
+
 /// A frame within the log leaves it as it is.
 pub proof fn lemma_within(held: Held, f: Seq<Entry>)
     requires

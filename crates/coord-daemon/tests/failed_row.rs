@@ -654,6 +654,11 @@ fn a_follower_below_its_fence_journals_nothing_over_the_rows_it_was_refused() {
 #[test]
 fn a_frame_sync_that_was_not_asked_about_is_promised_above_the_fence() {
     let mut cluster = warmed();
+    let rules = coord_daemon::node::FrameRules {
+        takes_part: true,
+        leads: false,
+    };
+    cluster.b.node_mut().set_frame_rules(rules);
     let candidate = |number| Ballot {
         epoch: epoch(),
         number,
