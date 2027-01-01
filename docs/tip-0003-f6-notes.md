@@ -54,3 +54,78 @@ CPUs, a worker a core costs a voter a wake of another thread for every frame.
 9V74), 0.65x and 0.66x (6975P-C) and 0.84x (7763) for 120 writers. The branch without
 frames was at 0.61 to 0.84x, with the profile ([milestone 2's notes](tip-0003-m2-notes.md)).
 So the milestone needs both, and a profile.
+
+## The lab: what limits it
+
+`perf-lab` keeps every side on one machine and takes away the CPU, the disk or the network
+([task-d199](archive/tuplesky-alpha-prs-plan.md#task-d199)). Medians of four runners a
+condition: three x86_64 (EPYC 7763, EPYC 9V45, Xeon 8370C and 8573C were among them) and
+one arm64 (Neoverse N2 or V3), three rounds each. Five members on three CPUs, all with TLS.
+Every voter decided by frame. Operations a second against etcd, and p99 of puts in ms:
+
+| Limit | Load | alpha.2 | plain build | with a profile | p99: alpha.2, profile, etcd |
+|---|---|---|---|---|---|
+| CPU | mixed, 30 | 0.75x | 1.21x | 1.52x | 12.2, 7.0, 12.0 |
+| CPU | mixed, 120 | 0.66x | 1.27x | 1.54x | 33.9, 17.4, 33.7 |
+| CPU | writes, 30 | 0.61x | 1.10x | 1.35x | 13.5, 7.2, 12.2 |
+| CPU | writes, 120 | 0.49x | 1.10x | 1.28x | 42.8, 21.4, 35.5 |
+| CPU | mixed, 1 | 0.94x | 1.35x | 1.86x | 1.6, 0.9, 1.4 |
+| Runner's disk | mixed, 30 | 0.79x | 1.46x | 1.77x | 19.6, 7.7, 16.4 |
+| Runner's disk | writes, 120 | 0.49x | 1.15x | 1.33x | 41.2, 17.3, 29.2 |
+| Runner's disk | mixed, 1 | 0.82x | 1.23x | 1.61x | 1.9, 1.0, 1.7 |
+| 5 ms a flush | mixed, 30 | 1.49x | 2.49x | 2.58x | 18.4, 11.9, 33.7 |
+| 5 ms a flush | mixed, 120 | 1.03x | 1.88x | 2.04x | 31.2, 18.6, 38.2 |
+| 5 ms a flush | writes, 120 | 0.71x | 1.40x | 1.54x | 39.8, 20.6, 41.1 |
+| 5 ms a flush | mixed, 1 | 0.55x | 1.02x | 1.04x | 12.1, 7.1, 6.8 |
+| 40 ms round trip | mixed, 30 | 1.26x | 1.27x | 1.27x | 82.8, 81.2, 82.0 |
+| 40 ms round trip | mixed, 120 | 1.28x | 1.31x | 1.31x | 86.3, 82.2, 84.9 |
+| 40 ms round trip | writes, 120 | 0.95x | 0.99x | 1.00x | 90.2, 82.7, 85.0 |
+| 5 ms round trip | mixed, 120 | 0.77x | 1.17x | 1.29x | 33.7, 18.2, 26.9 |
+| 40 ms, 0.1% loss | mixed, 120 | 1.27x | 1.21x | 1.19x | 99.7, 171.0, 112.3 |
+
+- **The lowest on any runner**, where the CPU or the runner's disk is the limit, is 1.19x
+  with a profile and 1.04x without: both are writes on the EPYC 9V45.
+- **Memory:** past one caller, a voter holds 38 to 66 MiB at the end of the CPU and disk
+  loads, etcd 53 to 62, alpha.2 78 to 128.
+- **Writes at 40 ms** are a draw: every write takes the same two round trips on both sides.
+
+## A lossy path: the window, not the loss
+
+The last row above was a step back: with 0.1% loss a put's p99 was 171 ms, and 100 in alpha.2.
+More throughput does not excuse it, since a frame ballot made it so.
+
+- **What it was not.** Acknowledging every packet, or within 1 ms, changed nothing (153 to
+  191 ms). Nor did the packet threshold of loss detection.
+- **What it was.** CUBIC cuts the window for every loss and widens it only while it is filled.
+  The links between voters are seldom full, so their windows went down to 5 to 33 KB, and a
+  frame waited a round trip for each windowful. A per-command ballot spreads a caller's
+  evidence over links from every voter. In a frame ballot a voter's callers all wait for its
+  one link to the leader, so one small window makes all of them late.
+- **BBR** has no such window, and p99 was 83 to 89 ms. But quinn's BBR is experimental, and
+  twice it stopped the leader's link to a voter for more than 5 s.
+- **What fixed it:** a floor of 64 KiB under the window of a link between nodes
+  ([task-d203](archive/tuplesky-alpha-prs-plan.md#task-d203)).
+
+Three rounds on an EPYC 9V45 and an EPYC 7763 each, mixed, 120 callers, round trips of 40 ms,
+all sides with TLS. Operations a second against etcd, and the median of a put's p99 in ms:
+
+| Path | alpha.2 | frames, no floor | frames, 64 KiB | p99: alpha.2, no floor, 64 KiB, etcd |
+|---|---|---|---|---|
+| no loss | 1.27x | 1.30x | 1.30x | 88, 84, 84, 88 |
+| 0.1% loss | 1.27x | 1.21x | 1.31x | 96, 169, 84, 111 |
+| 1% loss | 1.07x | 0.88x | 1.26x | 159, 303, 131, 149 |
+| 20 Mbit/s, a queue of 200 packets | 0.82x | 0.70x | 0.75x | 190, 459, 217, 108 |
+
+A first run on an EPYC 7763 and a Xeon 6975P-C read the same for 64, 128 and 256 KiB, and at
+50 Mbit/s 1.00x to etcd with the floor, 1.06x without and 1.11x for alpha.2.
+
+- **Losses** no longer cost more than the packet that is sent again.
+- **No queue filled.** Without the floor the leader's queue for a follower did, and that
+  voter's callers got answers without a known outcome: 28 of 72,000.
+- **Narrow links** are not helped or hurt much, and there TupleSky does not beat etcd
+  ([#527](https://github.com/tuplesky/tuplesky/issues/527)). At
+  20 Mbit/s the leader's link is full: it sends each follower about 470 bytes a write or
+  transaction, 1.9 KB in all. Without the floor some frames were sent twice.
+- **Longer paths** need more: at 140 ms a window of 64 KiB is 470 KB/s. The floor is a
+  setting for that reason (`COORDD_WINDOW_FLOOR`), and could follow the round trip
+  ([#529](https://github.com/tuplesky/tuplesky/issues/529)).
