@@ -15,7 +15,9 @@ send to it, though both were up (task-d204).
   or commits nothing.
 - **Seeing it on alpha.2.** The voter repeats `cannot reach a voter on the peer
   plane: voter ... connection lost` for one that is up, and says that it `could
-  not send to` it: `NotConnected`.
+  not send to` it: `NotConnected`. For the first 5 s after a voter was killed
+  and restarted the first message is usual, with this build too (#533). Going on
+  for longer is this fault.
 - **What to do on alpha.2.** Restart either of the two voters. Otherwise it
   lasts until their connection is replaced, 12 hours at most.
 
