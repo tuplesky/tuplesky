@@ -2877,6 +2877,20 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** Benchmarks, a workflow and documentation. No change to what a voter runs.
 
+<a id="task-d199"></a>
+### task-d199: TIP-0003 F6: a lab that compares builds with TLS etcd
+
+**Prerequisites:** task-d174.  
+**Design:** Section 22.3 (no change).
+
+**Why.** The milestone's comparison takes 40 minutes, has one disk, and says little of why a build is faster. An optimization needs a short answer, and one for each kind of limit.
+
+**Implement.** `scripts/bench/lab.py` runs any number of builds and etcd in turn, five members each, with CPUs of their own for the client, and with a limit on CPU, storage (a delay on every sync) or the network (a delay each way). It reports throughput, p50, p99, CPU an operation, memory and device writes, each as a ratio of the same round. A workflow runs it on several runners at once. `scripts/build/pgo.sh` builds `coordd` with a profile of itself under load. `etcd-parity` can take that build and a worker count, and says so beside the reading.
+
+**Acceptance:** A dispatched run of a build against itself reads ratios around 1. The reducer's tests cover the settings beside a reading.
+
+**Review boundary:** Benchmarks, workflows and documentation. No change to what a voter runs.
+
 <a id="task-d198"></a>
 ### task-d198: TIP-0003 F6: less CPU in a voter's loop and network
 
@@ -2896,19 +2910,19 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** The loop, the learner and the transport. No change to what decides a command, to a message or to a row.
 
-<a id="task-d199"></a>
-### task-d199: TIP-0003 F6: a lab that compares builds with TLS etcd
+<a id="task-d203"></a>
+### task-d203: TIP-0003 F6: a loss no longer slows a link that is not full
 
-**Prerequisites:** task-d174.  
-**Design:** Section 22.3 (no change).
+**Prerequisites:** task-d70.  
+**Design:** [Section 11.4](../design/tuplesky-design.md#s11-4) (amended).
 
-**Why.** The milestone's comparison takes 40 minutes, has one disk, and says little of why a build is faster. An optimization needs a short answer, and one for each kind of limit.
+**Why.** With a round trip of 40 ms and 0.1% loss, on two kinds of runner, a put's p99 was 162 ms with frame ballots, 105 in alpha.2 and 113 in etcd. A link between voters sends less than its congestion window lets it. CUBIC doesn't widen a window that isn't filled, but cuts it for every loss, so a few losses leave a window of a few packets. In a frame ballot a voter's callers all wait for its one link to the leader.
 
-**Implement.** `scripts/bench/lab.py` runs any number of builds and etcd in turn, five members each, with CPUs of their own for the client, and with a limit on CPU, storage (a delay on every sync) or the network (a delay each way). It reports throughput, p50, p99, CPU an operation, memory and device writes, each as a ratio of the same round. A workflow runs it on several runners at once. `scripts/build/pgo.sh` builds `coordd` with a profile of itself under load. `etcd-parity` can take that build and a worker count, and says so beside the reading.
+**Implement.** A node's links to the other nodes of its domain keep a window of at least 64 KiB, on the control and unary lanes and at both ends. Above that CUBIC decides as before. Watch and bulk lanes and clients' links have no floor. After persistent congestion the floor is off until a packet sent since has arrived. `COORDD_WINDOW_FLOOR` sets another floor, and 0 none.
 
-**Acceptance:** A dispatched run of a build against itself reads ratios around 1. The reducer's tests cover the settings beside a reading.
+**Acceptance:** In the packet simulator a link with 1% loss delivers 99 of 100 frames within three round trips of when they were due, and a full link of 10 Mbit/s with a short queue drops at most 3% of its packets. Tests on the real endpoint and in the simulator say which links have the floor. On the same runners a put's p99 is 85 ms.
 
-**Review boundary:** Benchmarks, workflows and documentation. No change to what a voter runs.
+**Review boundary:** The transport's congestion window. No change to a message or to what decides a command.
 
 <a id="task-d200"></a>
 ### task-d200: TIP-0003 F6: fewer and larger writes to the journal and the projection
@@ -2952,25 +2966,11 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Why.** Milestone 2 ([#481](https://github.com/tuplesky/tuplesky/issues/481)) asks for at least etcd's throughput with TLS, mixed and writes only, on two CPU models. The frame log and the work beside it reach that together.
 
-**Implement.** `frame-log` is among the features that `coord-harness`'s genesis names. The release notes say how to build with a profile.
+**Implement.** `frame-log` is among the features that `coord-harness`'s genesis names. The release notes say which build is the fastest. Also in it: one function that says whether a pass goes on, with a test for the flush that ends it, and the kill test's requests for frame ballots, which a lost ballot forgets.
 
 **Acceptance:** `etcd-parity` meets the milestone's target on two CPU models, with every voter in a frame ballot. The Jepsen and LazyFS runs pass with the new default.
 
 **Review boundary:** What a new domain starts with. A running domain changes only when it is asked to.
-
-<a id="task-d203"></a>
-### task-d203: TIP-0003 F6: a loss no longer slows a link that is not full
-
-**Prerequisites:** task-d70.  
-**Design:** [Section 11.4](../design/tuplesky-design.md#s11-4) (amended).
-
-**Why.** With a round trip of 40 ms and 0.1% loss, on two kinds of runner, a put's p99 was 162 ms with frame ballots, 105 in alpha.2 and 113 in etcd. A link between voters sends less than its congestion window lets it. CUBIC doesn't widen a window that isn't filled, but cuts it for every loss, so a few losses leave a window of a few packets. In a frame ballot a voter's callers all wait for its one link to the leader.
-
-**Implement.** A node's links to the other nodes of its domain keep a window of at least 64 KiB, on the control and unary lanes and at both ends. Above that CUBIC decides as before. Watch and bulk lanes and clients' links have no floor. After persistent congestion the floor is off until a packet sent since has arrived. `COORDD_WINDOW_FLOOR` sets another floor, and 0 none.
-
-**Acceptance:** In the packet simulator a link with 1% loss delivers 99 of 100 frames within three round trips of when they were due, and a full link of 10 Mbit/s with a short queue drops at most 3% of its packets. Tests on the real endpoint and in the simulator say which links have the floor. On the same runners a put's p99 is 85 ms.
-
-**Review boundary:** The transport's congestion window. No change to a message or to what decides a command.
 
 <a id="task-d205"></a>
 ### task-d205: TIP-0003 F6: releases ship programs built with a profile, and an image
