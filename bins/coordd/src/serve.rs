@@ -1793,6 +1793,26 @@ const FLUSH_QUEUED: usize = 64;
 /// many more are ready (task-d47).
 const FLUSH_EVENTS: u32 = 64;
 
+/// The most ready events one pass handles before the loop's next turn: as
+/// many of a frontend's own submissions as a turn serves
+/// ([`Budgets::local_per_turn`]), so a drain leaves none for a later one.
+///
+/// A pass costs a voter the same whatever it carries -- the turn, the
+/// deadlines, the select over every source -- and it used to carry one
+/// event. A burst's events are handled back to back instead, in the order
+/// the select would have taken them.
+const DRAIN_EVENTS: u32 = 32;
+
+/// Whether a pass that has handled `taken` events, over `spent`, handles
+/// another that is ready: not past [`DRAIN_EVENTS`], nor once a flush is due
+/// ([`flush_due`]), nor for longer than the loop holds what it
+/// owes the runtime ([`HAND_OFF_WITHIN`]). Whatever a pass looks at once --
+/// a leaf's expiry, a deadline, a held hand-off -- waits that much longer
+/// at most.
+fn drains_on(taken: u32, flush_due: bool, spent: std::time::Duration) -> bool {
+    taken < DRAIN_EVENTS && !flush_due && spent < HAND_OFF_WITHIN
+}
+
 /// Whether the domain loop looks at its links this pass (task-d115):
 /// something said they moved -- a connection opened or closed, a dial
 /// ended -- or a re-dial is `due` by `now`, or the loop last looked
@@ -3059,12 +3079,11 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             // busy follower's acknowledgements -- would otherwise keep a
             // command that is ready from executing for as long as they
             // kept arriving (task-d47).
-            let owed = matches!(&self.backing, Backing::Voting(v) if v.owes_flush());
-            let appending = matches!(&self.backing, Backing::Voting(v) if v.appending());
-            if flush_due(self.queued(), appending, owed, self.since_flush) {
+            if self.flush_due() {
                 // What the events so far owe the runtime goes before the
                 // flush, not after it (task-d115, lever 8).
                 self.hand_off_for(coord_daemon::metrics::HandOff::Flush);
+                let appending = matches!(&self.backing, Backing::Voting(v) if v.appending());
                 let cause = if self.queued() >= FLUSH_QUEUED && !appending {
                     Flush::Queued
                 } else {
@@ -3313,21 +3332,75 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 }
             };
             self.pacing.woke();
-            match arrived {
-                Some(Arrived::Api(event)) => {
-                    self.peer_streak = 0;
-                    self.since_flush = self.since_flush.saturating_add(1);
-                    self.since_flush_api = self.since_flush_api.saturating_add(1);
-                    self.on_transport(transport, event, &clock);
+            // The event, and those ready behind it: a burst is one pass, not
+            // a pass an event (`DRAIN_EVENTS`).
+            let began = std::time::Instant::now();
+            let mut arrived = arrived;
+            let mut taken = 0;
+            loop {
+                // An endpoint is gone.
+                let Some(event) = arrived else { return };
+                self.since_flush = self.since_flush.saturating_add(1);
+                match event {
+                    Arrived::Api(event) => {
+                        self.peer_streak = 0;
+                        self.since_flush_api = self.since_flush_api.saturating_add(1);
+                        self.on_transport(transport, event, &clock);
+                    }
+                    Arrived::Peer(event) => {
+                        self.peer_streak = self.peer_streak.saturating_add(1);
+                        self.on_peer_plane(transport, event);
+                    }
                 }
-                Some(Arrived::Peer(event)) => {
-                    self.peer_streak = self.peer_streak.saturating_add(1);
-                    self.since_flush = self.since_flush.saturating_add(1);
-                    self.on_peer_plane(transport, event);
+                taken += 1;
+                if !drains_on(taken, self.flush_due(), began.elapsed()) || self.owes_a_check() {
+                    break;
                 }
-                None => return,
+                let peer_ready = self.plane.as_ref().is_some_and(|p| p.transport.has_event());
+                let api_first = poll_api_first(self.peer_streak);
+                arrived = if transport.has_event() && (api_first || !peer_ready) {
+                    transport.next_event().await.map(Arrived::Api)
+                } else if peer_ready {
+                    next_peer_event(self.plane.as_mut())
+                        .await
+                        .map(Arrived::Peer)
+                } else {
+                    break;
+                };
             }
         }
+    }
+
+    /// Whether what an event left has to be looked at before the next one
+    /// is handled: a reason to stop, or a release this node's own record is
+    /// still to be compared with (task-d06). The top of the pass looks at
+    /// each, and answers nothing more where one stops the node, so a pass
+    /// takes no further event past one ([`drains_on`]).
+    fn owes_a_check(&self) -> bool {
+        self.stopping.is_some()
+            || self.answered_otherwise.is_some()
+            || self.admission_halt.is_some()
+            || self.cycle_halt.is_some()
+            || self.caught_up_otherwise.is_some()
+            || self.machine_halted()
+            || self
+                .frontend
+                .frontend
+                .dispatcher()
+                .collector()
+                .any_half_established()
+    }
+
+    /// Whether the last event halted the protocol machine. The turn reads why
+    /// it did and stops the node ([`Domain::turn`]), so it comes next.
+    fn machine_halted(&self) -> bool {
+        let Backing::Voting(voter) = &self.backing else {
+            return false;
+        };
+        let machine = voter.node().machine();
+        machine.halted().is_some()
+            || machine.recovery_cycle().is_some()
+            || machine.catch_up_divergence().is_some()
     }
 
     /// Whether [`Domain::redial`] has anything to look at this pass
@@ -4001,6 +4074,20 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self.expiry
             .as_ref()
             .map_or((0, 0, 0), |e| (e.done.0, e.done.1, e.armed()))
+    }
+
+    /// Whether the voter flushes before it takes another event
+    /// ([`flush_due`]). A node that doesn't vote never does.
+    fn flush_due(&self) -> bool {
+        match &self.backing {
+            Backing::Voting(voter) => flush_due(
+                voter.queued(),
+                voter.appending(),
+                voter.owes_flush(),
+                self.since_flush,
+            ),
+            Backing::Serving(_) => false,
+        }
     }
 
     /// Batches the voter's rounds left queued for a flush (task-d47).
@@ -8790,9 +8877,9 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
     use coord_types::ids::{ReplicaId, ReplicaIncarnation};
 
     use super::{
-        FLUSH_EVENTS, FLUSH_QUEUED, PAYLOAD_RETRY, PEER_BEFORE_API, RECURRING_REASONS, Recurring,
-        SAID_IN_FULL, addressed, ask_for_payloads_now, flush_due, payload_batch_size,
-        poll_api_first,
+        DRAIN_EVENTS, FLUSH_EVENTS, FLUSH_QUEUED, HAND_OFF_WITHIN, PAYLOAD_RETRY, PEER_BEFORE_API,
+        RECURRING_REASONS, Recurring, SAID_IN_FULL, addressed, ask_for_payloads_now, drains_on,
+        flush_due, payload_batch_size, poll_api_first,
     };
 
     /// A pass is sampled once a period and sixteen passes have both gone
@@ -10264,6 +10351,23 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
         let parked = coord_daemon::parked::Parked::new(PARKED_HOLD, PARKED_EVIDENCE);
         assert_eq!(parked.next_deadline(), None, "nothing held, nothing due");
         assert_eq!(parked.next_deadline(), parked.next_expiry());
+    }
+
+    /// A pass drains a burst, and stops where the loop has something else to
+    /// do: a flush due, a hand-off due, or a turn's worth of events taken.
+    #[test]
+    fn a_pass_drains_a_burst_within_the_loops_other_bounds() {
+        use std::time::Duration;
+        let spent = Duration::from_micros(10);
+        assert!(drains_on(DRAIN_EVENTS - 1, false, spent));
+        assert!(!drains_on(DRAIN_EVENTS, false, spent));
+        assert!(!drains_on(1, true, spent), "a flush is due");
+        assert!(!drains_on(1, false, HAND_OFF_WITHIN), "a hand-off is due");
+        // What a pass's own submissions leave for the voter's turn, that
+        // turn serves.
+        assert!(DRAIN_EVENTS as usize <= super::Budgets::default().local_per_turn);
+        // The caller's plane keeps its share within a drain.
+        const { assert!(DRAIN_EVENTS > PEER_BEFORE_API) };
     }
 
     /// The peer plane's priority is a budget, not a licence.
@@ -12385,6 +12489,77 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                 }
                 other => panic!("the voter does not stop: {other:?}"),
             }
+        }
+
+        /// A frame from a peer can halt the machine: here a Sync whose
+        /// entries depend on each other. The turn says why and stops the
+        /// node, so the pass takes no event before it, such as a retry it
+        /// would answer from its own record. Nothing stops a pass before.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_pass_stops_at_a_frame_that_halts_the_machine() {
+            use coord_consensus::{Phase, ProtocolMessage, SyncDecision, SyncEntry, empty_path};
+            use coord_transport::{ConnectionId, Lane, TransportEvent};
+            use coord_transport_testkit::bound_provenance;
+            let two = ReplicaId([2; 16]);
+            let voters = [me(), two, ReplicaId([3; 16])].into_iter().collect();
+            let (voter_one, _commits) = held_voter(me(), Duration::ZERO, voters);
+            let mut domain = domain(voter_one, collector());
+            let api = transport();
+            let higher = Ballot {
+                epoch: epoch(),
+                number: 1,
+                leader: two,
+            };
+            let from_two = |message: ProtocolMessage| {
+                let incarnation = ReplicaIncarnation::new(14).unwrap();
+                TransportEvent::PeerFrame {
+                    connection: ConnectionId(7),
+                    lane: Lane::Control,
+                    provenance: bound_provenance(two, incarnation, PeerRole::Voter, 7),
+                    kind: coord_transport::KIND_PEER_EVIDENCE,
+                    version: coord_transport::frames::PEER_EVIDENCE_VERSION,
+                    payload: message.encode(),
+                }
+            };
+            let campaign = ProtocolMessage::NewLeader {
+                ballot: higher,
+                executed: coord_types::ids::ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            };
+            domain.on_peer_plane(&api, from_two(campaign));
+            voter(&mut domain).flush().expect("journaled");
+            assert_eq!(voter(&mut domain).node().machine().promised(), higher);
+            let _ = domain.turn(&api).await.expect("a turn");
+            assert!(!domain.owes_a_check(), "a promise is no reason to stop");
+            // Nor is a run of events that leaves no flush owed.
+            domain.since_flush = 10 * super::super::FLUSH_EVENTS;
+            assert!(!domain.flush_due());
+
+            let id = |b: u8| super::super::CommandId(Digest32([b; 32]));
+            let entry = |command: u8, behind: u8| {
+                let entry = SyncEntry {
+                    command: id(command),
+                    phase: Phase::Accept,
+                    deps: vec![id(behind)],
+                    path: empty_path(),
+                    paths: Vec::new(),
+                    seqnum: 0,
+                    admission: None,
+                };
+                (entry.command, entry)
+            };
+            let sync = SyncDecision {
+                ballot: higher,
+                source_ballot: ballot(),
+                entries: [entry(0xa1, 0xb2), entry(0xb2, 0xa1)].into_iter().collect(),
+                reproposed: Default::default(),
+                counted: Default::default(),
+                nothing: Default::default(),
+            };
+            domain.on_peer_plane(&api, from_two(ProtocolMessage::Sync(sync)));
+            assert!(domain.owes_a_check(), "the pass goes on past a halt");
+            let _ = domain.turn(&api).await.expect("a turn");
+            assert!(domain.cycle_halt.is_some(), "the turn says why");
         }
 
         /// A stop a path recorded ends the loop at the top of its next

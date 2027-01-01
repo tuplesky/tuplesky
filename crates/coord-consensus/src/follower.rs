@@ -915,6 +915,11 @@ pub struct Follower {
     /// outside a frame or a step. See [`Follower::learn`] (lever 2, step
     /// 1).
     learn_touched: Option<Vec<CommandId>>,
+    /// The commands at ACCEPT whose votes decide them, so that only a
+    /// dependency holds them back: what a learning pass over the votes
+    /// looks at. `None` until a pass looked at every accepted command,
+    /// and again whenever this replica can't say ([`Follower::learn`]).
+    to_learn: Option<Vec<CommandId>>,
     /// Whether a proposal frame's entries or a step of storage events
     /// ([`Follower::step_storage`]) are being taken.
     learn_scope: Option<LearnScope>,
@@ -1135,6 +1140,7 @@ impl Follower {
             relayed_known: 0,
             relayed_not_taken: 0,
             learn_touched: None,
+            to_learn: None,
             learn_scope: None,
             learn_passes: LearnPasses::default(),
             unreported_drops: UnreportedDrops::default(),
@@ -1308,6 +1314,7 @@ impl Follower {
         );
         self.table.watch_raises(!self.sync_pending.is_empty());
         self.learner = Learner::with_mode(through, self.learner.mode());
+        self.to_learn = None;
         // What executes from here on is compared with a donor's by the
         // first ask, which starts here (task-d25).
         let restored = restart::committed_records(&self.table);
@@ -1469,6 +1476,7 @@ impl Follower {
             relayed_known: 0,
             relayed_not_taken: 0,
             learn_touched: None,
+            to_learn: None,
             learn_scope: None,
             learn_passes: LearnPasses::default(),
             unreported_drops: UnreportedDrops::default(),
@@ -3285,6 +3293,8 @@ impl Follower {
                     continue;
                 };
                 self.note_sync(command);
+                // Its record can reach ACCEPT with votes already counted.
+                self.to_learn = None;
                 let installed = install::install(
                     &mut self.table,
                     &mut self.history,
@@ -5144,6 +5154,18 @@ impl Follower {
     ///
     /// Debug builds check each pass passed over against every accepted
     /// command.
+    ///
+    /// A pass that is made looks at `to_learn` for what the votes decide,
+    /// not at every accepted command: every event and execution ends in a
+    /// pass, so looking at all of them costs, a command, what is in
+    /// flight. `to_learn` holds the commands at ACCEPT whose votes decide
+    /// them. One joins it where a vote is counted for it or it reaches
+    /// ACCEPT ([`Follower::touch_learning`]), and leaves it when a pass
+    /// commits it. The pass checks each command's votes and dependencies
+    /// itself, so a command missing from the list would only wait for a
+    /// pass over all of them: the first that an event brings after the
+    /// leader announced its frontier again. Debug builds check at every
+    /// pass that none is missing.
     fn learn(&mut self) {
         if let Some(mut touched) = self.learn_touched.take()
             && !touched.iter().any(|c| self.learnable(c))
@@ -5164,9 +5186,17 @@ impl Follower {
         }
         self.learn_passes.full = self.learn_passes.full.saturating_add(1);
         loop {
-            let learned = self
-                .learner
-                .commit_learned(&mut self.table, &self.history.votes);
+            let learned = if self.to_learn.as_ref().is_some_and(Vec::is_empty) {
+                Vec::new()
+            } else {
+                self.commit_learned()
+            };
+            debug_assert!(
+                self.table.in_accept().iter().all(|c| {
+                    !self.is_learned(c) || self.to_learn.as_ref().is_some_and(|w| w.contains(c))
+                }),
+                "a learning pass did not look at a command it could have committed"
+            );
             if !self.commit_through_leader() && learned.is_empty() {
                 break;
             }
@@ -5174,6 +5204,30 @@ impl Follower {
         if self.learn_scope.is_some() {
             self.learn_touched = Some(Vec::new());
         }
+    }
+
+    /// Commit what the votes counted here have learned, and list again
+    /// what only a dependency holds back ([`Follower::learn`]).
+    fn commit_learned(&mut self) -> Vec<CommandId> {
+        let learned = self.learner.commit_learned(
+            &mut self.table,
+            &self.history.votes,
+            self.to_learn.as_deref(),
+        );
+        let mut waiting = match self.to_learn.take() {
+            Some(listed) => listed,
+            None => self.table.in_accept(),
+        };
+        waiting.retain(|c| self.is_learned(c));
+        self.to_learn = Some(waiting);
+        learned
+    }
+
+    /// Whether `command` is at ACCEPT here and the votes counted for it
+    /// decide it.
+    fn is_learned(&self, command: &CommandId) -> bool {
+        self.table.phase_of(command) == Some(Phase::Accept)
+            && self.learner.has_learned(&self.history.votes, command)
     }
 
     /// Whether a learning pass would commit `command` now, on its first
@@ -5187,14 +5241,7 @@ impl Follower {
         if record.phase != Phase::Accept {
             return false;
         }
-        let by_votes = self
-            .history
-            .votes
-            .get(command)
-            .is_some_and(|v| match self.learner.mode() {
-                LearningMode::Full => v.learned_by().is_some(),
-                LearningMode::SlowOnly => v.learned_slow_by().is_some(),
-            });
+        let by_votes = self.learner.has_learned(&self.history.votes, command);
         let by_frontier = self
             .leader_committed
             .is_some_and(|through| self.history.adopted.is_due(command, through));
@@ -5206,6 +5253,13 @@ impl Follower {
     /// made durable, for the next learning pass of a frame or a step of
     /// storage events (see [`Follower::learn`]).
     fn touch_learning(&mut self, command: CommandId) {
+        let listed = self.to_learn.as_ref().is_none_or(|w| w.contains(&command));
+        if !listed
+            && self.is_learned(&command)
+            && let Some(waiting) = self.to_learn.as_mut()
+        {
+            waiting.push(command);
+        }
         if let Some(touched) = self.learn_touched.as_mut() {
             touched.push(command);
         }
@@ -5368,6 +5422,11 @@ impl Follower {
         if self.leader_committed.is_none_or(|known| through > known) {
             self.leader_committed = Some(through);
             self.learn();
+        } else {
+            // Announced again on the leader's re-send timer: the next
+            // pass looks at every accepted command, as the leader's does
+            // ([`Follower::learn`]).
+            self.to_learn = None;
         }
         self.ask_for_proposals(from)
     }
@@ -5487,8 +5546,9 @@ impl Follower {
 
     /// Choose the learning predicates (full, or the forced slow path for
     /// comparison runs); carried across role changes and restarts.
-    pub const fn set_learning(&mut self, mode: LearningMode) {
+    pub fn set_learning(&mut self, mode: LearningMode) {
         self.learner.set_mode(mode);
+        self.to_learn = None;
     }
 
     /// The learning mode in effect.
@@ -8050,6 +8110,7 @@ impl Follower {
             let mut set = VoteSet::new(self.config.quorum.clone(), command);
             let _ = set.add(Vote::Fast(held.proposal.clone()));
             self.history.votes.insert(command, set);
+            self.touch_learning(command);
         }
         let Some(record) = self.as_written(&command) else {
             return Vec::new();
@@ -8109,6 +8170,7 @@ impl Follower {
             self.rejections.push(FollowerRejection::Vote(e));
             return Vec::new();
         }
+        self.touch_learning(command);
         self.learn();
         Vec::new()
     }
