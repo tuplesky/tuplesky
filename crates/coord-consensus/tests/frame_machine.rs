@@ -263,8 +263,14 @@ impl Sim {
         self.decided.extend_from_slice(&known[both..]);
     }
 
+    /// The next message of a link, or at times one that overtook it: what a voter says
+    /// goes on several streams, each with a reader of its own.
     fn deliver(&mut self, from: usize, to: usize, again: bool) {
+        let overtakes = self.rng.below(8) == 0;
         let link = self.links.entry((from, to)).or_default();
+        if overtakes && link.len() > 1 {
+            link.swap(0, 1);
+        }
         let Some(say) = link.pop_front() else {
             return;
         };
@@ -1755,6 +1761,98 @@ fn a_frame_that_comes_twice_is_no_gap() {
         assert!(domain.sent <= most, "{} sent for {new}", domain.sent);
         assert!(domain.behind() <= 20 * 3 * DELAY as usize);
     }
+}
+
+/// A frame that overtook the one before it is not sent again: it follows as soon as
+/// that one comes. The voter still says where it is at once, as that may be lost.
+#[test]
+fn a_frame_that_came_early_waits_for_the_one_before_it() {
+    let first = ballot(1, 0);
+    let after = |commands: &[u64], c: u64| FrameMessage::Frame {
+        ballot: first,
+        after: place(commands),
+        entries: vec![command(c)],
+    };
+    let said = |through| FrameMessage::Accepted {
+        ballot: first,
+        replica: replica(1),
+        through,
+    };
+    let mut voter = started(1);
+    for (early, c) in [(&[1, 2][..], 3), (&[1, 2, 3, 4][..], 5), (&[1][..], 2)] {
+        voter.hear(0, after(early, c));
+        let answer = voter.finish();
+        assert!(answer.contains(&said(start())), "{answer:?}");
+        assert_eq!(voter.entries(), []);
+    }
+    voter.hear(0, after(&[], 1));
+    let answer = voter.finish();
+    assert!(answer.contains(&said(place(&[1, 2, 3]))), "{answer:?}");
+    assert_eq!(voter.entries(), [1, 2, 3].map(command));
+    // The fifth still waits for the fourth.
+    voter.hear(0, after(&[1, 2, 3], 4));
+    let answer = voter.finish();
+    let all = said(place(&[1, 2, 3, 4, 5]));
+    assert!(answer.contains(&all), "{answer:?}");
+}
+
+/// What came early is of its ballot. In a later one the voter has another log: the frame
+/// says nothing of that, and is not in the way of one that does.
+#[test]
+fn what_came_early_goes_with_its_ballot() {
+    let (first, second) = (ballot(1, 0), ballot(2, 2));
+    let one = |ballot, before: &[u64], c| FrameMessage::Frame {
+        ballot,
+        after: place(before),
+        entries: vec![command(c)],
+    };
+    let mut voter = started(1);
+    voter.hear(0, one(first, &[], 1));
+    voter.hear(0, one(first, &[1, 2], 3));
+    voter.finish();
+    voter.hear(2, sync(second, first, &[1]));
+    voter.finish();
+    voter.hear(2, one(second, &[1, 7], 8));
+    voter.finish();
+    assert_eq!(voter.entries(), [command(1)]);
+    voter.hear(2, one(second, &[1], 7));
+    voter.finish();
+    assert_eq!(voter.entries(), [1, 7, 8].map(command));
+}
+
+/// A voter keeps early frames up to what its leader sends again at once. What it did not
+/// keep is sent again, as before, and then there is room for others.
+#[test]
+fn early_frames_are_kept_up_to_a_bound() {
+    let first = ballot(1, 0);
+    let domain = Domain {
+        limits: SMALL,
+        ..domain(1, 3)
+    };
+    let mut voter = Machine::new(domain, first, true).unwrap();
+    voter.finish();
+    let log: Vec<u64> = (1..=60).collect();
+    let mut has = 0;
+    for _ in 0..3 {
+        // All but the next one, and then that one.
+        for at in (has + 1..log.len()).chain([has]) {
+            voter.hear(
+                0,
+                FrameMessage::Frame {
+                    ballot: first,
+                    after: place(&log[..at]),
+                    entries: vec![command(log[at])],
+                },
+            );
+            voter.finish();
+        }
+        // Four frames of 3,000 bytes, where a command and its row count some 1,600.
+        let now = voter.entries().len();
+        assert_eq!(now - has, 1 + 7, "after {has}");
+        has = now;
+    }
+    let entries: Vec<LogEntry> = log[..has].iter().map(|c| command(*c)).collect();
+    assert!(voter.entries() == entries);
 }
 
 /// A voter that is being repaired goes on learning what is decided.
