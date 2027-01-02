@@ -29,6 +29,10 @@ echo '{json.dumps(REPORT)}' > "$2"
 # A script's process has the script's name, as a voter's has coordd's.
 COORDD = f"""#!{sys.executable}
 import time
+print('''storage projection=state/gen-000001 journaled_through=Some(900) owed=0 baseline=100
+replayed records=20 from=880 through=900 took_ms=2.0 attach_ms=9.5 facts=600
+boot journal_open_ms=1.0 attach_ms=9.5 key_index_ms=1.5 recovery_replay_ms=6.0 replay_ms=2.0 total_ms=20.5
+coordd phase=live''', flush=True)
 time.sleep(60)
 """
 # Says that every voter is live and names them `late` seconds after. In round
@@ -123,11 +127,12 @@ class Voters(unittest.TestCase):
             (self.root / "bin" / name).write_text(text)
             (self.root / "bin" / name).chmod(0o755)
 
-    def lab(self, rounds, late=0, short=0):
+    def lab(self, rounds, late=0, short=0, settings="", more=()):
         """The lab's exit code, and how many voters each reading has."""
         (self.root / "bin" / "plan").write_text(json.dumps([late, short]))
         argv = ["lab.py", "--out", str(self.root / "out"), "--state", str(self.root / "state"),
-                "--side", f"new={self.root / 'bin'}", "--rounds", str(rounds), "--ops", "10", "--warmup", "0"]
+                "--side", f"new{settings}={self.root / 'bin'}", "--rounds", str(rounds), "--ops", "10", "--warmup", "0",
+                *more]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "log"), mock.patch("builtins.print"), \
                 mock.patch.object(lab.TupleSky, "named_within", 2):
             code = lab.main()
@@ -139,6 +144,20 @@ class Voters(unittest.TestCase):
 
     def test_a_round_that_lacks_a_voter_is_refused_and_the_one_before_stands(self):
         self.assertEqual(self.lab(rounds=2, short=2), (1, [5], ["round 2 new: 4 of 5 voters run"]))
+
+    def test_killed_voters_start_again_and_say_how_long_it_took(self):
+        self.assertEqual(self.lab(rounds=1, more=["--starts", "2"]), (0, [5], []))
+        starts = json.loads((self.root / "out" / "readings.json").read_text())["readings"][0]["starts"]
+        self.assertEqual([(s["records"], s["facts"], s["total_ms"]) for s in starts], [(800, 600, 20.5)] * 2)
+        table = (self.root / "out" / "table.md").read_text().split("| side | starts |")[1]
+        self.assertEqual(cells(table, "new")[1:], ["2", "800", "75%", "20 (20–20)", "10.0"])
+
+    def test_a_word_in_a_setting_is_a_string(self):
+        self.assertEqual(self.lab(rounds=1, settings="@journal.execution_records=facts,runtime.worker_threads=0",
+                                  more=["--keep"]), (0, [5], []))
+        config = (self.root / "state" / "n1" / "coordd.toml").read_text()
+        self.assertIn('[journal]\nexecution_records = "facts"\n', config)
+        self.assertIn("[runtime]\nworker_threads = 0\n", config)
 
 
 class Table(unittest.TestCase):
