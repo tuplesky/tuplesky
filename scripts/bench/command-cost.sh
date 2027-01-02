@@ -47,7 +47,7 @@
 #                that names no feature (`--featureless-genesis`), the
 #                conditions the baseline was recorded under (9b02d3b,
 #                before any genesis named one); 0 takes the harness's
-#                default genesis, the five features on, which the
+#                default genesis, every feature on, which the
 #                baseline doesn't describe
 #   ACTIVATE     replicated features to activate once each domain is up,
 #                through `coordctl feature` (scripts/bench/activate.sh,

@@ -112,6 +112,7 @@ fn the_genesis_turns_the_rule_and_the_batching_features_on() {
             Feature::BatchedRound,
             Feature::DecidedNothing,
             Feature::SessionRetirement,
+            Feature::FrameLog,
         ]
         .into_iter()
         .collect()
@@ -146,6 +147,7 @@ fn a_featureless_genesis_names_no_feature_and_says_so() {
         Feature::BatchedRound,
         Feature::DecidedNothing,
         Feature::SessionRetirement,
+        Feature::FrameLog,
     ]
     .into_iter()
     .collect();

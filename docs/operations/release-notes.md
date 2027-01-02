@@ -3,6 +3,19 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: releases ship programs and a container image
+
+alpha.1 and alpha.2 shipped sources alone. From the next release on there are
+archives with `coordd` and `coordctl` for Linux on x86_64 and arm64, and an
+image with the same programs (task-d205, [releases.md](releases.md)).
+
+- **`coordd` is built with a profile of itself under load,** which is the faster
+  build and the one measured against etcd.
+- **Nothing in a voter's state or configuration changes.** A voter that you built
+  yourself can be stopped, and started again with the release's program.
+- **The image runs as user 65532.** A state directory that another user made has
+  to be given to it first.
+
 ## After alpha.2: an API server's edge no longer stays refused after an outage
 
 In alpha.2 and before, `kine-coord` could come out of an outage refused for
@@ -29,19 +42,27 @@ good, with the domain healthy again (task-d206).
 
 A new feature, `frame-log`, has the leader decide whole frames of commands and
 not each command by itself ([TIP-0003](../tip-0003-perf2.md)). A write costs
-less CPU and less disk on every voter. It is off unless you turn it on, in new
-domains too.
+less CPU and less disk on every voter. A domain that `coord-harness` provisions
+now has it from its first election on. One that is running has it only once you
+turn it on.
 
 - **Turning it on.** Once every voter runs this build and holds
   `answer-on-release` and `batched-round` (a domain that `coord-harness`
   provisioned has both from its start), ask the leader:
   `coordctl feature --socket "$sock" activate frame-log`. No restart is needed.
   The domain has one more election.
+- **The fastest build has a profile of itself under load.** A release's `coordd`
+  is built so ([releases.md](releases.md)), and `scripts/build/pgo.sh OUT` does it
+  from the sources. With it, five voters on three CPUs did 1.06 to 1.40 times etcd's
+  operations with 120 writers on three CPU models, and 0.96 to 1.02 times on the
+  EPYC 9V45, all with TLS ([the readings](../tip-0003-f6-notes.md)).
+- **Voters that share a machine** should have `worker_threads = 0` in `[runtime]`, as
+  they had there. With the default, a worker a core, it was 0.94 to 1.29 times.
 - **Seeing it.** Every voter logs `this voter decides by frame from ballot ...`,
   and `coordctl feature --socket "$sock" status` shows who holds it.
 - **There is no way back.** Once a voter has prepared for it, no build without
   the feature opens its store. Take a backup first: restored under a new
-  cluster identity, it starts without the feature.
+  cluster identity, it has the features that its new genesis names.
 - **Any feature is now activated only after every voter has answered its own
   prepare.** Before, a voter that had prepared an earlier feature was counted
   for a later one before it had written the marker that keeps an older build
