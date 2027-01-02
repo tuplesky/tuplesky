@@ -241,6 +241,7 @@ Each has its own changes and notes file. No phase starts paid runs.
 | **F4** | The first frame ballot with its model and proof, mixed versions, and a voter that joins across it | The layout's own cases pass: with an executed start, a commit nobody executed, and an entry E that depends on a command D proposed again, the log goes on with the commit, D and E in dependency order, each once. Jepsen, LazyFS and the activation under load pass |
 | **F5** | Storage: executed history cut from frames, checkpoints, reinstall. A change of voters | A domain can trim, reinstall and change voters in frame ballots |
 | **F6** | Milestone 2's full reading, on two CPU models, then the feature on by default for new domains | The milestone's target |
+| **F7** | *Proposed, not accepted:* [an execution's journal record without its rows](tip-0003-f7-design.md) | For the owner's review |
 
 **No released build before F5** knows the feature (Section 7).
 
