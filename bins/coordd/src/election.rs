@@ -37,11 +37,12 @@ use std::time::{Duration, Instant};
 use coord_types::ids::{Ballot, ReplicaId};
 
 /// How long a voter without a leader waits before its first campaign,
-/// before jitter.
-pub const PATIENCE: Duration = Duration::from_secs(1);
+/// before jitter, where its configuration doesn't say (`[election]
+/// patience_millis`).
+pub const PATIENCE: Duration = Duration::from_millis(coord_daemon::config::DEFAULT_PATIENCE_MILLIS);
 
 /// The longest wait between campaigns that did not produce a leader.
-pub const CEILING: Duration = Duration::from_secs(16);
+pub const CEILING: Duration = Duration::from_millis(coord_daemon::config::MAX_PATIENCE_MILLIS);
 
 /// Why a campaign is due.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +100,17 @@ impl Election {
             patience,
             ceiling,
         }
+    }
+
+    /// The same voter's schedule from the start, with this patience.
+    #[must_use]
+    pub const fn with_patience(self, patience: Duration) -> Self {
+        Self::with_bounds(self.salt, patience, self.ceiling)
+    }
+
+    /// The wait before a first campaign, before jitter.
+    pub const fn patience(&self) -> Duration {
+        self.patience
     }
 
     /// Whether the voter has a leader, for [`Election::observe`].

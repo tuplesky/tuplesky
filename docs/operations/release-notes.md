@@ -3,6 +3,31 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: how soon a lost leader is replaced is a setting
+
+When the leader's machine or region is lost, the domain takes no writes until the
+others notice, 5 s, and one of them stands for election, about 1 s later. Both
+times can now be set, in each voter's configuration (task-d208):
+
+```toml
+[election]
+link_timeout_millis = 5000   # 1,000 to 30,000
+patience_millis = 1000       # 100 to 16,000
+```
+
+- **The defaults are as before.** An older build refuses a configuration that has
+  this section, so take it out before you go back to one.
+- **Shorter times cost elections.** Each stall of the network, or of the leader's
+  process, that lasts longer than `link_timeout_millis` then costs one, during
+  which the domain takes no writes. In a test with losses in bursts, 1,500 and
+  300 ms cost an election that the defaults did not, and the domain was without a
+  leader for 21 s. So try shorter times on your own network first.
+- **`patience_millis`** keeps two voters from standing at once. The shorter it is
+  against the round trip between voters, the more often they do. That is safe,
+  and costs time only if neither wins.
+- **Set the same on all voters,** one restart at a time. A link ends at the
+  shorter timeout of its two ends.
+
 ## After alpha.2: releases ship programs and a container image
 
 alpha.1 and alpha.2 shipped sources alone. From the next release on there are

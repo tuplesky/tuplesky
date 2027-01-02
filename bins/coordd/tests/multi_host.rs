@@ -751,6 +751,106 @@ async fn a_cut_off_voter_stops_binding_and_binds_again_once_healed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With both of `[election]`'s timers short, a leader that is killed is
+/// replaced before its links alone would have ended by default (task-d208).
+#[test]
+fn a_killed_leader_is_replaced_within_the_configured_timers() {
+    if let Some((replaced, said)) = leader_replaced_after("timers-short", 1_500, 300) {
+        let links = coord_transport::Limits::node().idle_timeout;
+        assert!(replaced < links, "replaced after {replaced:?}:\n{said}");
+    }
+}
+
+/// And with a long patience it isn't replaced before that is over, a
+/// quarter less for its jitter.
+#[test]
+fn a_killed_leader_is_not_replaced_before_the_configured_patience() {
+    if let Some((replaced, said)) = leader_replaced_after("timers-long", 1_000, 6_000) {
+        let least = Duration::from_millis(4_500);
+        assert!(replaced >= least, "replaced after {replaced:?}:\n{said}");
+    }
+}
+
+/// How long a domain with these timers has no leader after its leader was
+/// killed, at most a minute, and what its voters said.
+fn leader_replaced_after(
+    name: &str,
+    link_timeout_millis: u64,
+    patience_millis: u64,
+) -> Option<(Duration, String)> {
+    if HOSTS.iter().any(|h| UdpSocket::bind((*h, 0)).is_err()) {
+        eprintln!("skipped: {HOSTS:?} are not all assigned on this machine");
+        return None;
+    }
+    let dir = workspace(name);
+    let api = free_everywhere(&[]);
+    let peer = free_everywhere(&[api]);
+    let spec = HOSTS
+        .iter()
+        .enumerate()
+        .map(|(i, host)| format!("n{}={host}:{api}:{peer}", i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let run = dir.join("run");
+    provision(&Plan {
+        hosts: parse_hosts(&spec).expect("a host list"),
+        ..Plan::loopback(run.clone(), 3, 0)
+    })
+    .expect("provisioned");
+    let mut voters: Vec<Voter> = (1..=3)
+        .map(|n| Voter {
+            bundle: run.join(format!("n{n}")),
+            daemon: None,
+        })
+        .collect();
+    for (i, voter) in voters.iter_mut().enumerate() {
+        let path = voter.bundle.join("coordd.toml");
+        let written = std::fs::read_to_string(&path).expect("the voter's configuration");
+        let edited = format!(
+            "{written}\n[election]\nlink_timeout_millis = {link_timeout_millis}\n\
+             patience_millis = {patience_millis}\n"
+        );
+        std::fs::write(&path, edited).expect("written");
+        voter.start(i + 1, true);
+    }
+    for (i, voter) in voters.iter().enumerate() {
+        assert!(
+            voter.waits_until(60, 0, |said| meshed(said) && policy_fresh(said)),
+            "voter {} did not come up:\n{}",
+            i + 1,
+            voter.said()
+        );
+    }
+    let leads = |said: &str| {
+        said.lines()
+            .rev()
+            .find(|line| {
+                line.starts_with("this voter leads") || line.contains("this voter follows")
+            })
+            .is_some_and(|line| line.starts_with("this voter leads"))
+    };
+    let leader = voters
+        .iter()
+        .position(|voter| leads(&voter.said()))
+        .expect("a leader");
+    voters[leader].daemon = None;
+    let killed = std::time::Instant::now();
+    let replaced = loop {
+        let led = voters
+            .iter()
+            .enumerate()
+            .any(|(i, voter)| i != leader && leads(&voter.said()));
+        if led || killed.elapsed() > Duration::from_secs(60) {
+            break killed.elapsed();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let said = voters.iter().map(Voter::said).collect::<Vec<_>>();
+    drop(voters);
+    let _ = std::fs::remove_dir_all(&dir);
+    Some((replaced, said.join("\n--\n")))
+}
+
 /// task-d55: a checkpoint interval the harness provisions is the one the
 /// daemon reads, and the rest of the `[limits]` it has to write beside it
 /// are the daemon's own defaults, so setting the one does not quietly set

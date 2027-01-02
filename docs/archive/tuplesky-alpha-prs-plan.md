@@ -3014,6 +3014,20 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** The Kine backend and client, and a model. No change to a message, to what a voter computes or to `coord-sdk`, whose client has the same fault.
 
+<a id="task-d208"></a>
+### task-d208: The election's timers are settings
+
+**Prerequisites:** task-d01, task-d82.  
+**Design:** [Section 11.4](../design/tuplesky-design.md#s11-4) (amended).
+
+**Why.** When the leader is lost with its machine or its region, nothing closes its links. The others notice at the links' idle timeout, 5 s, and stand for election after a further second. In a control plane over three emulated regions that was 6 s of the 7 to 8 in which the domain took no writes. Both timers were constants, and a domain whose links are good could do with shorter ones.
+
+**Implement.** `[election] link_timeout_millis` and `patience_millis`, within bounds. The defaults are what the constants were. The keep-alive stays a fifth of the link timeout. A campaign that waits for reports it hasn't read (task-d120) waits for the configured patience.
+
+**Acceptance:** A test of the bounds and the defaults. Two tests with three daemons whose leader is killed. With both timers short, it is replaced before its links would have ended by default. With a long patience, it isn't replaced before that is over. Each fails if its setting isn't applied.
+
+**Review boundary:** When a voter closes a silent link and when it stands for election. No change to the defaults, to what an election does or to any message.
+
 <a id="task-d178"></a>
 ### task-d178: Write a carried row as the Sync marker in flight leaves it
 

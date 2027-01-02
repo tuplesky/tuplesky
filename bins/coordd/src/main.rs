@@ -1470,6 +1470,9 @@ fn main() -> ExitCode {
         .wake_on_materialized(materialized)
         .policy_staleness(std::time::Duration::from_millis(
             config.limits.max_policy_staleness_millis,
+        ))
+        .election_patience(std::time::Duration::from_millis(
+            config.election.patience_millis,
         ));
     if let Some(replayed) = replayed {
         domain = domain.recovered_in(replayed.took);

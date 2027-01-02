@@ -2295,6 +2295,14 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self
     }
 
+    /// Stand for election after this long without a leader, before jitter
+    /// (task-d208; `[election] patience_millis`).
+    #[must_use]
+    pub fn election_patience(mut self, patience: std::time::Duration) -> Self {
+        self.election = self.election.map(|e| e.with_patience(patience));
+        self
+    }
+
     /// [`Self::policy_fresh_at`] now; the serving paths read the clock
     /// once through [`Self::policy_open`] instead.
     #[cfg(test)]
@@ -4562,13 +4570,17 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         if voter.node().machine().campaigning() {
             let now = std::time::Instant::now();
             // A campaign about to give up as `Behind` waits for the
-            // reports it hasn't read, asking again below, for the base
-            // election timeout before jitter and backoff (task-d120): it
+            // reports it hasn't read, asking again below, for the
+            // election's patience before jitter and backoff (task-d120): it
             // is then given up if a selection from every report in hand
             // is still refused. Woken on the asks' interval.
+            let patience = self
+                .election
+                .as_ref()
+                .map_or(crate::election::PATIENCE, |e| e.patience());
             match (voter.node().machine().report_wait(), self.report_wait) {
                 (Some((ballot, _)), Some((waiting, since))) if waiting == ballot => {
-                    if now.duration_since(since) >= crate::election::PATIENCE {
+                    if now.duration_since(since) >= patience {
                         self.report_wait = None;
                         out.absorb(voter.end_report_wait()?);
                     }
@@ -7829,7 +7841,9 @@ fn endpoint(
     // The transport's limits are its own (streams, windows, deadlines);
     // the semantic limits the configuration states are the frontend's,
     // and are enforced where the meaning is, not at the framing.
-    let mut limits = coord_transport::Limits::node();
+    let mut limits = coord_transport::Limits::node().with_idle_timeout(
+        std::time::Duration::from_millis(config.election.link_timeout_millis),
+    );
     // A test build can shorten the connection age cap, so the test that
     // shows a capped connection is dialled again (task-d03) does not wait
     // the twelve hours a real one lasts. Compiled out of a release build:

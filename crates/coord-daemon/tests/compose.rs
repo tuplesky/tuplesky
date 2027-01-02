@@ -1011,6 +1011,57 @@ fn the_policy_staleness_is_configuration_within_bounds() {
     }
 }
 
+/// How soon a lost leader is noticed and replaced is configuration within
+/// bounds (task-d208). Each setting unset has its default, which is the
+/// transport's and the election's own.
+#[test]
+fn the_election_timers_are_configuration_within_bounds() {
+    use coord_daemon::config::{
+        DEFAULT_LINK_TIMEOUT_MILLIS, DEFAULT_PATIENCE_MILLIS, ElectionConfig,
+        MAX_LINK_TIMEOUT_MILLIS, MAX_PATIENCE_MILLIS, MIN_LINK_TIMEOUT_MILLIS, MIN_PATIENCE_MILLIS,
+    };
+    let node = coord_transport::Limits::node();
+    assert_eq!(
+        node.idle_timeout.as_millis(),
+        u128::from(DEFAULT_LINK_TIMEOUT_MILLIS)
+    );
+    let parse = |text: &str| Config::parse(&base_config(text)).map(|config| config.election);
+    assert_eq!(parse(""), Ok(ElectionConfig::default()));
+    let of = |link_timeout_millis, patience_millis| ElectionConfig {
+        link_timeout_millis,
+        patience_millis,
+    };
+    assert_eq!(
+        parse("\n[election]\nlink_timeout_millis = 1500\n"),
+        Ok(of(1_500, DEFAULT_PATIENCE_MILLIS))
+    );
+    assert_eq!(
+        parse("\n[election]\npatience_millis = 300\n"),
+        Ok(of(DEFAULT_LINK_TIMEOUT_MILLIS, 300))
+    );
+    for (name, min, max) in [
+        (
+            "link_timeout_millis",
+            MIN_LINK_TIMEOUT_MILLIS,
+            MAX_LINK_TIMEOUT_MILLIS,
+        ),
+        ("patience_millis", MIN_PATIENCE_MILLIS, MAX_PATIENCE_MILLIS),
+    ] {
+        let set = |millis: u64| parse(&format!("\n[election]\n{name} = {millis}\n"));
+        for millis in [min, max] {
+            assert!(set(millis).is_ok(), "{name} = {millis}");
+        }
+        for millis in [0, min - 1, max + 1] {
+            let refused = matches!(
+                set(millis),
+                Err(ConfigError::OutOfRange { field, min: least, max: most })
+                    if field.ends_with(name) && (least, most) == (min, max)
+            );
+            assert!(refused, "{name} = {millis}");
+        }
+    }
+}
+
 /// The largest configured table still gives a Sync that can be written
 /// as one row and sent as one frame (task-d05, measured again in
 /// task-d20).

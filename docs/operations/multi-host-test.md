@@ -303,12 +303,12 @@ kill -9 "$(cat /opt/tuplesky/n3/coordd.pid)"
 ```
 
 A killed voter closes nothing, so the survivors notice only when its links
-reach the transport's thirty-second idle timeout; within about half a minute
-their logs say `voters submittable=1 of 2` and `peers connected=1 of 2`.
+reach their idle timeout (5 s by default, `[election] link_timeout_millis`); soon
+after it their logs say `voters submittable=1 of 2` and `peers connected=1 of 2`.
 Requests keep being served by the remaining two. Wait for both lines before
 restarting it: until then a survivor may still hold the peer link it dialled
 to the killed process, and the restarted voter's own dials lose to that link
-until it idles out, so it rejoins the peer plane up to thirty seconds late.
+until it idles out, so it rejoins the peer plane that much later.
 Restart it as it was started, without `--init`:
 
 ```text
@@ -337,9 +337,9 @@ again.
 ## Known limits
 
 * **A stopped leader is replaced after the idle timeout.** Voter 1 leads the
-  genesis ballot. When it stops, the others notice when its links end, at the
-  transport's thirty-second idle timeout, and one of them campaigns after a
-  jittered second: its log says `this voter campaigns for ballot 1` and then
+  genesis ballot. When it stops, the others notice when its links end, at their
+  idle timeout (5 s by default), and one of them campaigns after a jittered
+  second (`[election] patience_millis`): its log says `this voter campaigns for ballot 1` and then
   `this voter leads ballot 1`, and the other's says `this voter follows
   ballot 1`. Voter 1, restarted, is told of the new ballot when the leader
   sees its link return and says `this voter follows ballot 1`. To move
