@@ -38,7 +38,9 @@ pub struct Limits {
     pub max_live_subscriptions: usize,
     /// Journal records a domain may hold beyond its published
     /// checkpoint before the next one is published and the prefix
-    /// reclaimed. Zero never publishes. Unset, 65,536 under either
+    /// reclaimed. Zero never publishes, but for one image where the journal
+    /// has records of facts past the last one, which compaction waits for
+    /// (TIP-0003, phase F7). Unset, 65,536 under either
     /// profile (task-d51; strict's was 4,096 until its replay time at
     /// 65,536 was measured); see [`Config::checkpoint_cadence`]. It is
     /// when a publication is due, not a bound on the journal: replay's

@@ -2033,7 +2033,8 @@ fn ask_for_payloads_now(
 struct Housekeeping {
     images: LocalCheckpointStore,
     /// Journal records past the baseline that this node tolerates
-    /// before publishing a new one. Zero never publishes.
+    /// before publishing a new one. Zero publishes none, but for one that
+    /// records of facts wait for ([`Housekeeping::off`]).
     after: u64,
     /// The gap this node next attempts at.
     ///
@@ -2078,10 +2079,30 @@ impl Housekeeping {
         }
     }
 
+    /// Whether no image is to be written: they are turned off, none is in
+    /// progress, and no record of facts in the journal waits for one
+    /// (`held`). A voter that wrote facts and then had its images turned off
+    /// publishes one more, or its compaction would wait for good (TIP-0003,
+    /// phase F7).
+    fn off(&self, held: bool) -> bool {
+        self.after == 0 && self.export.is_none() && !held
+    }
+
+    /// The next attempt, after one that failed with `gap` records
+    /// unrepresented, waits for as many more. That is never none: a voter with
+    /// its images turned off waits for as many as the default.
+    fn wait_from(&mut self, gap: u64) {
+        let more = match self.after {
+            0 => coord_daemon::config::DEFAULT_CHECKPOINT_AFTER_RECORDS,
+            after => after,
+        };
+        self.floor = gap.saturating_add(more);
+    }
+
     /// Account a publication that failed with `gap` records unrepresented.
     fn failed(&mut self, gap: u64, e: &BaselineError) {
         self.done.1 += 1;
-        self.floor = gap.saturating_add(self.after);
+        self.wait_from(gap);
         if matches!(e, BaselineError::Abandoned) {
             self.pace = None;
         }
@@ -2466,13 +2487,15 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 }
             },
             gc: {
-                let (floor, collected) = voter.node().applier().store().reader().kv_floors();
+                let reader = voter.node().applier().store().reader();
+                let (floor, collected) = reader.kv_floors();
                 coord_daemon::metrics::Gc {
                     batches: self.gc.batches,
                     rows_deleted: self.gc.rows_deleted,
                     floor: floor.get(),
                     collected: collected.get(),
                     done: self.gc.done_at().map_or(0, |done| done.get()),
+                    held: reader.held_revision().map(|held| held.get()),
                 }
             },
             table: voter.node().machine().table_waits().map_or(
@@ -4921,7 +4944,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     /// a pin and a pointer's sync, not the projection's size.
     fn publish(&mut self, housekeeping: &mut Housekeeping) {
         use coord_daemon::metrics::Stage;
-        if housekeeping.after == 0 {
+        let reader = self.backing.applier().store().reader();
+        if housekeeping.off(reader.held_revision().is_some()) {
             return;
         }
         if let Some(export) = &housekeeping.export {
@@ -5037,7 +5061,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     Err(e) => {
                         self.recorder.refused(Stage::Checkpoint);
                         housekeeping.done.1 += 1;
-                        housekeeping.floor = gap.saturating_add(housekeeping.after);
+                        housekeeping.wait_from(gap);
                         eprintln!("this node could not start a recovery checkpoint: {e}");
                     }
                 }
@@ -5051,7 +5075,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 self.recorder.entered(Stage::Checkpoint);
                 self.recorder.refused(Stage::Checkpoint);
                 housekeeping.done.1 += 1;
-                housekeeping.floor = gap.saturating_add(housekeeping.after);
+                housekeeping.wait_from(gap);
                 eprintln!(
                     "this node could not publish a recovery checkpoint after {} ms: {e}",
                     started.elapsed().as_millis()
@@ -8830,6 +8854,23 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// With images turned off, one is written only where records of facts
+    /// wait for it, and a failure of that one is not tried again at once.
+    #[test]
+    fn with_images_off_one_is_written_for_the_facts_before() {
+        use super::{BaselineError, Housekeeping, LocalCheckpointStore};
+        let dir = std::env::temp_dir().join(format!("coordd-images-off-{}", std::process::id()));
+        let images = LocalCheckpointStore::open(&dir).unwrap();
+        let on = Housekeeping::new(images.clone(), 10, None);
+        assert!(!on.off(false) && !on.off(true));
+        let mut off = Housekeeping::new(images, 0, None);
+        assert!(off.off(false) && !off.off(true));
+        assert_eq!(off.floor, 0, "due at once");
+        off.failed(25, &BaselineError::Superseded);
+        assert_eq!(off.floor, 25 + 65_536);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A write of history's segments takes less than the time their rows took
     /// to come, so the rows in memory don't pile up behind it.
     #[test]
@@ -12046,6 +12087,66 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                 }
                 other => panic!("not closed by the application: {other:?}"),
             }
+        }
+
+        /// A voter whose images are turned off publishes one where its
+        /// journal still has records of facts, for compaction waits for
+        /// that, and none after it (TIP-0003, phase F7).
+        #[tokio::test(flavor = "multi_thread")]
+        async fn with_images_off_the_facts_in_the_journal_get_one_more() {
+            let (mut leader, handle) = held_leader(Duration::ZERO);
+            leader.node_mut().applier_mut().journal_facts(true);
+            for sequence in 1..=3 {
+                execute_from(
+                    &mut leader,
+                    &mut collector(),
+                    sequence,
+                    Origin::Connection(7),
+                );
+            }
+            leader.node_mut().applier_mut().journal_facts(false);
+            // The commit that has a record notes its facts.
+            for _ in 0..8 {
+                handle.run();
+                leader.settle().expect("settled");
+            }
+            let held = |domain: &super::super::Domain<Journaled>| {
+                domain.backing.applier().store().reader().held_revision()
+            };
+            let dir =
+                std::env::temp_dir().join(format!("coordd-images-one-{}", std::process::id()));
+            let images = super::super::LocalCheckpointStore::open(&dir).unwrap();
+            let mut domain = domain(leader, collector()).with_checkpoints(images, 0, None);
+            assert!(held(&domain).is_some(), "three puts of one key, as facts");
+            let api = transport();
+            // From here on it writes rows, and one of those records takes the
+            // image's pointer along.
+            let mut sequence = 3;
+            let mut write = |domain: &mut super::super::Domain<Journaled>| {
+                sequence += 1;
+                let origin = Origin::Connection(7);
+                execute_from(voter(domain), &mut collector(), sequence, origin);
+            };
+            let until = Instant::now() + Duration::from_secs(60);
+            while held(&domain).is_some() || domain.checkpoints() == (0, 0) {
+                assert!(Instant::now() < until, "no image came");
+                let export = domain.housekeeping.as_ref().unwrap().export.as_ref();
+                if export.is_some_and(|e| matches!(e.job, super::super::Job::Pointer(_))) {
+                    write(&mut domain);
+                }
+                handle.run();
+                domain.turn(&api).await.expect("a turn");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for _ in 0..10 {
+                write(&mut domain);
+                handle.run();
+                domain.turn(&api).await.expect("a turn");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(held(&domain), None);
+            assert_eq!(domain.checkpoints(), (1, 0), "images are off");
+            std::fs::remove_dir_all(dir).unwrap();
         }
 
         fn transport() -> coord_transport::Transport {
