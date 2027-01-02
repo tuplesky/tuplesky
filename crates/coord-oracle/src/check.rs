@@ -213,7 +213,7 @@ impl Search<'_> {
     /// Depth-first search for a sequential order. Returns the witness.
     fn run(
         &mut self,
-        model: KvModel,
+        mut model: KvModel,
         done: &mut Vec<bool>,
         order: &mut Vec<OpId>,
     ) -> Option<Vec<OpId>> {
@@ -258,15 +258,19 @@ impl Search<'_> {
             .filter_map(|(_, o)| o.respond)
             .min()
             .unwrap_or(u64::MAX);
-        for i in 0..self.ops.len() {
-            if done[i] {
-                continue;
-            }
+        let may_be_next = |i: &usize| !done[*i] && self.ops[*i].invoke <= horizon;
+        let candidates: Vec<usize> = (0..self.ops.len()).filter(may_be_next).collect();
+        let revision = model.revision();
+        for (n, &i) in candidates.iter().enumerate() {
             let op = &self.ops[i];
-            if op.invoke > horizon {
-                continue;
-            }
-            let mut next = model.clone();
+            // Nothing needs the model after its last candidate. Most steps have
+            // just one, and a copy in each, of everything up to there, would take
+            // gigabytes for a few thousand operations.
+            let mut next = if n + 1 == candidates.len() {
+                std::mem::take(&mut model)
+            } else {
+                model.clone()
+            };
             let produced = next.apply(&op.op, op.retry);
             if let Some(expected) = &op.response
                 && *expected != produced
@@ -281,7 +285,7 @@ impl Search<'_> {
             // order, and the batch cannot have been delivered before the
             // mutation was even invoked: a watch event observed earlier than
             // its mutation's invocation is a speculative delivery.
-            if produced.revision != model.revision()
+            if produced.revision != revision
                 && let Some(observed) = self.watches.get(&produced.revision)
             {
                 let modeled = next.events_at(produced.revision).unwrap_or(&[]);
