@@ -3,21 +3,31 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
-## After alpha.2: a voter reads a shorter journal record that a later release writes
+## After alpha.2: a voter can write a shorter journal record, and every voter reads it
 
-A later release will journal a write without its rows, which a start works out
-again from the command (task-d210, [TIP-0003's phase F7](../tip-0003-f7-design.md)).
-This release reads such records and writes none.
+A voter can journal a write without its rows, which a start works out again from
+the command (task-d210 and task-d211, [TIP-0003's phase F7](../tip-0003-f7-design.md)).
+Every voter of this release reads such records. None writes them unless it is
+told to, with `execution_records = "facts"` in `[journal]`. A later release will
+do it by default.
 
+- **To try it,** set it on one voter and restart that one. It is a voter's own
+  matter, so the others don't have to follow. Its `build` line then has
+  `journal_writes=3`. Local images have to be on.
+- **Setting it back to `"rows"`** works at any restart.
+- **If a voter says that facts "do not give its rows back",** it has found a defect
+  and journals rows from there on. Keep it running until `gc.held` in its metrics
+  is null, and report it. `facts.mismatch_at` in the metrics has the position.
 - **Nothing changes in a voter that has none:** its journal, its disk and what
   compaction deletes are as before. Its `build` line at a start has
   `journal=1..3 journal_writes=1`.
-- **Going back to this release** from that one will work. Going back to an older
-  one will not while the journal has such records.
-- **After going back,** compaction deletes old versions only up to the first such
-  record, until the next local image is published (`checkpoint_after_records` and
-  `checkpoint_after_seconds`). `held` in the metrics' `gc` block has the revision,
-  and is null otherwise. With images turned off (`checkpoint_after_records = 0`)
+- **Going back to an older release** doesn't work while the journal has such
+  records. Set `"rows"` first, restart the voter, and wait until it says
+  `checkpoint represented=… retired=true`: its journal then begins after them.
+- **While a journal has them,** compaction deletes old versions only up to the
+  first such record, until the next local image is published
+  (`checkpoint_after_records` and `checkpoint_after_seconds`). `held` in the
+  metrics' `gc` block has the revision, and is null otherwise. With images turned off (`checkpoint_after_records = 0`)
   the voter publishes one for this, and then none.
 - **A voter that can't work a record out** doesn't start. The error names the
   position and says what is missing. Its journal stays as it was.

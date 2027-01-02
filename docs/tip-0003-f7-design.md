@@ -1,6 +1,6 @@
 # TIP-0003, Phase F7: An Execution's Record Without Its Rows
 
-**Status:** Accepted by the owner on 2027-01-02, as [Section 10](#10-decisions-for-the-owner) recommends. Of its [four steps](#9-steps) two are built: the functions with their proof ([task-d209](archive/tuplesky-alpha-prs-plan.md#task-d209)), and the reader ([task-d210](archive/tuplesky-alpha-prs-plan.md#task-d210)). Nothing but tests writes such a record yet.  
+**Status:** Accepted by the owner on 2027-01-02, as [Section 10](#10-decisions-for-the-owner) recommends. Of its [four steps](#9-steps) three are built: the functions with their proof ([task-d209](archive/tuplesky-alpha-prs-plan.md#task-d209)), the reader ([task-d210](archive/tuplesky-alpha-prs-plan.md#task-d210)), and the writer ([task-d211](archive/tuplesky-alpha-prs-plan.md#task-d211)), which is off by default.  
 **Notes:** [what building it found](tip-0003-f7-notes.md)
 **Issue:** [#502](https://github.com/tuplesky/tuplesky/issues/502)  
 **Builds on:** [TIP-0003](tip-0003-perf2.md), and the design's [journal](design/tuplesky-design.md#s17-3), [start and replay](design/tuplesky-design.md#s17-16) and [state in the journal only](design/tuplesky-design.md#s17-17)
@@ -127,7 +127,7 @@ Two can follow later:
 
 - **Execution is as now.** It plans, makes the rows and hands them to the projection, in memory. Only what goes to the journal is smaller.
 - **Each write is matched with its put by comparing key and value.** So a record can't name the wrong one.
-- **One command in 64 is checked on the spot:** the voter works the rows out from the facts and compares. If they differ, it writes the rows as today and counts it (`facts_mismatch`). A mistake is then seen while the voter runs, not when it has to start.
+- **One command in 64 is checked on the spot:** the voter works the rows out from the facts and compares. If they differ, it writes rows, for this command and for every later one until it is started again. It says so once, and `facts.mismatch_at` in the metrics has the position. A mistake is then seen while the voter runs, not when it has to start. Records before it may have the same one, so the voter should keep running until an image has them, which is when `gc.held` is null.
 
 ### Starting again
 

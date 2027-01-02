@@ -1,9 +1,10 @@
 # TIP-0003 notes: phase F7
 
 An execution's journal record without its rows
-([design](tip-0003-f7-design.md)). Two of its four steps are built:
-[the functions](archive/tuplesky-alpha-prs-plan.md#task-d209) and
-[the reader](archive/tuplesky-alpha-prs-plan.md#task-d210).
+([design](tip-0003-f7-design.md)). Three of its four steps are built:
+[the functions](archive/tuplesky-alpha-prs-plan.md#task-d209),
+[the reader](archive/tuplesky-alpha-prs-plan.md#task-d210) and
+[the writer](archive/tuplesky-alpha-prs-plan.md#task-d211), which is off by default.
 
 ## What the reader showed
 
@@ -35,6 +36,28 @@ nothing waits longer than it did.
 **Execution still makes the rows.** They go to the projection and to memory from the voter's own
 plan, whatever the record has. Only a start works them out, so a mistake in that code can't change
 what a running voter answers.
+
+## What the writer showed
+
+**A mismatch ends the facts, for good.** The design had the voter write rows for the command
+that was found. But what is wrong with one is likely wrong with others, and only one in 64 is
+looked at. So the voter journals rows from there on.
+
+**One check, where a plan lands.** Step 1 had its own in debug builds, where a request's plan is
+made. It didn't see refusals and commands decided as nothing, which are journaled by facts too. The
+voter's check replaced it: it sits where every plan lands, and compares rows and not plans, as
+a start does.
+
+**The versions have to be read before the check knows that it needs them.** They come from the
+snapshot that the plan was made over, which is gone when the plan lands. So a command that is next
+to be checked and has facts reads them in time. One that gets no facts must not, or a load of
+deletes would read them for every command.
+
+**A start has to keep what it made.** It reads the version that a write replaced from its event row.
+The event log keeps six blocks of 64 KB, and the next command's key is mostly in another one. So nearly
+each version cost a block, which is read from a file, hashed and parsed, and a start from facts took 1.5
+times as long as one from rows. But most of those versions had been made by the same start shortly
+before. It now keeps the newest of each key, up to 32 MB, and reads only the others from the log.
 
 ## How the tests are built
 

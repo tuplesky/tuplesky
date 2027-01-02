@@ -3024,6 +3024,28 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** Reading. No release writes such a record, so none of this runs in one until a later release's voter goes back to it.
 
+<a id="task-d211"></a>
+### task-d211: TIP-0003 F7: a voter journals facts if it is configured to
+
+**Prerequisites:** task-d210.  
+**Design:** [F7's design](../tip-0003-f7-design.md), Sections 4, 6 and 8, as its third step. [Notes](../tip-0003-f7-notes.md).
+
+**Why.** What the phase gains can only be measured, and its starts only be tested under faults, with voters that write such records.
+
+**Implement.**
+- **The switch.** `execution_records` in `[journal]`, `rows` (the default) or `facts`. With local images turned off `facts` is refused, since compaction would wait for an image that never comes. The `build` line's `journal_writes` has the format that the configuration leads to.
+- **The check.** Where a plan lands, the facts of one command in 64 are worked out again at once, by the code that a start uses and with the versions that the command replaced. The first that don't give the rows back end the facts until the next start: this command and all later ones are journaled by rows. The voter says so once. In a debug build every command is checked, whatever the journal gets.
+- **What it reports.** `facts` in the metrics: the records, those checked, and the position of a mismatch. The `replayed` line of a start has the number of records that it worked out.
+- **The harness** provisions the setting (`--execution-records`), and the lab can kill voters after a load and time their starts (`--starts`).
+
+**Acceptance:**
+- Voters that journal facts, killed at each kind of write to the journal and the projection, keep every answer at every quorum, under `strict` and `replay`. The same on LazyFS, where what was not synced is lost.
+- Jepsen with kills, pauses and partitions, images taken often and compaction running finds no anomaly.
+- A version without an event row, which no execution leaves, is found by the check and ends the facts. Without the check the test fails (a negative control).
+- The gate's readings are in the notes.
+
+**Review boundary:** Writing, by configuration alone. The default stays `rows`, so a voter that isn't told to writes what it did.
+
 <a id="task-d204"></a>
 ### task-d204: Never forget a link that a connection is entering
 

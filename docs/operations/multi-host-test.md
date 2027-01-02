@@ -114,6 +114,10 @@ What `--hosts` changes, and nothing else does:
   is the default since task-j05's matrix met task-j06's gate;
   `harness.json` records the profile as `journal_profile`, and a
   description written before then, without it, reads as strict.
+* **What the journal has of an execution** (`--execution-records rows|facts`,
+  task-d211) writes `execution_records` into every voter's `[journal]`. Without
+  the flag the harness reads `COORD_HARNESS_EXECUTION_RECORDS`, and without that
+  the voters take the daemon's default.
 * **The checkpoint interval** (`--checkpoint-after-records N`, task-d55)
   writes a `[limits]` section into every voter with
   `checkpoint_after_records = N`: how far the journal runs past the last
