@@ -37,6 +37,8 @@ use crate::history::events::EventAt;
 use crate::kv_index::{KvIndex, Version};
 use crate::sync::{Arc, Mutex, lock};
 
+pub(crate) mod rule;
+
 /// Logical identity of a history row: `(namespace, key)`.
 type HistoryKey = (NamespaceId, Vec<u8>);
 
@@ -280,10 +282,7 @@ pub fn effective_floor<V: OrderedRead>(
     holds: &RetentionHolds,
 ) -> Result<KvRevision, EngineError> {
     let floor = codecs::read_retention_floor(view)?;
-    Ok(match holds.oldest() {
-        Some(held) => floor.min(held),
-        None => floor,
-    })
+    Ok(rule::floor_in_use(floor, holds.oldest()))
 }
 
 /// Compute one bounded GC step from a gated snapshot.
@@ -414,7 +413,7 @@ pub fn plan_gc<V: OrderedRead>(
     let mut next = events_cursor.next();
     let started = next;
     let kept_before =
-        |v: &&Version| (v.revision.get(), v.ordinal) < (started.revision, started.ordinal);
+        |v: &Version| (v.revision.get(), v.ordinal) < (started.revision, started.ordinal);
     let mut superseded: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
     let mut events_done = true;
     let mut revisions = 0usize;
@@ -456,11 +455,14 @@ pub fn plan_gc<V: OrderedRead>(
                 // or below that pass's floor; this row, newer and below the
                 // floor, supersedes it.
                 let record = codecs::decode_event(&row.value)?;
-                let mut owed: Vec<Vec<u8>> = index
-                    .versions_of(record.namespace, &record.key)
+                let versions = index.versions_of(record.namespace, &record.key);
+                let later = versions.iter().skip(1).map(|v| Some(v.revision));
+                let mut owed: Vec<Vec<u8>> = versions
                     .iter()
-                    .take_while(kept_before)
-                    .map(|v| codecs::event_key(v.revision, v.ordinal))
+                    .zip(later.chain([None]))
+                    .take_while(|(v, _)| kept_before(v))
+                    .filter(|(_, later)| rule::superseded(*later, floor))
+                    .map(|(v, _)| codecs::event_key(v.revision, v.ordinal))
                     .filter(|key| !superseded.contains(key))
                     .collect();
                 let bytes = row.key.len() + row.value.len();
@@ -535,7 +537,10 @@ pub enum GcTurn {
 /// The target is the retention floor the published key index shows,
 /// checked each turn, so a `Compact` whose commit is published turns after
 /// it executes is collected once it is: a pass that ran on an earlier
-/// snapshot finished the floor it saw, not this one. At most one batch is
+/// snapshot finished the floor it saw, not this one. While the journal has
+/// facts past the published image, it goes no further than the revision before
+/// them ([`crate::GatedReader::held_revision`]), and goes on once an image has
+/// them. At most one batch is
 /// out at a time ([`crate::Persistence::maintenance_out`]), since
 /// `plan_gc` reads its cursors from the snapshot and a second pass before
 /// the first batch is published would plan the same rows again.
@@ -575,7 +580,7 @@ impl GcDriver {
     }
 
     /// One turn. Almost always two comparisons. Every reader in `coordd`
-    /// takes one snapshot for its whole read, so no hold is needed.
+    /// takes one snapshot for its whole read, so none needs a hold.
     ///
     /// An error leaves the rows and their cursors as they are, and the
     /// caller says it. A busy snapshot is tried again on the next turn.
@@ -591,6 +596,7 @@ impl GcDriver {
         }
         let reader = store.reader();
         let (floor, _) = reader.kv_floors();
+        let floor = rule::floor_in_use(floor, reader.held_revision());
         let asleep = |at: Option<KvRevision>| at.is_some_and(|at| floor <= at);
         if asleep(self.done_at) || asleep(self.failed_at) {
             return Ok(GcTurn::Idle);
@@ -606,9 +612,11 @@ impl GcDriver {
                 other => EngineError::new(ErrorClass::Busy, format!("no durable view: {other:?}")),
             })
             .and_then(|gated| {
-                gated.with_kv_index(|index| {
-                    plan_gc(gated.view(), index, &RetentionHolds::default(), self.budget)
-                })?
+                // Asked after the snapshot is taken, so that it knows the facts
+                // of every record that the snapshot has.
+                let holds = RetentionHolds::default();
+                let _held = reader.held_revision().map(|held| holds.hold(held));
+                gated.with_kv_index(|index| plan_gc(gated.view(), index, &holds, self.budget))?
             });
         let plan = match planned {
             Ok(plan) => plan,

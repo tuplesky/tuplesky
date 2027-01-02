@@ -3,9 +3,12 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
+use coord_journal_api::{JournalRecordV1, RecordBody};
 use coord_store_api::engine::{EngineError, OrderedRead, SnapshotSource};
 use coord_store_api::seq::StoreSeq;
+use coord_types::ids::{KvRevision, LocalJournalSeq};
 
+use crate::compaction::rule::Hold;
 use crate::history::{HistoryImageV1, ImageSegments};
 use crate::intake::{IndexDelta, IntakeIndex};
 use crate::kv_index::KvIndex;
@@ -77,9 +80,42 @@ pub struct Frontier {
     /// the map and makes its next version beside the current one, which
     /// readers go on taking: `recovery` is locked only to put it in place.
     changing: std::sync::Mutex<()>,
+    /// The records of facts that compaction waits for an image of (TIP-0003,
+    /// phase F7).
+    facts: std::sync::Mutex<Hold>,
 }
 
 impl Frontier {
+    /// Hold compaction for those of `records` that have facts and wrote a key,
+    /// until an image has them.
+    pub(crate) fn note_facts<'a>(&self, records: impl IntoIterator<Item = &'a JournalRecordV1>) {
+        let wrote = |record: &JournalRecordV1| match record.body() {
+            RecordBody::ApplicationFacts {
+                revision: Some(revision),
+                ..
+            } if *revision > KvRevision::ZERO => Some((record.seq(), *revision)),
+            _ => None,
+        };
+        let mut wrote = records.into_iter().filter_map(wrote).peekable();
+        if wrote.peek().is_some() {
+            let mut facts = self.facts();
+            for (seq, revision) in wrote {
+                facts.note(seq, revision);
+            }
+        }
+    }
+
+    /// The pointer to an image of everything through `represented` is durable:
+    /// a start reads what follows it, and no record before.
+    pub(crate) fn image_published(&self, represented: LocalJournalSeq) {
+        self.facts().published(represented);
+    }
+
+    fn facts(&self) -> std::sync::MutexGuard<'_, Hold> {
+        let held = self.facts.lock();
+        held.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn set_completed(&self, seq: StoreSeq) {
         self.completed
             .store(seq.journal_seq().get(), Ordering::Release);
@@ -425,6 +461,16 @@ impl<R: SnapshotSource> GatedReader<R> {
     pub fn kv_floors(&self) -> (coord_types::ids::KvRevision, coord_types::ids::KvRevision) {
         let index = self.frontier.kv_index();
         (index.floor(), index.collected())
+    }
+
+    /// The revision that compaction goes no further than, if the journal has
+    /// facts past the published image (TIP-0003, phase F7). Of a snapshot taken
+    /// before this was asked, it knows every record.
+    pub fn held_revision(&self) -> Option<KvRevision> {
+        if cfg!(feature = "negative-control-compact-past-facts") {
+            return None;
+        }
+        self.frontier.facts().held()
     }
 
     /// Pin a snapshot and verify its stamp against the completed frontier,

@@ -987,6 +987,7 @@ dependencies = [
  "postcard",
  "serde",
  "tempfile",
+ "xxhash-rust",
 ]
 
 [[package]]

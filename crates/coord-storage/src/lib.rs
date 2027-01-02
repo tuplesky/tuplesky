@@ -111,6 +111,10 @@
         feature = "negative-control-pointer-before-durable-stamp",
         feature = "negative-control-skip-replay-validation",
         feature = "negative-control-forget-an-images-segments",
+        feature = "negative-control-compact-past-facts",
+        feature = "negative-control-release-facts-at-the-image",
+        feature = "negative-control-take-unchecked-rows",
+        feature = "negative-control-take-a-command-by-its-place",
     )
 ))]
 compile_error!("negative-control features are for tests only; a release build refuses them");

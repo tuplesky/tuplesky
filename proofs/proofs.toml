@@ -163,6 +163,8 @@ measured = [
     { file = "crates/coord-storage/src/facts.rs", unproved = ["puts_of"] },
     { file = "crates/coord-storage/src/facts/proof.rs" },
     { file = "crates/coord-storage/src/facts/trusted.rs" },
+    { file = "crates/coord-storage/src/compaction/rule.rs" },
+    { file = "crates/coord-storage/src/compaction/rule/proof.rs" },
     { file = "crates/coord-storage/src/history/layer.rs" },
     { file = "crates/coord-storage/src/history/layer/proof.rs" },
     { file = "crates/coord-storage/src/history/rows.rs" },
@@ -8658,6 +8660,87 @@ file = "facts.rs"
 old = "            Response {\n                revision,"
 new = "            Response {\n                revision: write.create_revision,"
 fails = ["facts::plan_of"]
+
+[[mutant]]
+name = "hold-at-the-revision"
+what = "compaction may go as far as the revision that a record of facts wrote, and take the version it replaced"
+crate = "coord-storage"
+file = "compaction/rule.rs"
+old = "            before: match KvRevision::new(revision.get().saturating_sub(1)) {"
+new = "            before: match KvRevision::new(revision.get()) {"
+fails = ["compaction::rule::Hold::note"]
+
+[[mutant]]
+name = "hold-out-of-order"
+what = "a record noted again goes after spans of later revisions"
+crate = "coord-storage"
+file = "compaction/rule.rs"
+old = "            && self.spans[self.spans.len() - 1].before.get() > span.before.get()"
+new = "            && self.spans[self.spans.len() - 1].before.get() > span.before.get()\n            && span.records > 1"
+fails = ["compaction::rule::Hold::note"]
+
+[[mutant]]
+name = "hold-from-the-last-of-a-span"
+what = "a span holds from its newest record, not from its first"
+crate = "coord-storage"
+file = "compaction/rule.rs"
+old = "        if last.before.get() < span.before.get() {\n            span.before = last.before;\n        }\n"
+new = ""
+fails = ["compaction::rule::Hold::take_last"]
+
+[[mutant]]
+name = "hold-to-the-first-of-a-span"
+what = "a span ends where its newer records were noted, and not where its last one is"
+crate = "coord-storage"
+file = "compaction/rule.rs"
+old = "        if last.through.get() > span.through.get() {\n            span.through = last.through;\n        }\n"
+new = ""
+fails = ["compaction::rule::Hold::take_last"]
+
+[[mutant]]
+name = "hold-ends-a-record-early"
+what = "an image releases the record after it"
+crate = "coord-storage"
+file = "compaction/rule.rs"
+old = "self.spans[gone].through.get() <= at.get() {"
+new = "self.spans[gone].through.get() <= at.get().saturating_add(1) {"
+fails = ["compaction::rule::Hold::published"]
+
+[[mutant]]
+name = "held-at-the-last-span"
+what = "compaction waits for the newest records of facts, not for the first"
+crate = "coord-storage"
+file = "compaction/rule.rs"
+old = "            Some(self.spans[0].before)"
+new = "            Some(self.spans[self.spans.len() - 1].before)"
+fails = ["compaction::rule::Hold::held"]
+
+[[mutant]]
+name = "floor-past-the-hold"
+what = "compaction uses the replicated floor although it is past the one held"
+crate = "coord-storage"
+file = "compaction/rule.rs"
+old = "        Some(held) if held.get() < floor.get() => held,"
+new = "        Some(held) if held.get() > floor.get() => held,"
+fails = ["compaction::rule::floor_in_use"]
+
+[[mutant]]
+name = "superseded-by-nothing"
+what = "a key's newest version goes, with nothing in its place"
+crate = "coord-storage"
+file = "compaction/rule.rs"
+old = "        Some(next) => next.get() <= floor.get(),\n        None => false,"
+new = "        Some(next) => next.get() <= floor.get(),\n        None => true,"
+fails = ["compaction::rule::superseded"]
+
+[[mutant]]
+name = "superseded-by-a-later-version"
+what = "a version goes although the one in its place is past the floor"
+crate = "coord-storage"
+file = "compaction/rule.rs"
+old = "        Some(next) => next.get() <= floor.get(),\n        None => false,"
+new = "        Some(next) => next.get() > floor.get(),\n        None => false,"
+fails = ["compaction::rule::superseded"]
 
 [[mutant]]
 name = "premise-other-dependencies"

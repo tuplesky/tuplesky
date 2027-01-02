@@ -62,9 +62,10 @@ allow = [
     # webpki-roots (the Mozilla root store data reqwest's selected
     # `rustls-tls-webpki-roots-no-provider` feature bundles; task-35).
     "CDLA-Permissive-2.0",
-    # xxhash-rust (Boost Software License) and varint-rs (Zero-Clause BSD),
-    # reached only through the experimental fjall pin of the test-only
-    # coord-storage-fjall crate (task-s03); both are permissive.
+    # xxhash-rust (Boost Software License), the checksum in coord-storage
+    # (TIP-0003, phase F7), and varint-rs (Zero-Clause BSD), reached only
+    # through the experimental fjall pin of the test-only coord-storage-fjall
+    # crate (task-s03); both are permissive.
     "BSL-1.0",
     "0BSD",
 ]

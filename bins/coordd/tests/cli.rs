@@ -6499,7 +6499,7 @@ fn a_node_refuses_a_store_that_activated_something_this_build_cannot_do() {
     // before a rollback sees which nodes read what a successor writes,
     // and which already write it (10.7, step 1a).
     assert!(
-        report.contains("journal=1..2 journal_writes=1 "),
+        report.contains("journal=1..3 journal_writes=1 "),
         "the build line did not give the journal's read window and written version:\n{report}"
     );
 

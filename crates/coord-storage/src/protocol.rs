@@ -276,7 +276,7 @@ impl FrameLogs {
     }
 
     /// The commands after `position` that one row has.
-    fn entries<V: OrderedRead>(
+    pub(crate) fn entries<V: OrderedRead>(
         &self,
         view: &V,
         position: ExecutionPosition,

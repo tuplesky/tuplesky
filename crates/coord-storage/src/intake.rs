@@ -994,6 +994,17 @@ impl<'a> Assigner<'a> {
         Ok(value.map(|value| (order, value)))
     }
 
+    /// The bytes of `command`'s pending payload, if one is there, for a record
+    /// of facts about to be read (TIP-0003, phase F7).
+    pub(crate) fn pending_payload(
+        &self,
+        command: &CommandId,
+        mut read: impl FnMut(CollectionId, &[u8]) -> Result<Option<Vec<u8>>, EngineError>,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let pending = self.pending_of(command, &mut read)?;
+        Ok(pending.map(|(_, payload)| payload))
+    }
+
     /// Whether `command`'s latest dependency row here holds the nothing
     /// marker (task-d121), read at the state the record's earlier updates
     /// have left. The latest epoch's row is the record, as at the bound.

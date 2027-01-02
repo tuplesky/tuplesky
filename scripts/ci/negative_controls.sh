@@ -58,6 +58,16 @@ CASES=(
   # names (task-d117, step 4): one written again is removed under it, and
   # a crash before the next image has nothing to boot from.
   "forget-an-images-segments|coord-checkpoint|history_segments|a_segment_written_again_stays_until_no_image_names_it|the image still names the first one"
+  # Compaction does not wait for the facts past the published image (TIP-0003,
+  # phase F7), or waits only until an image has them and not until a start
+  # would read that image: a version that one of them replaced is gone.
+  "compact-past-facts|coord-storage|facts|a_start_works_out_what_a_voter_had|a version that it replaced is not there"
+  "release-facts-at-the-image|coord-storage|facts|compaction_waits_for_the_pointer_and_not_for_the_image|a crash now starts from the image before, and needs every version"
+  # The rows worked out from a record of facts are not compared with those
+  # that the voter wrote.
+  "take-unchecked-rows|coord-storage|facts|a_start_stops_at_facts_that_do_not_make_the_rows_written|a bit of the checksum: the start takes a record that it can't read"
+  # A command is taken from its place in the log without comparing its id.
+  "take-a-command-by-its-place|coord-storage|facts|a_command_that_another_ballot_put_at_a_place_is_the_one_read|the start reads the command that was decided"
 )
 
 wanted=("$@")

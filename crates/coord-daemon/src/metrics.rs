@@ -1181,6 +1181,12 @@ pub struct Gc {
     /// until a pass has found that this boot.
     #[serde(default)]
     pub done: u64,
+    /// The revision that collection goes no further than for now, if the
+    /// journal has records of facts past the published image (TIP-0003,
+    /// phase F7): a start works their rows out of the versions they
+    /// replaced. The next image that is published moves it.
+    #[serde(default)]
+    pub held: Option<u64>,
 }
 
 /// Why the domain loop lowered what its events left queued (task-d73),
