@@ -3000,6 +3000,30 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** `facts.rs` with its proof, and the call in debug builds. Nothing is written, read or held back: the record, the start and compaction's rule are the next step.
 
+<a id="task-d210"></a>
+### task-d210: TIP-0003 F7: a voter reads records of facts, and compaction waits for them
+
+**Prerequisites:** task-d209, task-d114.  
+**Design:** [F7's design](../tip-0003-f7-design.md), Sections 4 to 6 and 8, as its second step. [Notes](../tip-0003-f7-notes.md).
+
+**Why.** One release has to read a new record before another writes it, or a voter that goes back by one release can't start.
+
+**Implement.**
+- **The record.** `ApplicationFacts`, format 3 of the journal's record: what an application's record has beside its rows, the command's id, and facts as bytes. A record of another kind keeps its format.
+- **The start.** Both stretches, from the image to the projection and from there to the journal's end, make the rows of such a record from its command in the log or among the payloads, and from the versions that it replaced. A missing input or another checksum stops the start, names the position and removes nothing.
+- **A candidate's cut** takes from facts only that the command executed, and refuses a read of what it left out.
+- **Compaction** goes no further than the revision before the first record of facts past the published image, and its driver sleeps there. The published pointer moves the hold, and not the image. A start sets it from the records that it read. With images turned off, a voter that has such records publishes one image. `gc.held` in the metrics has the held revision.
+- **The writer for tests.** An applier can journal facts. No configuration asks it to.
+
+**Acceptance:**
+- Verus proves that compaction keeps each version that a waiting record replaced, and nine broken variants of the rule are rejected.
+- A random run journaled once with rows and once with facts leaves the same state after every start, under `strict` and `replay`, with images, compaction and both kinds of ballot in it.
+- After a crash at any operation of the journal or the projection, both of them the real ones, a voter starts in the state of one of its steps.
+- Four negative controls fail as they should: compaction past the facts, a hold that ends with the image and not its pointer, a checksum that is not compared, and a command taken by its place alone.
+- A journal with facts, frozen as a file, opens.
+
+**Review boundary:** Reading. No release writes such a record, so none of this runs in one until a later release's voter goes back to it.
+
 <a id="task-d204"></a>
 ### task-d204: Never forget a link that a connection is entering
 

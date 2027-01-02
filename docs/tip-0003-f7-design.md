@@ -1,6 +1,7 @@
 # TIP-0003, Phase F7: An Execution's Record Without Its Rows
 
-**Status:** Accepted by the owner on 2027-01-02, as [Section 10](#10-decisions-for-the-owner) recommends. Of its [four steps](#9-steps) the first is built: the functions and their proof, with no caller ([task-d209](archive/tuplesky-alpha-prs-plan.md#task-d209)).  
+**Status:** Accepted by the owner on 2027-01-02, as [Section 10](#10-decisions-for-the-owner) recommends. Of its [four steps](#9-steps) two are built: the functions with their proof ([task-d209](archive/tuplesky-alpha-prs-plan.md#task-d209)), and the reader ([task-d210](archive/tuplesky-alpha-prs-plan.md#task-d210)). Nothing but tests writes such a record yet.  
+**Notes:** [what building it found](tip-0003-f7-notes.md)
 **Issue:** [#502](https://github.com/tuplesky/tuplesky/issues/502)  
 **Builds on:** [TIP-0003](tip-0003-perf2.md), and the design's [journal](design/tuplesky-design.md#s17-3), [start and replay](design/tuplesky-design.md#s17-16) and [state in the journal only](design/tuplesky-design.md#s17-17)
 
@@ -93,6 +94,8 @@ A new kind of journal record, `ApplicationFacts`, beside `ApplicationOutcome`:
 
 It has no key and no value. Those are in the command, as the client's retry key is.
 
+**To the journal the facts are a string of bytes,** of up to 8 KB. It knows only which command they are of. Storage writes and reads them.
+
 **From facts to rows** goes in two steps:
 1. `plan_of(facts, command, replaced versions)` gives the plan that execution had made, exactly.
 2. `plan_to_batch` makes the rows from the plan. It is the code that makes them today.
@@ -148,13 +151,12 @@ sequenceDiagram
 
 - **The command, as far as the record asks for it.** With writes, all of it. With none, only the client's retry key, from the payload's envelope, so a request that was refused as invalid isn't decoded. A refusal kept under no retry key needs nothing, and neither does a command decided as nothing, which has no payload.
 - **Where it is:** in the log's row at the position, if a frame ballot decided it, and otherwise among the payloads not yet executed. The record's command id says which is right: a voter that left a log can have another command at that place. A row holds a whole frame, so the start keeps the last row that it decoded.
-- **The version that each write replaces.** It is an event row, and the key index says which. So this is one read by key, of that revision and not of the key's latest. An entry never changes after it is written, so the row has it exactly as it was.
-- **The key index, from `C` on.** Today a start builds it once it has reached `M`, and the first stretch doesn't tell it of any write. Here it is built from the image before the first record, and both stretches keep it.
+- **The version that each write replaces.** It is an event row, and the facts name its revision. So the start reads the few rows of that revision and takes the one of this key. No index is needed, and the first stretch has none. An entry never changes after it is written, so the row has it exactly as it was.
 - **Each record sees all those before it,** also the ones read in the same batch and not yet committed: the log's row is often only a few records back.
 
 **A wrong checksum, or a missing input, stops the start** before the voter serves or votes, and names the position. Nothing is removed, and the journal stays as it is. The projection may have moved on through the records before it, which were right. It is handled as a damaged journal is.
 
-**A candidate's cut of its own journal needs none of it.** An election takes the cut ([design 4.8](design/tuplesky-design.md#s4-8)) to read the protocol's rows, and no one reads keys, events or results from it. So from facts it takes only what those rows need: that this command executed at this position, with this revision and digest, which are all in the record. It looks up nothing and makes no other row, which is less than it does today. The cut refuses a read of what it left out.
+**A candidate's cut of its own journal needs none of it.** An election takes the cut ([design 4.8](design/tuplesky-design.md#s4-8)) to read the protocol's rows, and no one reads keys, events or results from it. So from facts it takes only what those rows need: that this command executed at this position, with this revision and digest, which are all in the record. It looks up nothing and makes no other row, but the one with the domain's KV revision, which is less than it does today. The cut refuses a read of what it left out.
 
 ### Compaction waits for the image
 
@@ -197,6 +199,7 @@ A start that reads facts must reach the state that it would have reached from ro
 
 - **Format 3 of the journal's record.** Releases write 1 now, and read 2 ([formats](../crates/coord-types/src/formats.rs)).
 - **One release reads it before another writes it,** as for every format. A voter can then go back by one release.
+- **Only a record of facts has format 3.** The others stay at 1 and 2. So a journal with no such record opens in an older release, and after a return to `rows` it does again once an image is past the last of them.
 - **It is each voter's own matter.** A record never leaves the voter, so voters with and without facts work together, and no feature has to be activated.
 - **A switch:** `[journal] execution_records`, `rows` or `facts`. The release that reads has `rows` as its default, so there compaction waits for nothing. The next one has `facts`, except in a voter without local images ([Section 4](#compaction-waits-for-the-image)). Going back to `rows` works at any time: old records stay readable.
 
@@ -220,7 +223,6 @@ I expect the two to be close, but have not measured it. The boot line has the ti
 - a write matched with the wrong put, or the wrong replaced version;
 - facts for a command with a lease;
 - the command taken by position alone, without comparing its id;
-- the key index built at `M` in place of `C`;
 - the hold moved when an image is taken, before its pointer is durable;
 - a checksum that is not compared.
 

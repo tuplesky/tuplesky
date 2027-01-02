@@ -3,6 +3,25 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: a voter reads a shorter journal record that a later release writes
+
+A later release will journal a write without its rows, which a start works out
+again from the command (task-d210, [TIP-0003's phase F7](../tip-0003-f7-design.md)).
+This release reads such records and writes none.
+
+- **Nothing changes in a voter that has none:** its journal, its disk and what
+  compaction deletes are as before. Its `build` line at a start has
+  `journal=1..3 journal_writes=1`.
+- **Going back to this release** from that one will work. Going back to an older
+  one will not while the journal has such records.
+- **After going back,** compaction deletes old versions only up to the first such
+  record, until the next local image is published (`checkpoint_after_records` and
+  `checkpoint_after_seconds`). `held` in the metrics' `gc` block has the revision,
+  and is null otherwise. With images turned off (`checkpoint_after_records = 0`)
+  the voter publishes one for this, and then none.
+- **A voter that can't work a record out** doesn't start. The error names the
+  position and says what is missing. Its journal stays as it was.
+
 ## After alpha.2: releases ship programs and a container image
 
 alpha.1 and alpha.2 shipped sources alone. From the next release on there are
