@@ -419,11 +419,18 @@ impl Limits {
     /// [`WINDOW_FLOOR`] through losses.
     pub fn node() -> Self {
         Limits {
-            idle_timeout: Duration::from_secs(5),
-            keep_alive: Duration::from_secs(1),
             window_floor: WINDOW_FLOOR,
-            ..Limits::default()
+            ..Limits::default().with_idle_timeout(Duration::from_secs(5))
         }
+    }
+
+    /// The same limits with this idle timeout, and with a keep-alive of a
+    /// fifth of it, which four losses in a row do not close.
+    #[must_use]
+    pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self.keep_alive = Duration::from_nanos((timeout.as_nanos() / 5) as u64);
+        self
     }
 }
 

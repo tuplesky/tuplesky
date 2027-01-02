@@ -308,6 +308,68 @@ pub struct RuntimeConfig {
     pub worker_threads: Option<usize>,
 }
 
+/// How soon this node takes a silent link to be dead, and how soon after
+/// that it stands for election (task-d208; design Sections 5.5 and 11.4).
+///
+/// A leader that is lost with its machine or its region closes nothing, so
+/// the domain serves no writes for the link timeout, the patience and the
+/// election itself. The defaults suit any network. Shorter ones have the
+/// domain serve again sooner, and cost an election without need each time
+/// the network, or the leader's process, stalls for as long.
+///
+/// Local settings: no replicated result depends on them, and voters of one
+/// domain may differ while they are changed one by one. A link ends at the
+/// shorter timeout of its two ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElectionConfig {
+    /// How long, in milliseconds, a link may bring nothing before it is
+    /// closed, on both planes: between [`MIN_LINK_TIMEOUT_MILLIS`] and
+    /// [`MAX_LINK_TIMEOUT_MILLIS`]. An idle link is kept up at a fifth of
+    /// it, so four losses in a row don't close it.
+    #[serde(default = "default_link_timeout_millis")]
+    pub link_timeout_millis: u64,
+    /// How long, in milliseconds, a voter without a leader waits before it
+    /// stands for election, give or take a quarter: between
+    /// [`MIN_PATIENCE_MILLIS`] and [`MAX_PATIENCE_MILLIS`]. Voters that lose
+    /// the same leader differ by at most half of it, so below about twice
+    /// the longest round trip between them they tend to stand against each
+    /// other.
+    #[serde(default = "default_patience_millis")]
+    pub patience_millis: u64,
+}
+
+/// The link timeout a configuration that names none gets (task-d82).
+pub const DEFAULT_LINK_TIMEOUT_MILLIS: u64 = 5_000;
+/// The smallest link timeout a configuration may name. QUIC itself waits
+/// three probe timeouts at least, about 0.6 s at a round trip of 150 ms.
+pub const MIN_LINK_TIMEOUT_MILLIS: u64 = 1_000;
+/// The largest, the transport's own default.
+pub const MAX_LINK_TIMEOUT_MILLIS: u64 = 30_000;
+/// The patience a configuration that names none gets (task-d01).
+pub const DEFAULT_PATIENCE_MILLIS: u64 = 1_000;
+/// The smallest patience a configuration may name.
+pub const MIN_PATIENCE_MILLIS: u64 = 100;
+/// The largest: the longest wait between two campaigns of a voter.
+pub const MAX_PATIENCE_MILLIS: u64 = 16_000;
+
+const fn default_link_timeout_millis() -> u64 {
+    DEFAULT_LINK_TIMEOUT_MILLIS
+}
+
+const fn default_patience_millis() -> u64 {
+    DEFAULT_PATIENCE_MILLIS
+}
+
+impl Default for ElectionConfig {
+    fn default() -> Self {
+        ElectionConfig {
+            link_timeout_millis: default_link_timeout_millis(),
+            patience_millis: default_patience_millis(),
+        }
+    }
+}
+
 /// How this node's frontend serves a current read (task-d50; design
 /// Section 6.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -961,6 +1023,9 @@ pub struct Config {
     /// default.
     #[serde(default)]
     pub runtime: RuntimeConfig,
+    /// How soon a lost leader is noticed and replaced (task-d208).
+    #[serde(default)]
+    pub election: ElectionConfig,
     /// Local capability.
     pub capability: Capability,
     /// Whether application 0-RTT is disabled (must be true).
@@ -1274,6 +1339,24 @@ impl Config {
                 min: MIN_POLICY_STALENESS_MILLIS,
                 max: MAX_POLICY_STALENESS_MILLIS,
             });
+        }
+        for (field, value, min, max) in [
+            (
+                "election.link_timeout_millis",
+                self.election.link_timeout_millis,
+                MIN_LINK_TIMEOUT_MILLIS,
+                MAX_LINK_TIMEOUT_MILLIS,
+            ),
+            (
+                "election.patience_millis",
+                self.election.patience_millis,
+                MIN_PATIENCE_MILLIS,
+                MAX_PATIENCE_MILLIS,
+            ),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(ConfigError::OutOfRange { field, min, max });
+            }
         }
         // Durable state is opened under the name this build implements or
         // it is not opened at all. A name this build does not serve is a
