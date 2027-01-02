@@ -21,10 +21,10 @@ use coord_consensus::frames::wire::LogEntry;
 use coord_journal_api::record::RecordDraft;
 use coord_journal_api::stream::ShardId;
 use coord_journal_api::{JournalRecordV1, RecordBody};
-use coord_storage::ViewBudget;
 use coord_storage::compaction::GcTurn;
 use coord_storage::journaled::{DurableCadence, JournaledError, JournaledStore};
 use coord_storage::protocol::read_protocol;
+use coord_storage::{ViewBudget, codecs};
 use coord_store_api::engine::{ErrorClass, OrderedRead};
 use coord_store_api::registry::Collection;
 use coord_store_testkit::journal::ModelJournal;
@@ -34,7 +34,7 @@ use coord_types::identity::Digest32;
 use coord_types::ids::*;
 use coord_types::logical_v1::*;
 
-use commands::{Command, Commands, DOMAIN, rev};
+use commands::{Command, Commands, DOMAIN, NS, rev};
 use state::{State, assert_same};
 use voter::{Voter, open};
 
@@ -386,6 +386,48 @@ fn a_start_stops_at_facts_that_do_not_make_the_rows_written() {
         let stream = last.origin().stream;
         assert_eq!(journal.records(stream), changed, "{name}");
     }
+}
+
+/// A voter works rows out of its facts again while it runs: each command's here,
+/// and one in 64 in a release. The first that come out otherwise end the facts,
+/// so that command has rows in the journal, and so do those after it.
+#[test]
+#[cfg(debug_assertions)]
+fn a_voter_ends_facts_that_do_not_give_the_rows_back() {
+    let mut commands = Commands::new(1);
+    let mut voter = Voter::new(true, None);
+    let first = a_put(&mut commands, b"a");
+    voter.run(&[first]);
+    // A version that has no event row, which no execution leaves.
+    let entry = coord_state::KvEntry {
+        value: b"by hand".to_vec(),
+        create_revision: rev(1),
+        mod_revision: rev(1),
+        version: 1,
+        lease: None,
+        lease_generation: None,
+    };
+    voter.protocol(vec![coord_core::StoreUpdate {
+        collection: Collection::KvCurrentV1.id(),
+        key: codecs::current_key(&NS, b"k"),
+        value: Some(codecs::encode_current(&entry).unwrap()),
+    }]);
+    for _ in 0..3 {
+        let next = a_put(&mut commands, b"k");
+        voter.run(&[next]);
+    }
+    let journaled = voter.domain().facts_journaled();
+    let at = journaled.mismatch_at.map(|at| at.get());
+    assert_eq!(
+        at,
+        Some(3),
+        "the check finds the version without an event row"
+    );
+    assert_eq!((journaled.records, journaled.checked), (1, 2));
+    let records = voter.records();
+    assert_eq!(records.iter().filter(|r| has_facts(r)).count(), 1);
+    let started = start_from(&records).unwrap_or_else(|e| panic!("{:?}", e.0));
+    assert_same(&State::of(&started), &State::of(voter.store()), "a start");
 }
 
 /// A start keeps the last row that it read of the log. A later ballot can have

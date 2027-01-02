@@ -1046,6 +1046,8 @@ pub struct Domain<P: Persistence> {
     durable_projection: Option<DurableTurns>,
     /// The GC driver (task-d114, design Section 17.5.1).
     gc: coord_storage::compaction::GcDriver,
+    /// Whether it was said that facts did not give a command's rows back.
+    facts_said: bool,
     /// The other voters, where this process votes. `None` for a process
     /// that does not, and for a domain with nobody else in it.
     plane: Option<PeerPlane>,
@@ -2235,6 +2237,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             history: HistoryWriter::default(),
             durable_projection: None,
             gc: coord_storage::compaction::GcDriver::default(),
+            facts_said: false,
             plane: None,
             api_traffic: None,
             links: CollectorLinks::new(Vec::new()),
@@ -2496,6 +2499,14 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     collected: collected.get(),
                     done: self.gc.done_at().map_or(0, |done| done.get()),
                     held: reader.held_revision().map(|held| held.get()),
+                }
+            },
+            facts: {
+                let facts = voter.node().applier().facts_journaled();
+                coord_daemon::metrics::Facts {
+                    records: facts.records,
+                    checked: facts.checked,
+                    mismatch_at: facts.mismatch_at.map(|at| at.get()),
                 }
             },
             table: voter.node().machine().table_waits().map_or(
@@ -4850,6 +4861,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             store.request_durable_projection();
         }
         self.collect();
+        self.say_of_facts();
         self.keep_history();
         let Some(mut housekeeping) = self.housekeeping.take() else {
             return;
@@ -4866,6 +4878,24 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     fn collect(&mut self) {
         if let Err(e) = self.gc.turn(self.backing.applier_mut().store_mut()) {
             eprintln!("the GC pass failed: {e}");
+        }
+    }
+
+    /// Say once that the facts of a command did not give its rows back. Records
+    /// of the commands before it may have the same mistake, which a start
+    /// would stop at, until an image has them (TIP-0003, phase F7).
+    fn say_of_facts(&mut self) {
+        let wrong = self.backing.applier().facts_journaled().mismatch_at;
+        if let Some(at) = wrong
+            && !self.facts_said
+        {
+            self.facts_said = true;
+            eprintln!(
+                "the facts of the command at position {} do not give its rows back: this node \
+                 journals rows from here on; keep it running until `gc.held` in its metrics is \
+                 null, and report this",
+                at.get()
+            );
         }
     }
 

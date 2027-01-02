@@ -10373,6 +10373,9 @@ async fn a_start_refused_over_another_journal_takes_no_segment() {
 ///   retries: each retry must be answered as the first answer was, and
 ///   the reads must find each put at its revision.
 ///
+/// Each voter journals its executions as `records` says (TIP-0003, phase F7). By
+/// facts, its starts work some out again, and it compared each as it executed.
+///
 /// None of this compares rows with a reference replay. A kill keeps what
 /// the process wrote and did not sync, since the kernel holds it. Given
 /// `lazyfs`, each voter's directory is its own LazyFS mount, and what the
@@ -10382,8 +10385,19 @@ async fn a_start_refused_over_another_journal_takes_no_segment() {
 async fn voters_killed_mid_write_keep_every_answer(
     name: &str,
     profile: &str,
+    records: &str,
     lazyfs: Option<&LazyFs>,
 ) {
+    let written = if records == "facts" { 3 } else { 1 };
+    let writes = format!(" journal_writes={written} ");
+    let mut started_from_facts = 0;
+    let mut ended = |node: &Running| {
+        let said = node.said();
+        assert!(!said.contains("do not give its rows back"), "{said}");
+        let report = node.out.lock().expect("not poisoned");
+        assert!(report.contains(&writes), "{report}");
+        started_from_facts += replayed_facts(&report);
+    };
     let dir = match lazyfs {
         Some(lazyfs) => lazyfs.emptied(),
         None => workspace(name),
@@ -10398,7 +10412,7 @@ async fn voters_killed_mid_write_keep_every_answer(
         let text = std::fs::read_to_string(config).expect("read");
         let text = text.replace(
             "[journal]\nroot",
-            &format!("[journal]\nprofile = \"{profile}\"\nroot"),
+            &format!("[journal]\nprofile = \"{profile}\"\nexecution_records = \"{records}\"\nroot"),
         );
         assert!(text.contains(profile), "{text}");
         std::fs::write(config, text).expect("write");
@@ -10501,7 +10515,7 @@ async fn voters_killed_mid_write_keep_every_answer(
         eprintln!("round {round}: voter {} killed before {point}", victim + 1);
 
         // The victim, restarted under the kill point.
-        drop(running[victim].take());
+        ended(&running[victim].take().expect("running"));
         let mut armed = start_may_end(&cluster.configs[victim], &[("COORDD_TEST_KILL_AT", &point)]);
         if !running[via]
             .as_ref()
@@ -10610,6 +10624,7 @@ async fn voters_killed_mid_write_keep_every_answer(
                 confirmed.insert(site);
             }
         }
+        ended(&armed);
         drop(armed);
         // The power-loss variant: what the victim wrote and did not sync
         // is gone, as at a power cut, before it starts again.
@@ -10661,7 +10676,7 @@ async fn voters_killed_mid_write_keep_every_answer(
     // Every quorum holds every answer. Each pair starts from its own copy
     // of the stopped cluster: a pair that ran first could otherwise repair
     // a voter that a later pair relies on.
-    drop(running);
+    running.into_iter().flatten().for_each(|node| ended(&node));
     if let Some(lazyfs) = lazyfs {
         // The stopped cluster is a cluster that lost power: no voter keeps
         // what it did not sync.
@@ -10758,7 +10773,10 @@ async fn voters_killed_mid_write_keep_every_answer(
                 String::from_utf8_lossy(key)
             );
         }
+        pair.iter().for_each(&mut ended);
     }
+    eprintln!("{started_from_facts} records of facts at the starts");
+    assert_eq!(started_from_facts > 0, records == "facts");
 
     // The oracle's search recurses over the history: a debug build's
     // default thread stack is too small for a few hundred operations.
@@ -10776,16 +10794,41 @@ async fn voters_killed_mid_write_keep_every_answer(
     );
 }
 
+/// How many records had facts at the start that `report` is of.
+#[cfg(debug_assertions)]
+fn replayed_facts(report: &str) -> u64 {
+    let line = report.lines().find(|line| line.starts_with("replayed "));
+    let facts = line.and_then(|line| line.split_once(" facts="));
+    // One that was killed as it started didn't say yet.
+    facts.map_or(0, |(_, facts)| facts.trim().parse().expect("a count"))
+}
+
 #[cfg(debug_assertions)] // The kill points are compiled out of a release build.
 #[tokio::test(flavor = "multi_thread")]
 async fn voters_killed_mid_write_keep_every_answer_under_strict() {
-    voters_killed_mid_write_keep_every_answer("kill-strict", "journaled-strict-v1", None).await;
+    let (name, profile) = ("kill-rows-strict", "journaled-strict-v1");
+    voters_killed_mid_write_keep_every_answer(name, profile, "rows", None).await;
 }
 
 #[cfg(debug_assertions)] // The kill points are compiled out of a release build.
 #[tokio::test(flavor = "multi_thread")]
 async fn voters_killed_mid_write_keep_every_answer_under_replay() {
-    voters_killed_mid_write_keep_every_answer("kill-replay", "journaled-replay-v1", None).await;
+    let (name, profile) = ("kill-rows-replay", "journaled-replay-v1");
+    voters_killed_mid_write_keep_every_answer(name, profile, "rows", None).await;
+}
+
+#[cfg(debug_assertions)] // The kill points are compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn voters_killed_mid_write_keep_every_answer_by_facts_under_strict() {
+    let (name, profile) = ("kill-facts-strict", "journaled-strict-v1");
+    voters_killed_mid_write_keep_every_answer(name, profile, "facts", None).await;
+}
+
+#[cfg(debug_assertions)] // The kill points are compiled out of a release build.
+#[tokio::test(flavor = "multi_thread")]
+async fn voters_killed_mid_write_keep_every_answer_by_facts_under_replay() {
+    let (name, profile) = ("kill-facts-replay", "journaled-replay-v1");
+    voters_killed_mid_write_keep_every_answer(name, profile, "facts", None).await;
 }
 
 /// The power-loss variant (task-j05 step 6): the same rounds with each
@@ -10800,6 +10843,7 @@ async fn voters_killed_mid_write_on_lazyfs_keep_every_answer_under_strict() {
     voters_killed_mid_write_keep_every_answer(
         "kill-lazyfs-strict",
         "journaled-strict-v1",
+        "rows",
         Some(&lazyfs),
     )
     .await;
@@ -10815,6 +10859,39 @@ async fn voters_killed_mid_write_on_lazyfs_keep_every_answer_under_replay() {
     voters_killed_mid_write_keep_every_answer(
         "kill-lazyfs-replay",
         "journaled-replay-v1",
+        "rows",
+        Some(&lazyfs),
+    )
+    .await;
+}
+
+/// [`voters_killed_mid_write_on_lazyfs_keep_every_answer_under_strict`], with
+/// facts in the journals.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs three LazyFS mounts (scripts/ci/lazyfs_kill.sh, COORDD_TEST_LAZYFS)"]
+async fn voters_killed_mid_write_on_lazyfs_keep_every_answer_by_facts_under_strict() {
+    let lazyfs = LazyFs::from_env();
+    voters_killed_mid_write_keep_every_answer(
+        "kill-lazyfs-facts-strict",
+        "journaled-strict-v1",
+        "facts",
+        Some(&lazyfs),
+    )
+    .await;
+}
+
+/// [`voters_killed_mid_write_on_lazyfs_keep_every_answer_under_replay`], with
+/// facts in the journals.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs three LazyFS mounts (scripts/ci/lazyfs_kill.sh, COORDD_TEST_LAZYFS)"]
+async fn voters_killed_mid_write_on_lazyfs_keep_every_answer_by_facts_under_replay() {
+    let lazyfs = LazyFs::from_env();
+    voters_killed_mid_write_keep_every_answer(
+        "kill-lazyfs-facts-replay",
+        "journaled-replay-v1",
+        "facts",
         Some(&lazyfs),
     )
     .await;

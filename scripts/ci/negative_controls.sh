@@ -66,6 +66,8 @@ CASES=(
   # The rows worked out from a record of facts are not compared with those
   # that the voter wrote.
   "take-unchecked-rows|coord-storage|facts|a_start_stops_at_facts_that_do_not_make_the_rows_written|a bit of the checksum: the start takes a record that it can't read"
+  # A running voter takes facts that do not give a command's rows back.
+  "journal-unchecked-facts|coord-storage|facts|a_voter_ends_facts_that_do_not_give_the_rows_back|the check finds the version without an event row"
   # A command is taken from its place in the log without comparing its id.
   "take-a-command-by-its-place|coord-storage|facts|a_command_that_another_ballot_put_at_a_place_is_the_one_read|the start reads the command that was decided"
 )

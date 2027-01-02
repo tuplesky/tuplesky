@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
-use coord_harness::domain::{Address, JournalPlan, JournalProfile, Plan, Provisioned};
+use coord_harness::domain::{
+    Address, ExecutionRecords, JournalPlan, JournalProfile, Plan, Provisioned,
+};
 
 #[derive(Parser)]
 #[command(
@@ -94,6 +96,11 @@ struct Provisioning {
     /// `COORD_HARNESS_PROJECTION_COMMIT_MS`).
     #[arg(long)]
     projection_commit_ms: Option<u64>,
+    /// What each voter's journal has of an execution, `rows` or `facts`, where
+    /// not the daemon's default (TIP-0003, phase F7;
+    /// `COORD_HARNESS_EXECUTION_RECORDS`).
+    #[arg(long)]
+    execution_records: Option<ExecutionRecords>,
     /// Journal records each voter holds past its last local checkpoint
     /// before it publishes the next, where not the daemon's 4096; zero
     /// never publishes (`COORD_HARNESS_CHECKPOINT_AFTER_RECORDS`).
@@ -182,6 +189,10 @@ impl Provisioning {
             projection_commit_ms: match self.projection_commit_ms {
                 Some(n) => Some(n),
                 None => from_env("COORD_HARNESS_PROJECTION_COMMIT_MS")?,
+            },
+            execution_records: match self.execution_records {
+                Some(records) => Some(records),
+                None => from_env("COORD_HARNESS_EXECUTION_RECORDS")?,
             },
         })
     }

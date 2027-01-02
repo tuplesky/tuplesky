@@ -8,11 +8,11 @@ use std::ops::Bound;
 use coord_consensus::frames::wire::LogEntry;
 use coord_consensus::rows::{PayloadRecordV1, decode_payload};
 use coord_core::effect::{ApplyBase, StoreUpdate};
-use coord_journal_api::RecordBody;
+use coord_journal_api::{JournalRecordV1, RecordBody};
 use coord_state::{ApplyPlan, KvEntry, Response};
 use coord_store_api::engine::{Direction, EngineError, ErrorClass, OrderedRead, ScanRequest};
 use coord_store_api::registry::Collection;
-use coord_types::identity::{CommandId, Digest32};
+use coord_types::identity::{CommandId, Digest32, RetryKey};
 use coord_types::ids::{ExecutionPosition, KvRevision, NamespaceId};
 use coord_types::logical_v1::LogicalRequest;
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,19 @@ struct Recorded<F> {
     checksum: [u8; 8],
 }
 
+/// The facts of `plan`, if a record takes them: few writes and a short
+/// response.
+pub(crate) fn taken<'a>(plan: &'a ApplyPlan, puts: &[Put<'_>]) -> Option<Facts<&'a Response>> {
+    let facts = facts_of(plan, puts)?;
+    let short = match facts.answer {
+        Answer::Given(response) => {
+            postcard::experimental::serialized_size(response).ok()? <= MAX_RESPONSE
+        }
+        _ => true,
+    };
+    (facts.writes.len() <= MAX_WRITES && short).then_some(facts)
+}
+
 /// What a record is to say of `plan`, whose rows are `rows`, in place of them.
 /// `puts` are those of `command`, and `binding` is what its result is kept
 /// under. `None` if the record has to have the rows.
@@ -62,22 +75,80 @@ pub(crate) fn of(
     binding: Option<&RetryBinding>,
     rows: &[StoreUpdate],
 ) -> Option<JournalFacts> {
-    let facts = facts_of(plan, puts)?;
-    if facts.writes.len() > MAX_WRITES {
-        return None;
-    }
-    if let Answer::Given(response) = facts.answer
-        && postcard::experimental::serialized_size(response).ok()? > MAX_RESPONSE
-    {
-        return None;
-    }
     let recorded = Recorded {
         kept: binding.map(|binding| binding.retires),
-        facts,
+        facts: taken(plan, puts)?,
         checksum: checksum(rows),
     };
     let facts = postcard::to_allocvec(&recorded).ok()?;
     Some(JournalFacts { command, facts })
+}
+
+/// What a command's facts take from its request and its store.
+#[derive(Default)]
+pub(crate) struct Source<'a> {
+    pub(crate) puts: Vec<Put<'a>>,
+    /// The versions that its writes replace ([`replaced`]), if its rows are to
+    /// be worked out again on the spot.
+    pub(crate) replaced: Option<Replaced>,
+}
+
+impl JournalFacts {
+    /// Whether a start makes `rows` out of these facts, which are of `plan`:
+    /// it does what the start will, with the versions that the store had
+    /// before the command.
+    pub(crate) fn give_back(
+        &self,
+        plan: &ApplyPlan,
+        digest: Digest32,
+        namespace: NamespaceId,
+        source: &Source<'_>,
+        binding: Option<&RetryBinding>,
+        rows: &[StoreUpdate],
+    ) -> bool {
+        let of = Execution {
+            base: plan.base,
+            position: plan.position,
+            revision: plan.revision,
+            digest,
+            command: self.command,
+        };
+        let replaced = source.replaced.as_deref().unwrap_or_default();
+        let version = |key: &[u8], at| {
+            let found = replaced.iter().find(|(k, r, _)| k == key && *r == at);
+            Ok(found.map(|(_, _, entry)| entry.clone()))
+        };
+        let retry_key = binding.map(|binding| binding.retry_key);
+        if cfg!(feature = "negative-control-journal-unchecked-facts") {
+            return true;
+        }
+        let made = Recorded::decode(&self.facts)
+            .and_then(|recorded| recorded.rows(&of, namespace, &source.puts, retry_key, version));
+        made.is_ok_and(|made| made == rows)
+    }
+}
+
+/// Versions of keys, each with its revision.
+pub(crate) type Replaced = Vec<(Vec<u8>, KvRevision, KvEntry)>;
+
+/// The versions that `plan`'s writes replace, as a start will find them in
+/// `view`. One that isn't there is left out.
+pub(crate) fn replaced<V: OrderedRead>(
+    view: &V,
+    namespace: NamespaceId,
+    plan: &ApplyPlan,
+) -> Result<Replaced, EngineError> {
+    let mut versions = Vec::new();
+    for event in &plan.events {
+        let Some(prev) = &event.prev else {
+            continue;
+        };
+        let at = prev.mod_revision;
+        if let Some(entry) = written_at(view, namespace, &event.key, at)? {
+            versions.push((event.key.clone(), at, entry));
+        }
+    }
+    Ok(versions)
 }
 
 /// A checksum of `rows`, each with its lengths. It finds a mistake of this
@@ -156,11 +227,7 @@ impl Reader {
         view: &V,
         assigner: &Assigner<'_>,
     ) -> Result<Vec<StoreUpdate>, EngineError> {
-        let (recorded, rest): (Recorded<Facts<Response>>, _) =
-            postcard::take_from_bytes(facts).map_err(|_| corrupt("it does not decode"))?;
-        if !rest.is_empty() {
-            return Err(corrupt("bytes follow its facts"));
-        }
+        let recorded = Recorded::decode(facts)?;
         // The command, as far as the record asks for it. What was refused as
         // malformed is not to be decoded here either.
         let wrote = !recorded.facts.writes.is_empty();
@@ -184,40 +251,10 @@ impl Reader {
         let puts = request
             .as_ref()
             .map_or_else(Vec::new, |r| puts_of(&r.operation));
-        let plan = plan_of(
-            recorded.facts,
-            of.base,
-            of.position,
-            of.revision,
-            &puts,
-            |key, at| written_at(view, namespace, key, at),
-        )?;
-        let plan = plan.ok_or_else(|| {
-            corrupt("its command has no such write, or a version that it replaced is not there")
-        })?;
-        let response = postcard::to_allocvec(&plan.response)
-            .map_err(|_| corrupt("its response does not encode"))?;
-        if result_digest(&response) != of.digest {
-            return Err(corrupt("its result is not the one that it names"));
-        }
-        let binding = match (recorded.kept, payload) {
-            (Some(retires), Some(payload)) => Some(RetryBinding {
-                retry_key: payload.retry_key,
-                command_id: of.command,
-                retires,
-            }),
-            _ => None,
-        };
-        let mut rows = rows_of(namespace, &plan, binding.as_ref())?;
-        if binding.is_none() {
-            rows.push(of.executed()?);
-        }
-        if checksum(&rows) != recorded.checksum
-            && !cfg!(feature = "negative-control-take-unchecked-rows")
-        {
-            return Err(corrupt("its rows are not those that the execution wrote"));
-        }
-        Ok(rows)
+        let retry_key = payload.map(|payload| payload.retry_key);
+        recorded.rows(of, namespace, &puts, retry_key, |key, at| {
+            written_at(view, namespace, key, at)
+        })
     }
 
     /// The payload of what executed, if the store has it: among the payloads
@@ -260,6 +297,63 @@ impl Reader {
     }
 }
 
+impl Recorded<Facts<Response>> {
+    fn decode(facts: &[u8]) -> Result<Self, EngineError> {
+        let (recorded, rest) =
+            postcard::take_from_bytes(facts).map_err(|_| corrupt("it does not decode"))?;
+        if !rest.is_empty() {
+            return Err(corrupt("bytes follow its facts"));
+        }
+        Ok(recorded)
+    }
+
+    /// The rows of the execution `of`: `puts` and `retry_key` are its
+    /// command's, and `replaced` has the version of a key at a revision.
+    fn rows(
+        self,
+        of: &Execution,
+        namespace: NamespaceId,
+        puts: &[Put<'_>],
+        retry_key: Option<RetryKey>,
+        replaced: impl Fn(&[u8], KvRevision) -> Result<Option<KvEntry>, EngineError>,
+    ) -> Result<Vec<StoreUpdate>, EngineError> {
+        let plan = plan_of(
+            self.facts,
+            of.base,
+            of.position,
+            of.revision,
+            puts,
+            replaced,
+        )?;
+        let plan = plan.ok_or_else(|| {
+            corrupt("its command has no such write, or a version that it replaced is not there")
+        })?;
+        let response = postcard::to_allocvec(&plan.response)
+            .map_err(|_| corrupt("its response does not encode"))?;
+        if result_digest(&response) != of.digest {
+            return Err(corrupt("its result is not the one that it names"));
+        }
+        let binding = match (self.kept, retry_key) {
+            (Some(retires), Some(retry_key)) => Some(RetryBinding {
+                retry_key,
+                command_id: of.command,
+                retires,
+            }),
+            _ => None,
+        };
+        let mut rows = rows_of(namespace, &plan, binding.as_ref())?;
+        if binding.is_none() {
+            rows.push(of.executed()?);
+        }
+        if checksum(&rows) != self.checksum
+            && !cfg!(feature = "negative-control-take-unchecked-rows")
+        {
+            return Err(corrupt("its rows are not those that the execution wrote"));
+        }
+        Ok(rows)
+    }
+}
+
 /// What the record of any execution says of it.
 struct Execution {
     base: ApplyBase,
@@ -274,6 +368,11 @@ impl Execution {
     fn executed(&self) -> Result<StoreUpdate, EngineError> {
         executed_update(&self.command, self.position, self.revision, self.digest)
     }
+}
+
+/// Whether `record` has facts in place of rows.
+pub(crate) fn has_facts(record: &JournalRecordV1) -> bool {
+    matches!(record.body(), RecordBody::ApplicationFacts { .. })
 }
 
 /// Of the rows of `body`, a record of facts, the one that says that its command
@@ -300,7 +399,7 @@ pub(crate) fn executed_alone(body: &RecordBody) -> Option<Result<Vec<StoreUpdate
 /// The version of `key` written at `revision`, from its event row. A revision
 /// is one command's, so it has few. Some may be gone: compaction keeps only
 /// each key's newest.
-pub(super) fn written_at<V: OrderedRead>(
+fn written_at<V: OrderedRead>(
     view: &V,
     namespace: NamespaceId,
     key: &[u8],

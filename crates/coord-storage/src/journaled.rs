@@ -119,7 +119,7 @@ use coord_types::ids::{
 };
 
 use crate::cut::{CutOverlay, RecoveryCut};
-use crate::facts::record::{JournalFacts, Reader, executed_alone};
+use crate::facts::record::{JournalFacts, Reader, executed_alone, has_facts};
 use crate::history::{
     HistoryImageV1, HistoryJob, HistoryWritten, ImageSegments, Imaged, SegmentStore, Segments,
 };
@@ -1093,6 +1093,9 @@ pub struct Replayed {
     /// projection's stamp, `(C, M]`, into the recovery map took. It grows
     /// with the publication's cadence, not with history.
     pub recovery_replay: Duration,
+    /// Records from the image on whose rows were worked out of their facts
+    /// (TIP-0003, phase F7), in either replay.
+    pub facts: u64,
     /// Rows in the recovery map once the attach is done.
     pub recovery_rows: usize,
     /// Each key's tails rows the attach rebuilt from `decided_v1`
@@ -1924,6 +1927,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 key_versions: 0,
                 recovery_from: baseline,
                 recovery_replay: Duration::ZERO,
+                facts: 0,
                 recovery_rows: 0,
                 tails_rebuilt: None,
                 tails_rebuild: Duration::ZERO,
@@ -2152,6 +2156,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let mut at = from;
         let mut last = image.stamp.last_batch_digest();
         let mut reader = Reader::default();
+        let mut facts = 0;
         while at < target {
             let page = journal.read_suffix(domain.origin.stream, at, limits.read)?;
             if page.records.is_empty() {
@@ -2171,6 +2176,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 follow(&record, &mut chain)?;
                 lowered.lower(&base, &mut assigner, &record, None, &mut reader)?;
                 domain.gate.note_facts([&record]);
+                facts += u64::from(has_facts(&record));
                 at = record.seq();
                 last = record.digest();
             }
@@ -2189,6 +2195,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         {
             return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
         }
+        domain.replayed.facts += facts;
         Ok(Some(chain))
     }
 
@@ -2242,6 +2249,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     return Err(e.into());
                 }
                 first = false;
+                domain.replayed.facts += u64::from(has_facts(&record));
                 batch.push(Durable::new(None, record));
                 if batch.len() >= limits.max_replay_batch {
                     break;

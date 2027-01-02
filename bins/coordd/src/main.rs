@@ -35,6 +35,7 @@ mod store;
 use std::process::ExitCode;
 
 use clap::Parser;
+use coord_daemon::config::ExecutionRecords;
 use coord_daemon::{Config, Diagnostics, Lifecycle, QuarantineReason, Readiness, bind_listeners};
 
 /// The daemon's allocator (task-d60). A third of every voter's domain
@@ -902,12 +903,19 @@ fn main() -> ExitCode {
     // writes, so a voter can go back to it (the batching-rule doc's
     // 10.7, step 1a). The journal's written version is given beside it,
     // since a build and its successor read the same window and differ in
-    // what they write.
+    // what they write. It is the newest that this node's configuration has it
+    // write: a build that can't read that one can't take over its journal.
+    let journal_writes = match config.journal.execution_records {
+        ExecutionRecords::Rows => coord_types::formats::Format::JournalRecord.current(),
+        ExecutionRecords::Facts => {
+            u32::from(coord_journal_api::record::JOURNAL_RECORD_FORMAT_FACTS)
+        }
+    };
     println!(
         "build schema={} journal={} journal_writes={} shared_checkpoint={} local_checkpoint={} backup={} features={}",
         versions(coord_types::formats::Format::StoreSchema),
         versions(coord_types::formats::Format::JournalRecord),
-        coord_types::formats::Format::JournalRecord.current(),
+        journal_writes,
         versions(coord_types::formats::Format::SharedCheckpoint),
         versions(coord_types::formats::Format::LocalCheckpoint),
         versions(coord_types::formats::Format::Backup),
@@ -1310,12 +1318,13 @@ fn main() -> ExitCode {
     let replayed = storage.domain.store().replayed(placed.membership.domain());
     if let Some(replayed) = &replayed {
         println!(
-            "replayed records={} from={} through={} took_ms={:.1} attach_ms={:.1}",
+            "replayed records={} from={} through={} took_ms={:.1} attach_ms={:.1} facts={}",
             replayed.records(),
             replayed.from.get(),
             replayed.through.get(),
             replayed.took.as_secs_f64() * 1000.0,
             attaching.elapsed().as_secs_f64() * 1000.0,
+            replayed.facts,
         );
     }
     // The bounded snapshot (task-61), on the startup report where an
@@ -1338,7 +1347,7 @@ fn main() -> ExitCode {
     let phases = storage.phases;
     let checkpoints = storage.checkpoints;
     let early_proposal = early_proposal(&storage.active);
-    let applier = match coord_storage::Applier::new(
+    let mut applier = match coord_storage::Applier::new(
         storage.domain,
         coord_core::outbox::BarrierAllocator::new(placed.incarnation, boot),
     ) {
@@ -1349,6 +1358,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    applier.journal_facts(config.journal.execution_records == ExecutionRecords::Facts);
     // A process that votes runs its voter here, over the same store the
     // frontend reads. One writer, one domain: a second handle on this
     // store would be a second writer's worth of opportunity, and the

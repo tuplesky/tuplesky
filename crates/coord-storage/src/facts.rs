@@ -15,8 +15,6 @@ use serde::{Deserialize, Serialize};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg(debug_assertions)]
-pub(crate) mod checked;
 #[cfg(verus_keep_ghost)]
 pub mod proof;
 pub mod record;

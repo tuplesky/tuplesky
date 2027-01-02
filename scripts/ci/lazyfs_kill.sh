@@ -132,13 +132,16 @@ done
 echo "three LazyFS mounts under $root"
 
 cd "$repo"
-# Both profiles must run and pass: a filter that matched one, or none,
-# would let the job pass on what is left. The filter's inventory must be
-# exactly the two tests, and the run must pass both. (With --nocapture
+# Both profiles must run and pass, with rows in the journals and with facts: a
+# filter that matched fewer, or none, would let the job pass on what is left.
+# The filter's inventory must be exactly these tests, and the run must pass
+# them all. (With --nocapture
 # each test's own output splits its "test ... ok" line, so the count is
 # read from the summary.)
 filter=voters_killed_mid_write_on_lazyfs
 expected=(
+  voters_killed_mid_write_on_lazyfs_keep_every_answer_by_facts_under_replay
+  voters_killed_mid_write_on_lazyfs_keep_every_answer_by_facts_under_strict
   voters_killed_mid_write_on_lazyfs_keep_every_answer_under_replay
   voters_killed_mid_write_on_lazyfs_keep_every_answer_under_strict
 )
@@ -156,8 +159,8 @@ COORDD_TEST_LAZYFS=$root cargo test --locked -p coordd --test cli \
   "$filter" -- --ignored --test-threads=1 --nocapture \
   2>&1 | tee "$log" || status=$?
 [ "$status" -eq 0 ] || exit "$status"
-grep -q "^test result: ok\. 2 passed; 0 failed" "$log" || {
-  echo "the run did not pass both profiles' tests" >&2
+grep -q "^test result: ok\. ${#expected[@]} passed; 0 failed" "$log" || {
+  echo "the run did not pass each profile's tests" >&2
   exit 1
 }
-echo "both profiles passed on LazyFS"
+echo "both profiles passed on LazyFS, by rows and by facts"
