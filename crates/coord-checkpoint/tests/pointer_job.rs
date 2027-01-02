@@ -351,7 +351,7 @@ fn a_pointer_goes_behind_what_was_queued_before_it_and_ahead_of_what_follows() {
     let key = |r: &coord_journal_api::record::JournalRecordV1| -> Vec<u8> {
         r.body()
             .updates()
-            .first()
+            .and_then(<[_]>::first)
             .expect("a transition")
             .key
             .clone()

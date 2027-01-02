@@ -142,13 +142,14 @@ impl Format {
                 current: 1,
                 newest: 1,
             },
-            // Reads ahead to 2, the first format whose records may hold a
-            // group's application outcomes, which its successor writes
-            // (the batching-rule doc's 10.7, step 1a).
+            // Reads ahead twice. Records of 2 may hold a group's application
+            // outcomes (the batching-rule doc's 10.7, step 1a). Those of 3 may
+            // have what execution decided in place of its rows (TIP-0003,
+            // phase F7), which the next release writes.
             Format::JournalRecord => Window {
                 oldest: 1,
                 current: 1,
-                newest: 2,
+                newest: 3,
             },
             Format::JournalMetadata => Window {
                 oldest: 1,

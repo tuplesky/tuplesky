@@ -12,6 +12,7 @@ use coord_types::ids::{ExecutionPosition, KvRevision, NamespaceId};
 use crate::retry::RetryBinding;
 
 use crate::codecs;
+use crate::facts::record::JournalFacts;
 use crate::journaled::TransitionKind;
 use crate::persistence::{Persistence, Refused};
 
@@ -27,6 +28,23 @@ pub fn plan_to_batch(
     plan: &ApplyPlan,
     binding: Option<&RetryBinding>,
 ) -> Result<PersistBatch, EngineError> {
+    Ok(PersistBatch {
+        barrier,
+        base: Some(plan.base),
+        updates: rows_of(namespace, plan, binding)?,
+    })
+}
+
+/// The rows of [`plan_to_batch`], in order.
+///
+/// A start makes them again from a record of facts (TIP-0003, phase F7),
+/// which an older release may have written. So the same plan has to give the
+/// same rows in every release. The record's checksum holds it to that.
+pub(crate) fn rows_of(
+    namespace: NamespaceId,
+    plan: &ApplyPlan,
+    binding: Option<&RetryBinding>,
+) -> Result<Vec<StoreUpdate>, EngineError> {
     let mut updates = Vec::new();
     if let Some(binding) = binding {
         let response = postcard::to_allocvec(&plan.response).map_err(|_| {
@@ -159,17 +177,9 @@ pub fn plan_to_batch(
                 ))?),
             });
         }
-        updates.push(StoreUpdate {
-            collection: Collection::MetaV1.id(),
-            key: meta_fields::KV_REVISION.to_vec(),
-            value: Some(codecs::encode_counter(rev.get())?),
-        });
+        updates.push(codecs::kv_revision_update(rev)?);
     }
-    Ok(PersistBatch {
-        barrier,
-        base: Some(plan.base),
-        updates,
-    })
+    Ok(updates)
 }
 
 /// Outcome of applying one plan.
@@ -288,7 +298,18 @@ pub fn submit<P: Persistence>(
     batch: PersistBatch,
     kind: TransitionKind,
 ) -> Result<Submitted, EngineError> {
-    match store.submit(batch, kind) {
+    submit_with_facts(store, batch, kind, None)
+}
+
+/// [`submit`], to be journaled by `facts`, if there are any, in place of the
+/// batch's rows ([`Persistence::submit_with_facts`]).
+pub(crate) fn submit_with_facts<P: Persistence>(
+    store: &mut P,
+    batch: PersistBatch,
+    kind: TransitionKind,
+    facts: Option<JournalFacts>,
+) -> Result<Submitted, EngineError> {
+    match store.submit_with_facts(batch, kind, facts) {
         Ok(()) => Ok(Submitted::Accepted),
         Err(Refused::NotReady(_)) => Ok(Submitted::Indeterminate),
         // The frontier moved between planning and submitting. The
@@ -446,19 +467,21 @@ pub(crate) fn apply_plan_sharing<P: Persistence>(
     others: Option<&mut Vec<StorageEvent>>,
 ) -> Result<ApplyOutcome, EngineError> {
     let (batch, kind, pending) = prepare(barrier, namespace, plan, binding)?;
-    land_prepared_sharing(store, batch, kind, &pending, others)
+    land_prepared_sharing(store, batch, kind, None, &pending, others)
 }
 
-/// Submit a batch [`prepare`] made and complete it, handing the events that
-/// are not its own to `others` ([`complete_sharing`]).
+/// Submit a batch [`prepare`] made, with the `facts` to journal it by if it has
+/// any, and complete it, handing the events that are not its own to `others`
+/// ([`complete_sharing`]).
 pub(crate) fn land_prepared_sharing<P: Persistence>(
     store: &mut P,
     batch: PersistBatch,
     kind: TransitionKind,
+    facts: Option<JournalFacts>,
     pending: &Pending,
     others: Option<&mut Vec<StorageEvent>>,
 ) -> Result<ApplyOutcome, EngineError> {
-    match submit(store, batch, kind)? {
+    match submit_with_facts(store, batch, kind, facts)? {
         Submitted::Accepted => complete_sharing(store, pending, others),
         Submitted::Replan => Ok(ApplyOutcome::Replan),
         Submitted::Indeterminate => Ok(ApplyOutcome::Indeterminate),
@@ -500,5 +523,5 @@ pub(crate) fn apply_refused_plan_sharing<P: Persistence>(
         plan.revision,
         pending.result_digest,
     )?);
-    land_prepared_sharing(store, batch, kind, &pending, others)
+    land_prepared_sharing(store, batch, kind, None, &pending, others)
 }

@@ -151,7 +151,7 @@ impl Table {
 
     /// Atomic installation from a durable record: row and index together.
     fn install(&mut self, record: &JournalRecordV1) {
-        for u in record.body().updates() {
+        for u in record.body().updates().expect("rows") {
             let id = CommandId(Digest32(u.key.clone().try_into().expect("command key")));
             let row: CommandRow =
                 postcard::from_bytes(u.value.as_deref().expect("row")).expect("row decodes");
@@ -454,7 +454,7 @@ impl World {
             Step::AcceptSubmit => {
                 if let Some(record) = p.split_row {
                     // The second half of a split installation.
-                    for u in record.body().updates() {
+                    for u in record.body().updates().expect("rows") {
                         let row: CommandRow =
                             postcard::from_bytes(u.value.as_deref().unwrap()).unwrap();
                         self.table.row_only(p.id, row);

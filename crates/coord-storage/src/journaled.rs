@@ -119,6 +119,7 @@ use coord_types::ids::{
 };
 
 use crate::cut::{CutOverlay, RecoveryCut};
+use crate::facts::record::{JournalFacts, Reader, executed_alone};
 use crate::history::{
     HistoryImageV1, HistoryJob, HistoryWritten, ImageSegments, Imaged, SegmentStore, Segments,
 };
@@ -332,12 +333,18 @@ struct Transition {
     /// The batch's `batch_bytes`, as the backpressure budget counts it.
     bytes: usize,
     body: Arc<RecordBody>,
+    /// The batch's rows, if the body has facts in their place.
+    rows: Option<Rows>,
 }
 
 impl Transition {
-    /// `submission`, whose batch counts as `bytes`; refused when an
-    /// application carries no base.
-    fn new(submission: Submission, bytes: usize) -> Result<Self, RecordError> {
+    /// `submission`, whose batch counts as `bytes`, recorded by its `facts` if
+    /// it has any; refused when an application carries no base.
+    fn new(
+        submission: Submission,
+        bytes: usize,
+        facts: Option<JournalFacts>,
+    ) -> Result<Self, RecordError> {
         let Submission {
             ballot,
             kind,
@@ -350,20 +357,47 @@ impl Transition {
             ballot,
         };
         let updates = batch.updates;
-        let body = match kind {
-            TransitionKind::Protocol => RecordBody::ProtocolTransition { context, updates },
-            TransitionKind::Application {
-                position,
-                revision,
-                result_digest,
-            } => RecordBody::ApplicationOutcome {
+        let base = batch.base.ok_or(RecordError::PositionNotAfterBase);
+        let mut rows = None;
+        let body = match (kind, facts) {
+            (TransitionKind::Protocol, _) => RecordBody::ProtocolTransition { context, updates },
+            (
+                TransitionKind::Application {
+                    position,
+                    revision,
+                    result_digest,
+                },
+                None,
+            ) => RecordBody::ApplicationOutcome {
                 context,
-                base: batch.base.ok_or(RecordError::PositionNotAfterBase)?,
+                base: base?,
                 position,
                 revision,
                 result_digest,
                 updates,
             },
+            (
+                TransitionKind::Application {
+                    position,
+                    revision,
+                    result_digest,
+                },
+                Some(JournalFacts { command, facts }),
+            ) => {
+                rows = Some(Rows {
+                    updates: Arc::new(updates),
+                    bytes,
+                });
+                RecordBody::ApplicationFacts {
+                    context,
+                    base: base?,
+                    position,
+                    revision,
+                    result_digest,
+                    command,
+                    facts,
+                }
+            }
         };
         Ok(Transition {
             barrier: batch.barrier,
@@ -372,6 +406,7 @@ impl Transition {
             base: batch.base,
             bytes,
             body: Arc::new(body),
+            rows,
         })
     }
 }
@@ -778,11 +813,34 @@ fn alloc_one(record: JournalRecordV1) -> Vec<JournalRecordV1> {
 struct Durable {
     barrier: Option<BarrierId>,
     record: JournalRecordV1,
+    /// The rows of a record of facts that this boot wrote. One that it read
+    /// has none: they are worked out.
+    rows: Option<Rows>,
+}
+
+impl Durable {
+    /// `record` of `barrier`, with the rows that it has itself.
+    const fn new(barrier: Option<BarrierId>, record: JournalRecordV1) -> Self {
+        Durable {
+            barrier,
+            record,
+            rows: None,
+        }
+    }
+}
+
+/// The rows of an execution whose record has facts in their place (TIP-0003,
+/// phase F7).
+#[derive(Clone, Debug)]
+struct Rows {
+    updates: Arc<Vec<StoreUpdate>>,
+    /// Their `batch_bytes`.
+    bytes: usize,
 }
 
 /// Durable records waiting for the projection, in journal order, with the
-/// bytes they encode to. The two change together, so the records change
-/// only through the methods here.
+/// bytes they encode to and those of the rows beside them. The two change
+/// together, so the records change only through the methods here.
 #[derive(Default)]
 struct Owed {
     records: Vec<Durable>,
@@ -816,9 +874,9 @@ impl Owed {
     }
 
     fn cost(item: &Durable) -> usize {
-        item.record
-            .encoded_len()
-            .expect("counted when the record was sealed or decoded")
+        let record = item.record.encoded_len();
+        record.expect("counted when the record was sealed or decoded")
+            + item.rows.as_ref().map_or(0, |rows| rows.bytes)
     }
 }
 
@@ -1516,9 +1574,9 @@ impl GroupMix {
                             self.payload_records += 1;
                         }
                     }
-                    RecordBody::ApplicationOutcome { .. } | RecordBody::ApplicationGroup { .. } => {
-                        application += 1
-                    }
+                    RecordBody::ApplicationOutcome { .. }
+                    | RecordBody::ApplicationGroup { .. }
+                    | RecordBody::ApplicationFacts { .. } => application += 1,
                     _ => {}
                 }
             }
@@ -2093,6 +2151,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let snapshot = domain.reader.snapshot()?;
         let mut at = from;
         let mut last = image.stamp.last_batch_digest();
+        let mut reader = Reader::default();
         while at < target {
             let page = journal.read_suffix(domain.origin.stream, at, limits.read)?;
             if page.records.is_empty() {
@@ -2110,12 +2169,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     break;
                 }
                 follow(&record, &mut chain)?;
-                lowered.lower_record(
-                    &base,
-                    &mut assigner,
-                    record.seq().get(),
-                    record.body().updates(),
-                )?;
+                lowered.lower(&base, &mut assigner, &record, None, &mut reader)?;
+                domain.gate.note_facts([&record]);
                 at = record.seq();
                 last = record.digest();
             }
@@ -2187,10 +2242,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     return Err(e.into());
                 }
                 first = false;
-                batch.push(Durable {
-                    barrier: None,
-                    record,
-                });
+                batch.push(Durable::new(None, record));
                 if batch.len() >= limits.max_replay_batch {
                     break;
                 }
@@ -2263,10 +2315,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 state.head_digest = last.digest();
                 state.pending = records
                     .into_iter()
-                    .map(|record| Durable {
-                        barrier: None,
-                        record,
-                    })
+                    .map(|record| Durable::new(None, record))
                     .collect::<Vec<_>>()
                     .into();
                 Self::materialize_domain(state, self.profile)?;
@@ -2282,10 +2331,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                         state.head.fail_indeterminate(barrier)?;
                         state.inflight = records
                             .into_iter()
-                            .map(|record| Durable {
-                                barrier: None,
-                                record,
-                            })
+                            .map(|record| Durable::new(None, record))
                             .collect();
                         state.status = DomainStatus::JournalUncertain;
                     }
@@ -2423,16 +2469,14 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 state.frontiers.advance_durable(record.seq())?;
                 state.head_digest = record.digest();
                 state.held_since.get_or_insert_with(Instant::now);
-                state.pending.push(Durable {
-                    barrier: None,
-                    record,
-                });
+                state.pending.push(Durable::new(None, record));
                 Self::materialize_domain(state, self.profile)?;
                 state
                     .frontiers
                     .publish_checkpoint(pointer.represented)
                     .map_err(JournaledError::Frontier)?;
                 state.imaged.published(pointer.represented);
+                state.gate.image_published(pointer.represented);
             }
             Err(failure) => {
                 let state = self.domains.get_mut(&domain).expect("attached");
@@ -2451,10 +2495,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                         state.head.fail_indeterminate(barrier)?;
                         state.inflight = alloc_one(record)
                             .into_iter()
-                            .map(|record| Durable {
-                                barrier: None,
-                                record,
-                            })
+                            .map(|record| Durable::new(None, record))
                             .collect();
                         state.status = DomainStatus::JournalUncertain;
                     }
@@ -2545,6 +2586,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             // The pointer waits for the projection, so its commit is not
             // held (task-d86).
             state.ask_for_commit(AskCause::Other);
+        }
+        if cfg!(feature = "negative-control-release-facts-at-the-image") {
+            state.gate.image_published(pointer.represented);
         }
         state.checkpoint = Some(Queued {
             pointer: *pointer,
@@ -2654,7 +2698,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 if record.seq() > durable {
                     return Ok(None);
                 }
-                for update in record.body().updates() {
+                // Facts are those of a client's writes, which are in no
+                // collection that a start asks about before its replay.
+                for update in record.body().updates().unwrap_or_default() {
                     if let Some(answer) = visit(update) {
                         return Ok(Some((record.seq(), answer)));
                     }
@@ -3024,6 +3070,17 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
     /// bounds) are checked now, so a refusal is definite and costs no
     /// engine work.
     pub fn submit(&mut self, submission: Submission) -> Result<(), SubmitRefused> {
+        self.submit_with_facts(submission, None)
+    }
+
+    /// [`JournaledStore::submit`] of an execution whose record is to have
+    /// `facts`, if any, in place of its rows (TIP-0003, phase F7). The
+    /// projection and the memory get the batch's rows all the same.
+    pub fn submit_with_facts(
+        &mut self,
+        submission: Submission,
+        facts: Option<JournalFacts>,
+    ) -> Result<(), SubmitRefused> {
         let boot = self.boot;
         let incarnation = self.incarnation;
         let limits = self.limits;
@@ -3079,7 +3136,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         {
             return Err(SubmitRefused::QueueFull);
         }
-        let transition = Transition::new(submission, bytes).map_err(SubmitRefused::Record)?;
+        let transition =
+            Transition::new(submission, bytes, facts).map_err(SubmitRefused::Record)?;
         state.queued_bytes += bytes;
         state.queued_frontier = advanced;
         state.queue.push_back(transition);
@@ -3334,14 +3392,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     .reserve(checkpoint_barrier, NonZeroU32::new(1).expect("non-zero"))?;
                 state.seal_checkpoint();
                 retires.push((state.origin.stream, pointer));
-                sealed.push((
-                    *id,
-                    checkpoint_barrier,
-                    vec![Durable {
-                        barrier: None,
-                        record,
-                    }],
-                ));
+                sealed.push((*id, checkpoint_barrier, vec![Durable::new(None, record)]));
                 continue;
             };
             let entry_barrier = first.barrier;
@@ -3381,10 +3432,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     bytes += len;
                     seq = record.seq().checked_next().map_err(HeadError::from)?;
                     predecessor = record.digest();
-                    records.push(Durable {
-                        barrier: None,
-                        record,
-                    });
+                    records.push(Durable::new(None, record));
                     carried = Some(p);
                 }
                 let record = seal(state, submission, seq, predecessor)?;
@@ -3399,8 +3447,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 seq = record.seq().checked_next().map_err(HeadError::from)?;
                 predecessor = record.digest();
                 records.push(Durable {
-                    barrier: Some(submission.barrier),
-                    record,
+                    rows: submission.rows.clone(),
+                    ..Durable::new(Some(submission.barrier), record)
                 });
                 dequeued += 1;
             }
@@ -3424,13 +3472,14 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 state
                     .head
                     .reserve(entry_barrier, NonZeroU32::new(1).expect("non-zero"))?;
+                let rows = first.rows.clone();
                 state.dequeue();
                 sealed.push((
                     *id,
                     entry_barrier,
                     vec![Durable {
-                        barrier: Some(entry_barrier),
-                        record,
+                        rows,
+                        ..Durable::new(Some(entry_barrier), record)
                     }],
                 ));
                 break;
@@ -3448,10 +3497,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 {
                     full = true;
                 } else {
-                    records.push(Durable {
-                        barrier: None,
-                        record,
-                    });
+                    records.push(Durable::new(None, record));
                     carried = Some(pointer);
                 }
             }
@@ -3548,6 +3594,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                             ..PublishPhases::default()
                         };
                         state.imaged.published(represented);
+                        state.gate.image_published(represented);
                         let outcome = state
                             .frontiers
                             .publish_checkpoint(represented)
@@ -4203,13 +4250,19 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             let mut assigner = Assigner::new(&index);
             let mut overlay = CutOverlay::new();
             for record in &records {
+                let body = record.body();
+                // Of facts, it takes what the protocol's rows need: that the
+                // command executed. Nobody reads a key, an event or a result
+                // from a cut, and it refuses to be asked for one.
+                let executed = executed_alone(body)
+                    .transpose()
+                    .map_err(|e| CutError::View(crate::view::ViewError::Engine(e)))?;
+                if executed.is_some() {
+                    overlay.with_executed_alone();
+                }
+                let rows = body.updates().or(executed.as_deref()).unwrap_or_default();
                 overlay
-                    .extend_assigned(
-                        &mut assigner,
-                        record.seq().get(),
-                        record.body().updates(),
-                        snapshot.view(),
-                    )
+                    .extend_assigned(&mut assigner, record.seq().get(), rows, snapshot.view())
                     .map_err(|e| CutError::View(crate::view::ViewError::Engine(e)))?;
             }
             drop(assigner);
@@ -5076,6 +5129,7 @@ fn project<E: LocalEngine>(
     // written, and would wait out this lowering for the gate's lock.
     let recovery = gate.recovery().clone();
     let mut lowered = Lowered::diverting(recovery.stamp());
+    let mut reader = Reader::default();
     let mut events_from = recovery.events().from();
     // Guards read the durable accepted state inside this very
     // transaction, never a cached copy.
@@ -5111,11 +5165,12 @@ fn project<E: LocalEngine>(
             }
             // Intake order is the record's journal sequence, the one the
             // stamp takes below.
-            lowered.lower_record(
+            lowered.lower(
                 &WithRecovery::new(&tx, &recovery),
                 &mut assigner,
-                record.seq().get(),
-                record.body().updates(),
+                record,
+                item.rows.as_ref().map(|rows| rows.updates.as_slice()),
+                &mut reader,
             )?;
             // The journal sequence is derived from the store sequence
             // by the constructor, never chosen alongside it.
@@ -5177,6 +5232,9 @@ fn project<E: LocalEngine>(
     // visible and the gate moving waits the moment out rather than being
     // refused a snapshot that is durable (`GatedReader::snapshot`).
     gate.begin_commit(meta.stamp.store_seq());
+    // Before a snapshot can have these records: compaction plans from one, and
+    // has to know of the facts behind each row that it finds.
+    gate.note_facts(pending.iter().map(|item| &item.record));
     // A working commit (task-j06) is as visible as a durable one, and as
     // recoverable: every record it applied is journal-durable already,
     // and an attach after a crash replays them from the stamp a crash

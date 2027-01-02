@@ -2,6 +2,7 @@
 //! mapping; frozen record-format fixture.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use coord_core::effect::{ApplyBase, BarrierId, BootId, StoreUpdate};
 use coord_core::event::StorageEvent;
@@ -11,15 +12,15 @@ use coord_journal_api::frontier::{
 use coord_journal_api::group::{GroupEntry, GroupError, GroupLimits, GroupWrite};
 use coord_journal_api::head::WrittenBytes;
 use coord_journal_api::record::{
-    GENESIS_PREDECESSOR, GroupOutcomeV1, JOURNAL_RECORD_FORMAT_GROUPS, JOURNAL_RECORD_FORMAT_V1,
-    JournalRecordV1, LifecycleRecordV1, MAX_RECORD_BYTES, MAX_RECORD_KEY_BYTES, MAX_RECORD_UPDATES,
-    MAX_RECORD_VALUE_BYTES, RecordBody, RecordDraft, RecordError, RecordExpectation, RecordOrigin,
-    TransitionContext,
+    GENESIS_PREDECESSOR, GroupOutcomeV1, JOURNAL_RECORD_FORMAT_FACTS, JOURNAL_RECORD_FORMAT_GROUPS,
+    JOURNAL_RECORD_FORMAT_V1, JournalRecordV1, LifecycleRecordV1, MAX_RECORD_BYTES,
+    MAX_RECORD_FACTS_BYTES, MAX_RECORD_KEY_BYTES, MAX_RECORD_UPDATES, MAX_RECORD_VALUE_BYTES,
+    RecordBody, RecordDraft, RecordError, RecordExpectation, RecordOrigin, TransitionContext,
 };
 use coord_journal_api::stream::StorageStreamId;
 use coord_store_api::registry::Collection;
 use coord_types::formats::Format;
-use coord_types::identity::Digest32;
+use coord_types::identity::{CommandId, Digest32};
 use coord_types::ids::{
     Ballot, ClusterId, ConfigurationEpoch, DomainId, ExecutionPosition, KvRevision,
     LocalJournalSeq, ReplicaId, ReplicaIncarnation,
@@ -196,8 +197,8 @@ fn chained_records_verify_and_round_trip_exactly() {
             .len(),
         5
     );
-    assert_eq!(records[2].body().updates().len(), 2);
-    assert!(records[4].body().updates().is_empty());
+    assert_eq!(records[2].body().updates().unwrap().len(), 2);
+    assert!(records[4].body().updates().unwrap().is_empty());
 }
 
 /// A record sealed over a body its writer shares is the record sealed from
@@ -206,7 +207,7 @@ fn chained_records_verify_and_round_trip_exactly() {
 fn a_shared_body_seals_the_same_record() {
     let genesis = genesis();
     for body in [protocol(), application()] {
-        let shared = std::sync::Arc::new(body.clone());
+        let shared = Arc::new(body.clone());
         let record =
             JournalRecordV1::seal_shared(origin(), seq(2), genesis.digest(), shared.clone())
                 .unwrap();
@@ -565,13 +566,13 @@ fn seal_rejects_bounds_and_guards() {
         (
             seq(1),
             GENESIS_PREDECESSOR,
-            // The format past the newest this build reads (it reads a
-            // group's, 2: `this_build_writes_one_format_and_reads_the_next`).
+            // The format past the newest this build reads (it reads that of
+            // facts, 3: `this_build_writes_one_format_and_reads_two_more`).
             RecordBody::Lifecycle(LifecycleRecordV1::Genesis {
-                format: JOURNAL_RECORD_FORMAT_GROUPS + 1,
+                format: JOURNAL_RECORD_FORMAT_FACTS + 1,
             }),
             RecordError::UnsupportedFormat {
-                found: JOURNAL_RECORD_FORMAT_GROUPS + 1,
+                found: JOURNAL_RECORD_FORMAT_FACTS + 1,
             },
         ),
     ];
@@ -849,7 +850,7 @@ fn a_group_of_outcomes_seals_decodes_and_verifies_at_its_format() {
         body.execution(),
         Some((base(9), ExecutionPosition::new(12).unwrap()))
     );
-    assert_eq!(body.updates(), &[kv(1), kv(2), kv(3)][..]);
+    assert_eq!(body.updates(), Some(&[kv(1), kv(2), kv(3)][..]));
     // A per-command outcome reads the same way, as a group of one.
     let single = application();
     assert_eq!(single.application_outcomes(), 1);
@@ -967,12 +968,98 @@ fn a_group_is_held_to_its_outcomes_positions_and_counts() {
     );
 }
 
-/// The window reads ahead one format, and no further.
+/// What execution decided of the command that took position 10, in place of
+/// its rows.
+fn facts() -> RecordBody {
+    RecordBody::ApplicationFacts {
+        context: context(),
+        base: base(9),
+        position: ExecutionPosition::new(10).unwrap(),
+        revision: KvRevision::new(100).ok(),
+        result_digest: Digest32([0xcc; 32]),
+        command: CommandId(Digest32([0xc0; 32])),
+        facts: (0..40).collect(),
+    }
+}
+
+/// A record of facts is sealed at the format that has them, whether its
+/// writer shares the body or not, and the records around it stay at the format
+/// before. A release that doesn't read facts opens a journal without any.
 #[test]
-fn this_build_writes_one_format_and_reads_the_next() {
+fn only_a_record_of_facts_is_sealed_at_their_format() {
+    let genesis = genesis();
+    let record = seal(seq(2), genesis.digest(), facts()).unwrap();
+    assert_eq!(record.format(), JOURNAL_RECORD_FORMAT_FACTS);
+    let shared =
+        JournalRecordV1::seal_shared(origin(), seq(2), genesis.digest(), Arc::new(facts()));
+    assert_eq!(shared.unwrap(), record);
+    let bytes = record.encode().unwrap();
+    let decoded = JournalRecordV1::decode(&bytes).unwrap();
+    assert_eq!(decoded, record);
+    assert_eq!(decoded.encoded_len().unwrap(), bytes.len());
+    let expect = RecordExpectation::genesis(origin()).after(&genesis);
+    decoded.verify(&expect.unwrap()).unwrap();
+    // It reads as one outcome without its rows, and not as one that wrote
+    // none.
+    let body = decoded.body();
+    assert_eq!(body.application_outcomes(), 1);
+    let through = ExecutionPosition::new(10).unwrap();
+    assert_eq!(body.execution(), Some((base(9), through)));
+    assert_eq!(body.updates(), None);
+    let after = seal(seq(3), record.digest(), application()).unwrap();
+    assert_eq!(after.format(), JOURNAL_RECORD_FORMAT_V1);
+}
+
+#[test]
+fn facts_are_refused_in_a_record_of_a_format_before_theirs() {
+    for format in [JOURNAL_RECORD_FORMAT_V1, JOURNAL_RECORD_FORMAT_GROUPS] {
+        let refused = Err(RecordError::FactsBeforeTheirFormat);
+        assert_eq!(seal_at(format, seq(2), Digest32([7; 32]), facts()), refused);
+        let record = seal(seq(2), Digest32([7; 32]), facts()).unwrap();
+        let mut bytes = record.encode().unwrap();
+        assert_eq!(bytes[0], JOURNAL_RECORD_FORMAT_FACTS as u8);
+        bytes[0] = format as u8;
+        assert_eq!(JournalRecordV1::decode(&bytes), refused);
+    }
+}
+
+/// The guards of an outcome with rows, and a bound on the facts.
+#[test]
+fn facts_are_held_to_their_position_epoch_and_size() {
+    let with = |b: ApplyBase, at: u64, bytes: usize| {
+        let body = RecordBody::ApplicationFacts {
+            context: context(),
+            base: b,
+            position: ExecutionPosition::new(at).unwrap(),
+            revision: None,
+            result_digest: Digest32([0xcc; 32]),
+            command: CommandId(Digest32([0xc0; 32])),
+            facts: vec![1; bytes],
+        };
+        seal(seq(2), Digest32([7; 32]), body).map(|_| ())
+    };
+    assert_eq!(with(base(9), 10, 1), Ok(()));
+    assert_eq!(with(base(9), 10, MAX_RECORD_FACTS_BYTES), Ok(()));
+    assert_eq!(with(base(9), 10, 0), Err(RecordError::FactsSize));
+    assert_eq!(
+        with(base(9), 10, MAX_RECORD_FACTS_BYTES + 1),
+        Err(RecordError::FactsSize)
+    );
+    assert_eq!(with(base(9), 11, 1), Err(RecordError::PositionNotAfterBase));
+    assert_eq!(with(base(9), 0, 1), Err(RecordError::ZeroPosition));
+    let other = ApplyBase {
+        configuration: ConfigurationEpoch::new(3).unwrap(),
+        execution_position: ExecutionPosition::new(9).unwrap(),
+    };
+    assert_eq!(with(other, 10, 1), Err(RecordError::EpochMismatch));
+}
+
+/// The window reads ahead two formats, and no further.
+#[test]
+fn this_build_writes_one_format_and_reads_two_more() {
     let window = Format::JournalRecord.window();
     assert_eq!(window.current, u32::from(JOURNAL_RECORD_FORMAT_V1));
-    assert_eq!(window.newest, u32::from(JOURNAL_RECORD_FORMAT_GROUPS));
+    assert_eq!(window.newest, u32::from(JOURNAL_RECORD_FORMAT_FACTS));
     assert_eq!(genesis().format(), JOURNAL_RECORD_FORMAT_V1);
     // A stream its successor starts names that format, and opens here.
     let genesis = seal_at(
@@ -989,7 +1076,7 @@ fn this_build_writes_one_format_and_reads_the_next() {
         genesis
     );
     // Past the window, at sealing and in a genesis record alike.
-    let past = JOURNAL_RECORD_FORMAT_GROUPS + 1;
+    let past = JOURNAL_RECORD_FORMAT_FACTS + 1;
     assert_eq!(
         seal_at(past, seq(2), Digest32([7; 32]), protocol()),
         Err(RecordError::UnsupportedFormat { found: past })
@@ -1039,9 +1126,50 @@ fn record_format_groups_fixture_is_frozen() {
         records.push(seal_at(JOURNAL_RECORD_FORMAT_GROUPS, next, predecessor, body).unwrap());
     }
     let kinds = ["genesis", "boot", "group", "application", "protocol"];
+    held_to_its_fixture(
+        "journal_record_groups.json",
+        JOURNAL_RECORD_FORMAT_GROUPS,
+        &records,
+        &kinds,
+    );
+}
+
+/// What a journal with facts looks like, frozen: a record of facts at format
+/// 3 among records of format 1. The release that writes facts is held to this
+/// file, so this one opens its journal.
+#[test]
+fn record_format_facts_fixture_is_frozen() {
+    let mut records: Vec<JournalRecordV1> = vec![genesis()];
+    let bodies = [
+        protocol(),
+        facts(),
+        RecordBody::ApplicationOutcome {
+            context: context(),
+            base: base(10),
+            position: ExecutionPosition::new(11).unwrap(),
+            revision: None,
+            result_digest: Digest32([0xcc; 32]),
+            updates: vec![],
+        },
+    ];
+    for body in bodies {
+        let last = records.last().unwrap();
+        let next = last.seq().checked_next().unwrap();
+        records.push(seal(next, last.digest(), body).unwrap());
+    }
+    held_to_its_fixture(
+        "journal_record_facts.json",
+        JOURNAL_RECORD_FORMAT_FACTS,
+        &records,
+        &["genesis", "protocol", "facts", "application"],
+    );
+}
+
+/// Compare `records`, one of each of `kinds`, with the fixture `file`.
+fn held_to_its_fixture(file: &str, format: u16, records: &[JournalRecordV1], kinds: &[&str]) {
     let fixture = RecordFixture {
         schema: "journal_record_v1".to_owned(),
-        format: JOURNAL_RECORD_FORMAT_GROUPS,
+        format,
         max_record_bytes: MAX_RECORD_BYTES,
         max_record_updates: MAX_RECORD_UPDATES,
         max_record_key_bytes: MAX_RECORD_KEY_BYTES,
@@ -1051,7 +1179,7 @@ fn record_format_groups_fixture_is_frozen() {
             .zip(kinds)
             .map(|(r, kind)| {
                 (
-                    kind.to_owned(),
+                    (*kind).to_owned(),
                     r.seq().get(),
                     hex(&r.encode().unwrap()),
                     hex(&r.digest().0),
@@ -1059,8 +1187,9 @@ fn record_format_groups_fixture_is_frozen() {
             })
             .collect(),
     };
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/journal_record_groups.json");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(file);
     if std::env::var_os("COORD_JOURNAL_WRITE_FIXTURES").is_some() {
         let mut json = serde_json::to_string_pretty(&fixture).unwrap();
         json.push('\n');
@@ -1071,7 +1200,7 @@ fn record_format_groups_fixture_is_frozen() {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
         stored, fixture,
-        "the groups fixture drifted; it is what this build reads of its successor's journal"
+        "{file} drifted; it is what this build reads of its successor's journal"
     );
     // The stored bytes decode and chain, without this build sealing them.
     let mut expect = RecordExpectation::genesis(origin());

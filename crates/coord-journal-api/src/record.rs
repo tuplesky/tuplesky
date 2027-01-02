@@ -21,7 +21,7 @@ use core::fmt;
 
 use coord_core::effect::{ApplyBase, BootId, StoreUpdate};
 use coord_store_api::envelope::MAX_ENVELOPE_PAYLOAD;
-use coord_types::identity::{Digest32, HashDomain};
+use coord_types::identity::{CommandId, Digest32, HashDomain};
 use coord_types::ids::{
     Ballot, ClusterId, ConfigurationEpoch, DomainId, ExecutionPosition, KvRevision,
     LocalJournalSeq, ReplicaId, ReplicaIncarnation,
@@ -67,6 +67,17 @@ pub const JOURNAL_RECORD_FORMAT_GROUPS: u16 = 2;
 const _: () = assert!(
     coord_types::formats::Format::JournalRecord.supports(JOURNAL_RECORD_FORMAT_GROUPS as u32)
 );
+/// The first record format whose records may have what execution decided in
+/// place of the rows it wrote ([`RecordBody::ApplicationFacts`]). Only such a
+/// record is sealed at it, so a journal without one opens in the releases
+/// before it as well.
+pub const JOURNAL_RECORD_FORMAT_FACTS: u16 = 3;
+const _: () = assert!(
+    coord_types::formats::Format::JournalRecord.supports(JOURNAL_RECORD_FORMAT_FACTS as u32)
+);
+/// Most bytes of facts in one record: several times what 32 writes, a
+/// response of 256 bytes and the rest come to.
+pub const MAX_RECORD_FACTS_BYTES: usize = 8 * 1024;
 
 /// Whether this build reads records of `format`.
 fn readable(format: u16) -> bool {
@@ -181,6 +192,30 @@ pub enum RecordBody {
         /// Every outcome's complete immutable updates, in order.
         updates: Vec<StoreUpdate>,
     },
+    /// What execution decided of one established command, in place of the
+    /// rows it wrote (TIP-0003, phase F7). Only in records of
+    /// [`JOURNAL_RECORD_FORMAT_FACTS`] and later.
+    ///
+    /// The rows are worked out from this, from the command, which the store
+    /// has already, and from the versions that the command replaced. So this
+    /// record is redo only together with the records before it.
+    ApplicationFacts {
+        /// Effect context.
+        context: TransitionContext,
+        /// Base the plan was computed against; materialization rechecks it.
+        base: ApplyBase,
+        /// Execution position assigned.
+        position: ExecutionPosition,
+        /// KV revision produced, if the command mutated KV.
+        revision: Option<KvRevision>,
+        /// Digest of the exact result.
+        result_digest: Digest32,
+        /// The command.
+        command: CommandId,
+        /// The rest, as `coord_storage::facts` encodes it at this format. It
+        /// has a checksum of the rows.
+        facts: Vec<u8>,
+    },
 }
 
 /// One command's application outcome in a
@@ -204,13 +239,25 @@ pub struct GroupOutcomeV1 {
 
 impl RecordBody {
     /// The logical updates materialization applies (empty for pointers and
-    /// lifecycle records).
-    pub fn updates(&self) -> &[StoreUpdate] {
+    /// lifecycle records). `None` if the record has facts in their place
+    /// ([`RecordBody::ApplicationFacts`]): then there are some, and they have
+    /// to be worked out.
+    pub fn updates(&self) -> Option<&[StoreUpdate]> {
         match self {
             RecordBody::ProtocolTransition { updates, .. }
             | RecordBody::ApplicationOutcome { updates, .. }
-            | RecordBody::ApplicationGroup { updates, .. } => updates,
-            RecordBody::PublishLocalCheckpoint(_) | RecordBody::Lifecycle(_) => &[],
+            | RecordBody::ApplicationGroup { updates, .. } => Some(updates),
+            RecordBody::PublishLocalCheckpoint(_) | RecordBody::Lifecycle(_) => Some(&[]),
+            RecordBody::ApplicationFacts { .. } => None,
+        }
+    }
+
+    /// The format that a build writing [`JOURNAL_RECORD_FORMAT_V1`] seals
+    /// this body at.
+    const fn written_at(&self) -> u16 {
+        match self {
+            RecordBody::ApplicationFacts { .. } => JOURNAL_RECORD_FORMAT_FACTS,
+            _ => JOURNAL_RECORD_FORMAT_V1,
         }
     }
 
@@ -219,7 +266,8 @@ impl RecordBody {
     /// `None` for a record that holds no application outcome.
     pub fn execution(&self) -> Option<(ApplyBase, ExecutionPosition)> {
         match self {
-            RecordBody::ApplicationOutcome { base, position, .. } => Some((*base, *position)),
+            RecordBody::ApplicationOutcome { base, position, .. }
+            | RecordBody::ApplicationFacts { base, position, .. } => Some((*base, *position)),
             RecordBody::ApplicationGroup { base, outcomes, .. } => {
                 outcomes.last().map(|last| (*base, last.position))
             }
@@ -233,7 +281,7 @@ impl RecordBody {
     /// holds.
     pub fn application_outcomes(&self) -> usize {
         match self {
-            RecordBody::ApplicationOutcome { .. } => 1,
+            RecordBody::ApplicationOutcome { .. } | RecordBody::ApplicationFacts { .. } => 1,
             RecordBody::ApplicationGroup { outcomes, .. } => outcomes.len(),
             RecordBody::ProtocolTransition { .. }
             | RecordBody::PublishLocalCheckpoint(_)
@@ -309,6 +357,10 @@ pub enum RecordError {
     GroupBeforeItsFormat,
     /// A group of no application outcomes.
     EmptyGroup,
+    /// Facts in a record of a format before [`JOURNAL_RECORD_FORMAT_FACTS`].
+    FactsBeforeTheirFormat,
+    /// No bytes of facts, or more than [`MAX_RECORD_FACTS_BYTES`].
+    FactsSize,
     /// A group's outcomes don't account for exactly its updates.
     GroupUpdatesMismatch,
     /// The bytes decode to a valid record but are not its encoding: a
@@ -504,6 +556,33 @@ fn check_updates(updates: &[StoreUpdate]) -> Result<(), RecordError> {
     check_update_sizes(updates)
 }
 
+/// The guards of one command's outcome.
+fn check_outcome(
+    context: &TransitionContext,
+    base: &ApplyBase,
+    position: ExecutionPosition,
+) -> Result<(), RecordError> {
+    if context.ballot.epoch != context.configuration || base.configuration != context.configuration
+    {
+        return Err(RecordError::EpochMismatch);
+    }
+    if position == ExecutionPosition::ZERO {
+        return Err(RecordError::ZeroPosition);
+    }
+    // Established history is contiguous: the planner and the strict
+    // materializer assign every command the position right after its base, so
+    // a record encoding a gap could never be reconciled with the frontier
+    // replay derives from the base.
+    let next = base
+        .execution_position
+        .checked_next()
+        .map_err(|_| RecordError::PositionNotAfterBase)?;
+    if position != next {
+        return Err(RecordError::PositionNotAfterBase);
+    }
+    Ok(())
+}
+
 fn check_body(
     format: u16,
     origin: &RecordOrigin,
@@ -539,26 +618,24 @@ fn check_body(
             updates,
             ..
         } => {
-            if context.ballot.epoch != context.configuration
-                || base.configuration != context.configuration
-            {
-                return Err(RecordError::EpochMismatch);
-            }
-            if *position == ExecutionPosition::ZERO {
-                return Err(RecordError::ZeroPosition);
-            }
-            // Established history is contiguous: the planner and the strict
-            // materializer assign every command the position right after
-            // its base, so a record encoding a gap could never be reconciled
-            // with the frontier replay derives from the base.
-            let next = base
-                .execution_position
-                .checked_next()
-                .map_err(|_| RecordError::PositionNotAfterBase)?;
-            if *position != next {
-                return Err(RecordError::PositionNotAfterBase);
-            }
+            check_outcome(context, base, *position)?;
             check_update_sizes(updates)
+        }
+        RecordBody::ApplicationFacts {
+            context,
+            base,
+            position,
+            facts,
+            ..
+        } => {
+            if format < JOURNAL_RECORD_FORMAT_FACTS {
+                return Err(RecordError::FactsBeforeTheirFormat);
+            }
+            check_outcome(context, base, *position)?;
+            if facts.is_empty() || facts.len() > MAX_RECORD_FACTS_BYTES {
+                return Err(RecordError::FactsSize);
+            }
+            Ok(())
         }
         RecordBody::ApplicationGroup {
             context,
@@ -637,10 +714,10 @@ fn encode_body(body: &RecordBody) -> Result<Vec<u8>, RecordError> {
 }
 
 impl JournalRecordV1 {
-    /// Seal a draft at the format this build writes: validate bounds and
-    /// guards, derive the digest.
+    /// Seal a draft at the format this build writes its body at: validate
+    /// bounds and guards, derive the digest.
     pub fn seal(draft: RecordDraft) -> Result<Self, RecordError> {
-        Self::seal_as(JOURNAL_RECORD_FORMAT_V1, draft)
+        Self::seal_as(draft.body.written_at(), draft)
     }
 
     /// Seal a draft at `format`, one this build reads. A stream's writer
@@ -665,7 +742,7 @@ impl JournalRecordV1 {
         predecessor: Digest32,
         body: Arc<RecordBody>,
     ) -> Result<Self, RecordError> {
-        Self::seal_body(JOURNAL_RECORD_FORMAT_V1, origin, seq, predecessor, body)
+        Self::seal_body(body.written_at(), origin, seq, predecessor, body)
     }
 
     fn seal_body(

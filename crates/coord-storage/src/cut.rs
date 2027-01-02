@@ -35,6 +35,7 @@ use coord_core::effect::{CollectionId, StoreUpdate};
 use coord_store_api::engine::{
     Direction, EngineError, ErrorClass, OrderedRead, Row, RowPage, ScanRequest,
 };
+use coord_store_api::registry::Collection;
 use coord_types::ids::LocalJournalSeq;
 
 use crate::intake::{Assigned, Assigner};
@@ -46,7 +47,20 @@ use crate::view::GatedView;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CutOverlay {
     rows: BTreeMap<(CollectionId, Vec<u8>), Option<Vec<u8>>>,
+    /// Whether it has only the executed rows of some executions
+    /// ([`CutOverlay::extend_assigned`]).
+    executed_alone: bool,
 }
+
+/// The collections, beside executed history, that a command's own rows are in,
+/// if its record can have facts in their place: what an overlay with its
+/// executed row alone lacks.
+const OF_RESULTS: [Collection; 4] = [
+    Collection::KvCurrentV1,
+    Collection::EventsV1,
+    Collection::RetryV1,
+    Collection::RetryFloorV1,
+];
 
 impl CutOverlay {
     /// Empty overlay: the cut is exactly the materialized snapshot.
@@ -124,6 +138,14 @@ impl CutOverlay {
         for (key, value) in &later.rows {
             self.rows.insert(key.clone(), value.clone());
         }
+        self.executed_alone |= later.executed_alone;
+    }
+
+    /// From here on it has only the executed row of a command whose record has
+    /// facts in place of its rows, which the caller extends it with. It then
+    /// refuses a read of the others.
+    pub(crate) fn with_executed_alone(&mut self) {
+        self.executed_alone = true;
     }
 
     /// Rows held (diagnostic).
@@ -162,6 +184,12 @@ impl CutOverlay {
 pub trait Overlay {
     /// Whether it adds nothing to the snapshot.
     fn is_empty(&self) -> bool;
+
+    /// Whether rows of `collection` changed that it doesn't have, so that a
+    /// read through it would give older ones.
+    fn lacks(&self, _collection: CollectionId) -> bool {
+        false
+    }
 
     /// Its row for `key`: `Some(None)` is a tombstone, and `None` means it
     /// holds nothing for the key and the snapshot's row stands.
@@ -227,6 +255,10 @@ impl Overlay for CutOverlay {
         self.rows.is_empty()
     }
 
+    fn lacks(&self, collection: CollectionId) -> bool {
+        self.executed_alone && OF_RESULTS.iter().any(|c| c.id() == collection)
+    }
+
     fn row(&self, collection: CollectionId, key: &[u8]) -> Option<Option<Vec<u8>>> {
         self.rows.get(&(collection, key) as &dyn RowKey).cloned()
     }
@@ -243,6 +275,10 @@ impl Overlay for CutOverlay {
 impl Overlay for Arc<CutOverlay> {
     fn is_empty(&self) -> bool {
         self.as_ref().rows.is_empty()
+    }
+
+    fn lacks(&self, collection: CollectionId) -> bool {
+        Overlay::lacks(self.as_ref(), collection)
     }
 
     fn row(&self, collection: CollectionId, key: &[u8]) -> Option<Option<Vec<u8>>> {
@@ -306,6 +342,10 @@ impl LayeredOverlay {
 impl Overlay for LayeredOverlay {
     fn is_empty(&self) -> bool {
         self.layers.is_empty()
+    }
+
+    fn lacks(&self, collection: CollectionId) -> bool {
+        self.layers.iter().any(|layer| layer.lacks(collection))
     }
 
     fn row(&self, collection: CollectionId, key: &[u8]) -> Option<Option<Vec<u8>>> {
@@ -402,14 +442,42 @@ enum Side {
     Both,
 }
 
+/// `over`'s rows laid over `base`'s, for a reader of both.
+pub(crate) struct Over<'a, V, O> {
+    pub(crate) base: &'a V,
+    pub(crate) over: &'a O,
+}
+
 impl<V: OrderedRead, O: Overlay> OrderedRead for RecoveryCut<V, O> {
     fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
-        if self.overlay.is_empty() {
-            return self.snapshot.view().get(collection, key);
+        let (base, over) = (self.snapshot.view(), &self.overlay);
+        Over { base, over }.get(collection, key)
+    }
+
+    fn scan_page(
+        &self,
+        collection: CollectionId,
+        request: &ScanRequest,
+    ) -> Result<RowPage, EngineError> {
+        let (base, over) = (self.snapshot.view(), &self.overlay);
+        Over { base, over }.scan_page(collection, request)
+    }
+}
+
+impl<V: OrderedRead, O: Overlay> OrderedRead for Over<'_, V, O> {
+    fn get(&self, collection: CollectionId, key: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
+        if self.over.lacks(collection) {
+            return Err(EngineError::new(
+                ErrorClass::Unsupported,
+                "a read of rows that were not worked out for it",
+            ));
         }
-        match self.overlay.row(collection, key) {
+        if self.over.is_empty() {
+            return self.base.get(collection, key);
+        }
+        match self.over.row(collection, key) {
             Some(value) => Ok(value),
-            None => self.snapshot.view().get(collection, key),
+            None => self.base.get(collection, key),
         }
     }
 
@@ -418,10 +486,16 @@ impl<V: OrderedRead, O: Overlay> OrderedRead for RecoveryCut<V, O> {
         collection: CollectionId,
         request: &ScanRequest,
     ) -> Result<RowPage, EngineError> {
-        if self.overlay.is_empty() {
-            return self.snapshot.view().scan_page(collection, request);
+        if self.over.lacks(collection) {
+            return Err(EngineError::new(
+                ErrorClass::Unsupported,
+                "a scan of rows that were not worked out for it",
+            ));
         }
-        let mut overlay = self.overlay.in_scan_order(collection, request);
+        if self.over.is_empty() {
+            return self.base.scan_page(collection, request);
+        }
+        let mut overlay = self.over.in_scan_order(collection, request);
         let mut base: VecDeque<Row> = VecDeque::new();
         let mut base_cursor = request.resume_after.clone();
         let mut base_exhausted = false;
@@ -429,7 +503,7 @@ impl<V: OrderedRead, O: Overlay> OrderedRead for RecoveryCut<V, O> {
         let mut bytes = 0usize;
         loop {
             if base.is_empty() && !base_exhausted {
-                let page = self.snapshot.view().scan_page(
+                let page = self.base.scan_page(
                     collection,
                     &ScanRequest {
                         resume_after: base_cursor.clone(),

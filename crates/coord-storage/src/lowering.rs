@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use coord_core::effect::{ApplyBase, CollectionId, PersistBatch, StoreUpdate};
+use coord_journal_api::JournalRecordV1;
 use coord_store_api::engine::{EngineError, ErrorClass, OrderedRead, WriteTxn};
 use coord_store_api::envelope::{AppliedStamp, StoreEnvelopeV1};
 use coord_store_api::registry::{Collection, meta_fields};
@@ -10,6 +11,8 @@ use coord_store_api::seq::StoreSeq;
 use coord_types::identity::{Digest32, HashDomain};
 use coord_types::ids::{ConfigurationEpoch, ExecutionPosition};
 
+use crate::cut::Over;
+use crate::facts::record::Reader;
 use crate::history::events::EventAt;
 use crate::intake::{Assigned, Assigner};
 use crate::recovery_map::{RecoveryDelta, RecoveryMap, diverted};
@@ -320,6 +323,37 @@ impl Lowered {
     ) -> Option<Option<Vec<u8>>> {
         let row = self.recovery.row(collection, key)?;
         Some(row.map(<[u8]>::to_vec))
+    }
+
+    /// [`Self::lower_record`] of a journal's record. If it has facts in place
+    /// of its rows (TIP-0003, phase F7), they are `rows`, which this boot still
+    /// has, or `reader` works them out.
+    pub(crate) fn lower<R: OrderedRead>(
+        &mut self,
+        base: &R,
+        assigner: &mut Assigner<'_>,
+        record: &JournalRecordV1,
+        rows: Option<&[StoreUpdate]>,
+        reader: &mut Reader,
+    ) -> Result<(), EngineError> {
+        let made;
+        let rows = match record.body().updates().or(rows) {
+            Some(rows) => rows,
+            // What it needs is all in the recovery map: the log, the payloads
+            // and the event rows.
+            None if self.mode == Mode::Projection => {
+                return Err(EngineError::new(
+                    ErrorClass::Unsupported,
+                    "a record of facts lowered without a recovery map",
+                ));
+            }
+            None => {
+                let over = &self.recovery;
+                made = reader.rows(record.body(), &Over { base, over }, assigner)?;
+                &made
+            }
+        };
+        self.lower_record(base, assigner, record.seq().get(), rows)
     }
 
     /// Lower the record at `seq` as [`lower_record`] does, reading `base`

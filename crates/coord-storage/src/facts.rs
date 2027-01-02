@@ -19,6 +19,7 @@ use vstd::prelude::*;
 pub(crate) mod checked;
 #[cfg(verus_keep_ghost)]
 pub mod proof;
+pub mod record;
 mod trusted;
 #[cfg(verus_keep_ghost)]
 use proof::*;

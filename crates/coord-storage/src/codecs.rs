@@ -240,6 +240,17 @@ pub mod fields {
     pub use coord_store_api::registry::meta_fields::{KV_REVISION, RETENTION_FLOOR};
 }
 
+/// The update moving the KV revision frontier to `revision`.
+pub(crate) fn kv_revision_update(
+    revision: KvRevision,
+) -> Result<coord_core::StoreUpdate, EngineError> {
+    Ok(coord_core::StoreUpdate {
+        collection: coord_store_api::registry::Collection::MetaV1.id(),
+        key: meta_fields::KV_REVISION.to_vec(),
+        value: Some(encode_counter(revision.get())?),
+    })
+}
+
 /// Read the KV revision frontier from a view (zero when absent).
 pub fn read_kv_revision<V: coord_store_api::engine::OrderedRead>(
     view: &V,

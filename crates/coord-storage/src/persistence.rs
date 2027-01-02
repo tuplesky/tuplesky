@@ -26,6 +26,7 @@ use coord_core::event::StorageEvent;
 use coord_store_api::engine::EngineError;
 use coord_types::ids::LocalJournalSeq;
 
+use crate::facts::record::JournalFacts;
 use crate::journaled::TransitionKind;
 use crate::view::GatedReader;
 
@@ -155,6 +156,19 @@ pub trait Persistence {
     /// and inferring it from the batch's contents would make the
     /// journal's meaning depend on the shape of a row.
     fn submit(&mut self, batch: PersistBatch, kind: TransitionKind) -> Result<(), Refused>;
+
+    /// [`Persistence::submit`] of an execution whose journal record is to have
+    /// `facts`, if any, in place of its rows (TIP-0003, phase F7). A
+    /// coordinator that keeps no journal has no use for them.
+    fn submit_with_facts(
+        &mut self,
+        batch: PersistBatch,
+        kind: TransitionKind,
+        facts: Option<JournalFacts>,
+    ) -> Result<(), Refused> {
+        let _ = facts;
+        self.submit(batch, kind)
+    }
 
     /// Lower as much accepted work as one group allows.
     fn lower(&mut self) -> Result<Lowered, EngineError>;
@@ -659,13 +673,23 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
     }
 
     fn submit(&mut self, batch: PersistBatch, kind: TransitionKind) -> Result<(), Refused> {
+        self.submit_with_facts(batch, kind, None)
+    }
+
+    fn submit_with_facts(
+        &mut self,
+        batch: PersistBatch,
+        kind: TransitionKind,
+        facts: Option<JournalFacts>,
+    ) -> Result<(), Refused> {
+        let submission = crate::journaled::Submission {
+            domain: self.domain,
+            ballot: self.ballot,
+            kind,
+            batch,
+        };
         self.store
-            .submit(crate::journaled::Submission {
-                domain: self.domain,
-                ballot: self.ballot,
-                kind,
-                batch,
-            })
+            .submit_with_facts(submission, facts)
             .map_err(|e| match e {
                 // The plan was computed against a frontier that has moved.
                 // Replanning is the answer, not retrying this batch: the

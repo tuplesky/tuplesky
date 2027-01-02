@@ -37,8 +37,11 @@ use coord_store_api::engine::{CollectionId, OrderedRead, RowPage, ScanRequest, S
 use self::flights::{Batches, Flights, lost};
 use crate::authorizations::{AuthorizationCache, AuthorizationCacheStats};
 use crate::cut::{CutOverlay, LayeredOverlay, RecoveryCut};
+use crate::facts::{Put, puts_of};
 use crate::lowering::ExecutionFrontier;
-use crate::materialize::{ApplyOutcome, Pending, Submitted, land_prepared_sharing, prepare};
+use crate::materialize::{
+    ApplyOutcome, Pending, Submitted, land_prepared_sharing, prepare, submit_with_facts,
+};
 use crate::persistence::Persistence;
 use crate::retry::{self, Admission, RetryBinding};
 use crate::view::{GatedView, ViewError};
@@ -224,6 +227,9 @@ pub struct Applier<P: Persistence> {
     /// Whether results go out as their commands execute
     /// ([`Applier::release_at_execution`]).
     release_at_execution: bool,
+    /// Whether the journal gets what a command decided in place of its rows
+    /// ([`Applier::journal_facts`]).
+    journal_facts: bool,
 }
 
 /// What a group handed off to a pipelined store's materializer (task-d52)
@@ -414,6 +420,7 @@ impl<P: Persistence> Applier<P> {
             authorizations: std::cell::RefCell::default(),
             lost: false,
             release_at_execution: false,
+            journal_facts: false,
         })
     }
 
@@ -1075,8 +1082,9 @@ impl<P: Persistence> Applier<P> {
     }
 
     /// Make `plan` durable as its own batch, or, within a group, submit it
-    /// and add it to the group. `refused` is the command a refusal records
-    /// as executed ([`crate::materialize::apply_refused_plan`]).
+    /// and add it to the group. `puts` are its command's. `refused` is the
+    /// command a refusal records as executed
+    /// ([`crate::materialize::apply_refused_plan`]).
     ///
     /// A batch that can't be one journal record is not submitted:
     /// [`Landed::TooLarge`] says so, and the caller lands the command's
@@ -1088,6 +1096,7 @@ impl<P: Persistence> Applier<P> {
         barrier: BarrierId,
         namespace: NamespaceId,
         plan: &coord_state::ApplyPlan,
+        puts: &[Put<'_>],
         binding: Option<&RetryBinding>,
         refused: Option<&CommandId>,
     ) -> Result<Landed, ApplyError> {
@@ -1103,6 +1112,12 @@ impl<P: Persistence> Applier<P> {
         if crate::journaled::record_refusal(&batch).is_some() {
             return Ok(Landed::TooLarge);
         }
+        let facts = match refused.or(binding.map(|b| &b.command_id)) {
+            Some(command) if self.journal_facts => {
+                crate::facts::record::of(*command, plan, puts, binding, &batch.updates)
+            }
+            _ => None,
+        };
         // Before the plan lands, so that whatever its outcome no context
         // read before a write of its rows is used after it.
         self.authorizations.get_mut().landing(&plan.mutations);
@@ -1112,6 +1127,7 @@ impl<P: Persistence> Applier<P> {
                 &mut self.store,
                 batch,
                 kind,
+                facts,
                 &pending,
                 others,
             )?));
@@ -1129,7 +1145,7 @@ impl<P: Persistence> Applier<P> {
         }
         let updates = batch.updates.clone();
         Ok(Landed::Outcome(
-            match crate::materialize::submit(&mut self.store, batch, kind)? {
+            match submit_with_facts(&mut self.store, batch, kind, facts)? {
                 Submitted::Accepted => {
                     let group = self.group.as_mut().expect("checked above");
                     Arc::make_mut(&mut group.own).extend_owned(updates);
@@ -1157,9 +1173,12 @@ impl<P: Persistence> Applier<P> {
         barrier: BarrierId,
         namespace: NamespaceId,
         planned: coord_state::ApplyPlan,
+        puts: &[Put<'_>],
         binding: Option<&RetryBinding>,
     ) -> Result<(coord_state::ApplyPlan, ApplyOutcome), ApplyError> {
-        if let Landed::Outcome(outcome) = self.land(barrier, namespace, &planned, binding, None)? {
+        if let Landed::Outcome(outcome) =
+            self.land(barrier, namespace, &planned, puts, binding, None)?
+        {
             return Ok((planned, outcome));
         }
         // The planning view the oversized plan was built on: nothing was
@@ -1172,7 +1191,7 @@ impl<P: Persistence> Applier<P> {
             .map_err(ApplyError::Plan)?;
         // The barrier was never submitted, so the refusal may take it.
         let outcome = self
-            .land(barrier, namespace, &refusal, binding, None)?
+            .land(barrier, namespace, &refusal, &[], binding, None)?
             .refusal_fits()?;
         Ok((refusal, outcome))
     }
@@ -1233,6 +1252,13 @@ impl<P: Persistence> Applier<P> {
     /// applier's own landings need not.
     pub fn forget_authorizations(&mut self) {
         self.authorizations.get_mut().clear();
+    }
+
+    /// Journal what each command decided in place of the rows it wrote, where
+    /// it can be (TIP-0003, phase F7). Off until told, and nothing but tests
+    /// tells it: this release reads such a record, and the next one writes it.
+    pub const fn journal_facts(&mut self, on: bool) {
+        self.journal_facts = on;
     }
 
     /// The watch hub fed by this applier.
@@ -1485,7 +1511,7 @@ impl<P: Persistence> Applier<P> {
             // an authority epoch, a deleted key -- so the outcome is
             // recoverable exactly when the change is.
             let (planned, landed) =
-                self.land_or_refuse(barrier, namespace, planned, Some(binding))?;
+                self.land_or_refuse(barrier, namespace, planned, &[], Some(binding))?;
             match landed {
                 ApplyOutcome::Applied(_) => {
                     let response = postcard::to_allocvec(&planned.response)
@@ -1526,7 +1552,7 @@ impl<P: Persistence> Applier<P> {
             drop(gated);
             let barrier = self.alloc.allocate();
             match self
-                .land(barrier, UNUSED, &planned, None, Some(&command))?
+                .land(barrier, UNUSED, &planned, &[], None, Some(&command))?
                 .refusal_fits()?
             {
                 ApplyOutcome::Applied(_) => {
@@ -1571,7 +1597,7 @@ impl<P: Persistence> Applier<P> {
             drop(gated);
             let barrier = self.alloc.allocate();
             match self
-                .land(barrier, namespace, &planned, None, Some(&command))?
+                .land(barrier, namespace, &planned, &[], None, Some(&command))?
                 .refusal_fits()?
             {
                 ApplyOutcome::Applied(_) => {
@@ -1730,6 +1756,7 @@ impl<P: Persistence> Applier<P> {
                             barrier,
                             namespace,
                             &planned,
+                            &[],
                             None,
                             Some(&binding.command_id),
                         )?
@@ -1799,8 +1826,13 @@ impl<P: Persistence> Applier<P> {
             crate::facts::checked::command(gated.view(), namespace, &request.operation, &planned);
             drop(gated);
             let barrier = self.alloc.allocate();
+            let puts = if self.journal_facts {
+                puts_of(&request.operation)
+            } else {
+                Vec::new()
+            };
             let (planned, landed) =
-                self.land_or_refuse(barrier, namespace, planned, Some(binding))?;
+                self.land_or_refuse(barrier, namespace, planned, &puts, Some(binding))?;
             match landed {
                 ApplyOutcome::Applied(_) => {
                     if let Some(revision) = planned.revision {

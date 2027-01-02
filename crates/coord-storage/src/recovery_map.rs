@@ -46,7 +46,7 @@
 //! recover from, so it keeps its rows, and its views read them there.
 
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -60,6 +60,7 @@ use coord_store_api::registry::Collection;
 use coord_types::ids::ConfigurationEpoch;
 use imbl::OrdMap;
 
+use crate::cut::Overlay;
 use crate::history::events::{EventAt, EventLog, EventsImageV1, Revisions};
 use crate::history::{self, HISTORY, History, HistoryJob, HistoryWritten, ImageSegments};
 
@@ -807,6 +808,68 @@ impl RecoveryDelta {
         self.rows
             .insert((update.collection, update.key), update.value);
     }
+}
+
+/// Its rows before they are staged: a record's own commit reads the event rows
+/// of the records before it here.
+impl Overlay for RecoveryDelta {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn row(&self, collection: CollectionId, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        let row = RecoveryDelta::row(self, collection, key)?;
+        Some(row.map(<[u8]>::to_vec))
+    }
+
+    fn in_scan_order(
+        &self,
+        collection: CollectionId,
+        request: &ScanRequest,
+    ) -> VecDeque<(Vec<u8>, Option<Vec<u8>>)> {
+        // A start scans for each record, so it takes the rows of the interval
+        // and no others, and no more of them than a page can say there are.
+        let from = match &request.lower {
+            Bound::Included(key) | Bound::Excluded(key) => (collection, key.clone()),
+            Bound::Unbounded => (collection, Vec::new()),
+        };
+        let to = match &request.upper {
+            Bound::Included(key) | Bound::Excluded(key) => (collection, key.clone()),
+            Bound::Unbounded => (CollectionId(collection.0 + 1), Vec::new()),
+        };
+        if from > to {
+            return VecDeque::new();
+        }
+        let rows = self
+            .rows
+            .range(from..=to)
+            .filter(|((c, key), _)| {
+                *c == collection && request.contains(key) && request.past_cursor(key)
+            })
+            .map(|((_, key), value)| (key, value));
+        match request.direction {
+            Direction::Forward => one_past_a_page(request, rows),
+            Direction::Reverse => one_past_a_page(request, rows.rev()),
+        }
+    }
+}
+
+/// The first of `rows`, up to one more with a value than a page of `request`
+/// takes.
+fn one_past_a_page<'a>(
+    request: &ScanRequest,
+    rows: impl Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)>,
+) -> VecDeque<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut taken = VecDeque::new();
+    let mut left = u64::from(request.max_rows.get()) + 1;
+    for (key, value) in rows {
+        taken.push_back((key.clone(), value.clone()));
+        left -= u64::from(value.is_some());
+        if left == 0 {
+            break;
+        }
+    }
+    taken
 }
 
 /// A view with the recovery map laid in for its collections: what every

@@ -37,6 +37,7 @@ use coord_store_api::registry::{Collection, meta_fields};
 use coord_types::ids::{KvRevision, NamespaceId};
 
 use crate::codecs;
+use crate::compaction::rule::superseded;
 
 /// One retained version of a key: the event row that holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -338,16 +339,12 @@ impl KvIndex {
         if record.kind != KvEventKind::Put {
             return Ok(false);
         }
-        let this = Version { revision, ordinal };
-        Ok(self
-            .newest_at(
-                record.namespace,
-                &record.key,
-                Bound::Included(record.key.as_slice()),
-                floor,
-            )
-            .next()
-            .is_some_and(|(_, newest)| newest == this))
+        let versions = self.versions_of(record.namespace, &record.key);
+        let Ok(at) = versions.binary_search(&Version { revision, ordinal }) else {
+            return Ok(false);
+        };
+        let next = versions.get(at + 1).map(|next| next.revision);
+        Ok(revision <= floor && !superseded(next, floor))
     }
 
     /// The versions of one key, oldest first (tests and diagnostics).
