@@ -12,11 +12,19 @@
 //! staged rows).
 //!
 //! **What a voter is behind by comes in two ways.** One that follows the leader's
-//! ballot gets the frames again, from where it acknowledged that it is. Any other
-//! asks for the log that it lacks, in parts.
+//! ballot gets frames from where it is, as many as may be on their way at once. Any
+//! other asks for the log that it lacks, in parts.
 //!
-//! What the caller does: it sends what it is given over links that keep their
-//! order, though they may lose messages and repeat them; it executes the log
+//! **A link that is up is late at times, and loses nothing.** What a packet carried
+//! that was lost comes a round trip later, and the frames behind it come first. To send
+//! them all again for that takes what the link has left, and a link that loses packets
+//! has little. So a leader goes back to where a voter is only if the link is a new one
+//! ([`Machine::linked`]) or took something not ([`Machine::unsent`]), if the voter says
+//! that it dropped a frame, or if it was silent for some round trips.
+//!
+//! What the caller does: it sends what it is given over the links, and says when one
+//! is new or refuses a message, though a link may still lose messages, repeat them and
+//! change their order; it executes the log
 //! through [`Machine::decided`], and materializes no more of that than
 //! [`Machine::journaled`]; it records what [`Machine::take_counted`] gives before
 //! it takes anything else in; and it calls [`Machine::tick`] at times, which sends
@@ -34,7 +42,7 @@ use coord_types::identity::Digest32;
 use coord_types::ids::{Ballot, ExecutionPosition, ReplicaId, ReplicaIncarnation, StoreInstanceId};
 
 use super::count::VoteCount;
-use super::kept::{Kept, size};
+use super::kept::{Kept, size, sizes};
 use super::rows::{
     EntriesRowV1, LogRowV1, Restored, entries_key, entries_update, log_update, staged_key,
     staged_update,
@@ -107,8 +115,22 @@ pub const KEEP: usize = 4_096;
 /// [`Limits::keep_bytes`] of a domain.
 pub const KEEP_BYTES: usize = 16 * 1024 * 1024;
 
-/// How many frames go at once to a voter that is behind.
-const REPAIR_FRAMES: usize = 4;
+/// How many full frames may be on their way to a voter. It is three quarters of what
+/// its connection takes unacknowledged, so what else goes there finds room.
+const FLYING: usize = 3;
+
+/// How many full frames a voter keeps that came early: all that are on their way, and
+/// some that came twice.
+const EARLY: usize = 4;
+
+/// After how many ticks without a word from a voter that was sent something the leader
+/// sends it one frame of that again. A lost packet takes one round trip, or two, and a
+/// tick is longer than that.
+const SILENT: u32 = 4;
+
+/// Each time it was for nothing it waits twice as long, up to so many ticks. What is on
+/// its way over a slow link need not be there twice.
+const MOST_SILENT: u32 = 16;
 
 /// The most rows that are read from the store for one voter at once. The voter that
 /// reads them does nothing else meanwhile.
@@ -118,8 +140,8 @@ const OLDER_ROWS: usize = 512;
 const ROW: usize = 256;
 
 /// Frames that came before the ones they follow. Each stream between voters has a
-/// reader of its own, so a frame can be a moment ahead of the one sent before it.
-/// Dropped, it would be sent again, a round trip later, with all that came since.
+/// reader of its own, so a frame can be a moment ahead of the one sent before it, or a
+/// round trip if a packet of that one was lost.
 #[derive(Clone, Debug, Default)]
 struct Early {
     /// By where they start, each with its ballot.
@@ -129,20 +151,23 @@ struct Early {
 
 impl Early {
     /// Keeps a frame that starts at `from`, while that is no more than `most` bytes
-    /// in all.
-    fn keep(&mut self, from: usize, frame: (Ballot, Place, Vec<LogEntry>), most: usize) {
-        let bytes = self.bytes + weight(&frame.2);
-        if bytes <= most && !self.frames.contains_key(&from) {
+    /// in all. Whether it has one.
+    fn keep(&mut self, from: usize, frame: (Ballot, Place, Vec<LogEntry>), most: usize) -> bool {
+        let bytes = self.bytes + sizes(&frame.2);
+        let has = self.frames.contains_key(&from);
+        if bytes <= most && !has {
             self.bytes = bytes;
             self.frames.insert(from, frame);
+            return true;
         }
+        has
     }
 
     /// The first one, if it follows a log of `end` commands.
     fn next(&mut self, end: usize) -> Option<(Ballot, Place, Vec<LogEntry>)> {
         let first = self.frames.first_entry().filter(|f| *f.key() <= end)?;
         let frame = first.remove();
-        self.bytes -= weight(&frame.2);
+        self.bytes -= sizes(&frame.2);
         Some(frame)
     }
 }
@@ -338,17 +363,73 @@ struct Candidacy {
 }
 
 /// What a leader knows of another voter.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Peer {
     /// How far it accepted at this ballot; or nothing, before it has the Sync.
     acked: Option<usize>,
-    /// That at the last tick.
-    ticked: Option<usize>,
-    /// The end of what it was last sent again. Up to there it says that it has
-    /// something twice because that came twice. If it was lost, a tick sends it.
+    /// How far it was sent the log. What follows goes once there is room.
+    sent: usize,
+    /// The frames sent past `acked`, each with its end and its bytes.
+    flying: VecDeque<(usize, usize)>,
+    /// The bytes of them all.
+    bytes: usize,
+    /// How far it was sent the log when the leader last went back. Up to there it says
+    /// that it has something twice because that came twice.
     again: Option<usize>,
-    /// How far that went, if there is more to send again.
-    repaired: Option<usize>,
+    /// The leader went back without knowing that anything is lost. One frame goes, until
+    /// the voter says more.
+    asking: bool,
+    /// Its link refused something, so what is sent now can't follow what it has.
+    refused: bool,
+    /// The ticks since it said something new, while something was on its way.
+    silent: u32,
+    /// At how many of them the leader goes back.
+    patience: u32,
+}
+
+impl Peer {
+    fn new(acked: Option<usize>) -> Self {
+        Peer {
+            acked,
+            sent: 0,
+            flying: VecDeque::new(),
+            bytes: 0,
+            again: None,
+            asking: false,
+            refused: false,
+            silent: 0,
+            patience: SILENT,
+        }
+    }
+
+    /// It accepted so many, which is news.
+    fn heard(&mut self, end: usize) {
+        self.acked = Some(end);
+        self.sent = self.sent.max(end);
+        while let Some((_, bytes)) = self.flying.front().filter(|(to, _)| *to <= end) {
+            self.bytes -= bytes;
+            self.flying.pop_front();
+        }
+        self.asking = false;
+        self.silent = 0;
+        self.patience = SILENT;
+    }
+
+    /// A frame that ends there is on its way.
+    fn fly(&mut self, end: usize, bytes: usize) {
+        self.sent = end;
+        self.flying.push_back((end, bytes));
+        self.bytes += bytes;
+    }
+
+    /// What it was sent goes again, from where it is.
+    fn go_back(&mut self) {
+        self.again = self.again.max(Some(self.sent));
+        self.sent = self.acked.unwrap_or(0);
+        self.flying.clear();
+        self.bytes = 0;
+        self.silent = 0;
+    }
 }
 
 /// A leader's ballot.
@@ -1090,14 +1171,14 @@ impl Machine {
                 }
                 self.acknowledge(ballot, end);
             }
-            // The frames before it are lost, or it overtook them. What the voter has
-            // says where to go on from, and if they come after all, so does this one.
+            // It overtook the one before it. If it can't be kept it has to come again,
+            // and where the voter is says so.
             Err(Refusal::Gap) => {
-                if from > had {
-                    let most = REPAIR_FRAMES * self.domain.limits.frame;
-                    self.early.keep(from, (ballot, after, frame), most);
+                let most = EARLY * self.domain.limits.frame;
+                let kept = from > had && self.early.keep(from, (ballot, after, frame), most);
+                if !kept {
+                    self.acknowledge(ballot, had);
                 }
-                self.acknowledge(ballot, had);
             }
             // It learned what a higher ballot decided.
             Err(_) => {}
@@ -1121,20 +1202,16 @@ impl Machine {
         let Some(peer) = reign.peers.get_mut(&from) else {
             return;
         };
-        let before = peer.acked;
-        peer.acked = before.max(Some(end));
-        // It has the Sync, and nothing that was proposed since.
-        let lacks = before.is_none()
-            // It says so twice, as frames came that do not follow what it has.
-            || before == Some(end) && peer.again.is_none_or(|sent| end > sent)
-            // It has what it was sent again, and that was not all.
-            || peer.repaired.is_some_and(|sent| sent <= end);
+        if Some(end) > peer.acked {
+            peer.heard(end);
+        } else if Some(end) == peer.acked && end < peer.sent && Some(end) > peer.again {
+            // It says so twice, as it dropped a frame.
+            peer.go_back();
+        }
         if votes {
             reign.votes.accept(voter, end);
         }
-        if lacks {
-            self.send_again(from, end, REPAIR_FRAMES);
-        }
+        self.stream(from);
         self.advance();
     }
 
@@ -1185,15 +1262,14 @@ impl Machine {
         } else if end <= self.log.decided() {
             self.stop(Fault::Decided);
         } else if self.log.follows(&ballot) {
-            // Frames are lost. Its leader sends them again from here. What it has
-            // of that leader's log is before the end, so it is decided too.
+            // The frames are still on their way. What it has of that leader's log is
+            // before the end, so it is decided too.
             let has = self.log.accepted();
             if has < end
                 && let Some(digest) = self.log.log().digest_at(has)
             {
                 self.learn(has, &digest, Vec::new());
             }
-            self.acknowledge(ballot, has);
         } else {
             let from = ballot.leader;
             // What is being fetched is not given up for a longer log: under load
@@ -1821,7 +1897,10 @@ impl Machine {
         for Older { to, after, what } in core::mem::take(&mut self.older) {
             let mut rows = OLDER_ROWS;
             match what {
-                Lacks::Frames(ballot, frames) if self.leads() == Some(ballot) => {
+                // Unless it is elsewhere by now.
+                Lacks::Frames(ballot, frames)
+                    if self.leads() == Some(ballot) && self.sent_to(&to) == Some(after) =>
+                {
                     let mut at = after;
                     for _ in 0..frames {
                         let end = self.gone();
@@ -1830,14 +1909,15 @@ impl Machine {
                             break;
                         };
                         at += entries.len();
+                        let bytes = sizes(&entries);
                         let frame = FrameMessage::Frame {
                             ballot,
                             after,
                             entries,
                         };
                         self.say(to, frame);
+                        self.flies(to, at, bytes);
                     }
-                    self.sent_again(to, after, at);
                 }
                 Lacks::Frames(..) => {}
                 Lacks::Part(log) => {
@@ -1862,6 +1942,12 @@ impl Machine {
                 }
             }
         }
+    }
+
+    /// How far a voter that has this leader's Sync was sent the log.
+    fn sent_to(&self, to: &ReplicaId) -> Option<usize> {
+        let peer = self.reign.as_ref()?.peers.get(to)?;
+        peer.acked.and(Some(peer.sent))
     }
 
     /// The commands after the first `from`, as many as a frame takes and none past the
@@ -2158,30 +2244,63 @@ impl Machine {
         } else {
             self.ask(false, true);
         }
-        let written = self.written;
         let Some(reign) = self.reign.as_mut().filter(|r| r.bound) else {
             return;
         };
         let sync = reign.sync.clone();
-        let mut behind = Vec::new();
+        let mut unsynced = Vec::new();
         for (to, peer) in &mut reign.peers {
-            match peer.acked {
-                None => behind.push((*to, None)),
-                Some(end) if end < written && peer.ticked == peer.acked => {
-                    behind.push((*to, Some(end)));
-                }
-                Some(_) => {}
+            if peer.acked.is_none() {
+                unsynced.push(*to);
+                continue;
             }
-            peer.ticked = peer.acked;
+            peer.silent += u32::from(!peer.flying.is_empty());
+            if peer.refused || peer.silent >= peer.patience {
+                // What was refused took nothing of the link, so it may go at each tick.
+                peer.patience = if peer.refused {
+                    SILENT
+                } else {
+                    MOST_SILENT.min(2 * peer.patience)
+                };
+                peer.refused = false;
+                peer.asking = true;
+                peer.go_back();
+            }
         }
         reign.announced = 0;
-        for (to, end) in behind {
-            match (end, &sync) {
-                // One frame is enough to hear whether it is there.
-                (Some(end), _) => self.send_again(to, end, 1),
-                (None, Some(sync)) => self.say(to, sync.clone()),
-                (None, None) => {}
+        if let Some(sync) = sync {
+            for to in unsynced {
+                self.say(to, sync.clone());
             }
+        }
+        for to in self.synced() {
+            self.stream(to);
+        }
+    }
+
+    /// There is a new link to the voter. What was on its way over the last one is lost,
+    /// and so is what either said there.
+    pub fn linked(&mut self, to: ReplicaId) {
+        if let Some(peer) = self.reign.as_mut().and_then(|r| r.peers.get_mut(&to)) {
+            if peer.acked.is_some() {
+                peer.refused = false;
+                peer.asking = false;
+                peer.go_back();
+                self.stream(to);
+            }
+        } else {
+            let label = self.log.label();
+            if label.leader == to && self.log.follows(&label) && !self.is_crossing() {
+                self.acknowledge(label, self.log.accepted());
+            }
+        }
+    }
+
+    /// A message to the voter was not sent. If that was a frame, those behind it are of
+    /// no use there, so nothing goes until the next tick.
+    pub fn unsent(&mut self, to: ReplicaId) {
+        if let Some(peer) = self.reign.as_mut().and_then(|r| r.peers.get_mut(&to)) {
+            peer.refused = true;
         }
     }
 
@@ -2347,7 +2466,7 @@ impl Machine {
             self.written = end;
             if leads {
                 for to in self.synced() {
-                    self.send_frame(to, from, end);
+                    self.stream(to);
                 }
                 self.then.push(Then::Journaled(label, end));
             }
@@ -2565,17 +2684,15 @@ impl Machine {
         let of = self.domain.configuration(&ballot)?;
         let fast = self.voters.iter().map(|v| of.fast_set().contains(v));
         // A domain's voters all start with the first ballot's empty Sync.
-        let acked = if sync.is_some() { None } else { Some(0) };
-        let peer = Peer {
-            acked,
-            ticked: None,
-            again: None,
-            repaired: None,
-        };
+        let peer = Peer::new(if sync.is_some() { None } else { Some(0) });
         Some(Reign {
             ballot,
             votes: VoteCount::new(self.number(&self.domain.me), fast.collect())?,
-            peers: self.others().into_iter().map(|v| (v, peer)).collect(),
+            peers: self
+                .others()
+                .into_iter()
+                .map(|v| (v, peer.clone()))
+                .collect(),
             sync,
             bound: false,
             announced: 0,
@@ -2601,35 +2718,44 @@ impl Machine {
         }
     }
 
-    /// Sends the voter again what follows the first `from`, some frames of it. If
-    /// that is all there is, what is proposed next follows it. If not, the rest
-    /// goes once the voter has these.
-    fn send_again(&mut self, to: ReplicaId, from: usize, frames: usize) {
-        if from < self.gone() {
-            let ballot = self.log.label();
-            return self.want_older(to, from, Lacks::Frames(ballot, frames));
-        }
-        let mut at = from;
-        for _ in 0..frames {
-            if at < self.written {
-                let rest = self.kept_log.between(at, self.written);
-                let end = at + portion(rest, self.domain.limits.frame);
-                self.send_frame(to, at, end);
-                at = end;
+    /// Sends the voter what it was not sent yet, while there is room for more on the
+    /// way to it. The rest goes as it acknowledges.
+    fn stream(&mut self, to: ReplicaId) {
+        let (frame, written) = (self.domain.limits.frame, self.written);
+        loop {
+            let reign = self.reign.as_ref().filter(|r| r.bound);
+            let peer = reign.and_then(|r| r.peers.get(&to));
+            let Some(peer) = peer.filter(|p| p.acked.is_some() && !p.refused) else {
+                return;
+            };
+            let (from, flies) = (peer.sent, !peer.flying.is_empty());
+            if from >= written || flies && peer.asking {
+                return;
             }
+            if from < self.gone() {
+                // So much is read from the store once for what was read last.
+                if !flies {
+                    let frames = if peer.asking { 1 } else { FLYING };
+                    let ballot = self.log.label();
+                    self.want_older(to, from, Lacks::Frames(ballot, frames));
+                }
+                return;
+            }
+            let rest = self.kept_log.between(from, written);
+            let end = from + portion(rest, frame);
+            let bytes = sizes(self.kept_log.between(from, end));
+            if flies && peer.bytes + bytes > FLYING * frame {
+                return;
+            }
+            self.send_frame(to, from, end);
+            self.flies(to, end, bytes);
         }
-        self.sent_again(to, from, at);
     }
 
-    /// The voter was sent again what follows the first `from`, through `at`.
-    fn sent_again(&mut self, to: ReplicaId, from: usize, at: usize) {
-        let all = at >= self.written;
-        let peer = self.reign.as_mut().and_then(|r| r.peers.get_mut(&to));
-        if let Some(peer) = peer {
-            if at > from {
-                peer.again = Some(at);
-            }
-            peer.repaired = (!all).then_some(at);
+    /// The voter was sent a frame that ends there.
+    fn flies(&mut self, to: ReplicaId, end: usize, bytes: usize) {
+        if let Some(peer) = self.reign.as_mut().and_then(|r| r.peers.get_mut(&to)) {
+            peer.fly(end, bytes);
         }
     }
 

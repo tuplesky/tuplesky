@@ -5230,6 +5230,13 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             None => turn.into_iter().map(|(to, _)| (to, None)).collect(),
         };
         for (to, result) in sent {
+            // A frame ballot's leader sends that voter no more until it went
+            // back to what the voter has.
+            if !matches!(result, Some(Ok(())))
+                && let Backing::Voting(voter) = &mut self.backing
+            {
+                voter.peer_unsent(to.replica);
+            }
             match result {
                 // Admitted to the lane's queue. Not a vote and not a
                 // delivery: what the peer does with it is the peer's,

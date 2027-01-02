@@ -1080,9 +1080,16 @@ impl<P: Persistence> Voter<P> {
     }
 
     /// A new peer-plane link with `peer` came up (task-d99): what it said
-    /// about features before is forgotten, and it is told this voter's.
+    /// about features before is forgotten, and it is told this voter's. In a
+    /// frame ballot a leader sends it again what it has not acknowledged, and a
+    /// follower says again how far it is.
     pub fn peer_linked(&mut self, peer: ReplicaId) -> Result<Outbound, DriveError> {
-        self.node.feature_linked(peer, &self.ballot)
+        self.node.linked(peer, &self.ballot)
+    }
+
+    /// The link with `peer` refused a message of this voter's.
+    pub fn peer_unsent(&mut self, peer: ReplicaId) {
+        self.node.unsent(peer);
     }
 
     /// The leader's paced re-send of feature prepares and activations

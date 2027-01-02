@@ -553,6 +553,18 @@ impl Replica {
         }
     }
 
+    /// There is a new link to another voter.
+    pub fn linked(&mut self, to: ReplicaId) {
+        if self.boot.is_some() {
+            self.machine.linked(to);
+        }
+    }
+
+    /// A message to another voter was not sent.
+    pub fn unsent(&mut self, to: ReplicaId) {
+        self.machine.unsent(to);
+    }
+
     /// Campaigns for a ballot of its own.
     pub fn campaign(&mut self, ballot: Ballot) {
         if self.boot.is_some() {

@@ -31,7 +31,7 @@ pub(super) fn size(entry: &LogEntry) -> usize {
     }
 }
 
-fn sizes(entries: &[LogEntry]) -> usize {
+pub(super) fn sizes(entries: &[LogEntry]) -> usize {
     entries.iter().map(size).sum()
 }
 

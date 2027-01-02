@@ -95,27 +95,37 @@ From F1's `requires` and F2's notes:
   voter that was behind threw every part away and asked for the log once more. A
   fetch now goes on to its end, and the longest decision that came meanwhile is
   fetched after it.
-- **A voter that follows the leader needs no fetch.** It acknowledges where it is
-  whenever a frame or a decision shows a gap. The leader sends four frames from
-  there, and four more once those are acknowledged, until the voter is on the live
-  frames again. In a test at 120 commands a step it missed 24,000 while 33,600 more
-  came, and was sent 62,640. Before, it was sent 3.75 million and never got there.
-  Four frames are at most 4 MiB, once a round trip. That is far above any load on a
-  LAN. A voter behind a long link and a load above that does not catch up.
+- **A voter that follows the leader needs no fetch.** The leader has up to three full
+  frames on their way to it, and the next goes as one is acknowledged. So a voter
+  that is behind is sent the log from where it is until it is on the live frames
+  again, and what is proposed meanwhile goes in longer frames. Three frames are at
+  most 3 MiB, once a round trip. A voter behind a long link and a load above that does
+  not catch up.
+- **A late frame is not a lost one.** QUIC sends a lost packet again, so a frame is
+  lost only with its link, or when a link or a voter had no room for it. At first the
+  voter acknowledged where it is at every gap, and the leader took that, or a tick of
+  250 ms without news, for a loss and sent up to four frames again. On a link that
+  loses packets every loss did that, the copies filled the link, and more came late.
+  With voters 70 to 140 ms apart, 360 commands a second of 1 KiB and 1% of packets
+  lost, a put took 7 s where it takes 80 to 170 ms now.
+- **So the leader goes back only for a reason:** the voter dropped a frame and says
+  where it is, its link was replaced, its link refused a message (then at the next
+  tick), or it said nothing for four ticks while something was on its way. The last is
+  a guess, so one frame goes, and each time the leader waits twice as long, up to
+  sixteen ticks.
 - **A frame that comes twice is acknowledged twice, and is no gap.** The leader took
   it for one and sent the live frames again, which then came twice too, for ever.
-  It now keeps the end of what it sent again, and goes by a repeated acknowledgement
-  only past that.
+  It now keeps how far it had sent when it last went back, and goes by a repeated
+  acknowledgement only past that.
 - **A voter that is being repaired learns as it goes.** A decision past what it has
   covers what it has.
-- **A frame can come a moment before the one it follows.** Nothing was lost: each
-  stream between two voters has a reader of its own. The voter dropped it, and was
-  sent it again a round trip later, with all that came since. At 16 KiB a command and
-  900 a second, 80 ms from the leader, that was some twenty times in twelve seconds.
-  Now it keeps such frames, up to the four that a repair sends, and takes them when
-  the one before them comes. It still says at once where it is, since the frame may be
-  lost after all. So the leader sends up to four frames for nothing, and no command
-  waits for them.
+- **A frame can come before the one it follows,** a moment if nothing was lost, and a
+  round trip if a packet was: each stream between two voters has a reader of its own.
+  The voter dropped it, and was sent it again a round trip later, with all that came
+  since. At 16 KiB a command and 900 a second, 80 ms from the leader, that was some
+  twenty times in twelve seconds. Now it keeps such frames, up to four full ones, and
+  takes them when the one before them comes. Only if it can't keep one does it say
+  where it is.
 - **A Sync can take the staged way with nothing to stage.** One that only shortens
   the log, by more rows than a batch deletes, left its mark in the log row for
   good. The voter went on, and a restart lost what it had taken since. Part 3's
