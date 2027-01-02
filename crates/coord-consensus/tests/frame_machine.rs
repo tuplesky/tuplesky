@@ -263,8 +263,14 @@ impl Sim {
         self.decided.extend_from_slice(&known[both..]);
     }
 
+    /// The next message of a link, or at times one that overtook it: what a voter says
+    /// goes on several streams, each with a reader of its own.
     fn deliver(&mut self, from: usize, to: usize, again: bool) {
+        let overtakes = self.rng.below(8) == 0;
         let link = self.links.entry((from, to)).or_default();
+        if overtakes && link.len() > 1 {
+            link.swap(0, 1);
+        }
         let Some(say) = link.pop_front() else {
             return;
         };
@@ -398,7 +404,19 @@ impl Sim {
                 let all = self.rng.below(4) == 0;
                 let link = self.links.entry((v, w)).or_default();
                 let count = if all { link.len() } else { 1 };
-                link.drain(..count.min(link.len()));
+                let lost = link.drain(..count.min(link.len())).count();
+                // At times the two hear of it: of a new link, or of a message that
+                // was refused.
+                match self.rng.below(3) {
+                    0 if all => {
+                        for (here, there) in [(v, w), (w, v)] {
+                            self.voters[here].machine.linked(replica(there));
+                            self.turn(here);
+                        }
+                    }
+                    0 if lost > 0 => self.voters[v].machine.unsent(replica(w)),
+                    _ => {}
+                }
             }
             90..=95 => {
                 self.voters[v].machine.tick();
@@ -1078,7 +1096,7 @@ fn a_read_is_confirmed_once_the_promise_is_durable() {
 }
 
 /// Three voters whose links keep every message for `DELAY` steps, and whose
-/// batches are durable at once. No voter ticks: what is missed shows in what comes.
+/// batches are durable at once. No voter ticks: a new link is all that they hear of.
 struct Pipes {
     voters: Vec<Machine>,
     links: BTreeMap<(usize, usize), VecDeque<(u64, Say)>>,
@@ -1186,6 +1204,14 @@ impl Pipes {
     fn behind(&self) -> usize {
         self.voters[0].decided() - self.voters[2].decided()
     }
+
+    /// Voter 2 is linked again.
+    fn mend(&mut self) {
+        self.cut = None;
+        for (v, to) in [(0, 2), (2, 0), (1, 2), (2, 1)] {
+            self.voters[v].linked(replica(to));
+        }
+    }
 }
 
 /// Review's case on #495: a voter that missed frames catches up while the load
@@ -1202,7 +1228,7 @@ fn a_voter_catches_up_under_load() {
         for _ in 0..away {
             domain.step(load, 0);
         }
-        domain.cut = None;
+        domain.mend();
         let missed = domain.behind();
         assert!(missed > near || away < 20, "{missed} missed");
         domain.sent = 0;
@@ -1722,8 +1748,7 @@ fn a_leader_stays_near_its_journal() {
     leader.propose(command(6)).unwrap();
 }
 
-/// The same when the load has stopped: one frame shows what is missing, and the
-/// whole log comes without a timer.
+/// The same when the load has stopped: the whole log comes without a timer.
 #[test]
 fn a_voter_catches_up_after_the_load() {
     let mut domain = Pipes::new();
@@ -1731,10 +1756,9 @@ fn a_voter_catches_up_after_the_load() {
     for _ in 0..200 {
         domain.step(120, 0);
     }
-    domain.cut = None;
     let missed = domain.behind();
     assert!(missed > 20_000);
-    domain.step(1, 0);
+    domain.mend();
     for _ in 0..40 + missed / 100 {
         domain.step(0, 0);
     }
@@ -1747,12 +1771,12 @@ fn a_voter_catches_up_after_the_load() {
     assert_eq!(domain.behind(), 0);
 }
 
-/// A follower says where it is as soon as a frame or a decision shows a gap. With
-/// another voter down nothing is decided without it, so the frame has to do.
+/// A frame or a decision that came before its turn says nothing of what is before it,
+/// which is still on its way. So the voter doesn't ask for that.
 #[test]
-fn a_follower_says_where_it_is_at_a_gap() {
+fn a_follower_waits_for_what_is_on_its_way() {
     let first = ballot(1, 0);
-    let gaps = [
+    let early = [
         FrameMessage::Frame {
             ballot: first,
             after: place(&[1, 2]),
@@ -1764,26 +1788,142 @@ fn a_follower_says_where_it_is_at_a_gap() {
             through: place(&[1, 2]),
         },
     ];
-    for gap in gaps {
+    for early in early {
         let mut voter = started(1);
-        voter.hear(
-            0,
-            FrameMessage::Frame {
-                ballot: first,
-                after: start(),
-                entries: vec![command(1)],
-            },
-        );
+        voter.hear(0, frame(first, &[1]));
         voter.finish();
-        voter.hear(0, gap);
-        let said = voter.finish();
+        voter.hear(0, early);
+        assert_eq!(voter.finish(), []);
+        // On a new link it says where it is, as what was on its way is lost.
+        voter.linked(replica(2));
+        assert_eq!(voter.finish(), []);
+        voter.linked(replica(0));
         let here = FrameMessage::Accepted {
             ballot: first,
             replica: replica(1),
             through: place(&[1]),
         };
-        assert!(said.contains(&here), "{said:?}");
+        assert_eq!(voter.finish(), [here]);
     }
+}
+
+/// The commands of the frames that a turn of the leader has for a voter.
+fn frames_to(voter: usize, leader: &mut Machine) -> Vec<usize> {
+    let turn = leader.turn();
+    for batch in &turn.batches {
+        leader.durable(batch.id);
+    }
+    let sends = turn.sends.iter().filter(|s| s.to == replica(voter));
+    let count = |send: &Send| match &send.say {
+        Say::Frame(FrameMessage::Frame { entries, .. }) => Some(entries.len()),
+        _ => None,
+    };
+    sends.filter_map(count).collect()
+}
+
+/// A leader whose log is all on its way to voter 1, a frame for each of so many
+/// commands.
+fn leader_of(commands: u64) -> Machine {
+    let mut leader = Machine::new(domain(0, 3), ballot(1, 0), true).unwrap();
+    leader.finish();
+    for c in 1..=commands {
+        leader.propose(command(c)).unwrap();
+        assert_eq!(frames_to(1, &mut leader), [1]);
+    }
+    leader
+}
+
+/// What voter 1 has of that log.
+fn has(commands: u64) -> FrameMessage {
+    FrameMessage::Accepted {
+        ballot: ballot(1, 0),
+        replica: replica(1),
+        through: place(&(1..=commands).collect::<Vec<_>>()),
+    }
+}
+
+/// A voter that says nothing new for some ticks is sent one frame again, and each time
+/// that is for nothing the leader waits for longer. A slow link is not filled with what
+/// is on its way already.
+#[test]
+fn a_silent_voter_is_sent_one_frame_again_ever_more_rarely() {
+    let mut leader = leader_of(5);
+    let ticks = |leader: &mut Machine| {
+        let mut went = Vec::new();
+        for tick in 1..=60 {
+            leader.tick();
+            for commands in frames_to(1, leader) {
+                went.push((tick, commands));
+            }
+        }
+        went
+    };
+    // All five are in the one frame.
+    let went = ticks(&mut leader);
+    assert_eq!(went, [(4, 5), (12, 5), (28, 5), (44, 5), (60, 5)]);
+    // What is proposed meanwhile waits for a word. That it has all there was is one.
+    leader.propose(command(6)).unwrap();
+    assert_eq!(frames_to(1, &mut leader), []);
+    leader.hear(1, has(5));
+    assert_eq!(frames_to(1, &mut leader), [1]);
+    // After that the leader is as patient as at first.
+    leader.hear(1, has(6));
+    assert_eq!(ticks(&mut leader), []);
+    leader.propose(command(7)).unwrap();
+    assert_eq!(frames_to(1, &mut leader), [1]);
+    assert_eq!(ticks(&mut leader)[..2], [(4, 1), (12, 1)]);
+}
+
+/// The leader knows what a lost link held, and what a link refused, and doesn't wait to
+/// miss an answer.
+#[test]
+fn a_leader_goes_back_for_what_its_link_lost() {
+    let mut leader = leader_of(5);
+    leader.hear(1, has(2));
+    assert_eq!(frames_to(1, &mut leader), []);
+    leader.linked(replica(1));
+    assert_eq!(frames_to(1, &mut leader), [3]);
+    assert_eq!(frames_to(2, &mut leader), []);
+    // Refused: nothing goes until the next tick, and then one frame at each, as none
+    // of them takes anything of the link.
+    for _ in 0..5 {
+        leader.unsent(replica(1));
+        leader.propose(command(6)).unwrap_or_default();
+        assert_eq!(frames_to(1, &mut leader), []);
+        leader.tick();
+        assert_eq!(frames_to(1, &mut leader), [4]);
+    }
+}
+
+/// No more than three full frames are on their way to a voter, whatever it lacks. What
+/// it acknowledges makes room for the next.
+#[test]
+fn a_voter_is_sent_what_may_be_on_its_way() {
+    let mut leader = Machine::new(domain(0, 3), ballot(1, 0), true).unwrap();
+    leader.finish();
+    // A frame takes one of them.
+    let large = |c: u64| {
+        let mut entry = mib(c);
+        if let LogEntry::Command(payload) = &mut entry {
+            payload.logical.truncate(3 * 1024 * 1024 / 4);
+        }
+        entry
+    };
+    for c in 1..=5 {
+        leader.propose(large(c)).unwrap();
+    }
+    assert_eq!(frames_to(1, &mut leader), [1, 1, 1]);
+    let through = |c: u64| FrameMessage::Accepted {
+        ballot: ballot(1, 0),
+        replica: replica(1),
+        through: start()
+            .after(&(1..=c).map(large).collect::<Vec<_>>())
+            .unwrap(),
+    };
+    leader.hear(1, through(1));
+    assert_eq!(frames_to(1, &mut leader), [1]);
+    leader.hear(1, through(3));
+    assert_eq!(frames_to(1, &mut leader), [1]);
 }
 
 /// What a new leader proposes while its Sync is on its way goes to a voter as soon
@@ -1913,6 +2053,101 @@ fn a_frame_that_comes_twice_is_no_gap() {
         assert!(domain.sent <= most, "{} sent for {new}", domain.sent);
         assert!(domain.behind() <= 20 * 3 * DELAY as usize);
     }
+}
+
+/// A frame that overtook the one before it follows as soon as that one comes. Until
+/// then the voter says nothing, or it would be sent again what is on its way.
+#[test]
+fn a_frame_that_came_early_waits_for_the_one_before_it() {
+    let first = ballot(1, 0);
+    let after = |commands: &[u64], c: u64| FrameMessage::Frame {
+        ballot: first,
+        after: place(commands),
+        entries: vec![command(c)],
+    };
+    let said = |through| FrameMessage::Accepted {
+        ballot: first,
+        replica: replica(1),
+        through,
+    };
+    let mut voter = started(1);
+    for (early, c) in [(&[1, 2][..], 3), (&[1, 2, 3, 4][..], 5), (&[1][..], 2)] {
+        voter.hear(0, after(early, c));
+        assert_eq!(voter.finish(), []);
+        assert_eq!(voter.entries(), []);
+    }
+    voter.hear(0, after(&[], 1));
+    let answer = voter.finish();
+    assert!(answer.contains(&said(place(&[1, 2, 3]))), "{answer:?}");
+    assert_eq!(voter.entries(), [1, 2, 3].map(command));
+    // The fifth still waits for the fourth.
+    voter.hear(0, after(&[1, 2, 3], 4));
+    let answer = voter.finish();
+    let all = said(place(&[1, 2, 3, 4, 5]));
+    assert!(answer.contains(&all), "{answer:?}");
+}
+
+/// What came early is of its ballot. In a later one the voter has another log: the frame
+/// says nothing of that, and is not in the way of one that does.
+#[test]
+fn what_came_early_goes_with_its_ballot() {
+    let (first, second) = (ballot(1, 0), ballot(2, 2));
+    let one = |ballot, before: &[u64], c| FrameMessage::Frame {
+        ballot,
+        after: place(before),
+        entries: vec![command(c)],
+    };
+    let mut voter = started(1);
+    voter.hear(0, one(first, &[], 1));
+    voter.hear(0, one(first, &[1, 2], 3));
+    voter.finish();
+    voter.hear(2, sync(second, first, &[1]));
+    voter.finish();
+    voter.hear(2, one(second, &[1, 7], 8));
+    voter.finish();
+    assert_eq!(voter.entries(), [command(1)]);
+    voter.hear(2, one(second, &[1], 7));
+    voter.finish();
+    assert_eq!(voter.entries(), [1, 7, 8].map(command));
+}
+
+/// A voter keeps early frames up to more than what may be on its way at once. If it
+/// can't keep one it says where it is, and then there is room for others.
+#[test]
+fn early_frames_are_kept_up_to_a_bound() {
+    let first = ballot(1, 0);
+    let domain = Domain {
+        limits: SMALL,
+        ..domain(1, 3)
+    };
+    let mut voter = Machine::new(domain, first, true).unwrap();
+    voter.finish();
+    let log: Vec<u64> = (1..=60).collect();
+    let mut has = 0;
+    for _ in 0..3 {
+        // All but the next one, and then that one.
+        let mut said = 0;
+        for at in (has + 1..log.len()).chain([has]) {
+            voter.hear(
+                0,
+                FrameMessage::Frame {
+                    ballot: first,
+                    after: place(&log[..at]),
+                    entries: vec![command(log[at])],
+                },
+            );
+            said += voter.finish().len();
+        }
+        let now = voter.entries().len();
+        let kept = now - has - 1;
+        // Four frames of 3,000 bytes.
+        assert_eq!(kept, 8, "after {has}");
+        // It spoke of each that it did not keep, and then of what it has.
+        assert_eq!(said, log.len() - now + 1);
+        has = now;
+    }
+    let entries: Vec<LogEntry> = log[..has].iter().map(|c| command(*c)).collect();
+    assert!(voter.entries() == entries);
 }
 
 /// A voter that is being repaired goes on learning what is decided.

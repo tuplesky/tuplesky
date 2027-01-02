@@ -3014,6 +3014,24 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** The Kine backend and client, and a model. No change to a message, to what a voter computes or to `coord-sdk`, whose client has the same fault.
 
+<a id="task-d212"></a>
+### task-d212: A domain over regions far apart carries large values, and goes on when packets are lost
+
+**Prerequisites:** task-d202, task-d203.  
+**Design:** Sections [11.4](../design/tuplesky-design.md#s11-4) and [13.1](../design/tuplesky-design.md#s13-1) (amended).
+
+**Why.** With voters 70 to 140 ms apart, large values and writes forwarded to the leader took seconds ([#531](https://github.com/tuplesky/tuplesky/issues/531)). With 0.1% of packets lost between them, a frame ballot fell behind for good: a Kubernetes control plane of 3,000 nodes never started. The leader took a late frame for a lost one and sent the unacknowledged log again, though QUIC still delivered the first copy. The copies filled the link, and more came late.
+
+**Implement.**
+- **The links between voters.** A stream's window holds the longest frame. Frames go out in the order in which they were sent, and lost data before what follows it. A frontend has 512 requests at a time on their way to the leader, and the leader 512 results on their way back.
+- **What a leader sends a voter.** At most three full frames are on their way to it, and the next goes as one is acknowledged. The leader goes back to what the voter has if the voter dropped a frame, if its link was replaced or refused a message, or if it said nothing for four ticks. The last is a guess, so one frame goes, ever more rarely.
+- **What a follower keeps.** Up to four full frames that came before the one they follow. It says where it is only if it can't keep one.
+- **The window's floor** (task-d203) grows with the least round trip past 40 ms: 115 KB at 80 ms, 190 KB at 140 and 256 KiB at most ([#529](https://github.com/tuplesky/tuplesky/issues/529)).
+
+**Acceptance:** Tests of each of these in the packet simulator and the frame machine, which fail without it. Traces of the frame simulator are behaviours of the model. The control plane of 3,000 nodes starts with 0.1% and 1% of packets lost, and survives the loss of the leader's region without losing an acknowledged write. On a LAN a write takes as long as before.
+
+**Review boundary:** The transport's limits, and when a frame is sent, sent again or kept. No change to a message, to a row or to what decides a command.
+
 <a id="task-d178"></a>
 ### task-d178: Write a carried row as the Sync marker in flight leaves it
 

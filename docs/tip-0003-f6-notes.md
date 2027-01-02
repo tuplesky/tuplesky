@@ -169,9 +169,10 @@ A first run on an EPYC 7763 and a Xeon 6975P-C read the same for 64, 128 and 256
   ([#527](https://github.com/tuplesky/tuplesky/issues/527)). At
   20 Mbit/s the leader's link is full: it sends each follower about 470 bytes a write or
   transaction, 1.9 KB in all. Without the floor some frames were sent twice.
-- **Longer paths** need more: at 140 ms a window of 64 KiB is 470 KB/s. The floor is a
-  setting for that reason (`COORDD_WINDOW_FLOOR`), and could follow the round trip
-  ([#529](https://github.com/tuplesky/tuplesky/issues/529)).
+- **Longer paths** need more: at 140 ms a window of 64 KiB is 470 KB/s. So the floor now
+  follows the round trip past 40 ms, to 115 KB at 80 ms and 190 KB at 140
+  ([#529](https://github.com/tuplesky/tuplesky/issues/529)). It is still a setting
+  (`COORDD_WINDOW_FLOOR`), for a link that carries more than that and loses packets.
 
 ## The kill test: two faults that look alike
 

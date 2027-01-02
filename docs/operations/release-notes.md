@@ -86,6 +86,44 @@ send to it, though both were up (task-d204).
 - **What to do on alpha.2.** Restart either of the two voters. Otherwise it
   lasts until their connection is replaced, 12 hours at most.
 
+## After alpha.2: regions far apart carry large values and more writes
+
+Three limits held a domain back whose voters are far from each other. On a
+LAN none of them was felt.
+
+- **Large frames between voters.** A frame went 256 KiB a round trip, and
+  everything behind it waited. A leader that fell behind sent longer
+  frames, so it fell behind further. The window now holds the longest
+  frame.
+- **Their order.** A short frame overtook a long one sent before it. In a
+  frame ballot the follower had no use for it, and was sent the log again
+  from there: with 16 KiB values, two and a half times as much as the log
+  has. Frames now go out in order, and a lost packet's data is sent again
+  before what follows it. One can still come before the frame it follows,
+  and the follower keeps it until then.
+- **Lost packets.** The leader of a frame ballot took a frame that came late
+  for a lost one, and sent the log again from there, though the connection
+  still delivered it. That filled the link, so more came late. It now has at
+  most three full frames on their way to a voter, and goes back only when a
+  voter dropped one, a link was replaced or refused a message, or a voter says
+  nothing for a second. With voters 70 to 140 ms apart and 1% of packets lost,
+  900 writes a second of 1 KiB took 26 s, and four in ten had no answer. Their
+  median is now 94 to 181 ms, by region, and 77 to 160 without a loss.
+- **A longer path has a higher window floor.** The least that a connection
+  between two nodes may have under way was 64 KiB, whatever its length. It is
+  still that up to 40 ms, and now 115 KB at 80 ms and 190 KB at 140.
+- **What to do on a long link that loses packets and carries much.** At 1%
+  loss a link still carries 1.4 MB/s or so. With more to send, writes wait:
+  180 a second of 16 KiB took 7 to 11 s, and 2% of them had no answer. Raise
+  `COORDD_WINDOW_FLOOR` (bytes) on every voter if the link has room for it.
+- **Requests from a region.** A node had 64 writes at a time on their way
+  to a leader elsewhere, and as many results on their way back: some 300 a
+  second at 100 ms. Both are 512 now. A client's connection still has 64
+  requests at a time.
+- **Upgrading.** Nothing to do. Nothing changes on the wire. Each end
+  decides what it lets the other send and in which order it sends itself,
+  so a link gets all of this once both ends run this build.
+
 ## After alpha.2: losing the voter furthest ahead no longer stops elections
 
 In alpha.2 and before, a domain could stay without a leader with a
@@ -1099,24 +1137,19 @@ them. Each has its own entry below.
     is also charged the keys live now, so a paged list of a changing
     range can fail below 10,000 keys. alpha.2 loads only the page
     and counts the rest; see "range reads past 10,000 keys are served".
-13. **A large frame toward the end that accepted its connection moves
-    256 KiB a stream per round trip.** QUIC fixes how much a peer may
-    send on each stream before the receiver grants more, and the
-    accepting end announces it in the handshake, before it knows which
-    lane the connection is for. So every accepted connection keeps the
-    smallest lane's 256 KiB, where its lane would allow 3 MiB (unary)
-    or 8 MiB (watch, bulk). The receiver grants more as it reads, so
-    nothing stalls, but over a WAN a 4 MiB frame takes about 16 round
-    trips. It applies to requests and collector submissions to a
-    frontend, and between voters, to frames from the voter that dialed
-    the connection to the one that accepted it. Either voter may dial:
-    when both do at once the lower replica's connection is kept, and
-    after a restart the higher one's dial can be the only connection,
-    so the slow direction can change. The dialing end and the other
-    limits (stream counts, the connection's window, the send window)
-    take the lane's. quinn 0.11 can't raise this window on
-    a live connection; the owner's ruling (2026-12-14, #390) is to state
-    it here and propose that change upstream (#312 finding 4).
+13. **A large request to a frontend moves 256 KiB per round trip.** QUIC
+    fixes how much a peer may send on each stream before the receiver
+    grants more, and the accepting end announces it in the handshake,
+    before it knows who is calling. So every connection that a node
+    accepts for clients gives a stream 256 KiB, where its lane would allow
+    3 MiB (unary) or 8 MiB (watch). The receiver grants more as it reads,
+    so nothing stalls, but over a WAN a 1 MiB value takes about four round
+    trips, from a client and again from a frontend to a leader elsewhere.
+    Answers aren't affected, nor are voters: their connections have an
+    address of their own, where no client calls (they were affected up to
+    alpha.2). quinn 0.11 can't raise this window on a live connection; the
+    owner's ruling (2026-12-14, #390) is to state it here and propose that
+    change upstream (#312 finding 4).
 
 Alpha is not at performance parity with etcd. The owner ruled that the
 gap does not block alpha.

@@ -505,6 +505,16 @@ impl Machine {
         }
     }
 
+    /// There is a new link to another voter, or its link refused a message. A
+    /// frame ballot's leader goes by it ([`coord_consensus::frames::machine`]).
+    fn link(&mut self, to: coord_types::ids::ReplicaId, new: bool) {
+        match self {
+            Machine::Leader(_) | Machine::Follower(_) => {}
+            Machine::Frame(m) if new => m.linked(to),
+            Machine::Frame(m) => m.unsent(to),
+        }
+    }
+
     /// Ask `from` for the payloads this replica lacks. Only a follower
     /// lacks one: a leader holds every payload it proposed.
     pub fn request_payloads(&mut self, from: coord_types::ids::ReplicaId) -> Vec<Effect> {
@@ -2559,8 +2569,27 @@ impl<P: Persistence> Node<P> {
         self.carry_feature(step, ballot)
     }
 
+    /// A new link with `peer` came up: a frame ballot goes on from what that voter
+    /// has.
+    pub fn linked(
+        &mut self,
+        peer: coord_types::ids::ReplicaId,
+        ballot: &Ballot,
+    ) -> Result<Outbound, DriveError> {
+        self.machine_mut().link(peer, true);
+        let mut out = self.carry_out(Vec::new(), ballot)?;
+        out.absorb(self.feature_linked(peer, ballot)?);
+        Ok(out)
+    }
+
+    /// The link with `peer` refused a message. What that leaves to do is done at the
+    /// next [`Node::resend_proposals`].
+    pub fn unsent(&mut self, peer: coord_types::ids::ReplicaId) {
+        self.machine_mut().link(peer, false);
+    }
+
     /// A new link with `peer` came up (task-d99).
-    pub fn feature_linked(
+    fn feature_linked(
         &mut self,
         peer: coord_types::ids::ReplicaId,
         ballot: &Ballot,

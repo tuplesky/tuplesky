@@ -38,8 +38,8 @@ use coord_sim::rng::NamedStreams;
 use coord_transport::lane::DialConfigs;
 use coord_transport::{
     ALPN_API, ALPN_PEER, BoundIdentity, Budget, BudgetError, Class, CloseCode, CloseReason,
-    FairQueue, IdentityBinder, Lane, LaneLimits, Limits, QueueError, Queued, lane_of_hello,
-    role_class, role_lanes, set_window_floor, window_floor,
+    FairQueue, IdentityBinder, Lane, LaneLimits, Limits, QueueError, Queued, SendOrder,
+    lane_of_hello, role_class, role_lanes, set_window_floor, window_floor,
 };
 use coord_transport_testkit::TestIdentity;
 use coord_types::ids::{ClusterId, DomainId, ReplicaId, ReplicaIncarnation};
@@ -269,6 +269,8 @@ struct Conn {
     /// Frames waiting for stream credit, in the production round-robin
     /// queue with the lane's depth and group bounds.
     pending_opens: FairQueue,
+    /// The order the streams of a peer lane are sent in.
+    order: SendOrder,
     /// Bytes this destination may hold in flight (checked, as production
     /// checks, before a frame is admitted).
     budget: Budget,
@@ -348,7 +350,7 @@ impl Node {
         server.max_early_data_size = 0;
         let quic_server = QuicServerConfig::try_from(server).expect("quic server");
         let limits = config.limits;
-        let accepted = LaneLimits::floor(&limits.lanes);
+        let accepted = LaneLimits::floor(&limits.lanes, None);
         let accepted =
             coord_transport::lane::transport_config(&accepted, &limits, 0).expect("lane config");
         let dials = DialConfigs::new(&limits).expect("lane configs");
@@ -456,6 +458,7 @@ impl Node {
                                     control_recv: None,
                                     readers: BTreeMap::new(),
                                     pending_writes: VecDeque::new(),
+                                    order: SendOrder::new(),
                                     pending_opens: FairQueue::new(
                                         self.limits.lanes[0].queue_depth,
                                         self.limits.lanes[0].max_groups,
@@ -882,7 +885,7 @@ impl Node {
         granted.dedup();
         let ack = MessageV1::HelloAck(HelloAckV1 {
             capabilities: BoundedVec::new(granted.clone()).expect("bounded"),
-            max_inflight: self.limits.max_inflight,
+            max_inflight: self.limits.inflight(bound.role),
         })
         .encode()
         .expect("ack");
@@ -893,7 +896,7 @@ impl Node {
             collector_of: bound.collector_of,
             capabilities: granted,
         };
-        let limits = self.limits.lanes[lane.index()];
+        let limits = self.limits.lane(lane, bound.role);
         let c = self.connections.get_mut(&ch).expect("connection");
         c.conn
             .set_max_concurrent_streams(Dir::Uni, VarInt::from_u32(limits.max_uni_streams));
@@ -1029,6 +1032,9 @@ impl Node {
             let Some(id) = c.conn.streams().open(dir) else {
                 break;
             };
+            if c.class != Some(Class::Api) {
+                let _ = c.conn.send_stream(id).set_priority(c.order.priority());
+            }
             let queued = c.pending_opens.pop().expect("not empty");
             c.pending_writes.push_back((id, queued.frame, true));
         }
@@ -1221,6 +1227,7 @@ impl PacketWorld {
                 control_recv: None,
                 readers: BTreeMap::new(),
                 pending_writes: VecDeque::new(),
+                order: SendOrder::new(),
                 pending_opens: FairQueue::new(
                     node.limits.lanes[lane.index()].queue_depth,
                     node.limits.lanes[lane.index()].max_groups,

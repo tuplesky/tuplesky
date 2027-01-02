@@ -4893,6 +4893,131 @@ async fn many_large_frames_at_once_all_arrive_within_their_window() {
     assert_eq!(acceptor.receive_budget().0, 0);
 }
 
+/// Whether a voter can write the whole of a second large frame to an
+/// endpoint that serves `plane`, while the first has only begun to arrive
+/// and the second waits for its turn: nobody reads it, so a stream's window
+/// is all there is for it.
+async fn a_waiting_frame_is_written_whole(plane: Option<Class>) -> bool {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let mut local = f.ids[0].local(&f.ca, CLUSTER, DOMAIN, vec![1, 2]);
+    local.serves = plane;
+    let mut acceptor = Transport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        local,
+        f.binder.clone(),
+        limits(),
+    )
+    .unwrap();
+    let (_client, conn, _control) = raw_peer(&f, &mut acceptor, false).await;
+    let frame = evidence_frame(&vec![7u8; 2 * 1024 * 1024]).unwrap();
+    let mut first = conn.open_uni().await.unwrap();
+    first.write_all(&frame[..1024]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut second = conn.open_uni().await.unwrap();
+    timeout(Duration::from_millis(500), second.write_all(&frame))
+        .await
+        .is_ok_and(|written| written.is_ok())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_frame_fits_a_streams_window_where_voters_are_served_alone() {
+    // A frame longer than its stream's window takes a round trip for each
+    // window of it, and the lane waits behind it. What an accepted
+    // connection gives a stream is set before the other end says who it
+    // is, so a wide one is for the endpoint no client reaches.
+    assert!(a_waiting_frame_is_written_whole(Some(Class::Peer)).await);
+    assert!(!a_waiting_frame_is_written_whole(None).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frontend_has_more_requests_in_flight_than_a_client() {
+    // A region's frontend forwards every write of its callers on one
+    // connection to the leader, where each waits for the domain. At the 64
+    // a client has, the 65th would wait out the answer of the first.
+    let limits = limits();
+    for (role, most) in [
+        (PeerRole::Frontend, limits.forwarded_requests),
+        (PeerRole::KineCollector, limits.forwarded_requests),
+        (PeerRole::Client, limits.lanes[1].max_bidi_streams),
+    ] {
+        let f = fixture(&[PeerRole::Voter, role]);
+        let mut node = bind_with(&f, 0, limits);
+        let (_client, conn, _control) =
+            negotiated_on(&f, &f.ids[1], ALPN_API, &mut node, role, Lane::Unary, &[]).await;
+        // The control stream is one of them.
+        let mut asked = Vec::new();
+        while let Ok(stream) = timeout(Duration::from_millis(300), conn.open_bi()).await {
+            let (mut send, recv) = stream.unwrap();
+            let question = encode_frame(KIND_SESSION_BIND, SESSION_BIND_VERSION, b"q").unwrap();
+            send.write_all(&question).await.unwrap();
+            send.finish().unwrap();
+            asked.push(recv);
+        }
+        assert_eq!(asked.len() + 1, most as usize, "{role:?}");
+        // The node has read every one of them, with none answered.
+        let mut waiting = Vec::new();
+        while waiting.len() < asked.len() {
+            if let TransportEvent::ApiRequest { responder, .. } = event(&mut node).await {
+                waiting.push(responder);
+            }
+        }
+    }
+}
+
+/// How many deliveries a node gets rid of to a caller that dialed it as a
+/// `role` and takes none of them, before its queue for it is full.
+async fn deliveries_out(role: PeerRole) -> usize {
+    let f = fixture(&[PeerRole::Voter, role]);
+    let mut node = bind(&f, 0);
+    let mut idle = limits();
+    idle.event_queue = 1;
+    let caller = bind_with(&f, 1, idle);
+    let address = node.local_addr().unwrap();
+    let (name, expected) = (&f.ids[0].name, f.ids[0].expected());
+    caller
+        .connect(address, name, role, None, Lane::Unary, expected)
+        .await
+        .unwrap();
+    let to = match event(&mut node).await {
+        TransportEvent::Connected { connection, .. } => Destination::Connection(connection),
+        other => panic!("{other:?}"),
+    };
+    let delivery = encode_frame(KIND_SESSION_BIND_ACK, SESSION_BIND_VERSION, b"d").unwrap();
+    let (mut sent, mut full) = (0, 0);
+    while full < 30 {
+        match node.send(to, DOMAIN, delivery.clone()) {
+            Ok(()) => (sent, full) = (sent + 1, 0),
+            Err(SendError::QueueFull { .. }) => {
+                full += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    sent
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_has_more_results_out_to_a_frontend_than_to_a_client() {
+    // What the leader sends a region comes on streams that it opens, and
+    // the end that dialed says how many. Each is taken for a round trip.
+    let unary = limits().lanes[Lane::Unary.index()];
+    for (role, streams) in [
+        (PeerRole::Frontend, limits().forwarded_requests),
+        (PeerRole::Client, unary.max_bidi_streams),
+    ] {
+        // As many have been read and wait for the caller to take them, as
+        // many again are on streams that it has not begun to read, and then
+        // the node's queue fills.
+        let least = 2 * streams as usize;
+        let sent = deliveries_out(role).await;
+        assert!(
+            (least..=least + unary.queue_depth + 2).contains(&sent),
+            "{role:?}: {sent}"
+        );
+    }
+}
+
 /// Send `n` frames of `len` bytes from a client on `conn`, each on a
 /// stream of its own, side by side: how many were sent whole, and how many
 /// had their streams refused.

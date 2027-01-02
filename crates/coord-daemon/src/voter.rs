@@ -51,6 +51,18 @@ use crate::mailbox::Ingress;
 use crate::node::{DriveError, Machine, Node, Outbound};
 use crate::reads::{Evaluated, Leading, ReadBarrier, evaluate};
 
+/// The longest frame of a log fits the window of a stream between voters, so it
+/// crosses in one go: it holds commands of [`MAX_FRAME_BYTES`], or one of the largest
+/// request with up to 128 KiB beside it.
+///
+/// [`MAX_FRAME_BYTES`]: coord_consensus::frames::wire::MAX_FRAME_BYTES
+const _: () = {
+    let window = coord_transport::LaneLimits::CONTROL.stream_receive_window;
+    let request = coord_types::logical_v1::limits::MAX_REQUEST_BYTES + 128 * 1024;
+    assert!(request as u64 <= window);
+    assert!(coord_consensus::frames::wire::MAX_FRAME_BYTES as u64 <= window);
+};
+
 /// The replica identity reserved for a domain's trusted collector.
 ///
 /// A collector is not a node. It holds no replica identity, votes on
@@ -1068,9 +1080,16 @@ impl<P: Persistence> Voter<P> {
     }
 
     /// A new peer-plane link with `peer` came up (task-d99): what it said
-    /// about features before is forgotten, and it is told this voter's.
+    /// about features before is forgotten, and it is told this voter's. In a
+    /// frame ballot a leader sends it again what it has not acknowledged, and a
+    /// follower says again how far it is.
     pub fn peer_linked(&mut self, peer: ReplicaId) -> Result<Outbound, DriveError> {
-        self.node.feature_linked(peer, &self.ballot)
+        self.node.linked(peer, &self.ballot)
+    }
+
+    /// The link with `peer` refused a message of this voter's.
+    pub fn peer_unsent(&mut self, peer: ReplicaId) {
+        self.node.unsent(peer);
     }
 
     /// The leader's paced re-send of feature prepares and activations

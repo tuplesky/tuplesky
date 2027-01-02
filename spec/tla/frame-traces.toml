@@ -19,8 +19,8 @@
 row = 0
 what = "one crash right after a write, with staged rows on the disk"
 steps = 400
-pr = [27330]
-weekly = [27330, 30252, 31008]
+pr = [7414]
+weekly = [7414, 17946, 18868]
 fired = ["staged_crashes"]
 
 [[row]]
@@ -35,8 +35,8 @@ fired = ["backpressure", "leader_crashes"]
 row = 2
 what = "admissions that reach a random few, lost messages, the leader crashed"
 steps = 400
-pr = [7]
-weekly = [7, 9, 24]
+pr = [3]
+weekly = [3, 7, 16]
 fired = ["leader_crashes"]
 
 [[row]]
@@ -60,15 +60,15 @@ row = 5
 what = "the collector restarts, the client presents again"
 steps = 400
 pr = [1]
-weekly = [1, 7, 10]
+weekly = [1, 6, 7]
 fired = ["collector_restarts"]
 
 [[row]]
 row = 9
 what = "a candidate crashes in its election"
 steps = 400
-pr = [126]
-weekly = [126, 262, 778]
+pr = [262]
+weekly = [262, 778, 950]
 fired = ["candidate_crashes", "staged"]
 
 [[row]]
@@ -76,7 +76,7 @@ row = 10
 what = "messages of old ballots held back and let go"
 steps = 400
 pr = [2]
-weekly = [2, 3, 4]
+weekly = [2, 5, 6]
 fired = ["late"]
 
 [[row]]
@@ -92,7 +92,7 @@ row = 14
 what = "one identity presented again, with another payload too"
 steps = 400
 pr = [1]
-weekly = [1, 2, 3]
+weekly = [1, 3, 4]
 fired = ["released_again", "new_payloads"]
 
 [[row]]
@@ -107,8 +107,8 @@ fired = ["window_crashes", "window_deposes", "deposes"]
 row = 19
 what = "every voter crashes with results out"
 steps = 400
-pr = [68]
-weekly = [68, 116, 190]
+pr = [124]
+weekly = [124, 364, 485]
 fired = ["total_crashes"]
 
 [[row]]
@@ -124,23 +124,23 @@ row = 22
 what = "the leader crashes with a decision its journal lacks"
 steps = 400
 pr = [1]
-weekly = [1, 5, 8]
+weekly = [1, 4, 5]
 fired = ["gate_crashes"]
 
 [[row]]
 row = 23
 what = "rows 18 and 19 at once"
 steps = 400
-pr = [25]
-weekly = [25, 366, 367]
+pr = [366]
+weekly = [366, 367, 424]
 fired = ["window_crashes", "total_crashes"]
 
 [[row]]
 row = 24
 what = "a voter that gives another its log crashes"
 steps = 400
-pr = [506]
-weekly = [506, 562, 594]
+pr = [126]
+weekly = [126, 200, 588]
 fired = ["donor_crashes", "staged"]
 
 [[row]]
@@ -148,7 +148,7 @@ row = 25
 what = "the configuration ends, its leader crashed or cut off"
 steps = 400
 pr = [9]
-weekly = [9, 11, 26]
+weekly = [9, 11, 34]
 fired = ["ends", "refused", "deposes"]
 
 [[mutant]]

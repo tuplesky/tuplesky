@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use coord_types::ids::{ClusterId, DomainId, ReplicaId};
+use coord_types::wire_v1::PeerRole;
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::budget::BudgetLimits;
-use crate::lane::LaneLimits;
+use crate::lane::{Lane, LaneLimits};
 
 /// ALPN of the native API plane (clients, trusted frontends, Kine
 /// collectors). Not a registered standard.
@@ -109,6 +110,17 @@ pub struct Limits {
     pub event_queue: usize,
     /// Unary requests a peer may keep in flight (`HelloAck.max_inflight`).
     pub max_inflight: u32,
+    /// The same for a node that asks on behalf of many callers, a frontend
+    /// or a collector: the streams it may have open on its one connection
+    /// to the leader, and the leader to it.
+    ///
+    /// A request holds its stream until it is answered, a round trip and
+    /// the domain's own, and what the leader sends back holds one for a
+    /// round trip. So this over that time is the most a region can write:
+    /// at the 64 a client has, some 300 a second from 100 ms away. The end
+    /// that sends has no more open than [`BudgetLimits::max_opens`], and no
+    /// more bytes in them than its budget for the destination.
+    pub forwarded_requests: u32,
     /// Per-lane stream limits, windows and queues (task-31).
     pub lanes: [LaneLimits; 4],
     /// Shared destination and node byte budgets (task-31).
@@ -149,7 +161,8 @@ pub struct Limits {
     /// what this endpoint sends to another node of its domain on a lane that
     /// carries the protocol ([`crate::lane::window_floor`]). 0, the default,
     /// leaves it to the controller. A node has [`WINDOW_FLOOR`]
-    /// ([`Limits::node`]).
+    /// ([`Limits::node`]). A round trip of more than 40 ms raises it, to twice as
+    /// much at 92 ms and at most to four times.
     pub window_floor: u64,
     /// The round trip a connection assumes until it has measured one.
     /// `None` keeps quinn's 333 ms (RFC 9002, Section 6.2.2).
@@ -349,9 +362,13 @@ pub enum Congestion {
 /// short queue takes the rest of the floor. Offered more than it carries, such a
 /// path loses 0.2 to 1.8% of its packets with this floor, 0.1 to 2.8% without
 /// one, 11 to 46% with 128 KiB and about half or more with 256 KiB (in the
-/// packet simulator, with queues of 20 and 64 KiB). A long path with much to
-/// send has use for more: a node takes another floor from
-/// `COORDD_WINDOW_FLOOR`.
+/// packet simulator, with queues of 20 and 64 KiB). A node takes another floor
+/// from `COORDD_WINDOW_FLOOR`.
+///
+/// **On a longer path** there is more under way at the same rate, and 64 KiB are
+/// less of it: 820 KB/s at 80 ms, 470 at 140. So past 40 ms the floor grows with
+/// the least round trip seen, by what 10 Mbit/s have under way in the rest of it:
+/// 115 KB at 80 ms, 190 KB at 140 and 256 KiB at most.
 ///
 /// **Where it ends.** A path that loses everything for three probe timeouts has
 /// no floor until a packet gets through again.
@@ -380,6 +397,7 @@ impl Default for Limits {
             retry: true,
             event_queue: 1024,
             max_inflight: 64,
+            forwarded_requests: 512,
             lanes: LaneLimits::DEFAULTS,
             budget: BudgetLimits::default(),
             stream_frames: 64,
@@ -397,6 +415,26 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// The limits of `lane` for a connection that a `dialer` opened, at
+    /// either end: the lane's, with the streams of a node that asks for
+    /// many callers ([`Limits::forwarded_requests`]).
+    pub fn lane(&self, lane: Lane, dialer: PeerRole) -> LaneLimits {
+        let mut limits = self.lanes[lane.index()];
+        if lane == Lane::Unary && dialer.may_submit_for_clients() {
+            limits.max_bidi_streams = limits.max_bidi_streams.max(self.forwarded_requests);
+        }
+        limits
+    }
+
+    /// The unary requests a `role` is told it may keep in flight.
+    pub fn inflight(&self, role: PeerRole) -> u32 {
+        if role.may_submit_for_clients() {
+            self.max_inflight.max(self.forwarded_requests)
+        } else {
+            self.max_inflight
+        }
+    }
+
     /// The limits a domain node's endpoints run under, on both planes
     /// (task-d82).
     ///
