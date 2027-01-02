@@ -45,9 +45,20 @@ struct Seen {
     images: usize,
     starts: usize,
     unmaterialized: usize,
+    /// Versions that a start read from the event log.
+    versions_read: u64,
     /// Turns at which the facts held compaction below the floor.
     held: usize,
     collected: u64,
+}
+
+impl Seen {
+    /// Both voters started, and this is the one that has facts.
+    fn start(&mut self, voter: &Voter) {
+        self.starts += 1;
+        let replayed = voter.store().replayed(DOMAIN).unwrap();
+        self.versions_read += replayed.versions_read;
+    }
 }
 
 /// Run both voters through what `seed` picks.
@@ -78,7 +89,7 @@ fn run(seed: u64, cadence: Option<DurableCadence>, seen: &mut Seen) {
         if crash {
             seen.unmaterialized += group.len();
             voters.iter_mut().for_each(|v| v.restart().unwrap());
-            seen.starts += 1;
+            seen.start(&voters[1]);
         }
         let publish = commands.below(8) == 0;
         for voter in &mut voters {
@@ -104,7 +115,7 @@ fn run(seed: u64, cadence: Option<DurableCadence>, seen: &mut Seen) {
                 assert_same(&State::of(voter.store()), &before[0], &context);
                 assert!(voter.reads() == reads, "{context}: a read");
             }
-            seen.starts += 1;
+            seen.start(&voters[1]);
         }
     }
     for voter in &mut voters {
@@ -135,6 +146,7 @@ fn run_all(cadence: Option<DurableCadence>) {
     assert!(seen.images > 100, "{seen:?}");
     assert!(seen.starts > 300, "{seen:?}");
     assert!(seen.unmaterialized > 400, "{seen:?}");
+    assert!(seen.versions_read > 100, "{seen:?}");
     assert!(seen.held > 200, "{seen:?}");
     assert!(seen.collected > 100, "{seen:?}");
 }
@@ -149,6 +161,32 @@ fn a_start_works_out_what_a_voter_had() {
 #[test]
 fn a_start_works_out_what_a_voter_had_under_the_replay_profile() {
     run_all(Some(cadence(7)));
+}
+
+/// A start has the version that a command replaced from the one that wrote it, be
+/// that in the same batch of the replay, in one before or in the stretch that
+/// the projection had. It reads the event log for what it can't keep.
+#[test]
+fn a_start_reads_no_version_that_it_made_and_kept() {
+    // A debug build keeps at most 14 keys.
+    let many = if cfg!(debug_assertions) { 200 - 40 } else { 0 };
+    for (keys, read) in [(3, 0), (40, many)] {
+        let mut commands = Commands::new(1);
+        let mut voter = Voter::new(true, Some(cadence(250)));
+        for n in 0..200 {
+            let put = a_put(&mut commands, &[n % keys]);
+            voter.run(&[put]);
+        }
+        voter.restart().unwrap();
+        let replayed = voter.store().replayed(DOMAIN).unwrap();
+        assert_eq!(replayed.facts, 200);
+        assert!(replayed.from.get() > 128, "both stretches: {replayed:?}");
+        assert!(
+            replayed.records() > 128,
+            "more than two batches: {replayed:?}"
+        );
+        assert_eq!(replayed.versions_read, read, "{replayed:?}");
+    }
 }
 
 fn put(key: &[u8], value: &[u8]) -> PutOp {

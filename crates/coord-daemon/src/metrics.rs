@@ -1202,7 +1202,8 @@ pub struct Facts {
     pub checked: u64,
     /// The position of the first that came out otherwise. Anything but none
     /// is a defect: a start before the next local image may not be able to
-    /// read the journal. The node journals rows from there on.
+    /// read the journal. The node journals rows from there on, until it is
+    /// started again.
     pub mismatch_at: Option<u64>,
 }
 

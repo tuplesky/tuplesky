@@ -4883,7 +4883,8 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
 
     /// Say once that the facts of a command did not give its rows back. Records
     /// of the commands before it may have the same mistake, which a start
-    /// would stop at, until an image has them (TIP-0003, phase F7).
+    /// would stop at, until an image has them (TIP-0003, phase F7). And the
+    /// next start writes facts again, unless it is configured not to.
     fn say_of_facts(&mut self) {
         let wrong = self.backing.applier().facts_journaled().mismatch_at;
         if let Some(at) = wrong
@@ -4892,8 +4893,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             self.facts_said = true;
             eprintln!(
                 "the facts of the command at position {} do not give its rows back: this node \
-                 journals rows from here on; keep it running until `gc.held` in its metrics is \
-                 null, and report this",
+                 journals rows until it is started again; set `execution_records = \"rows\"` in \
+                 its `[journal]` for that start, keep it running until `gc.held` in its metrics \
+                 is null, and report this",
                 at.get()
             );
         }

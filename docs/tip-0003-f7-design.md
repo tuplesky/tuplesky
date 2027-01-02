@@ -127,7 +127,7 @@ Two can follow later:
 
 - **Execution is as now.** It plans, makes the rows and hands them to the projection, in memory. Only what goes to the journal is smaller.
 - **Each write is matched with its put by comparing key and value.** So a record can't name the wrong one.
-- **One command in 64 is checked on the spot:** the voter works the rows out from the facts and compares. If they differ, it writes rows, for this command and for every later one until it is started again. It says so once, and `facts.mismatch_at` in the metrics has the position. A mistake is then seen while the voter runs, not when it has to start. Records before it may have the same one, so the voter should keep running until an image has them, which is when `gc.held` is null.
+- **One command in 64 is checked on the spot:** the voter works the rows out from the facts and compares. If they differ, it writes rows, for this command and for every later one until it is started again. It says so once, and `facts.mismatch_at` in the metrics has the position. A mistake is then seen while the voter runs, not when it has to start. Records before it may have the same one, so the voter should keep running until an image has them, which is when `gc.held` is null. And it should be set to `rows` before its next start, which would write facts again.
 
 ### Starting again
 

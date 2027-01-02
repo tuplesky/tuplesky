@@ -39,9 +39,10 @@ what a running voter answers.
 
 ## What the writer showed
 
-**A mismatch ends the facts, for good.** The design had the voter write rows for the command
-that was found. But what is wrong with one is likely wrong with others, and only one in 64 is
-looked at. So the voter journals rows from there on.
+**A mismatch ends the facts until the next start.** The design had the voter write rows for the
+command that was found. But what is wrong with one is likely wrong with others, and only one in 64
+is looked at. So the voter journals rows from there on. It doesn't keep that on disk, so the next
+start goes by the configuration again. The voter's message says to set `rows` before it.
 
 **One check, where a plan lands.** Step 1 had its own in debug builds, where a request's plan is
 made. It didn't see refusals and commands decided as nothing, which are journaled by facts too. The
@@ -57,7 +58,13 @@ deletes would read them for every command.
 The event log keeps six blocks of 64 KB, and the next command's key is mostly in another one. So nearly
 each version cost a block, which is read from a file, hashed and parsed, and a start from facts took 1.5
 times as long as one from rows. But most of those versions had been made by the same start shortly
-before. It now keeps the newest of each key, up to 32 MB, and reads only the others from the log.
+before. It now keeps the newest of each key and reads only the others from the log. It keeps twice
+57,344 keys, or twice 12 MB of keys and values if that is fewer. That takes up to 50 MB (measured with
+values from none to 16 KB), and only until the voter has started.
+
+**Both stretches of a start share that memory.** The first version gave the second stretch a new reader
+for every 64 records, so nothing that the first had made was there. The rows were right, and only slower to
+make. The starts timed below are from before that was changed.
 
 ## The gate's readings
 

@@ -2,6 +2,7 @@
 //! plan, and read back into the rows that the plan made.
 //!
 //! [`RecordBody::ApplicationFacts`]: coord_journal_api::RecordBody::ApplicationFacts
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::Bound;
@@ -177,20 +178,21 @@ struct Written {
     new: HashMap<Vec<u8>, KvEntry>,
     /// Those before, until `new` is full.
     old: HashMap<Vec<u8>, KvEntry>,
-    /// About what `new` takes.
+    /// The bytes of the keys and values of `new`.
     bytes: usize,
 }
 
 impl Written {
-    /// Most bytes of `new`, and of `old`. A debug build has few, so that its tests
-    /// read versions from the store too.
+    /// Most keys of `new`, and of `old`: as many as a table of 65,536 places
+    /// has room for, which takes some 9 MB. A debug build has few, so that its
+    /// tests read versions from the store too.
+    const KEYS: usize = if cfg!(debug_assertions) { 7 } else { 57_344 };
+    /// Most bytes of their keys and values, but for the last one's.
     const BYTES: usize = if cfg!(debug_assertions) {
         1024
     } else {
-        16 * 1024 * 1024
+        12 * 1024 * 1024
     };
-    /// What one takes beside its key and its value.
-    const EACH: usize = 128;
 
     fn name(namespace: NamespaceId, key: &[u8]) -> Vec<u8> {
         [&namespace.0, key].concat()
@@ -200,12 +202,14 @@ impl Written {
         let Mutation::Write { key, entry } = mutation else {
             return;
         };
+        let name = Self::name(namespace, &key);
+        let of_name = name.len();
         self.bytes += entry.value.len();
-        match self.new.insert(Self::name(namespace, &key), entry) {
+        match self.new.insert(name, entry) {
             Some(replaced) => self.bytes -= replaced.value.len(),
-            None => self.bytes += Self::EACH + key.len(),
+            None => self.bytes += of_name,
         }
-        if self.bytes > Self::BYTES {
+        if self.new.len() == Self::KEYS || self.bytes > Self::BYTES {
             self.old = std::mem::take(&mut self.new);
             self.bytes = 0;
         }
@@ -225,6 +229,8 @@ pub(crate) struct Reader {
     /// The commands that the last row of a log it read has from a position on.
     log: Option<(ExecutionPosition, Vec<LogEntry>)>,
     written: Written,
+    /// How many versions it had to read from the event log.
+    pub(crate) versions_read: u64,
 }
 
 impl Reader {
@@ -306,13 +312,15 @@ impl Reader {
             .map_or_else(Vec::new, |r| puts_of(&r.operation));
         let retry_key = payload.map(|payload| payload.retry_key);
         let written = &self.written;
-        let (plan, rows) =
-            recorded.rows(of, namespace, &puts, retry_key, |key, at| {
-                match written.at(namespace, key, at) {
-                    Some(entry) => Ok(Some(entry.clone())),
-                    None => written_at(view, namespace, key, at),
-                }
-            })?;
+        let read = Cell::new(0);
+        let (plan, rows) = recorded.rows(of, namespace, &puts, retry_key, |key, at| {
+            if let Some(entry) = written.at(namespace, key, at) {
+                return Ok(Some(entry.clone()));
+            }
+            read.set(read.get() + 1);
+            written_at(view, namespace, key, at)
+        })?;
+        self.versions_read += read.get();
         for mutation in plan.mutations {
             self.written.take(namespace, mutation);
         }
@@ -502,10 +510,10 @@ mod tests {
         let at = |n| KvRevision::new(n).expect("bounded");
         let here = NamespaceId([1; 16]);
         let key = |n: u64| n.to_be_bytes().to_vec();
-        let write = |k: u64, n: u64| Mutation::Write {
+        let write = |k: u64, n: u64, value: usize| Mutation::Write {
             key: key(k),
             entry: KvEntry {
-                value: n.to_be_bytes().to_vec(),
+                value: vec![n as u8; value],
                 create_revision: at(1),
                 mod_revision: at(n),
                 version: 1,
@@ -513,26 +521,32 @@ mod tests {
                 lease_generation: None,
             },
         };
-        let most = (Written::BYTES / Written::EACH) as u64;
+        let keys = Written::KEYS as u64;
         let mut written = Written::default();
         // Two keys, over and over: neither ever goes.
-        for n in 1..=10 * most {
-            written.take(here, write(n % 2, n));
+        for n in 1..=4 * keys {
+            written.take(here, write(n % 2, n, 16));
         }
         assert!(written.old.is_empty());
-        for n in [10 * most, 10 * most - 1] {
+        for n in [4 * keys, 4 * keys - 1] {
             let found = written.at(here, &key(n % 2), at(n)).expect("the newest");
-            assert_eq!(found.value, n.to_be_bytes());
+            assert_eq!(found.value, [n as u8; 16]);
             assert_eq!(written.at(here, &key(n % 2), at(n - 2)), None);
             assert_eq!(written.at(NamespaceId([2; 16]), &key(n % 2), at(n)), None);
         }
-        // More keys than fit: the last ones are there, and the first two are not.
-        let from = 10 * most;
-        for n in from + 1..=from + 10 * most {
-            written.take(here, write(n, n));
-            assert!(written.new.len().max(written.old.len()) as u64 <= most);
-            assert!(written.at(here, &key(n), at(n)).is_some());
+        // More keys than fit, by their number and by their values: the last
+        // ones are there, and the first two are not.
+        let mut n = 4 * keys;
+        for (value, most) in [(0, keys), (Written::BYTES / 4, 4)] {
+            for _ in 0..4 * most {
+                n += 1;
+                written.take(here, write(n, n, value));
+                assert!(written.at(here, &key(n), at(n)).is_some());
+                assert!(written.new.len() < Written::KEYS);
+                assert!(written.bytes <= Written::BYTES);
+            }
+            assert!(written.old.len() as u64 <= most);
         }
-        assert_eq!(written.at(here, &key(0), at(from)), None);
+        assert_eq!(written.at(here, &key(0), at(4 * keys)), None);
     }
 }

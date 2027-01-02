@@ -3034,7 +3034,7 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Implement.**
 - **The switch.** `execution_records` in `[journal]`, `rows` (the default) or `facts`. With local images turned off `facts` is refused, since compaction would wait for an image that never comes. The `build` line's `journal_writes` has the format that the configuration leads to.
-- **The check.** Where a plan lands, the facts of one command in 64 are worked out again at once, by the code that a start uses and with the versions that the command replaced. The first that don't give the rows back end the facts until the next start: this command and all later ones are journaled by rows. The voter says so once. In a debug build every command is checked, whatever the journal gets.
+- **The check.** Where a plan lands, the facts of one command in 64 are worked out again at once, by the code that a start uses and with the versions that the command replaced. The first that don't give the rows back end the facts until the next start: this command and all later ones are journaled by rows. The voter says so once, and that it has to be set to `rows` before it is started again. In a debug build every command is checked, whatever the journal gets.
 - **What it reports.** `facts` in the metrics: the records, those checked, and the position of a mismatch. The `replayed` line of a start has the number of records that it worked out.
 - **The harness** provisions the setting (`--execution-records`), and the lab can kill voters after a load and time their starts (`--starts`).
 
