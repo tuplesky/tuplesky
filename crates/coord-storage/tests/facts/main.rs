@@ -551,6 +551,40 @@ fn compaction_waits_for_the_pointer_and_not_for_the_image() {
     assert_eq!(held(&voter), Some(rev(6)));
 }
 
+/// A start reads the facts of what wrote nothing too, for which compaction
+/// doesn't wait. So that it doesn't wait says nothing of what a start reads.
+#[test]
+fn facts_of_what_wrote_nothing_are_past_the_image_too() {
+    let mut commands = Commands::new(1);
+    let mut voter = Voter::new(true, None);
+    let waits = |voter: &Voter| {
+        let reader = voter.store().reader(DOMAIN).unwrap();
+        (reader.held_revision().is_some(), reader.facts_past_image())
+    };
+    assert_eq!(waits(&voter), (false, false));
+    voter.run(&[a_put(&mut commands, b"k")]);
+    assert_eq!(waits(&voter), (true, true));
+    let (_, before) = voter.take_image();
+    let none = CanonicalOperation::Range(RangeOp {
+        range: KeyRange::exact(b"none".to_vec()),
+        revision: None,
+        limit: 0,
+        keys_only: false,
+        count_only: false,
+    });
+    voter.run(&[commands.command(none)]);
+    assert!(has_facts(voter.records().last().unwrap()));
+    let store = voter.domain().store_mut().store_mut();
+    store.publish_checkpoint(DOMAIN, &before).unwrap();
+    assert_eq!(
+        waits(&voter),
+        (false, true),
+        "the image is of before the read"
+    );
+    voter.publish();
+    assert_eq!(waits(&voter), (false, false));
+}
+
 /// A voter that goes back to the release before the one that writes facts, or
 /// that is told to write rows again, still has facts in its journal: until an
 /// image has them, compaction waits, after every start.

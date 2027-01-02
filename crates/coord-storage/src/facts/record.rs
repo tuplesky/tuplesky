@@ -209,7 +209,7 @@ impl Written {
             Some(replaced) => self.bytes -= replaced.value.len(),
             None => self.bytes += of_name,
         }
-        if self.new.len() == Self::KEYS || self.bytes > Self::BYTES {
+        if self.new.len() >= Self::KEYS || self.bytes > Self::BYTES {
             self.old = std::mem::take(&mut self.new);
             self.bytes = 0;
         }

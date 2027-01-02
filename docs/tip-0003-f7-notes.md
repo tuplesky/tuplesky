@@ -44,6 +44,14 @@ command that was found. But what is wrong with one is likely wrong with others, 
 is looked at. So the voter journals rows from there on. It doesn't keep that on disk, so the next
 start goes by the configuration again. The voter's message says to set `rows` before it.
 
+**That compaction isn't held doesn't mean that a start reads no facts.** The voter first told its operator
+to wait until `gc.held` is null. But compaction only waits for commands that wrote, and a start reads the
+facts of refusals and reads too. The hold also begins when the projection has a record, and not
+when the journal does. And on a quiet voter it could last for hours, until the next image was due. Now the
+voter takes an image as soon as the projection has the command that was wrong, since all
+facts are of commands before it. It appends the image's pointer itself and doesn't wait for a write
+to take it along. Then it says that it can be started again.
+
 **One check, where a plan lands.** Step 1 had its own in debug builds, where a request's plan is
 made. It didn't see refusals and commands decided as nothing, which are journaled by facts too. The
 voter's check replaced it: it sits where every plan lands, and compares rows and not plans, as

@@ -1046,8 +1046,8 @@ pub struct Domain<P: Persistence> {
     durable_projection: Option<DurableTurns>,
     /// The GC driver (task-d114, design Section 17.5.1).
     gc: coord_storage::compaction::GcDriver,
-    /// Whether it was said that facts did not give a command's rows back.
-    facts_said: bool,
+    /// What was said of facts that did not give a command's rows back.
+    facts_said: FactsSaid,
     /// The other voters, where this process votes. `None` for a process
     /// that does not, and for a domain with nobody else in it.
     plane: Option<PeerPlane>,
@@ -2082,12 +2082,12 @@ impl Housekeeping {
     }
 
     /// Whether no image is to be written: they are turned off, none is in
-    /// progress, and no record of facts in the journal waits for one
-    /// (`held`). A voter that wrote facts and then had its images turned off
-    /// publishes one more, or its compaction would wait for good (TIP-0003,
-    /// phase F7).
-    fn off(&self, held: bool) -> bool {
-        self.after == 0 && self.export.is_none() && !held
+    /// progress, and the published one has every record of `facts` in the
+    /// journal. A voter that wrote facts and then had its images turned off
+    /// publishes one more, or its compaction would wait for good, and an
+    /// older release could never open its journal (TIP-0003, phase F7).
+    fn off(&self, facts: bool) -> bool {
+        self.after == 0 && self.export.is_none() && !facts
     }
 
     /// The next attempt, after one that failed with `gap` records
@@ -2109,6 +2109,27 @@ impl Housekeeping {
             self.pace = None;
         }
     }
+}
+
+/// What a start of this voter would read of its facts, after some came out
+/// wrong ([`Domain::wrong_facts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WrongFacts {
+    /// None: the published image has them, or none came out wrong.
+    None,
+    /// The projection doesn't have all of them yet.
+    Arriving,
+    /// It has, and the published image doesn't.
+    PastImage,
+}
+
+/// What a voter has said of facts that came out wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FactsSaid {
+    Nothing,
+    Wrong,
+    /// That an image has those written before.
+    Imaged,
 }
 
 /// A publication in progress off the domain thread (task-d51).
@@ -2237,7 +2258,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             history: HistoryWriter::default(),
             durable_projection: None,
             gc: coord_storage::compaction::GcDriver::default(),
-            facts_said: false,
+            facts_said: FactsSaid::Nothing,
             plane: None,
             api_traffic: None,
             links: CollectorLinks::new(Vec::new()),
@@ -2507,6 +2528,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                     records: facts.records,
                     checked: facts.checked,
                     mismatch_at: facts.mismatch_at.map(|at| at.get()),
+                    image_due: self.wrong_facts() != WrongFacts::None,
                 }
             },
             table: voter.node().machine().table_waits().map_or(
@@ -4881,22 +4903,52 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         }
     }
 
-    /// Say once that the facts of a command did not give its rows back. Records
-    /// of the commands before it may have the same mistake, which a start
-    /// would stop at, until an image has them (TIP-0003, phase F7). And the
-    /// next start writes facts again, unless it is configured not to.
-    fn say_of_facts(&mut self) {
-        let wrong = self.backing.applier().facts_journaled().mismatch_at;
-        if let Some(at) = wrong
-            && !self.facts_said
+    /// What the journal has past the published image of the facts that this
+    /// voter wrote before one came out wrong (TIP-0003, phase F7). All of those
+    /// are of earlier commands. So once the projection has the command that was
+    /// wrong, the gate knows each record of them.
+    fn wrong_facts(&self) -> WrongFacts {
+        let applier = self.backing.applier();
+        let Some(at) = applier.facts_journaled().mismatch_at else {
+            return WrongFacts::None;
+        };
+        let store = applier.store();
+        if !store
+            .materialized_through()
+            .is_ok_and(|through| through >= at)
         {
-            self.facts_said = true;
+            WrongFacts::Arriving
+        } else if store.reader().facts_past_image() {
+            WrongFacts::PastImage
+        } else {
+            WrongFacts::None
+        }
+    }
+
+    /// Say that the facts of a command did not give its rows back, and then when
+    /// this node can be started again. Until an image has them, a start reads
+    /// the records of the commands before it, and may stop at one with the
+    /// same mistake. And the next start writes facts again, unless it is
+    /// configured not to.
+    fn say_of_facts(&mut self) {
+        let Some(at) = self.backing.applier().facts_journaled().mismatch_at else {
+            return;
+        };
+        if self.facts_said == FactsSaid::Nothing {
+            self.facts_said = FactsSaid::Wrong;
             eprintln!(
                 "the facts of the command at position {} do not give its rows back: this node \
-                 journals rows until it is started again; set `execution_records = \"rows\"` in \
-                 its `[journal]` for that start, keep it running until `gc.held` in its metrics \
-                 is null, and report this",
+                 journals rows until it is started again, and publishes an image of what it \
+                 has; keep it running until it says that the image is there, set \
+                 `execution_records = \"rows\"` in its `[journal]` before the next start, and \
+                 report this",
                 at.get()
+            );
+        }
+        if self.facts_said == FactsSaid::Wrong && self.wrong_facts() == WrongFacts::None {
+            self.facts_said = FactsSaid::Imaged;
+            eprintln!(
+                "an image has every record of facts that this node wrote: it can be started again"
             );
         }
     }
@@ -4977,9 +5029,11 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     fn publish(&mut self, housekeeping: &mut Housekeeping) {
         use coord_daemon::metrics::Stage;
         let reader = self.backing.applier().store().reader();
-        if housekeeping.off(reader.held_revision().is_some()) {
+        if housekeeping.off(reader.facts_past_image()) {
             return;
         }
+        // Until it is there, a crash may leave a journal that no start can read.
+        let at_once = self.wrong_facts() == WrongFacts::PastImage;
         if let Some(export) = &housekeeping.export {
             if !export.job.is_finished() {
                 return;
@@ -4998,7 +5052,9 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                         Err(BaselineError::Abandoned)
                     });
                     let finishing = std::time::Instant::now();
-                    let queue = matches!(self.backing, Backing::Voting(_));
+                    // A queued pointer goes with the next group, which an idle
+                    // domain may not write for long.
+                    let queue = matches!(self.backing, Backing::Voting(_)) && !at_once;
                     let store = self.backing.applier_mut().store_mut();
                     if queue {
                         let queued = written.and_then(|written| store.queue_local(written));
@@ -5061,12 +5117,15 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             return;
         }
         let gap = self.backing.applier().store().unreclaimed();
-        if gap < housekeeping.floor {
+        // After one that failed, the next waits for more records in any case.
+        let failed = housekeeping.floor != housekeeping.after;
+        if gap < housekeeping.floor && (failed || !at_once) {
             return;
         }
-        if housekeeping
-            .every
-            .is_some_and(|every| housekeeping.last.elapsed() < every)
+        if !at_once
+            && housekeeping
+                .every
+                .is_some_and(|every| housekeeping.last.elapsed() < every)
         {
             return;
         }
@@ -12178,6 +12237,101 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             }
             assert_eq!(held(&domain), None);
             assert_eq!(domain.checkpoints(), (1, 0), "images are off");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// Facts that came out wrong get an image of those written before them,
+        /// long before one is due and with no write to take its pointer along,
+        /// and the voter knows when a start reads none of them (TIP-0003, phase
+        /// F7).
+        #[cfg(debug_assertions)] // A release checks one command in 64.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn facts_that_came_out_wrong_get_an_image_at_once() {
+            use super::super::{FactsSaid, WrongFacts};
+            use coord_store_api::registry::Collection;
+            let (mut leader, handle) = held_leader(Duration::ZERO);
+            leader.node_mut().applier_mut().journal_facts(true);
+            let run = |leader: &mut Voter<Journaled>, sequence, operation| {
+                let request = admitted_op(sequence, operation);
+                let origin = Origin::Connection(7);
+                execute_admitted(leader, &mut collector(), &request, origin);
+            };
+            let put = |key: &[u8]| {
+                CanonicalOperation::Put(PutOp {
+                    key: key.to_vec(),
+                    value: b"v".to_vec(),
+                    lease: None,
+                    prev_kv: false,
+                })
+            };
+            run(&mut leader, 1, put(b"k"));
+            // A version without an event row, which no execution leaves.
+            let entry = coord_state::KvEntry {
+                value: b"by hand".to_vec(),
+                create_revision: coord_types::ids::KvRevision::new(1).unwrap(),
+                mod_revision: coord_types::ids::KvRevision::new(1).unwrap(),
+                version: 1,
+                lease: None,
+                lease_generation: None,
+            };
+            let applier = leader.node_mut().applier_mut();
+            let batch = coord_core::effect::PersistBatch {
+                barrier: applier.alloc().allocate(),
+                base: None,
+                updates: vec![coord_core::effect::StoreUpdate {
+                    collection: Collection::KvCurrentV1.id(),
+                    key: coord_storage::codecs::current_key(&NS, b"by hand"),
+                    value: Some(coord_storage::codecs::encode_current(&entry).unwrap()),
+                }],
+            };
+            let store = applier.store_mut();
+            store.submit(batch, TransitionKind::Protocol).unwrap();
+            store.lower().unwrap();
+            // The plan reads it from the projection.
+            for _ in 0..8 {
+                handle.run();
+                leader.settle().expect("settled");
+            }
+
+            let dir =
+                std::env::temp_dir().join(format!("coordd-images-wrong-{}", std::process::id()));
+            let images = super::super::LocalCheckpointStore::open(&dir).unwrap();
+            let hour = Some(Duration::from_secs(3600));
+            let mut domain = domain(leader, collector()).with_checkpoints(images, 1 << 20, hour);
+            let api = transport();
+            let turn = async |domain: &mut super::super::Domain<Journaled>| {
+                // The commit that is out, and what its wake does.
+                handle.run();
+                voter(domain).settle().expect("settled");
+                domain.turn(&api).await.expect("a turn");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            for _ in 0..20 {
+                turn(&mut domain).await;
+            }
+            assert_eq!(domain.checkpoints(), (0, 0), "none is due");
+            assert_eq!(domain.wrong_facts(), WrongFacts::None);
+            assert_eq!(domain.facts_said, FactsSaid::Nothing);
+
+            run(voter(&mut domain), 2, put(b"by hand"));
+            let journaled = domain.backing.applier().facts_journaled();
+            assert!(journaled.mismatch_at.is_some(), "{journaled:?}");
+            assert_eq!(
+                domain.wrong_facts(),
+                WrongFacts::Arriving,
+                "its commit is held"
+            );
+            // From here on nobody writes.
+            let until = Instant::now() + Duration::from_secs(60);
+            while domain.facts_said != FactsSaid::Imaged {
+                assert!(Instant::now() < until, "no image came");
+                turn(&mut domain).await;
+            }
+            assert_eq!(domain.wrong_facts(), WrongFacts::None);
+            for _ in 0..20 {
+                turn(&mut domain).await;
+            }
+            assert_eq!(domain.checkpoints(), (1, 0), "and no other is due");
             std::fs::remove_dir_all(dir).unwrap();
         }
 

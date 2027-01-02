@@ -16,10 +16,11 @@ do it by default.
   `journal_writes=3`. Local images have to be on.
 - **Setting it back to `"rows"`** works at any restart.
 - **If a voter says that facts "do not give its rows back",** it has found a defect
-  and journals rows until its next start. Set `execution_records = "rows"` in its
-  configuration before that start, or it writes such records again. Keep it running until
-  `gc.held` in its metrics is null, and report it. `facts.mismatch_at` in the metrics has
-  the position.
+  and journals rows until its next start. It also publishes a local image at once. Keep it
+  running until it says that "an image has every record of facts" (`facts.image_due` in its
+  metrics is then false): a start before that reads the records, and may stop at one.
+  Set `execution_records = "rows"` in its configuration before the next start, or it writes such
+  records again. And report it. `facts.mismatch_at` in the metrics has the position.
 - **Nothing changes in a voter that has none:** its journal, its disk and what
   compaction deletes are as before. Its `build` line at a start has
   `journal=1..3 journal_writes=1`.

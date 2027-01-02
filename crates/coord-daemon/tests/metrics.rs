@@ -530,6 +530,7 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
                 records: 6000,
                 checked: 94,
                 mismatch_at: Some(5900),
+                image_due: true,
             },
             flushes: Flushes {
                 flushes: 900,

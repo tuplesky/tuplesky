@@ -1205,6 +1205,10 @@ pub struct Facts {
     /// read the journal. The node journals rows from there on, until it is
     /// started again.
     pub mismatch_at: Option<u64>,
+    /// Whether a start would still read records of facts from before that
+    /// one. The node publishes an image of them at once, and is to be kept
+    /// running until this is false.
+    pub image_due: bool,
 }
 
 /// Why the domain loop lowered what its events left queued (task-d73),
