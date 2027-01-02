@@ -1,5 +1,5 @@
 //! A floor under the congestion window of a link between a domain's nodes
-//! ([`Limits::window_floor`]).
+//! ([`Limits::window_floor`]), which is higher on a longer path ([`on_a_path`]).
 //!
 //! The floor is off after persistent congestion, when everything sent for three
 //! probe timeouts was lost: such a path starts over from the controller's own
@@ -14,7 +14,7 @@
 use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use quinn::congestion::{
     BbrConfig, Controller, ControllerFactory, ControllerMetrics, CubicConfig, NewRenoConfig,
@@ -43,6 +43,24 @@ pub(crate) fn set(controller: Box<dyn Controller>, floor: u64) {
     }
 }
 
+/// The round trip up to which the floor is the one that was set.
+const NEAR: Duration = Duration::from_millis(40);
+
+/// How much longer a round trip adds that floor once more.
+const ONCE_MORE: Duration = Duration::from_millis(52);
+
+/// The floor of a path with that round trip, where `floor` is the one that was set.
+///
+/// A window lets through so much a round trip, so one floor is a lower rate the longer
+/// the path. This one adds what 10 Mbit/s have under way in the time past [`NEAR`], at
+/// the default of 64 KiB. So the floor is never more than such a path holds with a
+/// queue of 14 KiB, whatever its length. It ends at four times what was set.
+pub(crate) fn on_a_path(floor: u64, round_trip: Duration) -> u64 {
+    let past = round_trip.saturating_sub(NEAR).min(3 * ONCE_MORE);
+    let more = u128::from(floor) * past.as_micros() / ONCE_MORE.as_micros();
+    floor.saturating_add(u64::try_from(more).unwrap_or(u64::MAX))
+}
+
 struct FlooredConfig {
     inner: Factory,
     floor: u64,
@@ -53,6 +71,7 @@ impl ControllerFactory for FlooredConfig {
         Box::new(Floored {
             inner: self.inner.clone().build(now, current_mtu),
             floor: Arc::new(AtomicU64::new(self.floor)),
+            round_trip: Duration::ZERO,
             collapsed: None,
         })
     }
@@ -66,6 +85,9 @@ struct Floored {
     /// Shared with every copy: quinn copies a connection's controller for a new
     /// path, and to show it.
     floor: Arc<AtomicU64>,
+    /// The least that a packet took to be acknowledged, or nothing before one was. A
+    /// full queue makes the others longer, and is no reason to put more into it.
+    round_trip: Duration,
     /// When persistent congestion was found, until a packet sent later than that
     /// arrived.
     collapsed: Option<Instant>,
@@ -75,7 +97,7 @@ impl Floored {
     fn floor(&self) -> u64 {
         match self.collapsed {
             Some(_) => 0,
-            None => self.floor.load(Ordering::Relaxed),
+            None => on_a_path(self.floor.load(Ordering::Relaxed), self.round_trip),
         }
     }
 }
@@ -95,6 +117,10 @@ impl Controller for Floored {
     ) {
         if self.collapsed.is_some_and(|at| sent > at) {
             self.collapsed = None;
+        }
+        let took = now.saturating_duration_since(sent);
+        if self.round_trip.is_zero() || took < self.round_trip {
+            self.round_trip = took;
         }
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
     }
@@ -142,6 +168,7 @@ impl Controller for Floored {
         Box::new(Floored {
             inner: self.inner.clone_box(),
             floor: self.floor.clone(),
+            round_trip: self.round_trip,
             collapsed: self.collapsed,
         })
     }

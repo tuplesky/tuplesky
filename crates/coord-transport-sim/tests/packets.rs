@@ -1154,6 +1154,40 @@ fn a_full_link_loses_little_more_for_the_window_floor() {
     }
 }
 
+/// The floor follows the path's length: between regions 140 ms apart a link that loses
+/// packets is as punctual as a near one, and a full one drops as little.
+#[test]
+fn the_window_floor_is_higher_on_a_long_path() {
+    let f = fixture(&[PeerRole::Voter, PeerRole::Voter]);
+    let far = LinkFaults {
+        delay_min: 70,
+        delay_max: 70,
+        ..LinkFaults::default()
+    };
+    let lossy = LinkFaults {
+        loss_ppm: 10_000,
+        ..far
+    };
+    // 1 MB a second: 140 KB a round trip.
+    let late_by = late(&f, lossy, WINDOW_FLOOR, (1, 1000, 3000));
+    assert!(
+        late_by.lost > 0 && late_by.p99 <= 3 * 140,
+        "within three round trips: {late_by:?}"
+    );
+    for queue in [20 * 1024, 64 * 1024] {
+        let full = LinkFaults {
+            rate: 1250,
+            queue,
+            ..far
+        };
+        let full = late(&f, full, WINDOW_FLOOR, (1, 1500, 4000));
+        assert!(
+            full.lost * 100 <= full.sent * 5,
+            "a queue of {queue} bytes drops at most 5%, as without a floor: {full:?}"
+        );
+    }
+}
+
 /// A link that carries nothing for a second and a half starts over from the
 /// controller's own window, as QUIC asks, and has the floor again once a packet
 /// got through.

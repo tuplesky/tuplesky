@@ -85,6 +85,7 @@ send to it, though both were up (task-d204).
   for longer is this fault.
 - **What to do on alpha.2.** Restart either of the two voters. Otherwise it
   lasts until their connection is replaced, 12 hours at most.
+
 ## After alpha.2: regions far apart carry large values and more writes
 
 Three limits held a domain back whose voters are far from each other. On a
@@ -98,8 +99,23 @@ LAN none of them was felt.
   frame ballot the follower had no use for it, and was sent the log again
   from there: with 16 KiB values, two and a half times as much as the log
   has. Frames now go out in order, and a lost packet's data is sent again
-  before what follows it. One can still come a moment before the frame it
-  follows, and the follower keeps it until then.
+  before what follows it. One can still come before the frame it follows,
+  and the follower keeps it until then.
+- **Lost packets.** The leader of a frame ballot took a frame that came late
+  for a lost one, and sent the log again from there, though the connection
+  still delivered it. That filled the link, so more came late. It now has at
+  most three full frames on their way to a voter, and goes back only when a
+  voter dropped one, a link was replaced or refused a message, or a voter says
+  nothing for a second. With voters 70 to 140 ms apart and 1% of packets lost,
+  900 writes a second of 1 KiB took 26 s, and four in ten had no answer. Their
+  median is now 94 to 181 ms, by region, and 77 to 160 without a loss.
+- **A longer path has a higher window floor.** The least that a connection
+  between two nodes may have under way was 64 KiB, whatever its length. It is
+  still that up to 40 ms, and now 115 KB at 80 ms and 190 KB at 140.
+- **What to do on a long link that loses packets and carries much.** At 1%
+  loss a link still carries 1.4 MB/s or so. With more to send, writes wait:
+  180 a second of 16 KiB took 7 to 11 s, and 2% of them had no answer. Raise
+  `COORDD_WINDOW_FLOOR` (bytes) on every voter if the link has room for it.
 - **Requests from a region.** A node had 64 writes at a time on their way
   to a leader elsewhere, and as many results on their way back: some 300 a
   second at 100 ms. Both are 512 now. A client's connection still has 64

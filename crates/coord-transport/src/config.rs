@@ -161,7 +161,8 @@ pub struct Limits {
     /// what this endpoint sends to another node of its domain on a lane that
     /// carries the protocol ([`crate::lane::window_floor`]). 0, the default,
     /// leaves it to the controller. A node has [`WINDOW_FLOOR`]
-    /// ([`Limits::node`]).
+    /// ([`Limits::node`]). A round trip of more than 40 ms raises it, to twice as
+    /// much at 92 ms and at most to four times.
     pub window_floor: u64,
     /// The round trip a connection assumes until it has measured one.
     /// `None` keeps quinn's 333 ms (RFC 9002, Section 6.2.2).
@@ -361,9 +362,13 @@ pub enum Congestion {
 /// short queue takes the rest of the floor. Offered more than it carries, such a
 /// path loses 0.2 to 1.8% of its packets with this floor, 0.1 to 2.8% without
 /// one, 11 to 46% with 128 KiB and about half or more with 256 KiB (in the
-/// packet simulator, with queues of 20 and 64 KiB). A long path with much to
-/// send has use for more: a node takes another floor from
-/// `COORDD_WINDOW_FLOOR`.
+/// packet simulator, with queues of 20 and 64 KiB). A node takes another floor
+/// from `COORDD_WINDOW_FLOOR`.
+///
+/// **On a longer path** there is more under way at the same rate, and 64 KiB are
+/// less of it: 820 KB/s at 80 ms, 470 at 140. So past 40 ms the floor grows with
+/// the least round trip seen, by what 10 Mbit/s have under way in the rest of it:
+/// 115 KB at 80 ms, 190 KB at 140 and 256 KiB at most.
 ///
 /// **Where it ends.** A path that loses everything for three probe timeouts has
 /// no floor until a packet gets through again.
