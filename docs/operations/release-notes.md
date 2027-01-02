@@ -3,6 +3,22 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: a request that times out at an edge no longer costs the others theirs
+
+- **Before.** `kine-coord` sends all of an API server's requests over one
+  connection. A request whose time ran out closed it. The others then had to ask
+  again on a new one, and a voter binds none once the domain has had no leader
+  for 5 s. A request that the API server cancelled kept its place, one of 64,
+  for up to 10 s (task-d207).
+- **Now.** Only the request ends, and its place is free at once. The edge still
+  connects again when the connection brings nothing for a second, or when none
+  of its requests is answered for as long as `deadline-ms`.
+- **New setting.** `max-requests` in `kine-coord`'s data source is how many
+  requests it has in flight, 1 to 1,024. The default is 64, as before. More than
+  64 gain nothing yet, because a voter takes 64 at a time on a connection
+  ([#531](https://github.com/tuplesky/tuplesky/issues/531)).
+- **Upgrading.** Replace the edges. Voters need nothing.
+
 ## After alpha.2: releases ship programs and a container image
 
 alpha.1 and alpha.2 shipped sources alone. From the next release on there are

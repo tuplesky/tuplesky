@@ -3014,6 +3014,20 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** The Kine backend and client, and a model. No change to a message, to what a voter computes or to `coord-sdk`, whose client has the same fault.
 
+<a id="task-d207"></a>
+### task-d207: A caller that gives up costs an edge's other requests nothing
+
+**Prerequisites:** task-46, task-d206.  
+**Design:** [Section 6.5](../design/tuplesky-design.md#s6-5) (amended).
+
+**Why.** An edge sends all of an API server's requests over one connection. A request whose time ran out closed it, so the others lost their answers and had to ask again. After an outage that keeps callers waiting, one after the other runs out of time. And once a domain has been without a leader for some seconds its voters bind no connection, so closing one costs the edge the rest of the outage. A caller that cancelled didn't close the connection, but kept its place, one of 64, until the frame timeout.
+
+**Implement.** A request that runs out of time or is cancelled ends its stream and gives its place back. The connection is closed if it brought no packet for a second, if the frontend answered none of its requests in a whole frame timeout, and after any other failure, as before. `max-requests` in the data source sets the 64.
+
+**Acceptance:** Backend tests in which eight callers give up while another waits, which is then answered on the same connection, and in which a frontend that answers nothing gets a new connection. A client test in which a request gives up while it waits for a stream. The first and the last fail without the change, and the second fails if the connection is kept whenever it brings packets.
+
+**Review boundary:** The Kine client and its data source. No change to a message or to a voter.
+
 <a id="task-d178"></a>
 ### task-d178: Write a carried row as the Sync marker in flight leaves it
 

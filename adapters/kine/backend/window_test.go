@@ -1,6 +1,7 @@
 package backend_test
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -150,5 +151,80 @@ func TestACallResolvesInASlotOfItsOwn(t *testing.T) {
 	}
 	if br.domain.PendingOnce.Load() {
 		t.Fatal("no request was answered as pending")
+	}
+}
+
+// Callers that give up on their requests leave the connection to the
+// others: theirs are answered on it, and none has to ask again.
+func TestCallersThatGiveUpCostTheOthersNothing(t *testing.T) {
+	for name, patience := range map[string]time.Duration{"cancelled": time.Minute, "out of time": 200 * time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			br := startBridge(t, bridgeOptions{frameTimeout: time.Minute})
+			hold := func(call func()) func() {
+				held := make(chan struct{})
+				let := sync.OnceFunc(func() { close(held) })
+				t.Cleanup(let)
+				br.domain.HoldOnce.Store(&held)
+				go call()
+				for until := time.Now().Add(5 * time.Second); br.domain.HoldOnce.Load() != nil; time.Sleep(time.Millisecond) {
+					if time.Now().After(until) {
+						t.Fatal("the domain got no request")
+					}
+				}
+				return let
+			}
+			binds := br.domain.Binds.Load()
+			br.resetTrace()
+			slow, gone := make(chan error, 1), make(chan error, 1)
+			answerSlow := hold(func() {
+				_, err := br.backend.Create(ctxT(t), "/registry/slow", []byte("v"), 0)
+				slow <- err
+			})
+			for i := range 8 {
+				ctx, giveUp := context.WithTimeout(ctxT(t), patience)
+				defer giveUp()
+				answer := hold(func() {
+					_, _, err := br.backend.Get(ctx, fmt.Sprintf("/registry/other-%d", i), 0, false)
+					gone <- err
+				})
+				if name == "cancelled" {
+					giveUp()
+				}
+				select {
+				case err := <-gone:
+					if err == nil {
+						t.Error("a request that nobody answered succeeded")
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("a caller that gave up waits on")
+				}
+				answer()
+			}
+			answerSlow()
+			if err := <-slow; err != nil {
+				t.Errorf("the other: %v", err)
+			}
+			if now := br.domain.Binds.Load(); now != binds {
+				t.Errorf("%d new connections", now-binds)
+			}
+		})
+	}
+}
+
+// A frontend that answers nothing for a whole frame timeout may be cut off
+// from its domain, and another may be reachable under the same address. So
+// then the next request goes out on a new connection.
+func TestAConnectionThatAnswersNothingIsReplaced(t *testing.T) {
+	br := startBridge(t, bridgeOptions{frameTimeout: 300 * time.Millisecond})
+	binds := br.domain.Binds.Load()
+	held := make(chan struct{})
+	defer close(held)
+	br.domain.HoldOnce.Store(&held)
+	// The first request waits out its frame timeout. The call then resolves.
+	if _, err := br.backend.Create(ctxT(t), "/registry/slow", []byte("v"), 0); err != nil {
+		t.Errorf("the create: %v", err)
+	}
+	if now := br.domain.Binds.Load(); now != binds+1 {
+		t.Errorf("%d new connections, want 1", now-binds)
 	}
 }
