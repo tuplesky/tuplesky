@@ -332,9 +332,9 @@ pub struct ElectionConfig {
     /// How long, in milliseconds, a voter without a leader waits before it
     /// stands for election, give or take a quarter: between
     /// [`MIN_PATIENCE_MILLIS`] and [`MAX_PATIENCE_MILLIS`]. Voters that lose
-    /// the same leader differ by at most half of it, so below about twice
-    /// the longest round trip between them they tend to stand against each
-    /// other.
+    /// the same leader differ by at most half of it. The shorter it is
+    /// against the round trip between them, the more often two stand at
+    /// once, which is safe and costs time only if neither wins.
     #[serde(default = "default_patience_millis")]
     pub patience_millis: u64,
 }

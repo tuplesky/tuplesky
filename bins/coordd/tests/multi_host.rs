@@ -751,15 +751,38 @@ async fn a_cut_off_voter_stops_binding_and_binds_again_once_healed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// With `[election]`'s two timers shortened, a leader that is killed is
-/// replaced before its links would have ended by default (task-d208).
+/// With both of `[election]`'s timers short, a leader that is killed is
+/// replaced before its links alone would have ended by default (task-d208).
 #[test]
 fn a_killed_leader_is_replaced_within_the_configured_timers() {
+    if let Some((replaced, said)) = leader_replaced_after("timers-short", 1_500, 300) {
+        let links = coord_transport::Limits::node().idle_timeout;
+        assert!(replaced < links, "replaced after {replaced:?}:\n{said}");
+    }
+}
+
+/// And with a long patience it isn't replaced before that is over, a
+/// quarter less for its jitter.
+#[test]
+fn a_killed_leader_is_not_replaced_before_the_configured_patience() {
+    if let Some((replaced, said)) = leader_replaced_after("timers-long", 1_000, 6_000) {
+        let least = Duration::from_millis(4_500);
+        assert!(replaced >= least, "replaced after {replaced:?}:\n{said}");
+    }
+}
+
+/// How long a domain with these timers has no leader after its leader was
+/// killed, at most a minute, and what its voters said.
+fn leader_replaced_after(
+    name: &str,
+    link_timeout_millis: u64,
+    patience_millis: u64,
+) -> Option<(Duration, String)> {
     if HOSTS.iter().any(|h| UdpSocket::bind((*h, 0)).is_err()) {
         eprintln!("skipped: {HOSTS:?} are not all assigned on this machine");
-        return;
+        return None;
     }
-    let dir = workspace("timers");
+    let dir = workspace(name);
     let api = free_everywhere(&[]);
     let peer = free_everywhere(&[api]);
     let spec = HOSTS
@@ -783,8 +806,10 @@ fn a_killed_leader_is_replaced_within_the_configured_timers() {
     for (i, voter) in voters.iter_mut().enumerate() {
         let path = voter.bundle.join("coordd.toml");
         let written = std::fs::read_to_string(&path).expect("the voter's configuration");
-        let edited =
-            format!("{written}\n[election]\nlink_timeout_millis = 1500\npatience_millis = 300\n");
+        let edited = format!(
+            "{written}\n[election]\nlink_timeout_millis = {link_timeout_millis}\n\
+             patience_millis = {patience_millis}\n"
+        );
         std::fs::write(&path, edited).expect("written");
         voter.start(i + 1, true);
     }
@@ -820,17 +845,10 @@ fn a_killed_leader_is_replaced_within_the_configured_timers() {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    // By default the links alone take as long as this to end.
-    assert!(
-        replaced < coord_transport::Limits::node().idle_timeout,
-        "replaced after {replaced:?}:\n{}",
-        voters
-            .iter()
-            .map(Voter::said)
-            .collect::<Vec<_>>()
-            .join("\n--\n")
-    );
+    let said = voters.iter().map(Voter::said).collect::<Vec<_>>();
+    drop(voters);
     let _ = std::fs::remove_dir_all(&dir);
+    Some((replaced, said.join("\n--\n")))
 }
 
 /// task-d55: a checkpoint interval the harness provisions is the one the
