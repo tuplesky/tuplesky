@@ -628,8 +628,8 @@ type attempt struct {
 }
 
 // lost is called for a request that got no answer. All requests share the
-// connection, so closing it costs every other one its answer, and it can't
-// be bound again while the domain has no leader. A request whose time ran
+// connection, so closing it costs every other one its answer, and a domain
+// that lost its leader soon binds no new one. A request whose time ran
 // out, or whose caller gave up, says nothing about a connection that works.
 // So then only the request ends, unless the connection brought nothing for
 // a while: no packet, or no answer to any request in a whole frame timeout,
