@@ -59,6 +59,46 @@ each version cost a block, which is read from a file, hashed and parsed, and a s
 times as long as one from rows. But most of those versions had been made by the same start shortly
 before. It now keeps the newest of each key, up to 32 MB, and reads only the others from the log.
 
+## The gate's readings
+
+One build, whose voters journal rows in one run and facts in the next, in turns. Five voters,
+120 callers, half puts over 10,000 keys and half compare-and-swaps over 16 keys, 256-byte values.
+The machines are GitHub's, with 4 cores for everything. A machine's first round is left out: rows ran
+first there, while it was cold, and facts came out up to 26% ahead.
+
+| CPU | Rounds | Writes a second | p99 | A voter's peak memory | A start after a kill, at equal records |
+|---|---|---|---|---|---|
+| EPYC 9V45 | 56 | +4.9% ± 1.2 (8,120 to 8,660) | −7.6% ± 1.3 | −0.4% ± 0.8 | 0.96x–1.12x |
+| EPYC 9V74 | 28 | +3.7% ± 3.9 | +9.7% ± 22 | −0.3% ± 1.5 | 1.02x–1.18x |
+| EPYC 7763 | 42 | +1.5% ± 0.6 | −1.4% ± 0.6 | −0.3% ± 0.7 | 1.09x–1.14x |
+| Xeon 6975P-C | 21 | +5.8% ± 0.8 | −14.3% ± 2.7 | +3.5% ± 1.2 | 1.10x |
+| Xeon 6973P-C | 7 | +5.8% ± 2.6 | −6.2% ± 5.2 | −1.9% ± 2.5 | 0.96x–1.06x |
+| Neoverse N2 | 7 | +1.2% ± 1.1 | −1.8% ± 0.6 | −2.9% ± 4.0 | 1.13x–1.16x |
+
+Facts write 16 to 17% fewer bytes to the disk.
+
+| The gate | Reading | |
+|---|---|---|
+| At least 4% more writes, EPYC 9V45, 24 rounds or more | +4.9% ± 1.2 over 56 | Met, though the range begins at +3.7% |
+| p50 and p99 at 1, 5 and 30 callers no worse than the spread | Three loads on five CPUs: p50 from −3.1% to +0.3%. Of the 15 p99, one is worse by more than its interval: +2.1% ± 1.8, Neoverse N2 at 5 callers | Met, but for that one |
+| At least 1.0x etcd in all three pairs, EPYC 9V45, pure writes at 120 callers | Four comparisons: 1.02x (0.99–1.06), 1.04x (1.00–1.09), 1.04x (1.01–1.08), 1.04x (1.04–1.05) | Met in three of the four. One pair of the twelve is at 0.99x. Before, a comparison had 0.96x to 1.02x |
+| A start at most 1.25 times as long | 0.96x to 1.18x | Met, after a fix |
+| A voter's memory no more | Level on five CPUs, and 6 MiB more of 177 on the sixth | Met on five |
+
+**A start over many more keys takes longer.** It holds the versions of up to some 80,000 keys of this
+size. Over 50,000 keys it took 1.10 times as long as from rows. Over 200,000 keys most versions come from
+the event log's files, at 35 µs a record in place of 10. The voters that stay up are not affected.
+
+**Under faults,** with images taken often, so that starts cross both stretches:
+
+- **Jepsen:** nine runs of 300 s with kills, most also with pauses and partitions: append, wr, register
+  and watch, and both profiles. All are valid. Voters started 211 times and worked out 156,000 records
+  from facts. They checked 6,000 commands while running, and none differed. Compaction took 164,000 rows
+  in the watch runs.
+- **LazyFS:** eight runs of the kill test, which drops what was not synced. All are right, with 8 or 24 kills each.
+- **One more LazyFS run had no result:** the test's own history check took more memory than the machine had. It no
+  longer does, and the same seed passes.
+
 ## How the tests are built
 
 - **Two voters.** Both get the same random commands, images, compactions, crashes and starts. One

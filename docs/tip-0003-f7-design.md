@@ -210,7 +210,7 @@ From `C` to `J` can be 30 s of load or more: some 250,000 writes on one of the m
 - **Less to read:** about 0.8 KB a command in place of 2 KB.
 - **More to do:** look up the command, read one older event row for each write, and make the rows.
 
-I expect the two to be close, but have not measured it. The boot line has the time already (`recovery_replay_ms`). The limit is in the next section. If it is missed, images can be taken more often.
+Measured, a start from facts takes 0.96 to 1.18 times as long as one from rows on the milestone's load ([notes](tip-0003-f7-notes.md#the-gates-readings)). It has to hold on to the versions that it makes for that, and over many more keys than it can hold it takes longer. The boot line has the time (`recovery_replay_ms`). If a start takes too long, images can be taken more often.
 
 ## 8. Evidence
 
