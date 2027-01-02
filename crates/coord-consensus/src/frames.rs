@@ -38,6 +38,16 @@ verus! {
 broadcast use laws;
 
 } // verus!
+/// The admission of the command that ends a configuration (rule 13), in place of
+/// facts: `HashDomain::FrameLog` over `the end`, written out
+/// (`the_end_is_its_domains_digest` pins it). So a log's names say whether it has
+/// come to its end, and no client's command can be one.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const END_ADMISSION: Digest32 = Digest32([
+    0x86, 0xd7, 0xd6, 0xe7, 0xcb, 0xec, 0x61, 0x63, 0x06, 0x97, 0x84, 0x2d, 0xea, 0xf3, 0xbd, 0x81,
+    0x7c, 0xbf, 0xb1, 0xd0, 0x3c, 0x71, 0x9a, 0x2f, 0xd7, 0x27, 0x2b, 0xa9, 0xda, 0x42, 0xd4, 0x2d,
+]);
+
 /// What stands at a position: a command as it was admitted (rule 1). The same
 /// command under other admission facts is another entry (task-d14).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -47,6 +57,15 @@ pub struct Entry {
     pub command: CommandId,
     /// The digest of the facts it was admitted under.
     pub admission: Digest32,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Entry {
+    /// Whether it ends its configuration, so that the log has nothing after it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == ends(*self)))]
+    pub fn is_end(&self) -> bool {
+        self.admission == END_ADMISSION
+    }
 }
 
 /// The log's digest after `entry`, from the digest before it.
@@ -204,6 +223,25 @@ impl FrameLog {
             assert(self.kept() =~= self.entries@);
         }
         self.entries.as_slice()
+    }
+
+    /// Whether it has come to its configuration's end: its last entry is that. Not if it
+    /// dropped it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.inv(),
+        ensures
+            r == ended(self.kept()),
+    ))]
+    pub fn is_ended(&self) -> bool {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self.kept() =~= self.entries@);
+        }
+        match self.entries.len() {
+            0 => false,
+            kept => self.entries.at(kept - 1).is_end(),
+        }
     }
 
     /// Its digest after the first `n` entries, if it has as many and still knows.

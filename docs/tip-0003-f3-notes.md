@@ -189,10 +189,11 @@ as a journal record's size allows.
 - **The whole log was in memory** until [F5](tip-0003-f5-notes.md). The gate's memory
   figures have to be read with that.
 
-**The measured build.** `coordd` with the cargo feature
-`frame-ballots-without-activation` starts a new domain in frame ballots. It is for
-the gate alone. Every other build refuses to open a store that has a frame log, to
-serve it or to back it up. It looks after the attach, through the read gate: a
+**The measured build** was `coordd` with the cargo feature
+`frame-ballots-without-activation`, which started a new domain in frame ballots. It was for
+the gate alone, and [F5](tip-0003-f5-notes.md#the-feature) removed it. Every other build
+refused to open a store that has a frame log, to serve it or to back it up. Now one is
+refused that lacks the feature's marker. `coordd` looks after the attach, through the read gate: a
 journal-first store has its protocol rows in the recovery map and not in the
 projection, so the rollback guard, which reads the projection, never sees them.
 `--check` opens no store, so it says nothing of it.

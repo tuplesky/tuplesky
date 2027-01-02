@@ -160,6 +160,9 @@ measured = [
     { file = "crates/coord-storage/src/journaled/doubt/proof.rs" },
     { file = "crates/coord-storage/src/protocol/payloads.rs" },
     { file = "crates/coord-storage/src/protocol/payloads/proof.rs" },
+    { file = "crates/coord-storage/src/history/layer.rs" },
+    { file = "crates/coord-storage/src/history/layer/proof.rs" },
+    { file = "crates/coord-storage/src/history/rows.rs" },
 ]
 
 # Durability: the floors answer as the set of completed barriers does.
@@ -5958,6 +5961,15 @@ new = "            if true {\n"
 fails = ["learner::Learner::commit_learned_where"]
 
 [[mutant]]
+name = "learner-lists-nothing"
+what = "a pass over every accepted command looks at none"
+crate = "coord-consensus"
+file = "learner.rs"
+old = "                every = table.in_accept();\n"
+new = "                every = Vec::new();\n"
+fails = ["learner::Learner::commit_learned_where"]
+
+[[mutant]]
 name = "leader-commits-over-a-volatile-proposal"
 what = "a leader counts its own vote before the proposal's batch is durable (task-d89)"
 crate = "coord-consensus"
@@ -8438,6 +8450,123 @@ new = ""
 fails = ["protocol::payloads::hand_over"]
 
 [[mutant]]
+name = "history-deleted-row-read"
+what = "a row deleted in memory is read from the segment under it"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "            Some(None) => Ok(None),\n            None => self.segments.row"
+new = "            Some(None) | None => self.segments.row"
+fails = ["history::layer::Layer::row"]
+
+[[mutant]]
+name = "history-later-row-let-go"
+what = "a row put since a segment was written is let go of with those it holds"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "            (Some(now), Some(then)) => one_row(now, then),"
+new = "            (Some(_), Some(_)) => true,"
+fails = ["history::layer::Layer::let_go"]
+
+[[mutant]]
+name = "history-segments-overlap"
+what = "a segment is taken that holds positions another does"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "                Some(last) => last < name.first && name.first - last == 1,"
+new = "                Some(_) => true,"
+fails = ["history::layer::Segments::take"]
+
+[[mutant]]
+name = "history-segment-written-shorter"
+what = "a segment is written again with fewer positions, and the rest are gone"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "                held.last == name.last && held.generation < name.generation"
+new = "                held.generation < name.generation"
+fails = ["history::layer::Segments::take"]
+
+[[mutant]]
+name = "history-segments-not-asked-for"
+what = "segments are taken that another write wrote, of rows since changed"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "            Some(from) => one_thing(from, &written.from),"
+new = "            Some(_) => true,"
+fails = ["history::layer::History::take"]
+
+[[mutant]]
+name = "history-written-while-let-go"
+what = "a write begins, or rows are forgotten, while rows of the last are still being let go of"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "        self.writing.is_some() || self.settling.is_some()\n"
+new = "        self.writing.is_some()\n"
+fails = ["history::layer::History::at_work"]
+
+[[mutant]]
+name = "history-forgets-at-work"
+what = "rows are forgotten under a write that is out"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "        if self.at_work() {\n            return;\n        }\n"
+new = ""
+fails = ["history::layer::History::forget"]
+
+[[mutant]]
+name = "history-let-go-of-untaken"
+what = "the rows of a segment that was refused are let go of"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "                taken = Err(Refused::Misfit);\n                break;"
+new = "                taken = Err(Refused::Misfit);"
+fails = ["history::layer::History::take"]
+
+[[mutant]]
+name = "history-walk-skips-a-row"
+what = "a walk back stops at the farther of the memory's next row and the segments'"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "                if (over < under) == back {"
+new = "                if over > under {"
+fails = ["history::layer::Layer::next_held"]
+
+[[mutant]]
+name = "history-walk-skips-a-segment"
+what = "a walk back enters a segment at its first position"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "            Some((_, segment)) if back => Some(segment.name().last),"
+new = "            Some((_, segment)) if back => Some(segment.name().first),"
+fails = ["history::layer::Segments::next_held"]
+
+[[mutant]]
+name = "history-segment-of-memory-alone"
+what = "a segment written again has none of the rows that only the one before held"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "            draft.push(column, self.row(column, position)?)?;"
+new = "            let row = match self.tail[column].get(position) {\n                Some(Some(row)) => Some(copied(row)),\n                _ => None,\n            };\n            draft.push(column, row)?;"
+fails = ["history::layer::Layer::draft_at"]
+
+[[mutant]]
+name = "history-forgets-a-segment-in-reach"
+what = "a segment that ends at the first position still read is let go of"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "        if last >= before {"
+new = "        if last > before {"
+fails = ["history::layer::Segments::forget_next"]
+
+[[mutant]]
+name = "history-forgets-a-row-in-reach"
+what = "the rows in memory at the first position still read are let go of"
+crate = "coord-storage"
+file = "history/layer.rs"
+old = "                Some((position, _)) if position < before => position,"
+new = "                Some((position, _)) if position <= before => position,"
+fails = ["history::layer::Layer::forget_rows"]
+
+[[mutant]]
 name = "premise-other-dependencies"
 what = "a report of the decision may have other dependencies than it"
 crate = "coord-consensus"
@@ -8850,6 +8979,30 @@ new = "    &&& !(w.b)(b).prop.contains(c)"
 fails = ["frame_log::once::lemma_full_once"]
 
 [[mutant]]
+name = "frame-log-propose-after-the-end"
+what = "a leader proposes a command after its configuration's end"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& !cfg.ended((w.b)(b).prop)
+'''
+new = ""
+fails = ["frame_log::once::lemma_full_once"]
+
+[[mutant]]
+name = "frame-log-tail-after-the-end"
+what = "a follower takes a command ahead after its configuration's end"
+crate = "coord-consensus"
+alone = "frame_log"
+file = "frame_log/model.rs"
+old = '''
+    &&& !cfg.ended((w.v)(v).full())
+'''
+new = ""
+fails = ["frame_log::once::lemma_full_once"]
+
+[[mutant]]
 name = "frame-log-restart-short"
 what = "a restarted voter's log stops short of what it executed"
 crate = "coord-consensus"
@@ -8930,6 +9083,54 @@ old = '''
 '''
 new = ""
 fails = ["frames::voter::VoterLog::propose"]
+
+[[mutant]]
+name = "frames-propose-after-the-end"
+what = "a leader proposes after its configuration's end"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+        if self.log.is_ended() {
+            return Err(Refusal::Ended);
+        }
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
+        self.log.push(entry);
+        self.accepted = self.log.len();
+'''
+new = '''
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
+        self.log.push(entry);
+        self.accepted = self.log.len();
+'''
+fails = ["frames::voter::VoterLog::propose"]
+
+[[mutant]]
+name = "frames-tail-after-the-end"
+what = "a follower takes a command ahead after its configuration's end"
+crate = "coord-consensus"
+file = "frames/voter.rs"
+old = '''
+        if self.log.is_ended() {
+            return Err(Refusal::Ended);
+        }
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
+        self.log.push(entry);
+        let end = self.log.len();
+'''
+new = '''
+        if self.log.len() == usize::MAX {
+            return Err(Refusal::Gap);
+        }
+        self.log.push(entry);
+        let end = self.log.len();
+'''
+fails = ["frames::voter::VoterLog::pre_accept"]
 
 [[mutant]]
 name = "frames-deposed-leader-leads"

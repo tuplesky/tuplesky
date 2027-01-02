@@ -484,10 +484,12 @@ fn a_view_pinned_before_compaction_reads_the_versions_it_holds() {
     }
 }
 
-/// A view that counts its point reads.
+/// A view that counts its point reads, and those of them that are of event
+/// rows.
 struct Counting<'a, V> {
     view: &'a V,
     gets: std::cell::Cell<usize>,
+    events: std::cell::Cell<usize>,
 }
 
 impl<V: OrderedRead> OrderedRead for Counting<'_, V> {
@@ -497,6 +499,9 @@ impl<V: OrderedRead> OrderedRead for Counting<'_, V> {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, coord_store_api::engine::EngineError> {
         self.gets.set(self.gets.get() + 1);
+        if collection == Collection::EventsV1.id() {
+            self.events.set(self.events.get() + 1);
+        }
         self.view.get(collection, key)
     }
 
@@ -523,6 +528,7 @@ fn a_historical_read_reads_versions_only_as_its_caller_takes_them() {
     let counting = Counting {
         view: gated.view(),
         gets: std::cell::Cell::new(0),
+        events: std::cell::Cell::new(0),
     };
     let mut taken = Vec::new();
     coord_storage::kv_index::versions_at(
@@ -541,6 +547,71 @@ fn a_historical_read_reads_versions_only_as_its_caller_takes_them() {
     .unwrap();
     assert_eq!(taken, vec![vec![b'k', 0], vec![b'k', 1], vec![b'k', 2]]);
     assert_eq!(counting.gets.get(), 3, "one point read a key taken");
+}
+
+/// A key nothing has written since the read's revision is read from its
+/// current row: event rows are read for the others alone, whose blocks are
+/// all over the event log's segments (task-d117, step 4).
+#[test]
+fn a_historical_read_takes_what_has_not_changed_from_the_current_rows() {
+    let mut d = Domain::open(ModelEngine::new());
+    let key = |i: u8| vec![b'k', i];
+    for i in 0..50u8 {
+        d.run(NS, put_op(&key(i), &[i]));
+    }
+    // Three written again and one deleted, at once or later.
+    for i in [4, 9, 30] {
+        d.run(NS, put_op(&key(i), b"later"));
+    }
+    d.run(
+        NS,
+        CanonicalOperation::DeleteRange(DeleteRangeOp {
+            range: KeyRange::exact(key(20)),
+            prev_kv: false,
+        }),
+    );
+    d.run(NS, put_op(&key(9), b"later still"));
+    let gated = d.worker().reader().snapshot().unwrap();
+    let index = KvIndex::build(gated.view()).unwrap();
+    let read = |at: u64| {
+        let counting = Counting {
+            view: gated.view(),
+            gets: std::cell::Cell::new(0),
+            events: std::cell::Cell::new(0),
+        };
+        let mut found = Vec::new();
+        let taken = coord_storage::kv_index::versions_at(
+            || &index,
+            &counting,
+            NS,
+            b"k",
+            std::ops::Bound::Excluded(b"l".as_slice()),
+            rev(at),
+            |key, chosen| -> Result<bool, coord_store_api::engine::EngineError> {
+                found.push((
+                    key,
+                    chosen.map(|entry| (entry.value, entry.mod_revision.get())),
+                ));
+                Ok(true)
+            },
+        );
+        taken.unwrap();
+        (found, counting.events.get())
+    };
+    let first = |i: u8| (key(i), Some((vec![i], u64::from(i) + 1)));
+    let (found, events) = read(50);
+    assert_eq!(found, (0..50).map(first).collect::<Vec<_>>());
+    assert_eq!(events, 4, "the keys written since");
+    let (found, events) = read(54);
+    let now = (0..50u8).map(|i| match i {
+        4 => (key(i), Some((b"later".to_vec(), 51))),
+        9 => (key(i), Some((b"later".to_vec(), 52))),
+        20 => (key(i), None),
+        30 => (key(i), Some((b"later".to_vec(), 53))),
+        _ => first(i),
+    });
+    assert_eq!(found, now.collect::<Vec<_>>());
+    assert_eq!(events, 2, "the one written since, and the delete");
 }
 
 /// Each key a read handed on, with the value it found.

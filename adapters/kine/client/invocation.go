@@ -7,8 +7,8 @@ import (
 	"github.com/tuplesky/tuplesky/adapters/kine/wire"
 )
 
-// Instance is a stable client instance: one identity per process, a
-// monotonic request sequence, and retry keys and canonical frames
+// Instance is a stable client instance: one identity, a monotonic
+// request sequence, and retry keys and canonical frames
 // allocated once and reused verbatim (design Section 6.5). A retry with
 // a different payload under an allocated sequence is refused locally.
 type Instance struct {
@@ -62,6 +62,13 @@ func NewInstance(cfg InstanceConfig) *Instance {
 		bound:    make(map[uint64]seqBinding),
 		finished: make(map[uint64]bool),
 	}
+}
+
+// Renew starts another client instance of the same session, at sequence 1.
+// The domain keeps a floor and a window for each, so this one's requests
+// don't count against the new one's.
+func (i *Instance) Renew(instance [16]byte) *Instance {
+	return NewInstance(InstanceConfig{Cluster: i.cluster, Domain: i.domain, Session: i.session, Instance: instance})
 }
 
 // Invocation is one request's stable identity and its exact frame bytes.

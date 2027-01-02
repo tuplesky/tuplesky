@@ -37,6 +37,7 @@ use crate::gate::{
 };
 use crate::identity::{BoundIdentity, IdentityBinder, role_class};
 use crate::lane::{self, Lane, LaneLimits, SendOrder, lane_of_hello, role_lanes};
+use crate::links::Links;
 use crate::sched::{Datagrams, FairQueue, LaneStats, PeerTraffic, QueueError, Queued};
 
 /// Identity of one connection at this endpoint (never reused).
@@ -1326,7 +1327,7 @@ struct Shared {
     binder: Arc<dyn IdentityBinder>,
     events: [mpsc::Sender<Emitted>; 4],
     peers: Mutex<HashMap<ConnectionId, Arc<Peer>>>,
-    links: Mutex<HashMap<LinkKey, Arc<Link>>>,
+    links: Links<LinkKey, Link>,
     node_budget: Arc<Budget>,
     /// The connections' shares of the node's receive windows (task-d171;
     /// [`crate::BudgetLimits::window_bytes`]).
@@ -1510,12 +1511,7 @@ impl Shared {
     }
 
     fn link(&self, key: LinkKey) -> Arc<Link> {
-        self.links
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_insert_with(|| Arc::new(Link::new(&self.limits)))
-            .clone()
+        self.links.get_or(key, || Link::new(&self.limits))
     }
 
     /// Register a negotiated connection on its link's lane and start the
@@ -1536,7 +1532,6 @@ impl Shared {
         peer.arrivals
             .raise(self.windows.join(peer.id.0, window, !client));
         self.peers.lock().unwrap().insert(peer.id, peer.clone());
-        let link = self.link(Self::link_key(&peer));
         // One connection per lane. A second one for the same lane either
         // takes the slot, closing the connection it displaces, or is
         // itself closed -- and which of the two happens is decided by
@@ -1545,16 +1540,25 @@ impl Shared {
         // windows alive, so repeated dials would multiply exactly the
         // capacity the lane bounds; and two sender loops would drain one
         // queue between them.
-        let displaced = {
-            let mut state = link.lanes[peer.lane.index()].lock().unwrap();
-            match state.peer.as_ref() {
-                Some(held) if held.id != peer.id && !self.survivor(held, &peer) => {
-                    drop(state);
-                    close_losing(&peer);
-                    return;
+        //
+        // It is in the slot before the table is free again: the
+        // connection that loses may be leaving the link right now, and
+        // would forget it as idle (`Links`).
+        let key = Self::link_key(&peer);
+        let taken = self.links.enter(
+            key,
+            || Link::new(&self.limits),
+            |link| {
+                let mut state = link.lanes[peer.lane.index()].lock().unwrap();
+                match state.peer.as_ref() {
+                    Some(held) if held.id != peer.id && !self.survivor(held, &peer) => None,
+                    _ => Some((link.clone(), state.peer.replace(peer.clone()))),
                 }
-                _ => state.peer.replace(peer.clone()),
-            }
+            },
+        );
+        let Some((link, displaced)) = taken else {
+            close_losing(&peer);
+            return;
         };
         if let Some(old) = displaced
             && old.id != peer.id
@@ -1620,7 +1624,7 @@ impl Shared {
             }
         }
         let key = Self::link_key(peer);
-        let link = self.links.lock().unwrap().get(&key).cloned();
+        let link = self.links.get(&key);
         if let Some(link) = link {
             let mut state = link.lanes[peer.lane.index()].lock().unwrap();
             if state.peer.as_ref().is_some_and(|p| p.id == peer.id) {
@@ -1638,17 +1642,13 @@ impl Shared {
             // semaphores and counters. Ordinary connect/disconnect churn
             // creates a new key per API connection and per replica
             // incarnation, so keeping them would grow without bound over
-            // the process lifetime. The map is locked first, so a
-            // registration racing this cannot insert into an entry that
-            // is about to be removed.
-            let mut links = self.links.lock().unwrap();
-            let idle = link.lanes.iter().all(|l| {
-                let state = l.lock().unwrap();
-                state.peer.is_none() && state.queue.is_empty()
+            // the process lifetime.
+            self.links.forget(&key, &link, |link| {
+                link.lanes.iter().all(|l| {
+                    let state = l.lock().unwrap();
+                    state.peer.is_none() && state.queue.is_empty()
+                })
             });
-            if idle && links.get(&key).is_some_and(|held| Arc::ptr_eq(held, &link)) {
-                links.remove(&key);
-            }
         }
     }
 }
@@ -1658,6 +1658,7 @@ pub struct Transport {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
     events: [mpsc::Receiver<Emitted>; 4],
+    dials: lane::DialConfigs,
     socket_buffers: crate::udp::SocketBuffers,
 }
 
@@ -1674,6 +1675,7 @@ pub struct Transport {
 pub struct Dialer {
     endpoint: quinn::Endpoint,
     shared: Arc<Shared>,
+    dials: lane::DialConfigs,
 }
 
 impl Dialer {
@@ -1700,11 +1702,8 @@ impl Dialer {
             return Err(TransportError::CredentialExpired);
         }
         let mut config = quinn::ClientConfig::new(tls);
+        config.transport_config(self.dials.get(lane, local_role));
         let limits = self.shared.limits;
-        config.transport_config(
-            lane::transport_config(&limits.lane(lane, local_role), &limits)
-                .map_err(TransportError::Tls)?,
-        );
         let connecting = self
             .endpoint
             .connect_with(config, addr, server_name)
@@ -1916,7 +1915,7 @@ fn server_config(
     // Accepted connections start with the floor of every lane's
     // limits (credit can only be raised once advertised); the lane
     // declared in `Hello` raises them to its own.
-    let floor = lane::transport_config(&accepted_limits(limits, serves), limits)
+    let floor = lane::transport_config(&accepted_limits(limits, serves), limits, 0)
         .map_err(TransportError::Tls)?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
     server_config
@@ -1924,6 +1923,22 @@ fn server_config(
         .migration(TlsProfile::FIXED.server_migration)
         .max_incoming(limits.max_connections);
     Ok(server_config)
+}
+
+/// An endpoint whose connection IDs are eight random bytes.
+///
+/// Five of the eight bytes of quinn's default are a hash of the other
+/// three, so that it can tell a foreign packet at once. Only 24 bits are
+/// then random, and a Retry names the ID an attempt comes back under
+/// without looking whether a connection holds it (`retry` in quinn-proto
+/// 0.11.19). An attempt that came back under a held ID was handed to that
+/// connection, which can't read it, so nobody answered it and it failed at
+/// its handshake timeout. With a few hundred connections open, that was
+/// one attempt in several thousand.
+fn endpoint_config() -> quinn::EndpointConfig {
+    let mut config = quinn::EndpointConfig::default();
+    config.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(8)));
+    config
 }
 
 /// A client configuration offering `alpn` and presenting `chain`.
@@ -2004,6 +2019,7 @@ impl Transport {
             &local.key,
             &limits,
         )?;
+        let dials = lane::DialConfigs::new(&limits).map_err(TransportError::Tls)?;
 
         // Which principal this endpoint dials as. The peer plane is
         // always the node itself; an API-class dial may be somebody
@@ -2039,19 +2055,12 @@ impl Transport {
             crate::udp::size(&socket, limits.udp_receive_buffer, limits.udp_send_buffer);
         let runtime = quinn::default_runtime()
             .ok_or_else(|| TransportError::Tls("no async runtime for the endpoint".into()))?;
-        let mut endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(server_config),
-            socket,
-            runtime,
-        )?;
+        let mut endpoint =
+            quinn::Endpoint::new(endpoint_config(), Some(server_config), socket, runtime)?;
         // A fallback only: every dial here names its configuration
         // (`Dialer::connect`), so a renewal need not replace this one.
         let mut default_client = quinn::ClientConfig::new(client_tls[1].clone());
-        default_client.transport_config(
-            lane::transport_config(&limits.lanes[Lane::Control.index()], &limits)
-                .map_err(TransportError::Tls)?,
-        );
+        default_client.transport_config(dials.get(Lane::Control, PeerRole::Voter));
         endpoint.set_default_client_config(default_client);
 
         let depth = limits.event_queue.max(1);
@@ -2069,7 +2078,7 @@ impl Transport {
             binder,
             events: [tx0, tx1, tx2, tx3],
             peers: Mutex::new(HashMap::new()),
-            links: Mutex::new(HashMap::new()),
+            links: Links::new(),
             node_budget: Arc::new(Budget::new(
                 limits.budget.node_bytes,
                 limits.budget.control_reserve,
@@ -2106,6 +2115,7 @@ impl Transport {
             endpoint,
             shared,
             events: [rx0, rx1, rx2, rx3],
+            dials,
             socket_buffers,
         })
     }
@@ -2331,6 +2341,7 @@ impl Transport {
         Dialer {
             endpoint: self.endpoint.clone(),
             shared: self.shared.clone(),
+            dials: self.dials.clone(),
         }
     }
 
@@ -2397,7 +2408,7 @@ impl Transport {
                 (Shared::link_key(&peer), peer.lane)
             }
         };
-        let link = self.shared.links.lock().unwrap().get(&key).cloned();
+        let link = self.shared.links.get(&key);
         let Some(link) = link else {
             return refused(frames, SendError::NotConnected);
         };
@@ -2523,10 +2534,7 @@ impl Transport {
         let link = self
             .shared
             .links
-            .lock()
-            .unwrap()
-            .get(&LinkKey::Replica(replica, incarnation))
-            .cloned()?;
+            .get(&LinkKey::Replica(replica, incarnation))?;
         let state = link.lanes[lane.index()].lock().unwrap();
         let mut stats = state.stats;
         stats.queued = state.queue.len();
@@ -2735,10 +2743,7 @@ impl Transport {
         let link = self
             .shared
             .links
-            .lock()
-            .unwrap()
-            .get(&LinkKey::Replica(replica, incarnation))
-            .cloned();
+            .get(&LinkKey::Replica(replica, incarnation));
         link.is_some_and(|link| {
             link.lanes[lane.index()]
                 .lock()
@@ -2761,10 +2766,7 @@ impl Transport {
         let link = self
             .shared
             .links
-            .lock()
-            .unwrap()
-            .get(&LinkKey::Replica(replica, incarnation))
-            .cloned();
+            .get(&LinkKey::Replica(replica, incarnation));
         link.is_some_and(|link| link.lanes[lane.index()].lock().unwrap().peer.is_some())
     }
 
@@ -2777,10 +2779,7 @@ impl Transport {
         let link = self
             .shared
             .links
-            .lock()
-            .unwrap()
-            .get(&LinkKey::Replica(replica, incarnation))
-            .cloned()?;
+            .get(&LinkKey::Replica(replica, incarnation))?;
         Some((link.budget.in_flight(), link.budget.peak()))
     }
 
@@ -2794,10 +2793,7 @@ impl Transport {
         let link = self
             .shared
             .links
-            .lock()
-            .unwrap()
-            .get(&LinkKey::Replica(replica, incarnation))
-            .cloned()?;
+            .get(&LinkKey::Replica(replica, incarnation))?;
         Some((link.queued.in_flight(), link.queued.peak()))
     }
 
@@ -2814,7 +2810,7 @@ impl Transport {
     /// connection with an active lane). Diagnostic: an idle link is
     /// removed, so this does not grow with connection churn.
     pub fn links(&self) -> usize {
-        self.shared.links.lock().unwrap().len()
+        self.shared.links.len()
     }
 
     /// Bytes of requests and peer frames that arrived whole and wait for
@@ -3609,6 +3605,8 @@ async fn negotiate_incoming(
     // (#312 finding 4).
     if unbound.is_none() {
         lane::apply_to_connection(conn, &shared.limits.lane(lane, bound.role));
+        let floor = lane::window_floor(lane, bound.role, &shared.limits);
+        lane::set_window_floor(conn.congestion_state(), floor);
     }
     // The `HelloAck` is written within the same wait: a caller that grants
     // the control stream no credit would otherwise hold its place past the

@@ -10,9 +10,10 @@ use std::ops::Bound;
 
 use coord_consensus::frames::rows::{
     ENTRIES_TAG, EntriesRowV1, LogRowV1, STAGED_TAG, decode_entries, decode_log, entries_key,
-    entries_position, is_entries, log_key, staged_position,
+    entries_position, is_entries, log_key, staged_key, staged_position,
 };
-use coord_consensus::frames::wire::LogEntry;
+use coord_consensus::frames::wire::{LogEntry, Place, transition_of};
+use coord_consensus::handoff::Transition;
 use coord_consensus::rows::{
     DEPENDENCY_TAG, PromiseRecordV1, SYNC_TAG, SealRecordV1, decode_dependency, decode_payload,
     decode_promise, decode_seal, decode_sync, promise_key, seal_key,
@@ -27,6 +28,7 @@ use coord_types::{CommandId, RetryKey};
 use self::payloads::{Broken, Handed};
 use crate::codecs::{self, ExecutedRecordV1, ExecutionRecordV1, position_key};
 use crate::intake::ProtocolKey;
+use crate::lowering::DurableMeta;
 use crate::view::GatedView;
 use crate::views::ViewBudget;
 
@@ -56,14 +58,14 @@ pub struct FrameLogRows {
 pub fn first_frame_log<V: OrderedRead>(
     view: &V,
 ) -> Result<Option<ConfigurationEpoch>, EngineError> {
-    frame_log_from(view, Bound::Unbounded)
+    Ok(frame_log_from(view, Bound::Unbounded)?.map(|(epoch, _)| epoch))
 }
 
-/// [`first_frame_log`], among the epochs whose keys are within `lower`.
+/// The first frame log among the epochs whose keys are within `lower`.
 fn frame_log_from<V: OrderedRead>(
     view: &V,
     mut lower: Bound<Vec<u8>>,
-) -> Result<Option<ConfigurationEpoch>, EngineError> {
+) -> Result<Option<(ConfigurationEpoch, LogRowV1)>, EngineError> {
     loop {
         let page = view.scan_page(
             Collection::ProtocolV1.id(),
@@ -82,11 +84,9 @@ fn frame_log_from<V: OrderedRead>(
         };
         let number = u64::from_be_bytes(*prefix);
         if let Ok(epoch) = ConfigurationEpoch::new(number)
-            && view
-                .get(Collection::ProtocolV1.id(), &log_key(epoch))?
-                .is_some()
+            && let Some(row) = view.get(Collection::ProtocolV1.id(), &log_key(epoch))?
         {
-            return Ok(Some(epoch));
+            return Ok(Some((epoch, decode_log(&row)?)));
         }
         let Some(next) = number.checked_add(1) else {
             return Ok(None);
@@ -141,52 +141,76 @@ pub fn frame_log_row<V: OrderedRead>(
     epoch: ConfigurationEpoch,
     position: ExecutionPosition,
 ) -> Result<Option<LogRow>, EngineError> {
-    if let Some(row) = entries_row(view, epoch, position)? {
-        return Ok(Some(row));
+    match view.get(Collection::ProtocolV1.id(), &log_key(epoch))? {
+        Some(log) => row_after(view, epoch, &decode_log(&log)?, position),
+        None => Ok(None),
     }
-    let row = executed_log_row(view, epoch, position)?;
-    Ok(row.and_then(|(of, row)| (of == epoch.to_be_bytes()).then_some(row)))
 }
 
 /// A row of a frame log, and the position that it follows.
 type LogRow = (ExecutionPosition, EntriesRowV1);
 
-/// The entries row that has the command after `position`.
-fn entries_row<V: OrderedRead>(
+/// The row of `log` that has the command after `position`, from where the log row says
+/// that it is.
+fn row_after<V: OrderedRead>(
     view: &V,
     epoch: ConfigurationEpoch,
+    log: &LogRowV1,
     position: ExecutionPosition,
 ) -> Result<Option<LogRow>, EngineError> {
-    let lower = entries_key(epoch, ExecutionPosition::ZERO);
-    let upper = entries_key(epoch, position);
-    let Some(row) = last_row(view, Collection::ProtocolV1, lower, upper)? else {
+    if position < log.start.position {
+        return Ok(None);
+    }
+    if position < log.from.position {
+        return executed_row(view, epoch, log.start.position, position);
+    }
+    let staged = log.staged.filter(|place| position >= place.position);
+    let (lower, upper) = match &staged {
+        Some(place) => (
+            staged_key(&log.label, place.position),
+            staged_key(&log.label, position),
+        ),
+        None => (
+            entries_key(epoch, log.from.position),
+            entries_key(epoch, position),
+        ),
+    };
+    let page = view.scan_page(
+        Collection::ProtocolV1.id(),
+        &ScanRequest {
+            lower: Bound::Included(lower),
+            upper: Bound::Included(upper),
+            direction: Direction::Reverse,
+            resume_after: None,
+            max_rows: core::num::NonZeroU32::MIN,
+            max_bytes: core::num::NonZeroU32::MAX,
+        },
+    )?;
+    let Some(row) = page.rows.first() else {
         return Ok(None);
     };
-    let after = entries_position(&row.key).ok_or_else(|| corrupt("an entries row's key"))?;
+    let after = match staged {
+        Some(_) => staged_position(&row.key).map(|(_, after)| after),
+        None => entries_position(&row.key),
+    };
+    let after = after.ok_or_else(|| corrupt("an entries row's key"))?;
     Ok(covers((after, decode_entries(&row.value)?), position))
 }
 
-/// The row of a frame log in the store's executed history that has the command after
-/// `position`, and its epoch. `first` is the epoch of a frame log that starts no later.
-fn executed_log_row<V: OrderedRead>(
+/// [`row_after`], among the rows that are in the store's executed history. The log starts
+/// at `start`.
+fn executed_row<V: OrderedRead>(
     view: &V,
-    first: ConfigurationEpoch,
+    epoch: ConfigurationEpoch,
+    start: ExecutionPosition,
     position: ExecutionPosition,
-) -> Result<Option<([u8; 8], LogRow)>, EngineError> {
-    let Some(log) = view.get(Collection::ProtocolV1.id(), &log_key(first))? else {
-        return Ok(None);
-    };
-    let start = decode_log(&log)?.start.position;
+) -> Result<Option<LogRow>, EngineError> {
     let (Ok(lower), Ok(upper)) = (start.checked_next(), position.checked_next()) else {
         return Ok(None);
     };
-    let (lower, upper) = (position_key(lower), position_key(upper));
-    if lower > upper {
-        return Ok(None);
-    }
     let mut request = ScanRequest {
-        lower: Bound::Included(lower.to_vec()),
-        upper: Bound::Included(upper.to_vec()),
+        lower: Bound::Included(position_key(lower).to_vec()),
+        upper: Bound::Included(position_key(upper).to_vec()),
         direction: Direction::Reverse,
         resume_after: None,
         max_rows: core::num::NonZeroU32::MIN,
@@ -197,7 +221,7 @@ fn executed_log_row<V: OrderedRead>(
     loop {
         let page = view.scan_page(Collection::DecidedV1.id(), &request)?;
         for row in &page.rows {
-            let (epoch, record) = codecs::split_decided(&row.value)?;
+            let (of, record) = codecs::split_decided(&row.value)?;
             if !is_entries(record) {
                 continue;
             }
@@ -205,7 +229,7 @@ fn executed_log_row<V: OrderedRead>(
             let after = first.and_then(|after| ExecutionPosition::new(after).ok());
             let after = after.ok_or_else(|| corrupt("an executed entries row's key"))?;
             let row = covers((after, decode_entries(record)?), position);
-            return Ok(row.map(|row| (epoch, row)));
+            return Ok(row.filter(|_| of == epoch.to_be_bytes()));
         }
         match page.rows.last() {
             Some(last) if !page.exhausted => request.resume_after = Some(last.key.clone()),
@@ -224,25 +248,89 @@ fn covers(row: LogRow, position: ExecutionPosition) -> Option<LogRow> {
     (within < row.1.entries.len() as u64).then_some(row)
 }
 
-/// The last row of `collection` from `lower` through `upper`.
-fn last_row<V: OrderedRead>(
-    view: &V,
-    collection: Collection,
-    lower: Vec<u8>,
-    upper: Vec<u8>,
-) -> Result<Option<coord_store_api::engine::Row>, EngineError> {
-    let page = view.scan_page(
-        collection.id(),
-        &ScanRequest {
-            lower: Bound::Included(lower),
-            upper: Bound::Included(upper),
-            direction: Direction::Reverse,
-            resume_after: None,
-            max_rows: core::num::NonZeroU32::MIN,
-            max_bytes: core::num::NonZeroU32::MAX,
-        },
-    )?;
-    Ok(page.rows.into_iter().next())
+/// The frame logs that a store has rows of (TIP-0003), the first epoch's first. Each goes
+/// on where the one before it ends. They have the payloads of the commands that frame
+/// ballots decided, which `payload_v1` lacks.
+#[derive(Clone, Debug, Default)]
+pub struct FrameLogs(Vec<(ConfigurationEpoch, LogRowV1)>);
+
+impl FrameLogs {
+    /// The store's.
+    pub fn read<V: OrderedRead>(view: &V) -> Result<Self, EngineError> {
+        let mut logs = Vec::new();
+        let mut lower = Some(Bound::Unbounded);
+        while let Some(within) = lower
+            && let Some((epoch, log)) = frame_log_from(view, within)?
+        {
+            logs.push((epoch, log));
+            let next = epoch.get().checked_add(1);
+            lower = next.map(|next| Bound::Included(next.to_be_bytes().to_vec()));
+        }
+        Ok(FrameLogs(logs))
+    }
+
+    /// Where the first of them starts, if there is one. `payload_v1` has the payload of
+    /// every command up to there.
+    pub fn start(&self) -> Option<ExecutionPosition> {
+        self.0.first().map(|(_, log)| log.start.position)
+    }
+
+    /// The commands after `position` that one row has.
+    fn entries<V: OrderedRead>(
+        &self,
+        view: &V,
+        position: ExecutionPosition,
+    ) -> Result<Vec<LogEntry>, EngineError> {
+        let starts = |(_, log): &(_, LogRowV1)| log.start.position <= position;
+        let next = self.0.partition_point(starts);
+        let Some((epoch, log)) = self.0[..next].last() else {
+            return Ok(Vec::new());
+        };
+        let Some((after, mut row)) = row_after(view, *epoch, log, position)? else {
+            return Ok(Vec::new());
+        };
+        let within = usize::try_from(position.get() - after.get()).unwrap_or(usize::MAX);
+        let mut entries = row.entries.split_off(within.min(row.entries.len()));
+        // What an epoch's log has past the start of the next one was never decided.
+        if let Some((_, log)) = self.0.get(next) {
+            let left = log.start.position.get() - position.get();
+            entries.truncate(usize::try_from(left).unwrap_or(usize::MAX));
+        }
+        Ok(entries)
+    }
+
+    /// What the store executed after `after` and through `through`, as far as one row of a
+    /// log goes: each position with what the log has there. That is `None` if the log has
+    /// none there, or not what was executed. A voter that executed by command past the
+    /// start of a log, before it had the log or since it was left alone with it, has a
+    /// record or a payload of its own there.
+    ///
+    /// Nothing at all if the store executed nothing after `after`.
+    pub fn executed<V: OrderedRead>(
+        &self,
+        view: &V,
+        after: ExecutionPosition,
+        through: ExecutionPosition,
+    ) -> Result<Vec<(ExecutionPosition, Option<LogEntry>)>, EngineError> {
+        let entries = self.entries(view, after)?;
+        let count = entries.len().max(1);
+        let executed = executed_between(view, after, through, count, ViewBudget::SCHEMA)?;
+        let mut entries = entries.into_iter();
+        let mut out = Vec::with_capacity(executed.len());
+        for (expected, (position, row)) in (after.get()..).skip(1).zip(executed) {
+            if position.get() != expected {
+                return Err(corrupt("a position with no executed row"));
+            }
+            // The digest says whether it was decided as nothing.
+            let nothing = row.executed.result_digest == crate::retry::decided_nothing_digest();
+            let executed = |e: &LogEntry| {
+                e.command() == row.command && matches!(e, LogEntry::Nothing(_)) == nothing
+            };
+            let entry = entries.next().filter(executed);
+            out.push((position, entry));
+        }
+        Ok(out)
+    }
 }
 
 /// The command that the store executed at `position`, with its payload if it was not
@@ -270,21 +358,41 @@ pub fn executed_entry<V: OrderedRead>(
     let Some(Ok(before)) = before.map(ExecutionPosition::new) else {
         return Ok(None);
     };
-    let Some(first) = first_frame_log(view)? else {
+    let found = FrameLogs::read(view)?.executed(view, before, position)?;
+    Ok(found.into_iter().next().and_then(|(_, entry)| entry))
+}
+
+/// The change of voters that the epoch's frame log ended for, and the place where it
+/// ended, if the store executed that end (TIP-0003, rule 13). Only what was decided is
+/// executed, and nothing is decided after the end, so every store that has one has this
+/// one, and executed the same commands.
+pub fn executed_end<V: OrderedRead>(
+    view: &V,
+    epoch: ConfigurationEpoch,
+) -> Result<Option<(Transition, Place)>, EngineError> {
+    let last = DurableMeta::read(view)?.frontier.execution_position;
+    let Some(LogEntry::Command(payload)) = executed_entry(view, last)? else {
         return Ok(None);
     };
-    let mut found = executed_log_row(view, first, before)?.map(|(_, row)| row);
-    let mut log = Some(first);
-    while let (None, Some(epoch)) = (&found, log) {
-        found = entries_row(view, epoch, before)?;
-        let next = epoch.get().saturating_add(1).to_be_bytes().to_vec();
-        log = frame_log_from(view, Bound::Included(next))?;
-    }
-    let entry = found.and_then(|(after, mut row)| {
-        let at = usize::try_from(before.get() - after.get()).ok()?;
-        (at < row.entries.len()).then(|| row.entries.swap_remove(at))
-    });
-    Ok(entry)
+    let Some(transition) = transition_of(&payload).filter(|t| t.from == epoch) else {
+        return Ok(None);
+    };
+    let before = last.get().checked_sub(1).map(ExecutionPosition::new);
+    let Some(Ok(before)) = before else {
+        return Ok(None);
+    };
+    let Some((after, mut row)) = frame_log_row(view, epoch, before)? else {
+        return Ok(None);
+    };
+    let through = usize::try_from(last.get() - after.get()).unwrap_or(usize::MAX);
+    row.entries.truncate(through);
+    let start = Place {
+        position: after,
+        digest: row.before,
+    };
+    let end = start.after(&row.entries);
+    let end = end.ok_or_else(|| corrupt("a frame log past the last position"))?;
+    Ok(Some((transition, end)))
 }
 
 /// Everything a restarted replica recovers its consensus role from

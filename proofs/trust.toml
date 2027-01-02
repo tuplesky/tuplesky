@@ -269,6 +269,7 @@ why = "each asks for the log's own invariant, that its digest at every position 
 "FrameLog::entries" = "self.inv()"
 "FrameLog::find" = "self.inv()"
 "FrameLog::has" = "self.inv()"
+"FrameLog::is_ended" = "self.inv()"
 "FrameLog::digest_at" = "self.inv()"
 "FrameLog::push" = "old(self).inv(), old(self)@.len() < usize::MAX"
 "FrameLog::append" = "old(self).inv(), skip <= entries@.len(), old(self)@.len() + entries@.len() - skip <= usize::MAX"
@@ -307,6 +308,7 @@ why = "each asks for the voter's own invariant, that no position it keeps is pas
 "VoterLog::accepted" = "self.inv()"
 "VoterLog::decided" = "self.inv()"
 "VoterLog::log" = "self.inv()"
+"VoterLog::is_ended" = "self.inv()"
 "VoterLog::propose" = "old(self).inv()"
 "VoterLog::journaled" = "old(self).inv()"
 "VoterLog::take_frame" = "old(self).inv()"
@@ -440,6 +442,7 @@ kind = "precondition"
 why = "each asks that the set of commands learned fast is one the standard library made, which it is from `with_mode` on; to commit, the invariants of the table and of each vote set too, which `new` establishes and the private fields keep, and that the question whether a command may commit can be asked of any, which a closure that does not panic can answer"
 
 [trust.requires]
+"Learner::has_learned" = "are_sets(votes@)"
 "Learner::commit_learned" = "old(self).inv(), old(table).inv(), are_sets(votes@)"
 "Learner::commit_learned_where" = "old(self).inv(), old(table).inv(), are_sets(votes@), forall|c: CommandId| #[trigger] eligible.requires((&c,))"
 "Learner::set_mode" = "old(self).inv()"
@@ -1217,6 +1220,81 @@ why = "every `BTreeMap` keeps its own invariant, and the three functions that `f
 
 [trust.requires]
 "hand_over" = "vstd::std_specs::btree::btree_map_inv(executions), forall|c: &CommandId, p: Option<ExecutionPosition>| #[trigger] row.requires((c, p)), forall|c: &CommandId, b: &[u8]| #[trigger] payload.requires((c, b)), forall|b: Broken| #[trigger] broken.requires((b,))"
+
+[[trust]]
+file = "crates/coord-storage/src/history/rows.rs"
+kind = "trusted"
+sha256 = { module = "8f2e738da4dc3b2c0bc07876d87e8cb409f7ab2cfcbf909e7da7ca5e5d7e96d1" }
+why = "a map by position and a row of bytes held by many: each function is one call of `imbl`'s or of the standard library's, and what is assumed is that a map is a map, ordered by position, that a clone holds the same, and that two pointers to one allocation read the same bytes"
+
+[[trust]]
+file = "crates/coord-storage/src/history/rows.rs"
+kind = "uninterp"
+names = ["<Positions<V> as View>::view"]
+why = "what the map holds, which the contracts of its functions define"
+
+[[trust]]
+file = "crates/coord-storage/src/history/rows.rs"
+kind = "external_body"
+names = ["Positions", "Positions<V>::new", "Positions<V>::again", "Positions<V>::get", "Positions<V>::at_or_after", "Positions<V>::at_or_before", "Positions<V>::insert", "Positions<V>::remove", "one_row", "one_thing", "copied", "bytes"]
+why = "their bodies are calls of `imbl`'s map and of `Arc`'s and the slice's functions, for which vstd has no contract; `bytes` says nothing of what it returns"
+
+[[trust]]
+file = "crates/coord-storage/src/history/file.rs"
+kind = "trusted"
+sha256 = { module = "52b24a73e6f2f503ec513cb3bd80f6fb8e8c72ae127108d5579334d07346f184" }
+why = "where history's bytes leave the process: what is assumed is that a segment written gives back the rows its draft was given, or an error. Its digests stand for it, which tell a file that is not what was written, and its tests, which read every row back, damage and cut a file everywhere, and cut the power at each operation of a write"
+
+[[trust]]
+file = "crates/coord-storage/src/history/file.rs"
+kind = "uninterp"
+names = ["Draft::named", "Draft::rows", "Segment::named", "Segment::holds"]
+why = "which segment a draft and a file are of, and the rows in them, which the contracts of `Draft::push`, `SegmentStore::write` and `Segment::row` define"
+
+[[trust]]
+file = "crates/coord-storage/src/history/file.rs"
+kind = "external_body"
+names = ["ExEngineError", "Draft", "Draft::new", "Draft::push", "SegmentStore", "SegmentStore::write", "Segment", "Segment::name", "Segment::row", "Segment::supersede"]
+why = "they encode, write, read and check files; `supersede` marks a file to be removed with its last reader, and its contract says nothing"
+
+[[trust]]
+file = "crates/coord-storage/src/history/file.rs"
+kind = "external_type_specification"
+names = ["EngineError"]
+why = "an error's class and words, which no proof reads"
+
+[[trust]]
+file = "crates/coord-storage/src/history/file.rs"
+kind = "precondition"
+why = "a column there is, a position the segment holds, and a draft given one row of each column for each of its positions: `layer.rs`, which alone calls them outside of tests, is proved to give them"
+
+[trust.requires]
+"Draft::push" = "column < COLUMNS"
+"SegmentStore::write" = "forall|c: int| 0 <= c < COLUMNS ==> (#[trigger] draft.rows(c)).len() == draft.named().last - draft.named().first + 1"
+"Segment::row" = "column < COLUMNS, self.named().first <= position <= self.named().last"
+
+[[trust]]
+file = "crates/coord-storage/src/history/layer.rs"
+kind = "precondition"
+why = "the invariants, which `History::over` and `Segments::none` establish and every function that changes a history or its segments keeps; the fields are private to `history`, whose own code reads them and makes only a history of rows alone, over no segment. A column is one of `HISTORY`'s. A segment's run is not empty: `Segments::open` refuses a name that says so, and `Layer::cut` ends a run no earlier than it begins"
+
+[trust.requires]
+"Segments::last" = "self.inv()"
+"Segments::holding" = "self.inv()"
+"Segments::row" = "self.inv(), column < COLUMNS"
+"Segments::next_held" = "self.inv()"
+"Segments::take" = "old(self).inv(), segment.named().first <= segment.named().last"
+"Layer::over" = "segments.inv()"
+"Layer::row" = "self.inv(), column < COLUMNS"
+"Layer::next_held" = "self.inv(), column < COLUMNS"
+"write" = "from.inv(), forall|i: int| 0 <= i < runs@.len() ==> (#[trigger] runs@[i]).0 <= runs@[i].1"
+"History::over" = "segments.inv()"
+"History::put_row" = "old(self).inv(), column < COLUMNS"
+"History::begin" = "old(self).inv()"
+"History::give_up" = "old(self).inv()"
+"History::take" = "old(self).inv(), written.inv()"
+"History::settle" = "old(self).inv()"
+"History::forget" = "old(self).inv()"
 
 [[trust]]
 file = "crates/coord-daemon/src/node/owed.rs"

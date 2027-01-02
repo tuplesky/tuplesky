@@ -147,6 +147,13 @@ pub fn log_key(epoch: ConfigurationEpoch) -> Vec<u8> {
     out
 }
 
+/// The epoch whose log row a key is of. `None` for any other key.
+pub fn log_epoch(key: &[u8]) -> Option<ConfigurationEpoch> {
+    let (epoch, tag) = key.split_first_chunk()?;
+    let epoch = (tag == [LOG_TAG]).then(|| u64::from_be_bytes(*epoch))?;
+    ConfigurationEpoch::new(epoch).ok()
+}
+
 /// The update writing an entries row.
 pub fn entries_update(
     epoch: ConfigurationEpoch,

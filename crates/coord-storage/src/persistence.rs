@@ -117,6 +117,11 @@ pub trait Persistence {
     /// because a durable journal record is never a failed batch.
     fn unmaterialized(&self) -> usize;
 
+    /// The bytes those records encode to. Zero where nothing is owed.
+    fn unmaterialized_bytes(&self) -> usize {
+        0
+    }
+
     /// Whether an application batch may be submitted while the one before
     /// it is still waiting to materialize (task-d47): whether
     /// [`Persistence::application_base`] already counts what is queued.
@@ -217,6 +222,14 @@ pub trait Persistence {
         self.lower()
     }
 
+    /// Wait for the one projection commit out, if any, and take it back,
+    /// without waiting for an append or for what is not lent yet. Also how
+    /// many records the projection took: none if it refused them. Nothing
+    /// is out where nothing is pipelined.
+    fn finish_commit(&mut self) -> Result<(Lowered, usize), EngineError> {
+        Ok((Lowered::default(), 0))
+    }
+
     /// Wait for every projection commit out and take it back (task-d52).
     /// Nothing is out where nothing is pipelined.
     fn drain(&mut self) -> Result<Lowered, EngineError> {
@@ -248,6 +261,33 @@ pub trait Persistence {
     /// `None` when nothing is held.
     fn projection_commit_due(&self) -> Option<std::time::Instant> {
         None
+    }
+
+    /// Whether nothing waits for an executed command's record to be
+    /// journaled, so that an append of such records alone may be held
+    /// ([`crate::journaled::AppendHold`]). Off until told.
+    fn hold_executions(&mut self, on: bool) {
+        let _ = on;
+    }
+
+    /// Have what is queued now go out with the next
+    /// [`Persistence::journal`], whatever an append hold says
+    /// ([`crate::journaled::AppendHold`]): for a caller about to act on
+    /// what the journal holds, or that needs the room. It waits for
+    /// nothing. Nothing is held where nothing is pipelined.
+    fn request_append(&mut self) {}
+
+    /// When an append held for a larger group is to go out, for a caller
+    /// that journals on events and must also journal then. `None` when
+    /// nothing is held.
+    fn append_due(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    /// Whether [`Persistence::journal`] would hold what is queued: it is
+    /// owed no journaling until [`Persistence::append_due`].
+    fn append_held(&self) -> bool {
+        false
     }
 
     /// Make durable now the working projection commits a request has
@@ -585,6 +625,10 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
         self.store.unmaterialized(self.domain)
     }
 
+    fn unmaterialized_bytes(&self) -> usize {
+        self.store.unmaterialized_bytes(self.domain)
+    }
+
     fn has_room(&self, batch: &PersistBatch) -> bool {
         self.store.has_room(self.domain, batch)
     }
@@ -688,6 +732,12 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
             .map_err(engine)
     }
 
+    fn finish_commit(&mut self) -> Result<(Lowered, usize), EngineError> {
+        let report = self.store.finish_commit().map_err(engine)?;
+        let taken = report.materialized;
+        Ok((lowered_from_journal(report), taken))
+    }
+
     fn drain(&mut self) -> Result<Lowered, EngineError> {
         self.store.drain().map(lowered_from_journal).map_err(engine)
     }
@@ -702,6 +752,22 @@ impl<J: coord_journal_api::JournalEngine, E: coord_store_api::engine::LocalEngin
 
     fn request_projection_commit_for(&mut self, cause: crate::journaled::AskCause) {
         self.store.request_projection_commit_for(cause);
+    }
+
+    fn hold_executions(&mut self, on: bool) {
+        self.store.hold_executions(on);
+    }
+
+    fn request_append(&mut self) {
+        self.store.request_append();
+    }
+
+    fn append_due(&self) -> Option<std::time::Instant> {
+        self.store.append_due()
+    }
+
+    fn append_held(&self) -> bool {
+        self.store.append_held()
     }
 
     fn projection_commit_due(&self) -> Option<std::time::Instant> {

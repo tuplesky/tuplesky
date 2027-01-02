@@ -41,17 +41,19 @@ mod arrive;
 pub mod budget;
 pub mod config;
 pub mod endpoint;
+mod floor;
 pub mod frames;
 pub mod gate;
 pub mod identity;
 pub mod lane;
+mod links;
 pub mod sched;
 pub mod udp;
 
 pub use budget::{Budget, BudgetError, BudgetLimits, Resident};
 pub use config::{
     ALPN_API, ALPN_PEER, AckFrequency, Class, ClientIdentity, Congestion, Limits, LocalIdentity,
-    Reordering, TlsProfile,
+    Reordering, TlsProfile, WINDOW_FLOOR,
 };
 pub use endpoint::{
     CloseCode, CloseReason, ConnectionId, Destination, Dialer, PathReading, Refused, RequestError,
@@ -66,6 +68,7 @@ pub use gate::{BIND_REFUSED, BIND_UNAVAILABLE, BindCheck, BindGate};
 pub use identity::{BindError, BoundIdentity, IdentityBinder, role_class};
 pub use lane::{
     CLIENT_STREAM_WINDOW, Lane, LaneError, LaneLimits, SendOrder, lane_of_hello, role_lanes,
+    set_window_floor, window_floor,
 };
 pub use sched::{Datagrams, FairQueue, LaneStats, PeerTraffic, QueueError, Queued, WaitStats};
 pub use udp::{BufferGrant, SocketBuffers};

@@ -9,7 +9,8 @@
 //! position and one result, wherever it was released; a read returns all that was
 //! answered before it came; no voter stops but for a batch that failed; and once
 //! the faults stop, every command that the client still asks for is answered,
-//! and every voter executes everything.
+//! and every voter executes everything. Where the configuration ends (row 25), nothing
+//! is executed after that, and no read that came after it is answered.
 //!
 //! `FRAME_SIM_ONE=ROW,VOTERS,SEED` runs one (row 0 is the crash matrix, whose
 //! crash `FRAME_SIM_CUT=VOTER,WRITES,HEARD` names, or else the seed does), `FRAME_SIM_SCALE=COMMANDS,STEPS`
@@ -19,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use coord_consensus::frames::machine::{Limits, Machine};
-use coord_consensus::frames::replica::{Replica, ReplicaConfig, Stopped, start_of};
+use coord_consensus::frames::replica::{FrameRejection, Replica, ReplicaConfig, Stopped, start_of};
 use coord_consensus::frames::rows::{
     EntriesRowV1, LogRowV1, Restored, decode_entries, decode_log, log_key, staged_position,
 };
@@ -50,7 +51,7 @@ const FRONTEND: PeerId = PeerId {
 const DOMAIN: DomainId = DomainId([2; 16]);
 
 /// The rows a frame ballot has faults for.
-const ROWS: [u8; 15] = [1, 2, 3, 4, 5, 9, 10, 12, 14, 18, 19, 21, 22, 23, 24];
+const ROWS: [u8; 16] = [1, 2, 3, 4, 5, 9, 10, 12, 14, 18, 19, 21, 22, 23, 24, 25];
 
 /// The runs of the crash matrix: nothing crashes but what it says.
 const MATRIX: u8 = 0;
@@ -107,8 +108,9 @@ struct Knobs {
     /// proposals that its own journal has not.
     window_crash: usize,
     window_depose: usize,
-    /// The leader cut off whether it has such proposals or not.
+    /// The leader cut off whether it has such proposals or not, and for how long.
     depose: usize,
+    cut_off: u32,
     /// Every voter at once, while a result is out whose execution is not durable.
     total_crash: usize,
     /// A batch that never becomes durable, and all behind it.
@@ -117,6 +119,9 @@ struct Knobs {
     gate_crash: usize,
     /// Who serves a part of the log to a voter behind it.
     donor_crash: usize,
+    /// A leader is asked to end the configuration, once half of the commands came:
+    /// ten times as often while another one is cut off, which then hears nothing of it.
+    end: usize,
     capacity: usize,
 }
 
@@ -144,10 +149,12 @@ const BASE: Knobs = Knobs {
     window_crash: 0,
     window_depose: 0,
     depose: 0,
+    cut_off: 200,
     total_crash: 0,
     batch_fail: 0,
     gate_crash: 0,
     donor_crash: 0,
+    end: 0,
     capacity: 32,
 };
 
@@ -278,6 +285,15 @@ fn knobs(row: u8) -> Knobs {
             restart: 40_000,
             ..BASE
         },
+        // The configuration ends while commands still come, the leader fails or is
+        // deposed, and another may be asked to end it for other voters (rule 13).
+        25 => Knobs {
+            end: 2_000,
+            depose: 4_000,
+            cut_off: 500,
+            leader_lag: 300_000,
+            ..knobs(2)
+        },
         _ => unreachable!("no such row: {row}"),
     }
 }
@@ -365,6 +381,38 @@ fn request(sequence: u64, variant: u8) -> (CommandId, Vec<u8>) {
     (CommandId::derive(&key, &request).unwrap(), frame)
 }
 
+/// The service's own command that ends the configuration for epoch `to`.
+fn end_for(to: u64) -> (CommandId, Vec<u8>) {
+    let mut request = LogicalRequest::new(
+        NamespaceId([5; 16]),
+        CanonicalOperation::EndConfiguration {
+            from: epoch(),
+            to: ConfigurationEpoch::new(to).unwrap(),
+            subject: Digest32([to as u8; 32]),
+        },
+    );
+    request.canonicalize();
+    let key = RetryKey {
+        cluster_id: ClusterId([1; 16]),
+        domain_id: DOMAIN,
+        session_id: SessionId([0; 16]),
+        client_instance_id: ClientInstanceId([0; 16]),
+        request_sequence: RequestSequence::new(to).unwrap(),
+    };
+    let frame = MessageV1::Request(RequestV1::new(key, &request, 0, 0).unwrap());
+    (
+        CommandId::derive(&key, &request).unwrap(),
+        frame.encode().unwrap(),
+    )
+}
+
+/// The epochs that a leader may be asked to end the configuration for.
+const NEXT: [u64; 2] = [2, 3];
+
+fn is_end(command: &CommandId) -> bool {
+    NEXT.iter().any(|to| end_for(*to).0 == *command)
+}
+
 fn receipt() -> AdmissionReceipt {
     AdmissionReceipt::submitting(
         VerifierToken::for_boundary(),
@@ -441,6 +489,8 @@ struct Read {
     confirmed: BTreeSet<usize>,
     /// How far results were out when it came.
     need: usize,
+    /// Whether some voter had executed the configuration's end by then.
+    late: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -479,6 +529,14 @@ struct Stats {
     /// Commands dropped from memory, and messages of what only a store had.
     dropped: usize,
     older: usize,
+    /// Ends that a leader proposed.
+    ends: usize,
+    /// Commands that a voter refused since its log had ended, and reads.
+    refused: usize,
+    refused_reads: usize,
+    /// Reads that came to a leader after another voter had executed the end, and that
+    /// it did not know of.
+    late_reads: usize,
 }
 
 struct Sim {
@@ -500,6 +558,8 @@ struct Sim {
     /// How far results are out.
     out: usize,
     read: Option<Read>,
+    /// Whether the end of the configuration was executed.
+    ended: bool,
     step: u32,
     healing: bool,
     /// Cut off until then.
@@ -553,6 +613,7 @@ impl Sim {
             order: Vec::new(),
             out: 0,
             read: None,
+            ended: false,
             step: 0,
             healing: false,
             cut_off: None,
@@ -800,7 +861,12 @@ impl Sim {
         let Some(replica) = self.nodes[v].replica.as_mut() else {
             return;
         };
-        self.stats.backpressure += replica.take_rejections().len();
+        for why in replica.take_rejections() {
+            match why {
+                FrameRejection::Ended => self.stats.refused += 1,
+                _ => self.stats.backpressure += 1,
+            }
+        }
         let again = replica.take_release_again();
         match replica.stopped() {
             None => {}
@@ -932,6 +998,10 @@ impl Sim {
                     if self.order.contains(&command) {
                         self.fail("a command twice");
                     }
+                    if self.ended {
+                        self.fail("a command after the configuration's end");
+                    }
+                    self.ended = self.knobs.end > 0 && is_end(&command);
                     self.order.push(command);
                 }
             }
@@ -1091,22 +1161,33 @@ impl Sim {
             let leader = leaders[self.rng.below(leaders.len())];
             self.stats.old_reads += usize::from(self.leader() != Some(leader));
             let replica = self.up(leader).unwrap();
+            if replica.is_ended() {
+                self.stats.refused_reads += 1;
+                return;
+            }
             self.read = Some(Read {
                 leader,
                 ballot: replica.promised(),
                 at: replica.log_end(),
                 confirmed: BTreeSet::from([leader]),
                 need: self.out,
+                late: self.ended,
             });
+            self.stats.late_reads += usize::from(self.ended);
             return;
         };
         let v = self.rng.below(self.n);
+        // One that waits at a leader which is cut off would be the last to come there.
+        if self.knobs.end > 0 && self.rng.chance(100_000) {
+            self.read = None;
+            return;
+        }
         let node = |v: usize| self.nodes[v].replica.as_ref();
         if node(v).is_some_and(|replica| replica.confirms(&read.ballot)) {
             read.confirmed.insert(v);
         }
-        let Some(leader) = node(read.leader).filter(|l| l.leads() && l.confirms(&read.ballot))
-        else {
+        let answers = |l: &&Replica| l.leads() && l.confirms(&read.ballot) && !l.is_ended();
+        let Some(leader) = node(read.leader).filter(answers) else {
             self.read = None;
             return;
         };
@@ -1114,9 +1195,31 @@ impl Sim {
             if self.nodes[read.leader].executed < read.need {
                 self.fail("a read misses what was answered before it");
             }
+            if read.late {
+                self.fail("a read is answered that came after the configuration's end");
+            }
             self.stats.reads += 1;
             self.read = None;
         }
+    }
+
+    /// A voter that thinks it leads is asked to end the configuration.
+    fn end(&mut self) {
+        let leads = |v: &usize| self.up(*v).is_some_and(Replica::leads);
+        let leaders: Vec<_> = (0..self.n).filter(leads).collect();
+        if leaders.is_empty() {
+            return;
+        }
+        let v = leaders[self.rng.below(leaders.len())];
+        let (command, frame) = end_for(NEXT[self.rng.below(NEXT.len())]);
+        let replica = self.nodes[v].replica.as_mut().unwrap();
+        let had = replica.is_ended();
+        let effects = replica.propose_service(&frame);
+        let has = replica.is_ended() && replica.payload(&command).is_some();
+        self.stats.ends += usize::from(has && !had);
+        self.carry(v, effects);
+        self.observe(v, "end");
+        self.maybe_cut(v);
     }
 
     // Faults.
@@ -1156,7 +1259,11 @@ impl Sim {
         let rate = knobs.campaign + if self.leader().is_none() { 20_000 } else { 0 };
         if self.rng.chance(rate) {
             let v = self.rng.below(self.n);
-            self.campaign(v);
+            // Who goes on as the leader while it is cut off does not campaign.
+            let leads = self.cut_off.is_some_and(|(leader, _)| leader == v);
+            if knobs.end == 0 || !leads {
+                self.campaign(v);
+            }
         }
         if self.rng.chance(knobs.collector_crash) {
             self.stats.collector_restarts += 1;
@@ -1212,7 +1319,7 @@ impl Sim {
         if followers.is_empty() {
             return false;
         }
-        self.cut_off = Some((leader, self.step + 200));
+        self.cut_off = Some((leader, self.step + self.knobs.cut_off));
         self.net.retain(|m| m.from != leader && m.to != leader);
         let who = self.rng.below(followers.len());
         self.campaign(followers[who]);
@@ -1229,6 +1336,11 @@ impl Sim {
                 self.ask_again();
             }
             self.present_due();
+            let often = if self.cut_off.is_some() { 10 } else { 1 };
+            let ends = self.knobs.end > 0 && self.next_sequence > self.knobs.commands / 2;
+            if ends && self.rng.chance(self.knobs.end * often) {
+                self.end();
+            }
             for _ in 0..2 {
                 self.deliver();
             }
@@ -1294,6 +1406,9 @@ impl Sim {
             if self.healed() {
                 return;
             }
+            if self.knobs.end > 0 && !self.ended {
+                self.end();
+            }
             for v in 0..self.n {
                 self.tick(v);
             }
@@ -1330,8 +1445,14 @@ impl Sim {
 
     fn healed(&self) -> bool {
         let all = |node: &Node| node.kept == self.order.len() && node.queue.is_empty();
+        // What came too late is for the next configuration to answer.
+        let answered = |offer: &Offer| offer.answered;
         self.net.is_empty()
-            && self.offers.values().all(|offer| offer.answered)
+            && if self.knobs.end > 0 {
+                self.ended
+            } else {
+                self.offers.values().all(answered)
+            }
             && self.nodes.iter().all(all)
     }
 
@@ -1472,12 +1593,17 @@ impl ModelTrace {
     }
 
     fn ids(&mut self, log: &[CommandId]) -> Vec<usize> {
-        log.iter()
-            .map(|command| {
-                let next = self.names.len() + 1;
-                *self.names.entry(*command).or_insert(next)
-            })
-            .collect()
+        use std::io::Write as _;
+        let mut ids = Vec::with_capacity(log.len());
+        for command in log {
+            let next = self.names.len() + 1;
+            let id = *self.names.entry(*command).or_insert(next);
+            if id == next && is_end(command) {
+                writeln!(self.out, "{}", serde_json::json!({"ending": id})).unwrap();
+            }
+            ids.push(id);
+        }
+        ids
     }
 
     /// The log that ends at this place.
@@ -1698,6 +1824,16 @@ fn row(row: u8, fired: impl Fn(&Stats) -> usize) {
             sum(&|s| s.older),
             sum(&fired),
         );
+        if knobs(row).end > 0 {
+            println!(
+                "    {} ends proposed, {} commands and {} reads refused after one, {} reads came \
+                 to a leader that did not know of it",
+                sum(&|s| s.ends),
+                sum(&|s| s.refused),
+                sum(&|s| s.refused_reads),
+                sum(&|s| s.late_reads),
+            );
+        }
         assert!(sum(&fired) > 0, "row {row} voters {n}: its fault is not in");
         assert!(sum(&|s| s.reads) > 0, "row {row} voters {n}: no reads");
     }
@@ -1781,6 +1917,17 @@ fn row_23_both_at_once() {
 #[test]
 fn row_24_a_donor_fails() {
     row(24, |s| s.donor_crashes);
+}
+
+#[test]
+fn row_25_the_configuration_ends() {
+    row(25, |s| {
+        s.ends
+            .saturating_sub(1)
+            .min(s.refused)
+            .min(s.refused_reads)
+            .min(s.late_reads)
+    });
 }
 
 /// Each voter crashes once, after each of its writes: before it hears that the

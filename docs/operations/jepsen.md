@@ -458,10 +458,12 @@ Every run, with or without `features`, checks what the voters start with
 (jepsen.tuplesky's genesis check, task-d121). The domain's signed genesis
 names the replicated features active at every voter from its first boot.
 The harness's genesis names `early-proposal`, `release-at-execution`,
-`answer-on-release`, `batched-round`, `decided-nothing` and
-`session-retirement`; alpha-rc1's
+`answer-on-release`, `batched-round`, `decided-nothing`,
+`session-retirement` and `frame-log`; alpha-rc1's
 named only `release-at-execution` and `decided-nothing`, and a build
-before task-d121 names none. Asking `features` to activate one the
+before task-d121 names none. To switch to frame ballots (TIP-0003) in a
+run, start from `featureless-genesis` and ask for the features before it
+and for `frame-log@60`, which is 60 s into the workload. Asking `features` to activate one the
 genesis already named is answered as already active, so a cell that
 reads a live activation starts from `featureless-genesis`. Once every
 voter says `voters submittable`, and before any activation, the nemesis
@@ -1526,9 +1528,7 @@ of lines. `scripts/ci/jepsen_summary.py` reads the test's store
 * for the TupleSky job, one row per voter from its `coordd.log`: boots,
   the position it last recovered at, the highest position it executed by
   the end (read from its store by `coord-jepsen-executed --last`, so a
-  voter left behind shows even when its log says nothing; a store of
-  format 3, task-d113's step 2, keeps its executed rows in `execution_v1`
-  by position, which the tool reads when `executed_v1` holds none), its last role,
+  voter left behind shows even when its log says nothing), its last role,
   its highest ballot, and its stops, panics, `HalfInitialized`,
   `IncompatibleAccepted`, `CandidateBehind`, `BehindVoters`,
   `Backpressure`, `ProposalRepublished`, and "cannot reach" on the peer
@@ -1610,8 +1610,9 @@ days.
 When a voter stops on a command (`release-record-mismatch(..)`,
 `incompatible-admission(..)` or `recovery-cycle(..)`):
 
-* the job prints every voter's `executed_v1` rows within 8 positions of
-  it, as `position revision digest command` (the digest is the result
+* the job prints every voter's executed rows within 8 positions of it
+  (a store of format 7 keeps them outside its `domain.redb`, and the tool
+  says so instead: #530), as `position revision digest command` (the digest is the result
   digest's first 4 bytes), with `coord-jepsen-executed`, a test-only
   binary in `coord-jepsen`. Where the voters' orders split is then in the
   job log, and so is the case where they agree and one command's results

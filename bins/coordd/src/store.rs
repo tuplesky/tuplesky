@@ -38,6 +38,8 @@ use coord_storage_redb::RedbEngine;
 use coord_storage_redb::lifecycle::{
     Generation, InactiveGeneration, OpenError, OpenOptions, StoreIdentity,
 };
+use coord_store_api::engine::OrderedRead;
+use coord_types::formats::Feature;
 use coord_types::ids::{
     Ballot, ClusterId, DomainId, LocalJournalSeq, ReplicaId, ReplicaIncarnation,
 };
@@ -251,6 +253,27 @@ fn report_rollback(generation: &Generation, root: &Path) {
             show(root)
         );
     }
+}
+
+/// Refuses a store that has a frame log and names neither `Feature::FrameLog` nor its
+/// prepare marker.
+fn refuse_an_unprepared_log<V: OrderedRead>(view: &V) -> Result<(), String> {
+    let log = coord_storage::protocol::first_frame_log(view)
+        .map_err(|e| format!("the protocol rows could not be read: {e}"))?;
+    let Some(epoch) = log else {
+        return Ok(());
+    };
+    let record = coord_checkpoint::feature::published_activation(view)
+        .map_err(|e| format!("the activation record could not be read: {e}"))?;
+    if record.is_some_and(|r| r.is_prepared(Feature::FrameLog)) {
+        return Ok(());
+    }
+    Err(format!(
+        "this store has a frame log (TIP-0003) of epoch {}, and neither {} nor its prepare \
+         marker in its activation record",
+        epoch.get(),
+        Feature::FrameLog.name()
+    ))
 }
 
 fn show(path: &Path) -> String {
@@ -520,6 +543,12 @@ pub struct Opened {
     boot: BootId,
     /// Where this node's local recovery checkpoints are published.
     checkpoint_root: PathBuf,
+    /// The most positions a segment of executed history holds
+    /// (`limits.history_segment_positions`).
+    history_segment_positions: u64,
+    /// Whether the history's segments on disk are left as they are
+    /// ([`Opened::leaving_segments`]).
+    leaves_segments: bool,
     /// An authorized replacement's adoption, still to be made durable.
     adoption: Option<Adoption>,
     /// How the projection's generation is opened, for a reinstall
@@ -596,7 +625,10 @@ pub fn open_storage_with(
     arm_projection_kill_point();
     let journal_root = root_path(&config.state_directory, &config.journal.root);
     let identity = JournalIdentity { cluster, replica };
-    let options = JournalOptions::default();
+    let options = JournalOptions {
+        zero_ahead_bytes: config.journal.zero_ahead_bytes as usize,
+        ..JournalOptions::default()
+    };
 
     let journal_error = |e: JournalOpenError| match e {
         JournalOpenError::AlreadyInitialized => StoreError::AlreadyInitialized {
@@ -754,6 +786,12 @@ pub fn open_storage_with(
             })?;
     }
 
+    // An append of executions alone waits for an acceptance's, whose sync
+    // it then shares, once the domain releases results at execution.
+    if let Some(hold) = config.journal.append_hold() {
+        store.hold_appends(hold);
+    }
+
     let checkpoint_root = root_path(&config.state_directory, &config.state.checkpoints);
     let (mut generation, pending) = match found {
         Found::Opened(generation, pending) => {
@@ -845,6 +883,11 @@ pub fn open_storage_with(
         replica,
         boot,
         checkpoint_root,
+        history_segment_positions: config
+            .limits
+            .history_segment_positions
+            .unwrap_or(coord_storage::history::SEGMENT_POSITIONS),
+        leaves_segments: false,
         adoption,
         options: OpenOptions {
             cache_bytes: config.state.cache_bytes,
@@ -854,6 +897,16 @@ pub fn open_storage_with(
 }
 
 impl Opened {
+    /// For a command that only reads the store, such as a backup: the
+    /// history's segments on disk are neither removed nor written. They may
+    /// be a stopped node's that this one is a copy of.
+    pub fn leaving_segments(self) -> Self {
+        Opened {
+            leaves_segments: true,
+            ..self
+        }
+    }
+
     /// Attach the projection to the journal.
     ///
     /// This is where the two frontiers are checked against each other
@@ -893,6 +946,8 @@ impl Opened {
             replica,
             boot,
             checkpoint_root,
+            history_segment_positions,
+            leaves_segments,
             adoption,
             options,
             mut phases,
@@ -945,13 +1000,17 @@ impl Opened {
         // image that no longer loads has to stop the node here rather than
         // when a recovery needs it.
         let reading = std::time::Instant::now();
-        let checkpoints =
-            coord_checkpoint::LocalCheckpointStore::open(&checkpoint_root).map_err(|e| {
-                StoreError::Refused {
-                    root: show(&checkpoint_root),
-                    reason: format!("the local checkpoint directory could not be opened: {e}"),
-                }
-            })?;
+        let checkpoints = coord_checkpoint::LocalCheckpointStore::open(&checkpoint_root)
+            .map_err(|e| StoreError::Refused {
+                root: show(&checkpoint_root),
+                reason: format!("the local checkpoint directory could not be opened: {e}"),
+            })?
+            .cutting_history_at(history_segment_positions);
+        let checkpoints = if leaves_segments {
+            checkpoints.leaving_segments()
+        } else {
+            checkpoints
+        };
         let baseline = store
             .recovery_baseline(domain_id)
             .map_err(|e| StoreError::Refused {
@@ -968,12 +1027,23 @@ impl Opened {
         let represented = baseline.map_or(LocalJournalSeq::ZERO, |pointer| pointer.represented);
         // The recovery map at `C` (task-d117, step 2): the image's protocol
         // rows and pending payloads, which the attach lays `(C, J]` over.
+        // Executed history lies over the segments it names, in a directory
+        // beside the images (step 4): one missing or damaged stops the
+        // node here, since its rows are in no journal.
+        let unread = |e: String| StoreError::Refused {
+            root: show(&checkpoint_root),
+            reason: format!("the local image's recovery rows could not be read: {e}"),
+        };
+        let segments = checkpoints
+            .segments(store.identity(), domain_id)
+            .map_err(|e| unread(e.to_string()))?;
         let recovery = match &image {
-            Some(image) => image.recovery_image().map_err(|e| StoreError::Refused {
-                root: show(&checkpoint_root),
-                reason: format!("the local image's recovery rows could not be read: {e}"),
-            })?,
-            None => coord_storage::journaled::RecoveryImage::initial(),
+            Some(image) => image
+                .recovery_image(Some(segments))
+                .map_err(|e| unread(e.to_string()))?,
+            None => coord_storage::journaled::RecoveryImage::initial()
+                .keep_history_in(segments, &Default::default())
+                .map_err(|e| unread(format!("{e:?}")))?,
         };
         if recovery.represented() != represented {
             return Err(StoreError::Refused {
@@ -1029,28 +1099,15 @@ impl Opened {
                 root: show(&directory),
                 reason: format!("the activation record could not be read after the replay: {e:?}"),
             })?;
-            // Only the measured build knows what to do with a frame log
-            // (TIP-0003). Read here and not by the guard above: the protocol
-            // rows are in the recovery map, not in the projection.
-            if !cfg!(feature = "frame-ballots-without-activation") {
-                let refused = |reason| StoreError::Refused {
-                    root: show(&directory),
-                    reason,
-                };
-                match coord_storage::protocol::first_frame_log(view.view()) {
-                    Ok(None) => {}
-                    Ok(Some(epoch)) => {
-                        return Err(refused(format!(
-                            "this store has a frame log (TIP-0003) of epoch {}, which this \
-                             build does not open",
-                            epoch.get()
-                        )));
-                    }
-                    Err(e) => {
-                        return Err(refused(format!("the protocol rows could not be read: {e}")));
-                    }
-                }
-            }
+            // A voter writes a frame log (TIP-0003) only once its store names the
+            // feature or its marker, which no older build admits. One without either
+            // is of a build that was made to measure, or its rows are damaged. Read
+            // here and not by the guard above: the protocol rows are in the recovery
+            // map, not in the projection.
+            refuse_an_unprepared_log(view.view()).map_err(|reason| StoreError::Refused {
+                root: show(&directory),
+                reason,
+            })?;
             let after =
                 coord_checkpoint::feature::admit(view.view()).map_err(|e| StoreError::Refused {
                     root: show(&directory),
@@ -1064,6 +1121,16 @@ impl Opened {
             }
             after
         };
+        // Nothing refuses this start any more, so the segments that a crash
+        // left beside its history can go. A refused one leaves them all: an
+        // operator who named the wrong journal starts again with the right one,
+        // whose image may name them.
+        store
+            .remove_leftovers(domain_id)
+            .map_err(|e| StoreError::Refused {
+                root: show(&checkpoint_root),
+                reason: format!("what a crash left of history segments could not be removed: {e}"),
+            })?;
 
         // A transition's ballot is in the epoch of the configuration its base
         // names. The number and leader here are only what a process that
@@ -1736,16 +1803,10 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
         drop(storage);
     }
 
-    /// TIP-0003: only the measured build opens a store that has a frame log,
-    /// whether the projection has it or the journal alone. The log is of an epoch
-    /// that comes after other rows.
-    #[test]
-    #[cfg(not(feature = "frame-ballots-without-activation"))]
-    fn a_store_with_a_frame_log_is_refused() {
-        let dir = workspace("frame-log");
-        let config = config(&dir);
-        let (generation, before) = a_node_and_its_projection(&config, &dir);
-        let mut storage = serve(&config, 1).expect("serve").attach().expect("attach");
+    /// Journal, through a boot at 1, the row of a frame log in an epoch that comes
+    /// after other rows.
+    fn journal_a_frame_log(config: &Config) {
+        let mut storage = serve(config, 1).expect("serve").attach().expect("attach");
         let epoch = coord_types::ids::ConfigurationEpoch::new(3).expect("epoch");
         let label = Ballot {
             epoch,
@@ -1763,7 +1824,16 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
         };
         let row = coord_consensus::frames::rows::log_update(epoch, &log).expect("a row");
         submit_rows(&mut storage, 1, vec![row]);
-        drop(storage);
+    }
+
+    /// TIP-0003: a store that has a frame log opens only if it names the feature or its
+    /// prepare marker, whether the projection has the log or the journal alone.
+    #[test]
+    fn a_frame_log_without_its_feature_is_refused() {
+        let dir = workspace("frame-log");
+        let config = config(&dir);
+        let (generation, before) = a_node_and_its_projection(&config, &dir);
+        journal_a_frame_log(&config);
         for in_projection in [true, false] {
             if !in_projection {
                 std::fs::remove_dir_all(&generation).expect("remove");
@@ -1778,6 +1848,19 @@ namespace = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_prepared_voters_frame_log_opens() {
+        for named in [Feature::FrameLogPrepared, Feature::FrameLog] {
+            let dir = workspace(named.name());
+            let config = config(&dir);
+            a_node_and_its_projection(&config, &dir);
+            journal_an_activation(&config, 1, vec![named.id()]);
+            journal_a_frame_log(&config);
+            serve(&config, 1).expect("serve").attach().expect("opens");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Submit and materialize an activation record of `features` (ids),

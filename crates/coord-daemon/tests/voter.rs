@@ -1241,6 +1241,59 @@ fn a_leader_a_node_becomes_sends_early_as_the_node_does() {
     assert!(voters[1].node().early_proposal());
 }
 
+/// A node takes part in frame ballots once the marker of the feature is durable in its
+/// store, and not before. So does the build for task-d98's local reading, which takes
+/// nothing else from its store's features.
+#[test]
+fn a_node_takes_part_by_frame_once_its_marker_is_durable() {
+    use coord_consensus::ProtocolMessage;
+    use coord_daemon::feature::{Features, Standing};
+    use coord_store_api::engine::{LocalEngine, SnapshotSource, WriteTxn};
+    let voters: BTreeSet<_> = (0..3).map(r).collect();
+    let me = r(1);
+    let mut engine = ModelEngine::new();
+    let open = |engine: &ModelEngine| {
+        let voters = coord_consensus::EpochVoters::new(epoch(), voters.clone()).unwrap();
+        let view = engine.reader().snapshot().unwrap();
+        let (boot, incarnation) = (BootId([9; 16]), ReplicaIncarnation::new(1).unwrap());
+        Features::open(CLUSTER, DOMAIN, me, voters, &view, incarnation, boot).unwrap()
+    };
+    for prepared in [false, true] {
+        for early in [false, true] {
+            let mut voter = stamped(1);
+            if early {
+                voter.node_mut().send_early_without_activation();
+            }
+            voter.node_mut().keep_features(open(&engine));
+            let rules = voter.node().frame_rules();
+            assert_eq!((rules.takes_part, rules.leads), (prepared, false));
+            assert_eq!(voter.node().early_proposal(), early);
+        }
+        let mut features = open(&engine);
+        let mut step = features.observe(Standing {
+            ballot: ballot(),
+            leading: false,
+        });
+        step.absorb(features.hear(
+            r(0),
+            &ProtocolMessage::FeaturePrepare {
+                feature: coord_types::formats::Feature::FrameLog.id(),
+                epoch: epoch(),
+            },
+        ));
+        for (_, updates) in step.batches {
+            let mut txn = engine.begin_write().unwrap();
+            for u in updates {
+                match u.value {
+                    Some(value) => txn.put(u.collection, &u.key, &value).unwrap(),
+                    None => txn.delete(u.collection, &u.key).unwrap(),
+                }
+            }
+            txn.commit_durable().unwrap();
+        }
+    }
+}
+
 /// A transition the store refuses as fenced fails its barrier and the
 /// voter goes on serving (task-d01).
 ///

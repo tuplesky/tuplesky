@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 
 use coord_authn::ClockHealth;
 use coord_checkpoint::local::LocalLimits;
-use coord_checkpoint::{BaselineError, LocalBaseline, LocalCheckpointStore, Publication, Written};
+use coord_checkpoint::{
+    BaselineError, ImagePace, LocalBaseline, LocalCheckpointStore, Publication, Written,
+};
 use coord_collector::ingress::is_collector;
 use coord_collector::wire::{
     KIND_EVIDENCE, KIND_FRESHNESS, KIND_FRESHNESS_ANSWER, KIND_READ, KIND_READ_ANSWER,
@@ -40,8 +42,11 @@ use coord_session::{
     AuthorizationBarrier, BindError, BindingConfig, BoundFrontend, Delivered, Ingress, PolicyError,
     PolicySource, StorePolicySource, ViewPolicySource,
 };
+use coord_storage::JournaledError;
+use coord_storage::history::HistoryWritten;
 use coord_storage::views::ViewBudget;
 use coord_storage::{Applier, Persistence};
+use coord_store_api::{EngineError, ErrorClass};
 use coord_transport::{Responder, Transport, TransportEvent};
 use coord_types::ids::{NamespaceId, ReplicaId, SessionId};
 use coord_types::wire_v1::{Frame, MessageV1, decode};
@@ -976,6 +981,51 @@ async fn next_attempt(
     .await
 }
 
+/// When this voter asks for a durable projection commit: twice in the
+/// interval that bounds one (task-j06), and at its own turn among the
+/// voters.
+///
+/// A durable commit writes seconds of pages, and this voter's journal waits
+/// beside it. Voters that start together would all make theirs at once,
+/// and a write would find no quorum clear of one; on turns spread over the
+/// half interval, one voter is at it at a time. The turns are the wall
+/// clock's, which the voters share well enough, whenever each started. A
+/// clock that is wrong costs only the spread.
+struct DurableTurns {
+    half: std::time::Duration,
+    next: std::time::Instant,
+}
+
+impl DurableTurns {
+    /// The `at`th of `of` turns, `clock` after the epoch at `now`.
+    fn new(
+        every: std::time::Duration,
+        (at, of): (u32, u32),
+        clock: std::time::Duration,
+        now: std::time::Instant,
+    ) -> Self {
+        let half = (every / 2).max(std::time::Duration::from_nanos(1));
+        let period = half.as_nanos();
+        let turn = period * u128::from(at) / u128::from(of.max(1));
+        let wait = (turn + period - clock.as_nanos() % period) % period;
+        DurableTurns {
+            half,
+            next: now + std::time::Duration::from_nanos(u64::try_from(wait).unwrap_or(0)),
+        }
+    }
+
+    /// Whether a turn has come by `now`. The next is a later one of this
+    /// voter's, however late this was taken.
+    fn take(&mut self, now: std::time::Instant) -> bool {
+        let Some(late) = now.checked_duration_since(self.next) else {
+            return false;
+        };
+        let missed = late.as_nanos() / self.half.as_nanos();
+        self.next += self.half * u32::try_from(missed + 1).unwrap_or(u32::MAX);
+        true
+    }
+}
+
 /// One domain running in this process: the voter that writes its store,
 /// and the frontend in front of it.
 ///
@@ -988,10 +1038,12 @@ pub struct Domain<P: Persistence> {
     frontend: Frontend,
     /// This node's own recovery baseline, where it keeps one.
     housekeeping: Option<Housekeeping>,
-    /// How long a working projection commit may wait for a durable one
-    /// under the replay-backed profile, and when one was last asked for
-    /// (task-j06). `None` under the strict profile.
-    durable_projection: Option<(std::time::Duration, std::time::Instant)>,
+    /// Segments of executed history being written off this thread, and
+    /// when to try again after a failure (task-d117, step 4).
+    history: HistoryWriter,
+    /// When a durable projection commit is next asked for under the
+    /// replay-backed profile (task-j06). `None` under the strict profile.
+    durable_projection: Option<DurableTurns>,
     /// The GC driver (task-d114, design Section 17.5.1).
     gc: coord_storage::compaction::GcDriver,
     /// The other voters, where this process votes. `None` for a process
@@ -1193,9 +1245,6 @@ pub struct Domain<P: Persistence> {
     role_said: Option<(coord_types::ids::Ballot, bool)>,
     /// Whether the voter decided by frame (TIP-0003), as last said.
     by_frame_said: bool,
-    /// When a voter of the measured build turns frame ballots on
-    /// ([`crate::frames_after`]).
-    frames_at: Option<std::time::Instant>,
     /// How many fenced transitions this voter has said it refused.
     fenced_said: u64,
     /// The floor's counts last reported (task-d27).
@@ -1789,12 +1838,33 @@ const OFFERS_PER_TURN: usize = 16;
 const PEER_BEFORE_API: u32 = 8;
 
 /// Queued batches at which the loop lowers before it takes another event
-/// (task-d47): a full journal group (`GroupLimits::DEFAULT`).
+/// (task-d47), where no append is out. While one is, what is queued waits
+/// for the next, up to a journal group (`GroupLimits::DEFAULT`).
 const FLUSH_QUEUED: usize = 64;
 
 /// Events the loop takes before it flushes what they left owed, however
 /// many more are ready (task-d47).
 const FLUSH_EVENTS: u32 = 64;
+
+/// The most ready events one pass handles before the loop's next turn: as
+/// many of a frontend's own submissions as a turn serves
+/// ([`Budgets::local_per_turn`]), so a drain leaves none for a later one.
+///
+/// A pass costs a voter the same whatever it carries -- the turn, the
+/// deadlines, the select over every source -- and it used to carry one
+/// event. A burst's events are handled back to back instead, in the order
+/// the select would have taken them.
+const DRAIN_EVENTS: u32 = 32;
+
+/// Whether a pass that has handled `taken` events, over `spent`, handles
+/// another that is ready: not past [`DRAIN_EVENTS`], nor once a flush is due
+/// ([`flush_due`]), nor for longer than the loop holds what it
+/// owes the runtime ([`HAND_OFF_WITHIN`]). Whatever a pass looks at once --
+/// a leaf's expiry, a deadline, a held hand-off -- waits that much longer
+/// at most.
+fn drains_on(taken: u32, flush_due: bool, spent: std::time::Duration) -> bool {
+    taken < DRAIN_EVENTS && !flush_due && spent < HAND_OFF_WITHIN
+}
 
 /// Whether the domain loop looks at its links this pass (task-d115):
 /// something said they moved -- a connection opened or closed, a dial
@@ -1984,10 +2054,38 @@ struct Housekeeping {
     /// When the last publication completed, or this domain was composed.
     last: std::time::Instant,
     limits: LocalLimits,
+    /// How fast the images are written, under a cadence by time. Gone once
+    /// one was abandoned: the next may need all the disk gives.
+    pace: Option<ImagePace>,
     /// The image being produced off the domain thread, at most one.
     export: Option<Export>,
     /// Publications and failures so far (diagnostic).
     done: (u64, u64),
+}
+
+impl Housekeeping {
+    fn new(images: LocalCheckpointStore, after: u64, every: Option<std::time::Duration>) -> Self {
+        Housekeeping {
+            images,
+            after,
+            floor: after,
+            every,
+            last: std::time::Instant::now(),
+            limits: LocalLimits::default(),
+            pace: every.map(|_| IMAGE_PACE),
+            export: None,
+            done: (0, 0),
+        }
+    }
+
+    /// Account a publication that failed with `gap` records unrepresented.
+    fn failed(&mut self, gap: u64, e: &BaselineError) {
+        self.done.1 += 1;
+        self.floor = gap.saturating_add(self.after);
+        if matches!(e, BaselineError::Abandoned) {
+            self.pace = None;
+        }
+    }
 }
 
 /// A publication in progress off the domain thread (task-d51).
@@ -2028,6 +2126,36 @@ impl Job {
     }
 }
 
+/// The thread writing segments of executed history (task-d117, step 4). Not
+/// the checkpoint's: an image is paced over many seconds, and the rows wait
+/// in memory for their segment.
+#[derive(Default)]
+struct HistoryWriter {
+    out: Option<std::thread::JoinHandle<Result<HistoryWritten, EngineError>>>,
+    /// A write failed: none before this.
+    not_before: Option<std::time::Instant>,
+    /// When the last write began.
+    began: Option<std::time::Instant>,
+}
+
+impl HistoryWriter {
+    /// How long the write that begins `now` may take: three quarters of the
+    /// time since the last one began. The rows of a segment take that long to
+    /// come, so the writes keep up with them, and the disk gets a segment's
+    /// megabytes spread over most of the time until the next. At its own
+    /// speed, the segments of five voters on one disk, each due at the same
+    /// position, added half to the p99 of a write.
+    fn over(&mut self, now: std::time::Instant) -> std::time::Duration {
+        match self.began.replace(now) {
+            Some(began) => (now - began) * 3 / 4,
+            None => std::time::Duration::MAX,
+        }
+    }
+}
+
+/// How long after a failed write of history's segments the next is tried.
+const HISTORY_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Run step 5 on a thread of its own: removing an image is a directory
 /// tree's worth of unlinks and a sync, tens of milliseconds at 65,536
 /// records, and nothing on the domain thread waits for it.
@@ -2050,6 +2178,15 @@ fn spawn_reclaim(
 /// finished in this long is given up rather than left to grow it. The
 /// longest seen on the Jepsen runner was 2.5 s, at 365,000 records.
 const EXPORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How fast an image is written where the cadence is by time, so that the
+/// next is not due while this one is out. At the disk's own speed, the
+/// images of five voters on one of the CI runners' disks took it for 3 to 6 s
+/// in every 30, and the journals got a tenth of their writes meanwhile.
+const IMAGE_PACE: ImagePace = ImagePace {
+    bytes_a_second: std::num::NonZeroU64::new(16 << 20).unwrap(),
+    doubles_every: std::time::Duration::from_secs(5),
+};
 
 /// How long a state digest may hold its snapshot (task-d152), for the
 /// reason [`EXPORT_DEADLINE`] bounds an image's.
@@ -2074,6 +2211,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             backing,
             frontend,
             housekeeping: None,
+            history: HistoryWriter::default(),
             durable_projection: None,
             gc: coord_storage::compaction::GcDriver::default(),
             plane: None,
@@ -2121,7 +2259,6 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             )),
             role_said: None,
             by_frame_said: false,
-            frames_at: crate::frames_after().map(|after| std::time::Instant::now() + after),
             fenced_said: 0,
             floor_said: coord_daemon::floor::FloorCounts::default(),
             stopping: None,
@@ -2662,16 +2799,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         after: u64,
         every: Option<std::time::Duration>,
     ) -> Self {
-        self.housekeeping = Some(Housekeeping {
-            images,
-            after,
-            floor: after,
-            every,
-            last: std::time::Instant::now(),
-            limits: LocalLimits::default(),
-            export: None,
-            done: (0, 0),
-        });
+        self.housekeeping = Some(Housekeeping::new(images, after, every));
         self
     }
 
@@ -2687,9 +2815,18 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
 
     /// Ask for a durable projection commit at least every `every` under
     /// the replay-backed profile (task-j06): the time bound beside the
-    /// store's own count of commits and records.
-    pub fn with_durable_projection_every(mut self, every: std::time::Duration) -> Self {
-        self.durable_projection = Some((every, std::time::Instant::now()));
+    /// store's own count of commits and records. This voter asks at the
+    /// `turn.0`th of `turn.1` turns ([`DurableTurns`]).
+    pub fn with_durable_projection_every(
+        mut self,
+        every: std::time::Duration,
+        turn: (u32, u32),
+    ) -> Self {
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let turns = DurableTurns::new(every, turn, clock, std::time::Instant::now());
+        self.durable_projection = Some(turns);
         self
     }
 
@@ -3063,12 +3200,11 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             // busy follower's acknowledgements -- would otherwise keep a
             // command that is ready from executing for as long as they
             // kept arriving (task-d47).
-            let owed = matches!(&self.backing, Backing::Voting(v) if v.owes_flush());
-            let appending = matches!(&self.backing, Backing::Voting(v) if v.appending());
-            if flush_due(self.queued(), appending, owed, self.since_flush) {
+            if self.flush_due() {
                 // What the events so far owe the runtime goes before the
                 // flush, not after it (task-d115, lever 8).
                 self.hand_off_for(coord_daemon::metrics::HandOff::Flush);
+                let appending = matches!(&self.backing, Backing::Voting(v) if v.appending());
                 let cause = if self.queued() >= FLUSH_QUEUED && !appending {
                     Flush::Queued
                 } else {
@@ -3317,21 +3453,81 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
                 }
             };
             self.pacing.woke();
-            match arrived {
-                Some(Arrived::Api(event)) => {
-                    self.peer_streak = 0;
-                    self.since_flush = self.since_flush.saturating_add(1);
-                    self.since_flush_api = self.since_flush_api.saturating_add(1);
-                    self.on_transport(transport, event, &clock);
+            // The event, and those ready behind it: a burst is one pass, not
+            // a pass an event (`DRAIN_EVENTS`).
+            let began = std::time::Instant::now();
+            let mut arrived = arrived;
+            let mut taken = 0;
+            loop {
+                // An endpoint is gone.
+                let Some(event) = arrived else { return };
+                self.since_flush = self.since_flush.saturating_add(1);
+                match event {
+                    Arrived::Api(event) => {
+                        self.peer_streak = 0;
+                        self.since_flush_api = self.since_flush_api.saturating_add(1);
+                        self.on_transport(transport, event, &clock);
+                    }
+                    Arrived::Peer(event) => {
+                        self.peer_streak = self.peer_streak.saturating_add(1);
+                        self.on_peer_plane(transport, event);
+                    }
                 }
-                Some(Arrived::Peer(event)) => {
-                    self.peer_streak = self.peer_streak.saturating_add(1);
-                    self.since_flush = self.since_flush.saturating_add(1);
-                    self.on_peer_plane(transport, event);
+                taken += 1;
+                if !self.goes_on(taken, began.elapsed()) {
+                    break;
                 }
-                None => return,
+                let peer_ready = self.plane.as_ref().is_some_and(|p| p.transport.has_event());
+                let api_first = poll_api_first(self.peer_streak);
+                arrived = if transport.has_event() && (api_first || !peer_ready) {
+                    transport.next_event().await.map(Arrived::Api)
+                } else if peer_ready {
+                    next_peer_event(self.plane.as_mut())
+                        .await
+                        .map(Arrived::Peer)
+                } else {
+                    break;
+                };
             }
         }
+    }
+
+    /// Whether a pass that has handled `taken` events over `spent` handles
+    /// another that is ready.
+    fn goes_on(&self, taken: u32, spent: std::time::Duration) -> bool {
+        drains_on(taken, self.flush_due(), spent) && !self.owes_a_check()
+    }
+
+    /// Whether what an event left has to be looked at before the next one
+    /// is handled: a reason to stop, or a release this node's own record is
+    /// still to be compared with (task-d06). The top of the pass looks at
+    /// each, and answers nothing more where one stops the node, so a pass
+    /// takes no further event past one ([`drains_on`]).
+    fn owes_a_check(&self) -> bool {
+        self.stopping.is_some()
+            || self.answered_otherwise.is_some()
+            || self.admission_halt.is_some()
+            || self.cycle_halt.is_some()
+            || self.caught_up_otherwise.is_some()
+            || self.machine_halted()
+            || self
+                .frontend
+                .frontend
+                .dispatcher()
+                .collector()
+                .any_half_established()
+    }
+
+    /// Whether the last event halted the protocol machine. The turn reads why
+    /// it did and stops the node ([`Domain::turn`]), so it comes next.
+    fn machine_halted(&self) -> bool {
+        let Backing::Voting(voter) = &self.backing else {
+            return false;
+        };
+        let machine = voter.node().machine();
+        machine.halted().is_some()
+            || machine.recovery_cycle().is_some()
+            || machine.catch_up_divergence().is_some()
     }
 
     /// Whether [`Domain::redial`] has anything to look at this pass
@@ -3963,11 +4159,15 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // (task-j06).
         let durable_projection = self
             .durable_projection
+            .as_ref()
             .filter(|_| self.backing.applier().store().projection_volatile())
-            .map(|(every, last)| last + every / 2);
+            .map(|turns| turns.next);
         // A held projection commit goes out at its bound on a quiet
         // domain too, and nothing arrives to say it is due (task-d86).
         let held_commit = self.backing.applier().store().projection_commit_due();
+        // Executions whose append is held for a larger one are journaled at
+        // its bound: the flush after the wake takes them.
+        let held_append = self.backing.applier().store().append_due();
         // An operator waiting for a session's end is answered from what
         // the store shows next, or told that nothing was confirmed.
         let retirements = self
@@ -3993,6 +4193,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             fenced,
             durable_projection,
             held_commit,
+            held_append,
         ]
         .into_iter()
         .flatten()
@@ -4005,6 +4206,20 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         self.expiry
             .as_ref()
             .map_or((0, 0, 0), |e| (e.done.0, e.done.1, e.armed()))
+    }
+
+    /// Whether the voter flushes before it takes another event
+    /// ([`flush_due`]). A node that doesn't vote never does.
+    fn flush_due(&self) -> bool {
+        match &self.backing {
+            Backing::Voting(voter) => flush_due(
+                voter.queued(),
+                voter.appending(),
+                voter.owes_flush(),
+                self.since_flush,
+            ),
+            Backing::Serving(_) => false,
+        }
     }
 
     /// Batches the voter's rounds left queued for a flush (task-d47).
@@ -4485,19 +4700,6 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
             }
             self.floor_said = counts;
         }
-        if self
-            .frames_at
-            .take_if(|at| *at <= std::time::Instant::now())
-            .is_some()
-        {
-            eprintln!("this voter turns frame ballots on");
-            voter
-                .node_mut()
-                .set_frame_rules(coord_daemon::node::FrameRules {
-                    reports: true,
-                    leads: true,
-                });
-        }
         if voter.node().by_frame() != self.by_frame_said {
             self.by_frame_said = !self.by_frame_said;
             eprintln!(
@@ -4607,24 +4809,25 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         // asked to be durable, which costs nothing: whichever thread
         // makes it, a busy domain makes it soon. A request still waiting
         // at the next half has met no commit at all, so the domain is
-        // idle, and the projection is made durable here -- one empty
-        // durable commit on a thread with nothing else to do. Either way
-        // a working commit is durable within the interval.
-        if let Some((every, last)) = &mut self.durable_projection {
-            let now = std::time::Instant::now();
-            if now.duration_since(*last) >= *every / 2 {
-                *last = now;
-                let store = self.backing.applier_mut().store_mut();
-                // A failure is said and left, as at the stop: the journal
-                // holds every record, and the next commit says whether
-                // the engine can still commit at all.
-                if let Err(e) = store.sync_idle_projections() {
-                    eprintln!("the idle projection could not be made durable: {e}");
-                }
-                store.request_durable_projection();
+        // idle, and the materializer makes the projection durable with an
+        // empty commit: it writes up to half an interval of load, which
+        // this thread's next votes must not wait for. Either way a working
+        // commit is durable within the interval, and the time that takes.
+        if let Some(turns) = &mut self.durable_projection
+            && turns.take(std::time::Instant::now())
+        {
+            let store = self.backing.applier_mut().store_mut();
+            // A failure is said, a turn late where the materializer met
+            // it, and left, as at the stop: the journal holds every
+            // record, and the next commit says whether the engine can
+            // still commit at all.
+            if let Err(e) = store.sync_idle_projections() {
+                eprintln!("the idle projection could not be made durable: {e}");
             }
+            store.request_durable_projection();
         }
         self.collect();
+        self.keep_history();
         let Some(mut housekeeping) = self.housekeeping.take() else {
             return;
         };
@@ -4640,6 +4843,64 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     fn collect(&mut self) {
         if let Err(e) = self.gc.turn(self.backing.applier_mut().store_mut()) {
             eprintln!("the GC pass failed: {e}");
+        }
+    }
+
+    /// The turn of executed history and the event log (task-d117, step 4): take the segments
+    /// a thread has written, or start it on those that are due. Neither is
+    /// waited for. A failure is said and tried again: the rows stay in
+    /// memory, in the journal and in the images, so nothing is lost by it,
+    /// and memory grows until one succeeds. None will where a segment that
+    /// has to be written again is damaged, so that stops the voter.
+    fn keep_history(&mut self) {
+        let store = self.backing.applier_mut().store_mut();
+        let taken = match self.history.out.take() {
+            Some(out) if !out.is_finished() => {
+                self.history.out = Some(out);
+                return;
+            }
+            Some(out) => store.take_history(out.join().unwrap_or_else(|_| {
+                Err(EngineError::new(
+                    ErrorClass::Io,
+                    "the thread writing them panicked",
+                ))
+            })),
+            None => Ok(()),
+        };
+        if let Err(BaselineError::Journal(JournaledError::Engine(e))) = &taken
+            && e.class == ErrorClass::Corrupt
+            && self.stopping.is_none()
+        {
+            self.stopping = Some(Stopping::Failed(format!(
+                "this voter cannot write its history: {e}; this voter stops"
+            )));
+            return;
+        }
+        let now = std::time::Instant::now();
+        let started = taken.map_err(|e| e.to_string()).and_then(|()| {
+            if self.history.not_before.is_some_and(|at| now < at) {
+                return Ok(());
+            }
+            self.history.not_before = None;
+            let Some(job) = store.history_job() else {
+                return Ok(());
+            };
+            let writer = std::thread::Builder::new().name("history".into());
+            let over = self.history.over(now);
+            match writer.spawn(move || job.run_over(over)) {
+                Ok(out) => {
+                    self.history.out = Some(out);
+                    Ok(())
+                }
+                Err(e) => {
+                    let e = EngineError::new(ErrorClass::Io, format!("no thread for them: {e}"));
+                    store.take_history(Err(e)).map_err(|e| e.to_string())
+                }
+            }
+        });
+        if let Err(e) = started {
+            self.history.not_before = Some(now + HISTORY_RETRY);
+            eprintln!("this node could not write segments of its history: {e}");
         }
     }
 
@@ -4757,6 +5018,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
         let pinned = self.backing.applier_mut().store_mut().pin_local();
         match pinned {
             Ok(Some(pinned)) => {
+                let pinned = pinned.paced(housekeeping.pace);
                 self.recorder.entered(Stage::Checkpoint);
                 let pin = started.elapsed();
                 let (images, limits) = (housekeeping.images.clone(), housekeeping.limits);
@@ -4841,9 +5103,7 @@ impl<P: Persistence + LocalBaseline> Domain<P> {
     ) {
         use coord_daemon::metrics::Stage;
         self.recorder.refused(Stage::Checkpoint);
-        housekeeping.done.1 += 1;
-        let gap = self.backing.applier().store().unreclaimed();
-        housekeeping.floor = gap.saturating_add(housekeeping.after);
+        housekeeping.failed(self.backing.applier().store().unreclaimed(), e);
         eprintln!(
             "this node could not publish a recovery checkpoint after {} ms: {e}",
             started.elapsed().as_millis()
@@ -7636,6 +7896,17 @@ fn endpoint(
             ),
         }
     }
+    // What a loss never cuts the congestion window of a link to another node
+    // below: `<bytes>`, 0 for the controller's own least, at most 4 MiB.
+    if let Ok(value) = std::env::var("COORDD_WINDOW_FLOOR") {
+        match window_floor(&value) {
+            Some(floor) => limits.window_floor = floor,
+            None => eprintln!(
+                "COORDD_WINDOW_FLOOR={value:?} is not a whole number of bytes \
+                 up to 4194304: the default floor is kept"
+            ),
+        }
+    }
     // `<milliseconds>`, from 1 to 1000.
     if let Ok(value) = std::env::var("COORDD_INITIAL_RTT") {
         match initial_rtt(&value) {
@@ -7724,6 +7995,13 @@ fn initial_rtt(value: &str) -> Option<std::time::Duration> {
         .then(|| std::time::Duration::from_millis(ms))
 }
 
+/// A floor under the congestion window written in bytes, up to what a control
+/// lane may have under way. `None` is a malformed value or one above that.
+fn window_floor(value: &str) -> Option<u64> {
+    let bytes: u64 = value.trim().parse().ok()?;
+    (bytes <= coord_transport::LaneLimits::CONTROL.send_window).then_some(bytes)
+}
+
 /// Why the endpoint could not be built.
 #[derive(Debug)]
 pub enum TransportError {
@@ -7761,7 +8039,8 @@ fn led_and_majority<P: Persistence>(
             .iter()
             .any(|peer| peer.replica == promised.leader && p.holds(peer))
     });
-    let led = election.led(voter.leads(), me, promised, machine.active(), linked, now);
+    let synchronized = voter.node().synchronized();
+    let led = election.led(voter.leads(), me, promised, synchronized, linked, now);
     (led, (held + 1) * 2 > voters)
 }
 
@@ -7970,18 +8249,21 @@ impl Recency {
     }
 
     /// Whether to ask for a projection commit (#320): an answer still
-    /// reaching gives a position the journal already holds through
-    /// `journaled`, so it waits only on the projection commit that
-    /// carries it, which a hold for a larger commit (task-d86) can keep
-    /// back for the hold's whole wait. Asked once a position: a commit
+    /// reaching gives a position this voter has executed through and
+    /// whose records are in the journal or, where results are released at
+    /// execution, on their way to it
+    /// ([`Applier::readable_through`]). So it waits only on their append,
+    /// which an append hold can keep back, and on the projection commit
+    /// that carries them, which a hold for a larger commit (task-d86) can,
+    /// each for its whole wait. Asked once a position: a commit
     /// asked for carries every record submitted by then (task-d86),
     /// this one among them.
-    fn wants_commit(&mut self, journaled: Option<coord_types::ids::ExecutionPosition>) -> bool {
-        let Some(furthest) = journaled.and_then(|journaled| {
+    fn wants_commit(&mut self, executed: Option<coord_types::ids::ExecutionPosition>) -> bool {
+        let Some(furthest) = executed.and_then(|executed| {
             self.reaching
                 .iter()
                 .map(|&(_, position)| position)
-                .filter(|&position| position <= journaled)
+                .filter(|&position| position <= executed)
                 .max()
         }) else {
             return false;
@@ -8042,7 +8324,7 @@ fn reach_projected<P: Persistence>(
 /// read held at the barrier asks for one: the policy reads the
 /// committed projection, and nothing else would end the hold.
 fn ask_commit_reaching<P: Persistence>(recency: &mut Recency, applier: &mut Applier<P>) {
-    if recency.wants_commit(applier.journaled_through()) {
+    if recency.wants_commit(applier.readable_through()) {
         applier
             .store_mut()
             .request_projection_commit_for(coord_storage::AskCause::Other);
@@ -8528,6 +8810,78 @@ fn linked_voter(identity: &coord_transport::BoundIdentity) -> Option<ReplicaId> 
 
 #[cfg(test)]
 mod tests {
+    /// Images are paced where the cadence is by time, until one runs out of
+    /// it: a pace may not be why a large projection has no baseline.
+    #[test]
+    fn an_abandoned_image_ends_the_pacing() {
+        use super::{BaselineError, Housekeeping, IMAGE_PACE, LocalCheckpointStore};
+        let dir = std::env::temp_dir().join(format!("coordd-images-{}", std::process::id()));
+        let images = LocalCheckpointStore::open(&dir).unwrap();
+        let minute = std::time::Duration::from_secs(60);
+        assert_eq!(Housekeeping::new(images.clone(), 10, None).pace, None);
+        let mut housekeeping = Housekeeping::new(images, 10, Some(minute));
+        assert_eq!(housekeeping.pace, Some(IMAGE_PACE));
+        housekeeping.failed(25, &BaselineError::Superseded);
+        assert_eq!((housekeeping.floor, housekeeping.done), (35, (0, 1)));
+        assert_eq!(housekeeping.pace, Some(IMAGE_PACE));
+        housekeeping.failed(50, &BaselineError::Abandoned);
+        assert_eq!((housekeeping.floor, housekeeping.done), (60, (0, 2)));
+        assert_eq!(housekeeping.pace, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A write of history's segments takes less than the time their rows took
+    /// to come, so the rows in memory don't pile up behind it.
+    #[test]
+    fn historys_segments_are_written_as_fast_as_their_rows_come() {
+        use std::time::{Duration, Instant};
+        let mut writer = super::HistoryWriter::default();
+        let start = Instant::now();
+        assert_eq!(writer.over(start), Duration::MAX);
+        let second = Duration::from_secs(1);
+        assert_eq!(writer.over(start + second), second * 3 / 4);
+        assert_eq!(writer.over(start + second * 3), second * 3 / 2);
+    }
+
+    /// Five voters that start within a moment of each other take turns a
+    /// fifth of the half interval apart, whatever the wall clock says, and
+    /// each keeps its own through a turn it was late for (task-j06).
+    #[test]
+    fn voters_take_turns_at_a_durable_projection() {
+        use std::time::{Duration, Instant};
+        let every = Duration::from_secs(2);
+        let started = Instant::now();
+        for clock in [0, 1, 199, 200, 999_999, 1_767_000_123_456] {
+            let mut offsets: Vec<u64> = (0..5)
+                .map(|at| {
+                    // Started 7 ms apart, as their clocks also say.
+                    let after = Duration::from_millis(7 * u64::from(at));
+                    let clock = Duration::from_millis(clock) + after;
+                    let mut turns =
+                        super::DurableTurns::new(every, (at, 5), clock, started + after);
+                    let first = turns.next;
+                    let wait = first - (started + after);
+                    assert!(wait < every / 2, "the first turn is past the bound's half");
+                    assert!(!turns.take(first - Duration::from_nanos(1)));
+                    assert!(turns.take(first));
+                    assert_eq!(turns.next, first + every / 2);
+                    // Late by two and a half turns: one is taken, and the
+                    // next is this voter's own again.
+                    assert!(turns.take(first + every / 2 * 7 / 2));
+                    assert_eq!(turns.next, first + every / 2 * 4);
+                    u64::try_from((clock + wait).as_millis() % 1000).unwrap()
+                })
+                .collect();
+            offsets.sort_unstable();
+            assert_eq!(offsets, [0, 200, 400, 600, 800]);
+        }
+        // The least a configuration allows, and a process that is no voter.
+        let mut least =
+            super::DurableTurns::new(Duration::from_millis(1), (0, 0), Duration::ZERO, started);
+        assert!(least.take(started));
+        assert_eq!(least.next, started + Duration::from_micros(500));
+    }
+
     /// A progress report is read only from the collector beside the voter
     /// it names, at that voter's current generation (task-d172, #476
     /// review): not from a connection whose certificate names no node, nor
@@ -8788,9 +9142,9 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
     use coord_types::ids::{ReplicaId, ReplicaIncarnation};
 
     use super::{
-        FLUSH_EVENTS, FLUSH_QUEUED, PAYLOAD_RETRY, PEER_BEFORE_API, RECURRING_REASONS, Recurring,
-        SAID_IN_FULL, addressed, ask_for_payloads_now, flush_due, payload_batch_size,
-        poll_api_first,
+        DRAIN_EVENTS, FLUSH_EVENTS, FLUSH_QUEUED, HAND_OFF_WITHIN, PAYLOAD_RETRY, PEER_BEFORE_API,
+        RECURRING_REASONS, Recurring, SAID_IN_FULL, addressed, ask_for_payloads_now, drains_on,
+        flush_due, payload_batch_size, poll_api_first,
     };
 
     /// A pass is sampled once a period and sixteen passes have both gone
@@ -10264,6 +10618,23 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
         assert_eq!(parked.next_deadline(), parked.next_expiry());
     }
 
+    /// A pass drains a burst, and stops where the loop has something else to
+    /// do: a flush due, a hand-off due, or a turn's worth of events taken.
+    #[test]
+    fn a_pass_drains_a_burst_within_the_loops_other_bounds() {
+        use std::time::Duration;
+        let spent = Duration::from_micros(10);
+        assert!(drains_on(DRAIN_EVENTS - 1, false, spent));
+        assert!(!drains_on(DRAIN_EVENTS, false, spent));
+        assert!(!drains_on(1, true, spent), "a flush is due");
+        assert!(!drains_on(1, false, HAND_OFF_WITHIN), "a hand-off is due");
+        // What a pass's own submissions leave for the voter's turn, that
+        // turn serves.
+        assert!(DRAIN_EVENTS as usize <= super::Budgets::default().local_per_turn);
+        // The caller's plane keeps its share within a drain.
+        const { assert!(DRAIN_EVENTS > PEER_BEFORE_API) };
+    }
+
     /// The peer plane's priority is a budget, not a licence.
     ///
     /// Without the budget a busy domain keeps the peer plane ready on
@@ -10382,6 +10753,12 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
         );
         for refused in ["", "0", "1001", "140ms", "-1", "0.5"] {
             assert_eq!(super::initial_rtt(refused), None, "{refused:?}");
+        }
+        assert_eq!(super::window_floor("0"), Some(0));
+        assert_eq!(super::window_floor(" 262144 "), Some(256 << 10));
+        assert_eq!(super::window_floor("4194304"), Some(4 << 20));
+        for refused in ["", "4194305", "64K", "-1", "1.5"] {
+            assert_eq!(super::window_floor(refused), None, "{refused:?}");
         }
     }
 
@@ -12379,6 +12756,118 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
             }
         }
 
+        /// A frame from a peer can halt the machine: here a Sync whose
+        /// entries depend on each other. The turn says why and stops the
+        /// node, so the pass takes no event before it, such as a retry it
+        /// would answer from its own record. Nothing stops a pass before.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_pass_stops_at_a_frame_that_halts_the_machine() {
+            use coord_consensus::{Phase, ProtocolMessage, SyncDecision, SyncEntry, empty_path};
+            use coord_transport::{ConnectionId, Lane, TransportEvent};
+            use coord_transport_testkit::bound_provenance;
+            let two = ReplicaId([2; 16]);
+            let voters = [me(), two, ReplicaId([3; 16])].into_iter().collect();
+            let (voter_one, _commits) = held_voter(me(), Duration::ZERO, voters);
+            let mut domain = domain(voter_one, collector());
+            let api = transport();
+            let higher = Ballot {
+                epoch: epoch(),
+                number: 1,
+                leader: two,
+            };
+            let from_two = |message: ProtocolMessage| {
+                let incarnation = ReplicaIncarnation::new(14).unwrap();
+                TransportEvent::PeerFrame {
+                    connection: ConnectionId(7),
+                    lane: Lane::Control,
+                    provenance: bound_provenance(two, incarnation, PeerRole::Voter, 7),
+                    kind: coord_transport::KIND_PEER_EVIDENCE,
+                    version: coord_transport::frames::PEER_EVIDENCE_VERSION,
+                    payload: message.encode(),
+                }
+            };
+            let campaign = ProtocolMessage::NewLeader {
+                ballot: higher,
+                executed: coord_types::ids::ExecutionPosition::ZERO,
+                store: coord_types::ids::StoreInstanceId([0; 16]),
+            };
+            domain.on_peer_plane(&api, from_two(campaign));
+            voter(&mut domain).flush().expect("journaled");
+            assert_eq!(voter(&mut domain).node().machine().promised(), higher);
+            let _ = domain.turn(&api).await.expect("a turn");
+            assert!(!domain.owes_a_check(), "a promise is no reason to stop");
+            // Nor is a run of events that leaves no flush owed.
+            domain.since_flush = 10 * super::super::FLUSH_EVENTS;
+            assert!(!domain.flush_due());
+
+            let id = |b: u8| super::super::CommandId(Digest32([b; 32]));
+            let entry = |command: u8, behind: u8| {
+                let entry = SyncEntry {
+                    command: id(command),
+                    phase: Phase::Accept,
+                    deps: vec![id(behind)],
+                    path: empty_path(),
+                    paths: Vec::new(),
+                    seqnum: 0,
+                    admission: None,
+                };
+                (entry.command, entry)
+            };
+            let sync = SyncDecision {
+                ballot: higher,
+                source_ballot: ballot(),
+                entries: [entry(0xa1, 0xb2), entry(0xb2, 0xa1)].into_iter().collect(),
+                reproposed: Default::default(),
+                counted: Default::default(),
+                nothing: Default::default(),
+            };
+            domain.on_peer_plane(&api, from_two(ProtocolMessage::Sync(sync)));
+            assert!(domain.owes_a_check(), "the halt is not seen");
+            assert!(!domain.goes_on(1, Duration::ZERO), "the pass goes on");
+            let _ = domain.turn(&api).await.expect("a turn");
+            assert!(domain.cycle_halt.is_some(), "the turn says why");
+        }
+
+        /// A pass ends at an event that makes a flush due, and the flush comes
+        /// before the next event: here for a voter that has owed one for a run of
+        /// events.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_pass_stops_where_a_flush_is_due() {
+            let (leader, _commits, collector) = leader_at_a_full_queue();
+            let mut domain = domain(leader, collector);
+            assert!(voter(&mut domain).owes_flush());
+            domain.since_flush = super::super::FLUSH_EVENTS - 1;
+            assert!(domain.goes_on(1, Duration::ZERO), "no flush is due yet");
+            domain.since_flush += 1;
+            assert!(!domain.goes_on(1, Duration::ZERO), "a flush is due");
+        }
+
+        /// A segment of history that is damaged stays so, and no later one
+        /// is written: the voter stops. Any other failure is tried again.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_damaged_segment_of_history_stops_the_voter() {
+            use coord_store_api::engine::{EngineError, ErrorClass};
+            let (leader, _commits) = held_leader(Duration::from_secs(3600));
+            let mut domain = domain(leader, collector());
+            for (class, stops) in [(ErrorClass::Io, false), (ErrorClass::Corrupt, true)] {
+                let failed = Err(EngineError::new(class, "a test's failure"));
+                let writer = std::thread::spawn(move || failed);
+                while !writer.is_finished() {
+                    std::thread::yield_now();
+                }
+                domain.history.out = Some(writer);
+                domain.keep_history();
+                assert!(domain.history.out.is_none(), "{class:?}");
+                match &domain.stopping {
+                    None => assert!(!stops, "{class:?} does not stop the voter"),
+                    Some(super::super::Stopping::Failed(said)) => {
+                        assert!(stops && said.contains("a test's failure"), "{said}");
+                    }
+                    other => panic!("{class:?}: {other:?}"),
+                }
+            }
+        }
+
         /// A stop a path recorded ends the loop at the top of its next
         /// pass, before it takes another event (#280 review 6863462741).
         /// An operator's request waiting is not answered, and the loop
@@ -12542,6 +13031,71 @@ unserved_order_above=25 unserved_no_snapshot=26 unserved_first_row=27";
                     .projection_commit_due(),
                 None
             );
+        }
+
+        /// The loop wakes when a held append is due, and owes a flush then
+        /// and not before: with no write coming, nothing else sends the
+        /// execution's record to the journal. Owed one while it is held,
+        /// the loop would flush, move nothing, and flush again.
+        #[tokio::test]
+        async fn the_loop_wakes_when_a_held_append_is_due_and_flushes_it() {
+            let wait = Duration::from_secs(1);
+            let started = Instant::now();
+            let (mut leader, _commits) = held_leader(Duration::from_secs(3600));
+            let (appender, appends) = coord_storage::ManualAppender::new();
+            let store = leader.node_mut().applier_mut().store_mut().store_mut();
+            store
+                .pipeline_journal(Box::new(appender))
+                .expect("nothing out yet");
+            store.hold_appends(coord_storage::AppendHold {
+                records: std::num::NonZeroU32::MAX,
+                wait,
+            });
+            leader.node_mut().set_release_at_execution(true);
+            let mut collector = collector();
+            let Submitted::FanOut(fan_out) = collector
+                .submit(MonotonicMillis::ZERO, &admitted(1))
+                .expect("submitted")
+            else {
+                panic!("not new work")
+            };
+            leader
+                .on_submission(
+                    PeerRole::Frontend,
+                    &frame(&fan_out.frame),
+                    Origin::Connection(7),
+                )
+                .expect("driven")
+                .expect("admitted");
+            for _ in 0..8 {
+                leader.flush().expect("flushed");
+                leader.finish().expect("handed off");
+                while appends.run() {
+                    leader.settle().expect("settled");
+                }
+                if leader.node().executed == 1 {
+                    break;
+                }
+            }
+            assert_eq!(leader.node().executed, 1);
+            let due = leader.append_due().expect("the execution is held");
+            assert!(due >= started + wait);
+            assert!(!leader.owes_flush(), "it is owed nothing yet");
+
+            let mut domain = domain(leader, collector);
+            assert_eq!(
+                domain.next_deadline(),
+                Some(due),
+                "the loop wakes at the held append's due time"
+            );
+            while Instant::now() < due {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let leader = voter(&mut domain);
+            assert!(leader.owes_flush());
+            leader.flush().expect("lent");
+            assert!(appends.waiting(), "the flush at the due time lends it");
+            assert_eq!(leader.append_due(), None);
         }
 
         /// A policy allowance for the tests that let it run out: long

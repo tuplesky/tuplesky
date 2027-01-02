@@ -61,6 +61,12 @@ type bridgeOptions struct {
 	tokens client.TokenSource
 	// session pins the expected session.
 	session *[16]byte
+	// frameTimeout bounds one exchange with the domain (0: 3s).
+	frameTimeout time.Duration
+	// maxStreams is the client's request streams at once (0: its default).
+	maxStreams int
+	// resolveAttempts bounds an unknown outcome's resolutions (0: 3).
+	resolveAttempts int
 	// noStart skips Start.
 	noStart bool
 	// accountingPages bounds DbSize.
@@ -103,7 +109,11 @@ func startBridge(t *testing.T, opts bridgeOptions) *bridge {
 	if opts.tokens != nil {
 		tokens = opts.tokens
 	}
-	native := client.New(domain.Addr(), client.Config{TLS: tlsConf, Tokens: tokens, Cluster: [16]byte{1}, Domain: [16]byte{2}, FrameTimeout: 3 * time.Second})
+	frameTimeout := opts.frameTimeout
+	if frameTimeout == 0 {
+		frameTimeout = 3 * time.Second
+	}
+	native := client.New(domain.Addr(), client.Config{TLS: tlsConf, Tokens: tokens, Cluster: [16]byte{1}, Domain: [16]byte{2}, FrameTimeout: frameTimeout, Limits: client.PoolLimits{MaxStreams: opts.maxStreams}})
 	br := &bridge{domain: domain}
 	be, err := backend.New(backend.Config{
 		Client:                 native,
@@ -115,6 +125,7 @@ func startBridge(t *testing.T, opts bridgeOptions) *bridge {
 		AccountingPageLimit:    opts.accountingPage,
 		AccountingMaxPages:     opts.accountingPages,
 		ListPageLimit:          opts.listPage,
+		ResolveAttempts:        opts.resolveAttempts,
 		StartWait:              opts.startWait,
 		SyncTimeout:            opts.syncTimeout,
 		WatchTeardownDelay:     opts.teardownDelay,

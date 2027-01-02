@@ -54,6 +54,10 @@ CASES=(
   # and a projection of another history, which replay owes a refusal, is
   # served.
   "skip-replay-validation|coord-checkpoint|publication_crash|a_crash_at_every_step_of_a_publication_under_replay_leaves_a_baseline_that_loads|the projection lost (Empty): owed Reinstall, refused: the attach: the pointer was refused: the projection does not continue the journal: the projection is behind the published baseline&&the projection lost (Foreign): owed Refuse(\"replay does not reinstall over a record the journal lacks\"), served"
+  # The published image does not hold the segments of executed history it
+  # names (task-d117, step 4): one written again is removed under it, and
+  # a crash before the next image has nothing to boot from.
+  "forget-an-images-segments|coord-checkpoint|history_segments|a_segment_written_again_stays_until_no_image_names_it|the image still names the first one"
 )
 
 wanted=("$@")

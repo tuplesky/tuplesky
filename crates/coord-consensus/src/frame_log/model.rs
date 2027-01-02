@@ -97,13 +97,14 @@ pub ghost struct World {
     pub b: spec_fn(Ballot) -> BallotState,
 }
 
-/// The voters, who leads each ballot, its fixed fast set, and which command each
-/// entry of a log admits.
+/// The voters, who leads each ballot, its fixed fast set, which command each
+/// entry of a log admits, and which entries end the configuration.
 pub ghost struct Config {
     pub voters: Set<Voter>,
     pub leader: spec_fn(Ballot) -> Voter,
     pub fast: spec_fn(Ballot) -> Set<Voter>,
     pub id: spec_fn(int) -> int,
+    pub ends: spec_fn(int) -> bool,
 }
 
 impl Config {
@@ -111,6 +112,11 @@ impl Config {
     /// others.
     pub open spec fn has(self, log: Log, c: int) -> bool {
         exists|i: int| 0 <= i < log.len() && (self.id)(#[trigger] log[i]) == (self.id)(c)
+    }
+
+    /// The log has come to the configuration's end.
+    pub open spec fn ended(self, log: Log) -> bool {
+        log.len() > 0 && (self.ends)(log.last())
     }
 
     pub open spec fn majority(self, q: Set<Voter>) -> bool {
@@ -189,10 +195,12 @@ pub open spec fn follows(w: World, v: Voter, b: Ballot) -> bool {
 }
 
 /// Rules 1 and 2. The leader puts a command at the end of its log, unless it is
-/// there, under any admission facts. Its frame may leave at once.
+/// there, under any admission facts, or the log has ended (rule 13). Its frame may
+/// leave at once.
 pub open spec fn propose(cfg: Config, w: World, b: Ballot, c: int, w2: World) -> bool {
     &&& (w.b)(b).live
     &&& !cfg.has((w.b)(b).prop, c)
+    &&& !cfg.ended((w.b)(b).prop)
     &&& w2 == proposed(cfg, w, b, c)
 }
 
@@ -274,13 +282,15 @@ pub open spec fn accepted(w: World, v: Voter, b: Ballot, j: nat) -> World {
     )
 }
 
-/// Rule 5. A fast-set follower takes a command before the leader's frame.
+/// Rule 5. A fast-set follower takes a command before the leader's frame, and none
+/// after the configuration's end (rule 13).
 pub open spec fn pre_accept(cfg: Config, w: World, v: Voter, b: Ballot, c: int, w2: World) -> bool {
     &&& v != (cfg.leader)(b)
     &&& (cfg.fast)(b).contains(v)
     &&& (w.b)(b).sync is Some
     &&& follows(w, v, b)
     &&& !cfg.has((w.v)(v).full(), c)
+    &&& !cfg.ended((w.v)(v).full())
     &&& w2 == pre_accepted(w, v, b, c)
 }
 

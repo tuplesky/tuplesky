@@ -44,6 +44,13 @@ const REPLICA: ReplicaId = ReplicaId([0x22; 16]);
 const DOMAIN: DomainId = DomainId([0xa1; 16]);
 const BOOT: BootId = BootId([0x77; 16]);
 
+/// A group well below a queue's bound, so a queue holds several.
+fn limits() -> JournalLimits {
+    let mut limits = JournalLimits::default();
+    limits.group.max_records = 64;
+    limits
+}
+
 fn inc() -> ReplicaIncarnation {
     ReplicaIncarnation::new(1).unwrap()
 }
@@ -60,15 +67,7 @@ type Domain = JournaledDomain<ModelJournal, ModelEngine>;
 type Store = JournaledStore<ModelJournal, ModelEngine>;
 
 fn store(journal: ModelJournal) -> Store {
-    JournaledStore::open(
-        journal,
-        CLUSTER,
-        REPLICA,
-        inc(),
-        BOOT,
-        JournalLimits::default(),
-    )
-    .unwrap()
+    JournaledStore::open(journal, CLUSTER, REPLICA, inc(), BOOT, limits()).unwrap()
 }
 
 fn open(journal: ModelJournal, engine: ModelEngine) -> Domain {
@@ -162,7 +161,7 @@ fn recover(
     open_at(
         journal,
         engine,
-        checkpoint.recovery_image().expect("pinned at C"),
+        checkpoint.recovery_image(None).expect("pinned at C"),
     )
 }
 
@@ -294,7 +293,7 @@ fn a_pointer_goes_behind_what_was_queued_before_it_and_ahead_of_what_follows() {
     let images = LocalCheckpointStore::open(dir.path()).unwrap();
     let mut barriers = BarrierAllocator::new(inc(), BOOT);
     let (mut domain, _) = published_once(&images, &mut barriers);
-    let group = JournalLimits::default().group.max_records;
+    let group = limits().group.max_records;
     // More queued than a group holds, before and after the pointer.
     let before = group + group / 2;
     for i in 0..before {

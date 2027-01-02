@@ -29,6 +29,8 @@ impl Feature {
             Feature::DecidedNothingPrepared => 13,
             Feature::SessionRetirement => 14,
             Feature::SessionRetirementPrepared => 15,
+            Feature::FrameLog => 16,
+            Feature::FrameLogPrepared => 17,
         }
     }
 }
@@ -50,6 +52,8 @@ pub open spec fn every_feature() -> Seq<Feature> {
         Feature::DecidedNothingPrepared,
         Feature::SessionRetirement,
         Feature::SessionRetirementPrepared,
+        Feature::FrameLog,
+        Feature::FrameLogPrepared,
     ]
 }
 

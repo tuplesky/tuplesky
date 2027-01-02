@@ -1332,6 +1332,14 @@ impl<P: Persistence> Voter<P> {
         }
     }
 
+    /// The same, unless this voter's log has come to its configuration's
+    /// end: a read that comes then may have to see what the next one has
+    /// written (TIP-0003, rule 13).
+    fn answers_reads(&self) -> Option<Leading> {
+        let ended = matches!(self.node.machine(), Machine::Frame(m) if m.is_ended());
+        self.leading().filter(|_| !ended)
+    }
+
     /// Whether this voter leads a ballot in which it has proposed
     /// nothing yet (#320). Such a leader has no read index, so it refuses
     /// every read and every freshness ask (`ReadRefusal::NothingProposed`)
@@ -1359,7 +1367,7 @@ impl<P: Persistence> Voter<P> {
         let Ok(read) = decode_read(frame) else {
             return out;
         };
-        let leading = self.leading();
+        let leading = self.answers_reads();
         if let Err(refused) = self.reads.admit(origin, read, leading, now) {
             let (origin, answer) = *refused;
             push_answer(&mut out, origin, &answer);
@@ -1387,7 +1395,7 @@ impl<P: Persistence> Voter<P> {
         let Ok(ask) = decode_freshness(frame) else {
             return out;
         };
-        let leading = self.leading();
+        let leading = self.answers_reads();
         if let Err((origin, answer)) = self.reads.admit_ask(origin, ask, leading, now) {
             push_freshness(&mut out, origin, &answer);
             return out;
@@ -1401,7 +1409,7 @@ impl<P: Persistence> Voter<P> {
     /// wakes then, since on an idle domain nothing else arrives to pump
     /// the reads.
     pub fn next_read_round_at(&self) -> Option<MonotonicMillis> {
-        self.leading()
+        self.answers_reads()
             .and_then(|l| self.reads.next_round_at(l.ballot))
     }
 
@@ -1420,7 +1428,7 @@ impl<P: Persistence> Voter<P> {
             self.reads_behind_at = None;
             return out;
         }
-        let leading = self.leading();
+        let leading = self.answers_reads();
         if let Some(l) = leading
             && let Some(round) = self.reads.round_to_start(l.ballot, l.slow_size, now)
         {
@@ -1472,26 +1480,28 @@ impl<P: Persistence> Voter<P> {
         // projection is mid-commit, or quarantined) holds them all again,
         // as a view behind their position does.
         //
-        // The view is the projection's snapshot with the journaled groups
-        // in flight laid over it (`Applier::read_view`; #185, lead 17:43):
-        // what a command planned there reads, and what a release has
-        // already disclosed. So a read is answerable once its index is in
-        // the journal, not once the projection has committed that far,
+        // The view is the projection's snapshot with the groups in flight
+        // laid over it that a release has already disclosed
+        // (`Applier::read_view`; #185, lead 17:43): the journaled ones, and
+        // where results are released at execution every one handed off. So
+        // a read is answerable once its index is in the journal, or there
+        // executed, not once the projection has committed that far,
         // and it asks for no commit: the reads' asks were what cut the
         // leader's held commits short, 71% of them at 120 callers and 98%
         // at 30.
         //
         // A read can still be due before it is answerable: its index in
-        // the group still open, or in one whose append is still out.
+        // the group still open, or in one whose append is still out where
+        // results wait for that.
         // Between the two every pump would take a view only to find it
         // behind. So once one was behind, none is taken again until the
-        // projection's completed frontier or the journaled position has
+        // projection's completed frontier or the readable position has
         // moved from what it read before that one: nothing else changes
         // what the view shows. Moved either way, as a reattached
         // projection's could, a new view is taken.
         let reaches = (
             self.node.applier().store().reader().completed(),
-            self.node.applier().journaled_through(),
+            self.node.applier().readable_through(),
         );
         let gated = if due.is_empty() || self.reads_behind_at == Some(reaches) {
             None
@@ -1762,12 +1772,21 @@ impl<P: Persistence> Voter<P> {
     /// flush (task-d54): nothing can be journaled until the append is
     /// back, and the appender's wake ([`Voter::settle`]) journals them
     /// then. Owed one, the runtime would flush in a loop that moves
-    /// nothing.
+    /// nothing. The same goes for executions held for the next
+    /// acceptance's append ([`coord_storage::AppendHold`]), until the hold
+    /// runs out ([`Voter::append_due`]).
     pub fn owes_flush(&self) -> bool {
-        (self.queued() > 0 && !self.appending())
+        (self.queued() > 0 && !self.appending() && !self.node.applier().store().append_held())
             || self.node.can_execute()
             || self.node.machine().frames_queued()
             || self.node.machine().frontier_owed()
+    }
+
+    /// When an append held for a larger group is due
+    /// ([`coord_storage::AppendHold`]): the runtime wakes then, and
+    /// [`Voter::owes_flush`] says so. `None` when nothing is held.
+    pub fn append_due(&self) -> Option<std::time::Instant> {
+        self.node.applier().store().append_due()
     }
 
     /// Whether a journal append is out on the appender's thread, its

@@ -285,6 +285,68 @@ async fn voters_negotiate_roles_and_exchange_frames_with_bound_provenance() {
     assert_eq!(c.peer_traffic(), coord_transport::PeerTraffic::default());
 }
 
+/// A node keeps the window of its links to the other nodes above
+/// [`coord_transport::WINDOW_FLOOR`], on the lanes that carry the protocol:
+/// whoever dialed, since an accepted connection gets it with its `Hello`. A
+/// client's link has it at neither end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nodes_links_have_the_window_floor_at_both_ends() {
+    let f = fixture(&[
+        PeerRole::Voter,
+        PeerRole::Voter,
+        PeerRole::Frontend,
+        PeerRole::Client,
+    ]);
+    let node = || Limits {
+        window_floor: coord_transport::WINDOW_FLOOR,
+        ..limits()
+    };
+    let mut a = bind_with(&f, 0, node());
+    let mut b = bind_with(&f, 1, node());
+    let frontend = bind_with(&f, 2, node());
+    connect_lane(&a, &b, &f.ids[1], Lane::Control).await;
+    connect_lane(&a, &b, &f.ids[1], Lane::Bulk).await;
+    for _ in 0..2 {
+        drained(&mut a).await;
+        drained(&mut b).await;
+    }
+    // A client has none at its own end either, whatever limits it was given.
+    let client = bind_with(&f, 3, node());
+    for (caller, role) in [(&frontend, PeerRole::Frontend), (&client, PeerRole::Client)] {
+        caller
+            .connect(
+                a.local_addr().unwrap(),
+                &f.ids[0].name,
+                role,
+                None,
+                Lane::Unary,
+                f.ids[0].expected(),
+            )
+            .await
+            .expect("the caller connected");
+        drained(&mut a).await;
+    }
+    let of = [&a, &b, &frontend, &client].map(Transport::path_readings);
+    let readings = of.concat();
+    let mut seen: Vec<_> = readings
+        .iter()
+        .map(|p| (p.lane, p.accepted, p.cwnd >= coord_transport::WINDOW_FLOOR))
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        [
+            (Lane::Control, false, true),
+            (Lane::Control, true, true),
+            (Lane::Unary, false, false), // The client's own end.
+            (Lane::Unary, false, true),
+            (Lane::Unary, true, true),
+            (Lane::Bulk, false, false),
+            (Lane::Bulk, true, false),
+        ]
+    );
+}
+
 /// Each open connection's path as QUIC estimates it (the lead's item 2 on
 /// #185): read for a link to a voter and for a collector's link, never
 /// for a client's, which are as many as the callers.
@@ -1728,6 +1790,70 @@ async fn both_ends_may_dial_and_the_pair_still_holds_one_link() {
                 _ => {}
             }
         }
+    }
+}
+
+/// The same, over and over on a busy machine: whatever order the tasks of an
+/// endpoint run in, the connection that stays is the one each end sends on.
+///
+/// The end whose dial loses takes the other's connection in and puts its own
+/// away at the same time. A link that was looked up by the one and then
+/// forgotten as idle by the other held a connection that was read and that
+/// nothing could send on, while the far end kept it and refused every redial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_link_taken_while_the_losing_dial_leaves_it_is_sent_on() {
+    let rounds: usize = std::env::var("DIAL_ROUNDS")
+        .map_or(Ok(20), |n| n.parse())
+        .unwrap();
+    let f = Arc::new(fixture(&[PeerRole::Voter, PeerRole::Voter]));
+    let mut pairs = tokio::task::JoinSet::new();
+    for pair in 0..16 {
+        let f = f.clone();
+        pairs.spawn(async move {
+            for round in 0..rounds {
+                let (mut a, mut b) = (bind(&f, 0), bind(&f, 1));
+                let dial = async |from: &Transport, to: &Transport, to_id: &TestIdentity| {
+                    let addr = to.local_addr().unwrap();
+                    let (role, lane) = (PeerRole::Voter, Lane::Control);
+                    let _ = from
+                        .connect(
+                            addr,
+                            &to_id.name,
+                            role,
+                            Some(inc(1)),
+                            lane,
+                            to_id.expected(),
+                        )
+                        .await;
+                };
+                tokio::join!(dial(&a, &b, &f.ids[1]), dial(&b, &a, &f.ids[0]));
+                let until = tokio::time::Instant::now() + Duration::from_secs(2);
+                let linked = |a: &Transport, b: &Transport| {
+                    (
+                        a.linked(r(1), inc(1), Lane::Control),
+                        b.linked(r(0), inc(1), Lane::Control),
+                    )
+                };
+                // Both, and still so once the losing dial has gone.
+                let mut steady = 0;
+                while steady < 10 && tokio::time::Instant::now() < until {
+                    let quiet = Duration::from_millis(5);
+                    let _ = timeout(quiet, a.next_event()).await;
+                    let _ = timeout(quiet, b.next_event()).await;
+                    steady = match linked(&a, &b) {
+                        (true, true) => steady + 1,
+                        _ => 0,
+                    };
+                }
+                assert_eq!(linked(&a, &b), (true, true), "pair {pair}, round {round}");
+                // Their sockets go with them.
+                let soon = Duration::from_millis(200);
+                tokio::join!(a.shutdown(soon), b.shutdown(soon));
+            }
+        });
+    }
+    while let Some(pair) = pairs.join_next().await {
+        pair.unwrap();
     }
 }
 

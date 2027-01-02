@@ -261,6 +261,14 @@ STATES = {
 }
 
 
+def settings(facts: dict) -> str:
+    """What TupleSky ran with that a plain build at its defaults does not."""
+    said = [facts["build"]] if facts.get("build") else []
+    if facts.get("worker_threads") is not None:
+        said.append(f"`[runtime] worker_threads = {facts['worker_threads']}`")
+    return f"TupleSky: {', '.join(said)}. " if said else ""
+
+
 def render(facts: dict, runs: list[dict]) -> str:
     table = cells(runs)
     outcome = verdict(facts, table)
@@ -279,6 +287,7 @@ def render(facts: dict, runs: list[dict]) -> str:
         "",
         f"`{facts['commit']}`, {facts['profile']} profile, {facts['cpu']}. Servers on CPUs {facts['server_cpus']}, "
         f"client on {facts['client_cpus']}. {facts['seconds']:g} s a run, state on {facts['filesystem']}. "
+        f"{settings(facts)}"
         "Ratios are the mean of the pairs', TupleSky over etcd. p50 and p99 are over every operation of a run. "
         "CPU is the five servers' together.",
         "",
@@ -422,6 +431,8 @@ class TupleSky:
     def up(self):
         shape = ["--dir", self.state, "--voters", str(MEMBERS), "--edge-port", "0",
                  "--journal-profile", self.args.profile, "--max-admitted-per-second", "100000"]
+        if self.args.worker_threads is not None:
+            shape += ["--worker-threads", str(self.args.worker_threads)]
         harness = self.args.bin / "coord-harness"
         with open(self.logs / "provision.log", "w") as log:
             subprocess.run([harness, "provision", *shape], check=True, stdout=log, stderr=log)
@@ -432,7 +443,11 @@ class TupleSky:
         voters = [self.state / f"n{i}" / "coordd.log" for i in range(1, MEMBERS + 1)]
         wait_for("not every voter was live", lambda: all(
             log.exists() and "phase=live" in log.read_text(errors="replace") for log in voters))
-        self.pids = [int(pid) for pid in (self.state / "harness.pids").read_text().split()]
+        # The harness writes these once it has started all of them, which can be
+        # after they are live.
+        pids = self.state / "harness.pids"
+        wait_for("the harness did not name its processes", lambda: pids.exists() and pids.read_text().endswith("\n"))
+        self.pids = [int(pid) for pid in pids.read_text().split()]
 
     def client(self, load, callers, seconds, out):
         return [self.args.bin / "coord-wan-bench", "--dir", self.state, "--label", out.stem,
@@ -565,6 +580,8 @@ def facts_of(args) -> dict:
         "kernel": os.uname().release,
         "filesystem": text_of("findmnt", "-n", "-o", "FSTYPE", "-T", args.state) or NO_FILESYSTEM,
         "profile": args.profile,
+        "worker_threads": args.worker_threads,
+        "build": args.build,
         "server_cpus": args.server_cpus,
         "client_cpus": args.client_cpus,
         "seconds": args.seconds,
@@ -634,6 +651,9 @@ def main(argv=None) -> int:
     run.add_argument("--server-cpus", default="0-2")
     run.add_argument("--client-cpus", default="3")
     run.add_argument("--profile", choices=["replay", "strict"], default="replay")
+    run.add_argument("--worker-threads", type=int,
+                     help="Tokio workers a voter, where not the daemon's default; zero for its main thread alone")
+    run.add_argument("--build", default="", help="how --bin was built, for the summary, where not `cargo build --release`")
     commands.add_parser("summary", help="summarize a kept reading again").add_argument("out", type=Path)
     args = parser.parse_args(argv)
     args.out = args.out.resolve()

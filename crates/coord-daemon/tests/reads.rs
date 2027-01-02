@@ -840,3 +840,141 @@ fn a_read_whose_group_is_still_being_journaled_waits_for_the_append_and_not_the_
         "the projection holds none of the put"
     );
 }
+
+/// When [`a_put_executed_and_not_journaled`] turns the release rule on:
+/// before the put is submitted, once it is learned and not executed, or
+/// once it is executed and its group is open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TurnedOn {
+    First,
+    Learned,
+    Staged,
+}
+
+/// The leader of [`held_lone_leader`] with a manual appender, its put
+/// executed and handed off, and the group not in the journal: its append
+/// is out, or held for a larger one. `release` says when the release rule
+/// (task-d90) was turned on, if it was.
+fn a_put_executed_and_not_journaled(
+    release: Option<TurnedOn>,
+) -> (
+    Voter<Journaled>,
+    coord_storage::ManualHandle<ModelEngine>,
+    coord_storage::ManualAppendHandle<coord_store_testkit::journal::ModelJournal>,
+) {
+    let (mut voter, handle) = held_lone_leader();
+    let (appender, appends) = coord_storage::ManualAppender::new();
+    let store = voter.node_mut().applier_mut().store_mut().store_mut();
+    store
+        .pipeline_journal(Box::new(appender))
+        .expect("nothing out yet");
+    store.hold_appends(coord_storage::AppendHold {
+        records: std::num::NonZeroU32::new(8).unwrap(),
+        wait: std::time::Duration::from_secs(3600),
+    });
+    if release == Some(TurnedOn::First) {
+        voter.node_mut().set_release_at_execution(true);
+    }
+    submit_put(&mut voter);
+    for _ in 0..8 {
+        if voter.node().can_execute() {
+            break;
+        }
+        voter.flush().expect("flushed");
+        while appends.run() {
+            voter.settle().expect("settled");
+        }
+    }
+    assert!(voter.node().can_execute(), "the put is learned");
+    if release == Some(TurnedOn::Learned) {
+        voter.node_mut().set_release_at_execution(true);
+    }
+    voter.flush().expect("staged");
+    if release == Some(TurnedOn::Staged) {
+        voter.node_mut().set_release_at_execution(true);
+    }
+    voter.finish().expect("handed off");
+    assert_eq!(voter.node().executed, 1);
+    (voter, handle, appends)
+}
+
+/// Where the domain releases a result as its command executes (task-d90),
+/// a read sees the command from then too: what it is served over is what
+/// a release has disclosed. The put's record is not in the journal, nor on
+/// its way there: nothing waits for it, so its append waits for the next
+/// acceptance's. The read asks for neither.
+#[test]
+fn with_the_release_rule_a_read_sees_an_execution_before_it_is_journaled() {
+    use coord_storage::Persistence as _;
+    let (mut voter, handle, appends) = a_put_executed_and_not_journaled(Some(TurnedOn::First));
+    let store = voter.node().applier().store();
+    assert!(!store.appending(), "nothing waits for the put's record");
+    assert!(voter.append_due().is_some(), "it waits for a larger append");
+    assert!(!voter.owes_flush(), "and the runtime owes it nothing");
+
+    let t0 = MonotonicMillis::ZERO;
+    let served = served_k1(&voter.on_read(&read(2), Origin::Connection(9), t0));
+    voter.settle().expect("settled");
+    assert!(voter.append_due().is_some(), "the read asked for no append");
+    assert_eq!(handle.waiting(), 0, "and for no commit");
+
+    // Journaled, and then committed, the same read has the same bytes.
+    voter
+        .node_mut()
+        .applier_mut()
+        .store_mut()
+        .request_projection_commit();
+    assert!(voter.owes_flush(), "an ask ends the hold");
+    voter.flush().expect("lent");
+    assert!(appends.run());
+    voter.settle().expect("taken back");
+    let out = voter.on_read(&read(3), Origin::Connection(9), t0);
+    assert_eq!(served_k1(&out), served, "journaled");
+    while handle.run() {
+        voter.settle().expect("settled");
+    }
+    assert_eq!(voter.node().applier().in_flight(), 0);
+    let out = voter.on_read(&read(4), Origin::Connection(9), t0);
+    assert_eq!(served_k1(&out), served, "committed");
+}
+
+/// A command this node held unexecuted when the rule was switched on keeps
+/// its group's release, and so does one executed whose group was still open
+/// then. So its record is not held, and no read sees it before the journal
+/// has it.
+#[test]
+fn a_command_kept_to_its_groups_release_is_kept_from_reads_too() {
+    for when in [TurnedOn::Learned, TurnedOn::Staged] {
+        a_command_is_kept_from_reads(when);
+    }
+}
+
+fn a_command_is_kept_from_reads(when: TurnedOn) {
+    let (mut voter, _handle, appends) = a_put_executed_and_not_journaled(Some(when));
+    assert_eq!(
+        voter.append_due(),
+        None,
+        "{when:?}: its result waits for its record"
+    );
+    let t0 = MonotonicMillis::ZERO;
+    let out = voter.on_read(&read(2), Origin::Connection(9), t0);
+    assert!(out.reads.is_empty(), "a read saw what no release disclosed");
+    for _ in 0..4 {
+        voter.flush().expect("flushed");
+        while appends.run() {
+            voter.settle().expect("settled");
+        }
+    }
+    served_k1(&voter.pump_reads(t0));
+}
+
+/// Before the rule is on nothing is held: the put's own append goes out,
+/// and a read waits for it.
+#[test]
+fn without_the_release_rule_an_execution_is_journaled_at_once() {
+    use coord_storage::Persistence as _;
+    let (mut voter, _handle, _appends) = a_put_executed_and_not_journaled(None);
+    assert!(voter.node().applier().store().appending());
+    let out = voter.on_read(&read(2), Origin::Connection(9), MonotonicMillis::ZERO);
+    assert!(out.reads.is_empty());
+}

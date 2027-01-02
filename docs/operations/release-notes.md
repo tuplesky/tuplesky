@@ -3,6 +3,88 @@
 What an operator should know about a build before running it. The
 newest entry comes first.
 
+## After alpha.2: releases ship programs and a container image
+
+alpha.1 and alpha.2 shipped sources alone. From the next release on there are
+archives with `coordd` and `coordctl` for Linux on x86_64 and arm64, and an
+image with the same programs (task-d205, [releases.md](releases.md)).
+
+- **`coordd` is built with a profile of itself under load,** which is the faster
+  build and the one measured against etcd.
+- **Nothing in a voter's state or configuration changes.** A voter that you built
+  yourself can be stopped, and started again with the release's program.
+- **The image runs as user 65532.** A state directory that another user made has
+  to be given to it first.
+
+## After alpha.2: an API server's edge no longer stays refused after an outage
+
+In alpha.2 and before, `kine-coord` could come out of an outage refused for
+good, with the domain healthy again (task-d206).
+
+- **When.** An edge that sent about 1,100 requests that the domain did not
+  execute, such as 10 s without a quorum at 110 requests a second. Requests that
+  a frontend turned away as `session busy` count. Load alone could do it too: an
+  API server with more than about 1,000 requests waiting at its edge at once, or
+  one slow request while the edge sent as many others.
+- **What it does.** Every request of that edge fails with `retry key outside the
+  window`, reads too, until its next credential exchange gives it a new
+  session. Under load, some of them fail for as long as the load lasts.
+- **What to do on alpha.2.** Restart the edge.
+- **Now.** The edge goes on under a new client instance at the first such
+  refusal, and issues the refused operation again. The old one's retained
+  results, at most a window of them, stay in the store, as they do when an edge
+  restarts or gets a new session. And a request that waits at the edge no longer
+  counts against the window until it is sent.
+- **Upgrading.** Replace the edges. Voters need nothing, and an edge of this
+  build works with alpha.2's.
+
+## After alpha.2: a domain can decide by frame
+
+A new feature, `frame-log`, has the leader decide whole frames of commands and
+not each command by itself ([TIP-0003](../tip-0003-perf2.md)). A write costs
+less CPU and less disk on every voter. A domain that `coord-harness` provisions
+now has it from its first election on. One that is running has it only once you
+turn it on.
+
+- **Turning it on.** Once every voter runs this build and holds
+  `answer-on-release` and `batched-round` (a domain that `coord-harness`
+  provisioned has both from its start), ask the leader:
+  `coordctl feature --socket "$sock" activate frame-log`. No restart is needed.
+  The domain has one more election.
+- **The fastest build has a profile of itself under load.** A release's `coordd`
+  is built so ([releases.md](releases.md)), and `scripts/build/pgo.sh OUT` does it
+  from the sources. With it, five voters on three CPUs did 1.06 to 1.40 times etcd's
+  operations with 120 writers on three CPU models, and 0.96 to 1.02 times on the
+  EPYC 9V45, all with TLS ([the readings](../tip-0003-f6-notes.md)).
+- **Voters that share a machine** should have `worker_threads = 0` in `[runtime]`, as
+  they had there. With the default, a worker a core, it was 0.94 to 1.29 times.
+- **Seeing it.** Every voter logs `this voter decides by frame from ballot ...`,
+  and `coordctl feature --socket "$sock" status` shows who holds it.
+- **There is no way back.** Once a voter has prepared for it, no build without
+  the feature opens its store. Take a backup first: restored under a new
+  cluster identity, it has the features that its new genesis names.
+- **Any feature is now activated only after every voter has answered its own
+  prepare.** Before, a voter that had prepared an earlier feature was counted
+  for a later one before it had written the marker that keeps an older build
+  off its store.
+
+## After alpha.2: a link between two voters no longer carries only one way
+
+In alpha.2 and before, a voter could receive from another and be unable to
+send to it, though both were up (task-d204).
+
+- **When.** Two voters that connect to each other at the same moment, as after
+  a restart. It is rare, and likelier on a busy machine.
+- **What it does.** With all voters up, one follower's votes don't reach the
+  leader. Where the two are needed for a majority, the domain has no leader
+  or commits nothing.
+- **Seeing it on alpha.2.** The voter repeats `cannot reach a voter on the peer
+  plane: voter ... connection lost` for one that is up, and says that it `could
+  not send to` it: `NotConnected`. For the first 5 s after a voter was killed
+  and restarted the first message is usual, with this build too (#533). Going on
+  for longer is this fault.
+- **What to do on alpha.2.** Restart either of the two voters. Otherwise it
+  lasts until their connection is replaced, 12 hours at most.
 ## After alpha.2: regions far apart carry large values and more writes
 
 Three limits held a domain back whose voters are far from each other. On a
@@ -43,6 +125,187 @@ majority of its voters up (task-d179).
 - **Now.** A voter ends the wait by itself when it is due to campaign a
   second time and has executed nothing in between, so the domain elects a
   leader a few seconds later than otherwise.
+
+## After alpha.2: history is kept in files of its own
+
+A voter kept three rows of every command it executed in its projection: the
+result, the request and how it was ordered. They were the larger part of what
+it wrote, though only a peer that catches up reads them. They now stay in
+memory until 4,096 commands or 8 MiB have gathered, and are then written once
+to a file that never changes, in `history-*` under the checkpoints directory.
+The versions of keys that no compaction has gone through, which a read at an
+older revision and a watch that catches up need, are kept the same way, in
+files there whose names begin with `events-`. A compaction moves the versions it
+keeps to the projection and removes the files before them.
+
+- **A new store format.** 7, from 6, and 3, from 2, for a voter's own
+  checkpoints. A store written by an earlier build is refused at start, as at
+  the format changes before this one: a domain starts fresh, or is restored
+  from a backup. The store is not harmed, and the earlier build still runs it.
+  The message names the store's format, or, where the voter has made a
+  checkpoint, calls it damaged and says that its format isn't one this build
+  reads.
+- **Take the backup first, with the old `coordd`.** This one doesn't open the
+  store to take it.
+- **What to expect.** Fewer bytes to the disk, the more so the longer a load
+  runs, since each checkpoint copied the whole history. On nine CI runners
+  with five voters each on one disk, 30 writers' p99 went from 25 ms to 15
+  with the history of commands in files, and in another run of nine from 20
+  to 15 with the versions of keys as well (medians). Each brought 4 to 10%
+  more throughput at 30 callers. Memory is about what it was.
+- **What it costs.** More files: about two for each 4,096 writes. Those of
+  versions go with compaction, and the others stay as long as the history
+  does.
+- **The files belong to the checkpoint.** A voter whose latest checkpoint
+  names a file that is missing, or damaged in a part that a start reads,
+  refuses to start and says which. Damage elsewhere is found when that part is
+  read, and the voter stops if it has to write it again. Copy the checkpoints
+  directory whole or not at all.
+- **A copy of a node needs its own `state.checkpoints`.** If that setting is
+  an absolute path, a copy's configuration names the node's own files. The
+  copy is then refused while the node runs, `coordd backup` on it included.
+  Don't start it while the node is stopped either: it would remove the files
+  that its own checkpoint doesn't name. `coordd backup` removes none.
+- **Setting it.** `history_segment_positions` in `[limits]`, the commands or
+  revisions a file holds at most: 4,096 by default, from 1,024 to 65,536.
+  Fewer is less memory and more files. A checkpoint can name about
+  100,000, which at 4,096 is some 200 million writes with nothing compacted.
+  Past that none is made, and the journal grows.
+
+## After alpha.2: the projection is made durable every 2 s
+
+Under the default profile, `journaled-replay-v1`, a voter's projection
+commits reach the disk together, on a cadence. It was 100 ms and is now 2 s
+(`projection_durable_ms`, with `projection_durable_commits` at 1,024 and
+`projection_durable_records` at 65,536). Each page changed in between is
+written once, so a write costs the device about a third fewer bytes and two
+thirds fewer writes. The larger syncs go to the device in pieces of 256 KiB,
+so that journal syncs get through between them.
+
+- **What to expect.** More throughput and a lower p99 where writes run into
+  the disk's limit of writes or bytes a second, as cloud volumes have. With
+  five voters sharing a disk capped at 19,700 writes a second, 30 writers
+  completed 12% more, with p99 at about 21 ms from 27.
+- **What it costs.** After a crash the voter replays up to 2 s of its journal
+  into the projection, 65,536 records and what the projection was behind at
+  most: about 40 ms for 1,800 records. No acknowledged write depends on the
+  projection. Memory does not change, and the projection's file is 5 to 12%
+  larger.
+- **Going back.** `projection_durable_ms = 100`,
+  `projection_durable_commits = 64` and `projection_durable_records = 4096`
+  in `[journal]`. A configuration that names them keeps its values, and
+  `journaled-strict-v1` ignores all three.
+
+## After alpha.2: one journal sync a write at low load
+
+A voter journals each write twice, once when it accepts it and once when it
+has executed it. At low load each had a sync of its own, so the next write
+waited for two, and a read after a write for one. The execution's record now
+waits for the next write's and shares its sync, and a read no longer waits
+for it.
+
+- **What to expect.** On a disk whose sync takes 5 ms, one caller's writes
+  took 6.3 ms at the median, from 11.3, and its reads after writes 0.5 ms,
+  from 5.1. Loads that keep the journal busy already shared syncs, and
+  change little.
+- **When.** Once the domain has activated `release-at-execution`. Until then
+  a result waits for the execution's record, and nothing is held.
+- **What a stopped voter's own store can lack.** The last 20 ms of writes it
+  answered, where that was the time of one sync before. The cluster loses
+  nothing by it: a voter that restarts gets them from the quorum. A backup
+  taken from the stopped store does. The disaster recovery runbook now says
+  what to ask the voter before you stop it.
+- **Turning the hold off.** `append_hold_ms = 0` in `[journal]`. The default,
+  20, is the longest a record waits when no write comes and nothing asks for
+  it. A read is answered without waiting for the record either way.
+- **Going back to an earlier build:** take `append_hold_ms` and the next
+  entry's `zero_ahead_bytes` out of the configuration first. That build
+  refuses a setting it doesn't know.
+
+## After alpha.2: a journal sync that costs one device write
+
+A journal file's blocks were allocated and never written until an append
+reached them, and the first write to a block makes ext4 or XFS commit a
+change of its own before the sync returns. The journal now writes 128 KiB of
+zeroes ahead of its data, so an append overwrites blocks that are already
+written.
+
+- **What to expect.** On ext4, a small append's sync took about one device
+  write, from 1.5, and a 30 KB append's one, from 2.4. With a disk whose sync
+  takes 5 ms, 30 mixed callers completed 9 to 14% more, with p99 at about 15
+  ms from 18. On fast disks, one caller completed about 9% more.
+- **What it costs.** Up to about 1.6 times the bytes written to the journal's
+  device. `write_bytes` in `/proc/<pid>/io` can grow by much more than that:
+  the kernel counts a whole large page each time an append touches one. The
+  device's own counters show what is written.
+- **Turning it off.** `zero_ahead_bytes = 0` in `[journal]`, for a file
+  system that never overwrites in place, such as btrfs or ZFS.
+
+## After alpha.2: more writes share a journal sync under load
+
+One journal sync carries up to 256 records or 1 MiB, from 64 and 256 KiB.
+A leader journals about three records a write, so 64 held about 21 writes.
+
+- **What to expect.** With a disk whose sync takes 5 ms, writes only at 120
+  callers completed 5 to 14% more. Other loads, and faster disks, change
+  little: their syncs were not full.
+- **No setting brings the old bounds back.** Nor is there one for how many
+  commits may wait for the projection, for the pieces that its syncs are
+  written in, or for the pace at which a checkpoint is written.
+
+## After alpha.2: larger projection commits
+
+A projection commit now waits for 128 records or 20 ms, or less when
+something that reads the projection asks. It was 32 and 5.
+
+- **What to expect.** Less CPU a write under load: 10% less with writes only
+  at 120 callers. Latency and memory stay as they were.
+- **What can be up to 20 ms behind** the journal, from 5: a catch-up page
+  served, a retained result read by a retry, a watch's replay. Reads and open
+  watches ask for what they need, as before.
+- **The old hold:** `projection_commit_records = 32` and
+  `projection_commit_ms = 5` in `[journal]`.
+
+## After alpha.2: a connection attempt no longer goes unanswered now and then
+
+With a few hundred connections open, one attempt in several thousand got no
+answer and failed after 5 s with `Rejected(Timeout)`. The voter had asked the
+caller to come back under a connection ID that another connection already
+held, because only 24 bits of an ID were random. All 64 are now. Nothing to
+configure, and voters of either version work with callers of the other.
+
+## After alpha.2: a voter can run its network on the domain's thread
+
+`worker_threads = 0` in `[runtime]` was refused. It now runs the network and
+the timers on the main thread, between the domain loop's passes.
+
+- **When.** A voter that has about one core to itself: many voters on one
+  machine, or a small instance. A frame then wakes no other thread.
+- **When not.** A voter with several idle cores. One core is then all that its
+  loop and its network can use. The journal and the projection have threads
+  of their own either way.
+- **When it stops,** its last answers may not go out. Their callers see an
+  unknown outcome, as after a lost connection, and ask again.
+- **Going back to an earlier build:** take the setting out first. That build
+  refuses the configuration.
+- **The default is unchanged:** a worker a core, or `TOKIO_WORKER_THREADS`.
+
+## After alpha.2: a few lost packets no longer slow a domain
+
+A link between nodes keeps a congestion window of at least 64 KiB when
+packets are lost (task-d203). With round trips of 40 ms, 1% loss and
+ballots decided by frame, 99 of 100 puts took up to 390 ms, and now take
+130.
+
+- **When to raise it.** Where packets are lost and a link has more than
+  64 KiB to send in a round trip: 470 KB/s at 140 ms. Set
+  `COORDD_WINDOW_FLOOR=<bytes>` on every node, 262144 for that link. The
+  most is 4194304.
+- **When to lower it.** Where a node's uplink carries less than 10 Mbit/s for
+  each link that shares it. Every connection has a floor of its own, and a
+  leader of five voters sends to four, so that begins at 40 Mbit/s there.
+  Floors that come to more than the path and its queue hold make it drop
+  packets. 0 is no floor, as in alpha.2.
 
 ## After alpha.2: a voter that cannot catch up is marked for replacement
 
