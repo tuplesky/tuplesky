@@ -1795,6 +1795,8 @@ impl<P: Persistence> Applier<P> {
                 // An engine failure is this node's, not the request's.
                 Err(e) => return Err(ApplyError::View(e)),
             };
+            #[cfg(debug_assertions)]
+            crate::facts::checked::command(gated.view(), namespace, &request.operation, &planned);
             drop(gated);
             let barrier = self.alloc.allocate();
             let (planned, landed) =

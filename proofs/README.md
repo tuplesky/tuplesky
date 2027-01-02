@@ -51,6 +51,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`recovery/premises.rs`](../crates/coord-consensus/src/recovery/premises.rs) | Those premises as functions that the tests and the simulator run on real reports. |
 | [`outcome/proof.rs`](../crates/coord-collector/src/outcome/proof.rs) | That all that settles a command at its collector says one outcome; [`trusted.rs`](../crates/coord-collector/src/outcome/trusted.rs) is what it assumes of the answer to a nothing. |
 | [`history/layer/proof.rs`](../crates/coord-storage/src/history/layer/proof.rs) | That executed history reads as one table while immutable segments of it are written and its rows leave memory; [`file.rs`](../crates/coord-storage/src/history/file.rs) is what it takes on trust of a segment, [`rows.rs`](../crates/coord-storage/src/history/rows.rs) of an ordered map. |
+| [`facts/proof.rs`](../crates/coord-storage/src/facts/proof.rs) | That a command's plan comes back whole from what execution decided; [`trusted.rs`](../crates/coord-storage/src/facts/trusted.rs) is what it assumes of bytes. |
 | [`reads/rounds/proof.rs`](../crates/coord-daemon/src/reads/rounds/proof.rs), [`reads/wait/proof.rs`](../crates/coord-daemon/src/reads/wait/proof.rs) | That a read the leader answers was confirmed by a slow quorum after it arrived, and at what position it is answered. |
 
 ## What is proved of the identifiers
@@ -1413,6 +1414,31 @@ Not covered:
 - **When a file may go.** That the image a crash would boot from keeps its segments' files
   (`Imaged`) is tested, with a negative control.
 - **Which rows are put**, from which records of the journal: the lowering's.
+
+## What is proved of a command's facts
+
+A command's rows are made from its plan. What its command doesn't say of the plan is its
+*facts* ([TIP-0003, phase F7](../docs/tip-0003-f7-design.md)). `coord-storage`'s `facts.rs`
+takes them out of a plan and makes the plan again.
+
+- **The plan comes back whole** (`lemma_comes_back`). For every plan that `facts_of` accepts,
+  `plan_of` gives one back from its facts, the command's puts and the versions that its writes
+  replaced, and it is the same to the byte: each change, each event and the answer.
+- **What facts say** (`facts_of`). Each write is of a put of the command with that very key and
+  value. A plan with a lease, a delete or a change of anything else has none. Neither has one
+  that replaced a version of its own, which no event row holds yet.
+- **Facts that don't go with the command** make no plan (`plan_of`): a put that the command
+  doesn't have, or a replaced version that is not there.
+
+Not covered:
+
+- **Which puts a command names** (`puts_of`). Both directions use it, so a put left out makes
+  `facts_of` refuse the plan.
+- **That the version read is the one replaced.** It is the event row of that key at that
+  revision, and an entry never changes after it is written. Debug builds read it there for
+  every command and compare the two plans.
+- **The bytes of a record**, which serde makes and reads, and the rows made from a plan
+  (`plan_to_batch`): the next steps' tests and the record's checksum.
 
 ## What is proved of the whole system
 

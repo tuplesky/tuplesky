@@ -1,6 +1,6 @@
 # TIP-0003, Phase F7: An Execution's Record Without Its Rows
 
-**Status:** Draft for the owner's review. Nothing here is built.  
+**Status:** Accepted by the owner on 2027-01-02, as [Section 10](#10-decisions-for-the-owner) recommends. Of its [four steps](#9-steps) the first is built: the functions and their proof, with no caller ([task-d209](archive/tuplesky-alpha-prs-plan.md#task-d209)).  
 **Issue:** [#502](https://github.com/tuplesky/tuplesky/issues/502)  
 **Builds on:** [TIP-0003](tip-0003-perf2.md), and the design's [journal](design/tuplesky-design.md#s17-3), [start and replay](design/tuplesky-design.md#s17-16) and [state in the journal only](design/tuplesky-design.md#s17-17)
 
@@ -19,7 +19,7 @@
 - a rule that compaction waits for the local image, while there are such records past it ([Section 4](#compaction-waits-for-the-image));
 - a start that does a little more for each record, and reads far fewer bytes.
 
-**What the owner is asked** is in [Section 10](#10-decisions-for-the-owner).
+**What the owner decided** is in [Section 10](#10-decisions-for-the-owner).
 
 ## 2. What was measured
 
@@ -87,7 +87,7 @@ A new kind of journal record, `ApplicationFacts`, beside `ApplicationOutcome`:
 | Context, base, position, revision, result digest | about 80 | the same |
 | The command's id | 32 | in the executed row |
 | Whether the result is kept under the client's retry key, and which older results it retires: from, through, and the window's width | 1 to 13 | in the retry rows |
-| The response: its exact bytes, up to 256, or "Kine's answer to write *n*" | about 6 | in the retry row |
+| The response: its exact bytes, up to 256, or "Kine's answer to its update", which is the entry as written | 1 to 6 | in the retry row |
 | For each write: which of the command's puts it is, the key's creation revision, its version, and the revision that it replaces | about 9 | in the current and event rows, with the key and the values |
 | A checksum of the rows (64 bits) | 8 | |
 
@@ -262,6 +262,8 @@ Each is a pull request of its own.
 | One record for a group of executions | Built once ([#288](https://github.com/tuplesky/tuplesky/pull/288)) and parked: a few µs a command, inside a pair's noise ([batching rule 10.7](design/tuplesky-batching-rule.md)). It can be added to facts later |
 
 ## 10. Decisions for the owner
+
+The owner took all four as recommended, and the fourth is to build it (2027-01-02).
 
 1. **Facts, and not executing again.** *Recommended.* It gives nearly the same gain, and a restarted voter never depends on how a later release executes.
 2. **Writes without leases first.** Everything else keeps its rows. *Recommended.* These are the commands that the milestone and Kubernetes' updates consist of.

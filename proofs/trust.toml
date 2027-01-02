@@ -1222,6 +1222,44 @@ why = "every `BTreeMap` keeps its own invariant, and the three functions that `f
 "hand_over" = "vstd::std_specs::btree::btree_map_inv(executions), forall|c: &CommandId, p: Option<ExecutionPosition>| #[trigger] row.requires((c, p)), forall|c: &CommandId, b: &[u8]| #[trigger] payload.requires((c, b)), forall|b: Broken| #[trigger] broken.requires((b,))"
 
 [[trust]]
+file = "crates/coord-storage/src/facts.rs"
+kind = "precondition"
+why = "the function that reads a replaced version can be asked of any key and revision"
+
+[trust.requires]
+"plan_of" = "forall|key: &[u8], at: KvRevision| #[trigger] replaced.requires((key, at))"
+
+[[trust]]
+file = "crates/coord-storage/src/facts/proof.rs"
+kind = "external_type_specification"
+names = ["KvEntry", "KvEvent", "KvEventKind", "Mutation", "ApplyPlan", "Response", "Outcome", "RangeItem", "KineKv", "RejectionReason"]
+why = "coord-state's plan and what it is made of, as they are declared"
+
+[[trust]]
+file = "crates/coord-storage/src/facts/trusted.rs"
+kind = "trusted"
+sha256 = { module = "66627acb930333d5d02463da699f50cbd2f1c002c23b80741bb44c9eb255d317" }
+why = "two calls of the standard library's for bytes, and the names of the records that a plan with facts has none of"
+
+[[trust]]
+file = "crates/coord-storage/src/facts/trusted.rs"
+kind = "external_body"
+names = ["same", "copy"]
+why = "`==` and `to_vec` of a slice of bytes, for which vstd has no contract"
+
+[[trust]]
+file = "crates/coord-storage/src/facts/trusted.rs"
+kind = "external_body"
+names = ["ExLeaseRecord", "ExSessionRecord", "ExGrantRecord", "ExPolicyRule", "ExTrustRule"]
+why = "what is in a lease, a session, a grant or a rule, which no proof of facts reads"
+
+[[trust]]
+file = "crates/coord-storage/src/facts/trusted.rs"
+kind = "external_type_specification"
+names = ["LeaseRecord", "SessionRecord", "GrantRecord", "PolicyRule", "TrustRule"]
+why = "that they are types: a mutation may hold one"
+
+[[trust]]
 file = "crates/coord-storage/src/history/rows.rs"
 kind = "trusted"
 sha256 = { module = "8f2e738da4dc3b2c0bc07876d87e8cb409f7ab2cfcbf909e7da7ca5e5d7e96d1" }

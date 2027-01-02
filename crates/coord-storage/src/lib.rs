@@ -120,6 +120,7 @@ pub mod authorizations;
 pub mod codecs;
 pub mod compaction;
 pub mod cut;
+pub mod facts;
 pub mod history;
 pub mod intake;
 pub mod journaled;

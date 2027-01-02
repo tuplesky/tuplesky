@@ -2986,6 +2986,20 @@ A run is `qualified` when its test and its barrier passed, no voter stopped on a
 
 **Review boundary:** What a new domain starts with. A running domain changes only when it is asked to.
 
+<a id="task-d209"></a>
+### task-d209: TIP-0003 F7: what execution decided, as proved functions without a caller
+
+**Prerequisites:** task-d202.  
+**Design:** [F7's design](../tip-0003-f7-design.md), Sections 4, 5 and 8, as its first step.
+
+**Why.** A voter journals each command twice, the second time with every row that it wrote. The rows follow from the command and from what execution decided. Before a journal may hold only that, it has to be certain that nothing is lost.
+
+**Implement.** `facts_of` takes out of a plan what its command doesn't say: of each write, which of the command's puts it is, the key's creation revision, its version and the revision it replaced, and the answer. It refuses a plan with anything but puts without a lease. `plan_of` makes the plan again from that, the command and the versions replaced, or says that they don't go together. Debug builds do both for every command that executes, with the replaced versions read from the event rows, and compare.
+
+**Acceptance:** Verus proves that the plan comes back whole, for every plan that `facts_of` accepts, and ten broken variants are rejected. A random mix of commands has facts exactly when it only puts keys without leases or changes nothing. All tests pass with the comparison in them.
+
+**Review boundary:** `facts.rs` with its proof, and the call in debug builds. Nothing is written, read or held back: the record, the start and compaction's rule are the next step.
+
 <a id="task-d204"></a>
 ### task-d204: Never forget a link that a connection is entering
 

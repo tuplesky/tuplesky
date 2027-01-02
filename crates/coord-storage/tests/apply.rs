@@ -9,12 +9,16 @@ use coord_consensus::PayloadRecordV1;
 use coord_core::effect::PersistBatch;
 use coord_core::outbox::BarrierAllocator;
 use coord_state::policy::{Action, KeyInterval, PolicyRule};
-use coord_state::{Outcome, RejectionReason, Response};
+use coord_state::{ApplyPlan, Mutation, Outcome, PlanLimits, RejectionReason, Response, plan};
+use coord_storage::codecs;
+use coord_storage::facts::{Answer, Facts, facts_of, plan_of, puts_of};
 use coord_storage::policy::{bootstrap_session, rule_update};
 use coord_storage::{
     Applier, GroupLimits, Overlay, SpeculationLimits, SpeculationRefused, StoreWorker, ViewBudget,
-    WatchItem, WatchSpec, speculate,
+    WatchItem, WatchSpec, build_authorized_view, speculate,
 };
+use coord_store_api::engine::OrderedRead;
+use coord_store_api::registry::Collection;
 use coord_store_testkit::model::{CommitScript, ModelEngine};
 use coord_types::ids::*;
 use coord_types::logical_v1::*;
@@ -1014,4 +1018,228 @@ fn a_read_at_a_revision_loads_its_page_and_counts_the_rest() {
         coord_storage::build_read_view(&gated, NS, ALICE, &read(Some(at), 9, false), budget),
         Err(coord_storage::ViewBuildError::BudgetExceeded)
     );
+}
+
+/// A small random number generator: the tests below want the same commands on
+/// each run.
+struct Dice(u64);
+
+impl Dice {
+    /// A number below `n`.
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    fn key(&mut self) -> Vec<u8> {
+        format!("k{}", self.below(6)).into_bytes()
+    }
+
+    /// Few values, so that a command often has one twice.
+    fn value(&mut self) -> Vec<u8> {
+        let byte = self.below(3) as u8;
+        vec![byte; [0, 3, 300][self.below(3) as usize]]
+    }
+
+    fn lease(&mut self) -> LeaseId {
+        LeaseId([self.below(3) as u8 + 1; 16])
+    }
+
+    fn put(&mut self) -> PutOp {
+        PutOp {
+            key: self.key(),
+            value: self.value(),
+            lease: self.one_in(8).then(|| self.lease()),
+            prev_kv: self.one_in(6),
+        }
+    }
+
+    fn branch(&mut self) -> Vec<BranchOp> {
+        let ops = self.below(4);
+        (0..ops)
+            .map(|_| match self.below(8) {
+                0 => BranchOp::DeleteRange(DeleteRangeOp {
+                    range: KeyRange::exact(self.key()),
+                    prev_kv: self.one_in(2),
+                }),
+                1 => BranchOp::Range(range(b"k0", b"k9", 3, false)),
+                _ => BranchOp::Put(self.put()),
+            })
+            .collect()
+    }
+
+    /// Any operation on keys or leases. `expected` is a revision that an
+    /// update or a comparison may go by, mostly the key's own.
+    fn operation(&mut self, seq: u64, key: Vec<u8>, expected: u64) -> CanonicalOperation {
+        let ttl_seconds = if self.one_in(5) { 30 } else { 0 };
+        let binding = (ttl_seconds > 0).then(|| {
+            let mut id = [9; 16];
+            id[..8].copy_from_slice(&seq.to_be_bytes());
+            LeaseId(id)
+        });
+        let expected_mod_revision = KvRevision::new(expected).unwrap();
+        match self.below(20) {
+            0..=3 => CanonicalOperation::Put(self.put()),
+            4..=8 => CanonicalOperation::Txn(TxnOp {
+                compares: vec![Compare {
+                    key,
+                    target: CompareTarget::ModRevision,
+                    result: CompareResult::Equal,
+                    operand: CompareOperand::Counter(expected),
+                }],
+                success: self.branch(),
+                failure: self.branch(),
+            }),
+            9 | 10 => CanonicalOperation::KineCreate(KineCreateOp {
+                key,
+                value: self.value(),
+                ttl_seconds,
+                binding,
+            }),
+            11..=15 => CanonicalOperation::KineUpdate(KineUpdateOp {
+                key,
+                value: self.value(),
+                expected_mod_revision,
+                ttl_seconds,
+                binding,
+            }),
+            16 => CanonicalOperation::KineDelete(KineDeleteOp {
+                key,
+                expected_mod_revision: None,
+            }),
+            17 => CanonicalOperation::LeaseGrant {
+                lease_id: self.lease(),
+                ttl_seconds: 60,
+            },
+            18 => CanonicalOperation::LeaseRevoke {
+                lease_id: self.lease(),
+            },
+            _ => CanonicalOperation::Range(range(b"k0", b"k9", 0, false)),
+        }
+    }
+}
+
+/// What `request` would do if it executed next, and the event rows then.
+fn planned(
+    applier: &Applier<StoreWorker<ModelEngine>>,
+    request: &LogicalRequest,
+) -> Option<ApplyPlan> {
+    let gated = applier.store().reader().snapshot().unwrap();
+    let view = build_authorized_view(&gated, NS, &SESSION, request, ViewBudget::SCHEMA).unwrap();
+    plan(request, &view, &PlanLimits::default()).ok()
+}
+
+/// The plan that a journal's record of `facts` gives back for `request`.
+fn given_back(
+    plan: &ApplyPlan,
+    facts: &Facts<&Response>,
+    request: &LogicalRequest,
+) -> Option<ApplyPlan> {
+    let facts = postcard::from_bytes(&postcard::to_allocvec(facts).unwrap()).unwrap();
+    let replaced = |key: &[u8], at: KvRevision| {
+        let replaced = plan.events.iter().filter(|event| event.key == key);
+        let mut replaced = replaced.filter_map(|event| event.prev.clone());
+        Ok::<_, ()>(replaced.find(|entry| entry.mod_revision == at))
+    };
+    let puts = puts_of(&request.operation);
+    plan_of(
+        facts,
+        plan.base,
+        plan.position,
+        plan.revision,
+        &puts,
+        replaced,
+    )
+    .unwrap()
+}
+
+/// Every command that only puts keys, without a lease before or after, and
+/// every one that changes nothing comes back whole from its facts (TIP-0003,
+/// phase F7). The others have none. Here the applier checks the same of each
+/// command it executes, as in every test, with what the event rows say.
+#[test]
+fn random_commands_come_back_from_their_facts() {
+    let (mut wrote, mut answered, mut nothing, mut rows) = (0, 0, 0, 0);
+    for seed in 1..=4u64 {
+        let mut dice = Dice(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed) | 1);
+        let mut applier = applier(ModelEngine::new());
+        for seq in 1..=300u64 {
+            let key = dice.key();
+            let gated = applier.store().reader().snapshot().unwrap();
+            let current = codecs::current_key(&NS, &key);
+            let current = gated.view().get(Collection::KvCurrentV1.id(), &current);
+            let own = current.unwrap().map_or(1, |row| {
+                let entry = codecs::decode_current(&row).unwrap();
+                entry.mod_revision.get()
+            });
+            drop(gated);
+            let expected = if dice.one_in(4) { own + 1 } else { own };
+            let request = req(dice.operation(seq, key, expected));
+            // Some transactions write a key twice, which none may.
+            if CommandId::derive(&retry_key(seq), &request).is_err() {
+                continue;
+            }
+            if let Some(plan) = planned(&applier, &request) {
+                let puts_only = plan
+                    .mutations
+                    .iter()
+                    .all(|m| matches!(m, Mutation::Write { entry, .. } if entry.lease.is_none()));
+                let facts = facts_of(&plan, &puts_of(&request.operation));
+                assert_eq!(facts.is_some(), puts_only, "{request:?}: {plan:?}");
+                match &facts {
+                    None => rows += 1,
+                    Some(facts) => {
+                        assert_eq!(given_back(&plan, facts, &request).as_ref(), Some(&plan));
+                        match facts.answer {
+                            Answer::Updated => answered += 1,
+                            Answer::Given(_) if facts.writes.is_empty() => nothing += 1,
+                            Answer::Given(_) => wrote += 1,
+                        }
+                    }
+                }
+            }
+            let (command, record) = payload(seq, &request);
+            applier.apply_staged(command, &record).unwrap();
+        }
+    }
+    let seen = [wrote, answered, nothing, rows];
+    assert!(seen.iter().all(|n| *n > 60), "{seen:?}");
+}
+
+/// The facts of an update say nothing of its key, its value or the value
+/// that it replaced. With another command, or without the version that it
+/// replaced, they give nothing back.
+#[test]
+fn facts_are_small_and_go_with_one_command() {
+    let mut applier = applier(ModelEngine::new());
+    let (command, record) = payload(1, &put(b"key", &[1; 4096]));
+    let created = applier.apply_staged(command, &record).unwrap();
+    let update = req(CanonicalOperation::KineUpdate(KineUpdateOp {
+        key: b"key".to_vec(),
+        value: vec![2; 4096],
+        expected_mod_revision: created.revision.unwrap(),
+        ttl_seconds: 0,
+        binding: None,
+    }));
+    let plan = planned(&applier, &update).unwrap();
+    let puts = puts_of(&update.operation);
+    let facts = facts_of(&plan, &puts).unwrap();
+    assert_eq!(facts.answer, Answer::Updated);
+    assert!(postcard::to_allocvec(&facts).unwrap().len() <= 16);
+    assert_eq!(given_back(&plan, &facts, &update), Some(plan.clone()));
+
+    let read = req(CanonicalOperation::Range(range(b"k", b"l", 0, false)));
+    assert_eq!(given_back(&plan, &facts, &read), None);
+    let mut without = plan.clone();
+    without.events[0].prev = None;
+    assert_eq!(given_back(&without, &facts, &update), None);
+    // And no facts are taken with another command's puts.
+    let other = put(b"key", &[3; 4096]);
+    assert_eq!(facts_of(&plan, &puts_of(&other.operation)), None);
 }
