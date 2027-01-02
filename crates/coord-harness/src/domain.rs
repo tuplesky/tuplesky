@@ -410,6 +410,30 @@ pub struct JournalPlan {
     /// longest a record is held for a larger commit (task-d86). Zero
     /// holds nothing.
     pub projection_commit_ms: Option<u64>,
+    /// `execution_records`, where not the daemon's default: what the journal
+    /// has of an execution (TIP-0003, phase F7).
+    pub execution_records: Option<ExecutionRecords>,
+}
+
+/// What a voter's journal has of an execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionRecords {
+    /// The rows that it wrote.
+    Rows,
+    /// What it decided.
+    Facts,
+}
+
+impl std::str::FromStr for ExecutionRecords {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "rows" => Ok(ExecutionRecords::Rows),
+            "facts" => Ok(ExecutionRecords::Facts),
+            other => Err(format!("`{other}` is not rows or facts")),
+        }
+    }
 }
 
 /// A journal profile `coordd` serves.
@@ -476,6 +500,13 @@ impl JournalPlan {
         }
         if let Some(n) = self.projection_commit_ms {
             out.push_str(&format!("projection_commit_ms = {n}\n"));
+        }
+        if let Some(records) = self.execution_records {
+            let name = match records {
+                ExecutionRecords::Rows => "rows",
+                ExecutionRecords::Facts => "facts",
+            };
+            out.push_str(&format!("execution_records = \"{name}\"\n"));
         }
         out
     }

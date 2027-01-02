@@ -80,27 +80,36 @@ pub struct Frontier {
     /// the map and makes its next version beside the current one, which
     /// readers go on taking: `recovery` is locked only to put it in place.
     changing: std::sync::Mutex<()>,
-    /// The records of facts that compaction waits for an image of (TIP-0003,
-    /// phase F7).
-    facts: std::sync::Mutex<Hold>,
+    /// The records of facts that no published image has yet.
+    facts: std::sync::Mutex<FactsPastImage>,
+}
+
+/// What the gate knows of the records of facts in the journal that the
+/// published image doesn't have (TIP-0003, phase F7).
+#[derive(Debug, Default)]
+struct FactsPastImage {
+    /// Of those that wrote a key, for compaction.
+    hold: Hold,
+    /// The last of them all.
+    last: Option<LocalJournalSeq>,
 }
 
 impl Frontier {
-    /// Hold compaction for those of `records` that have facts and wrote a key,
-    /// until an image has them.
+    /// Know those of `records` that have facts, until an image has them, and
+    /// hold compaction for those that wrote a key.
     pub(crate) fn note_facts<'a>(&self, records: impl IntoIterator<Item = &'a JournalRecordV1>) {
-        let wrote = |record: &JournalRecordV1| match record.body() {
-            RecordBody::ApplicationFacts {
-                revision: Some(revision),
-                ..
-            } if *revision > KvRevision::ZERO => Some((record.seq(), *revision)),
+        let facts = |record: &JournalRecordV1| match record.body() {
+            RecordBody::ApplicationFacts { revision, .. } => Some((record.seq(), *revision)),
             _ => None,
         };
-        let mut wrote = records.into_iter().filter_map(wrote).peekable();
-        if wrote.peek().is_some() {
+        let mut noted = records.into_iter().filter_map(facts).peekable();
+        if noted.peek().is_some() {
             let mut facts = self.facts();
-            for (seq, revision) in wrote {
-                facts.note(seq, revision);
+            for (seq, revision) in noted {
+                facts.last = facts.last.max(Some(seq));
+                if let Some(revision) = revision.filter(|wrote| *wrote > KvRevision::ZERO) {
+                    facts.hold.note(seq, revision);
+                }
             }
         }
     }
@@ -108,10 +117,12 @@ impl Frontier {
     /// The pointer to an image of everything through `represented` is durable:
     /// a start reads what follows it, and no record before.
     pub(crate) fn image_published(&self, represented: LocalJournalSeq) {
-        self.facts().published(represented);
+        let mut facts = self.facts();
+        facts.hold.published(represented);
+        facts.last = facts.last.filter(|last| *last > represented);
     }
 
-    fn facts(&self) -> std::sync::MutexGuard<'_, Hold> {
+    fn facts(&self) -> std::sync::MutexGuard<'_, FactsPastImage> {
         let held = self.facts.lock();
         held.unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -470,7 +481,14 @@ impl<R: SnapshotSource> GatedReader<R> {
         if cfg!(feature = "negative-control-compact-past-facts") {
             return None;
         }
-        self.frontier.facts().held()
+        self.frontier.facts().hold.held()
+    }
+
+    /// Whether a start would read records of facts from the journal: the
+    /// projection has some that the published image doesn't. Compaction isn't
+    /// held for all of them, since some wrote nothing.
+    pub fn facts_past_image(&self) -> bool {
+        self.frontier.facts().last.is_some()
     }
 
     /// Pin a snapshot and verify its stamp against the completed frontier,

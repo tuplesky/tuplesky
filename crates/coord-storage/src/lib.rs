@@ -114,6 +114,7 @@
         feature = "negative-control-compact-past-facts",
         feature = "negative-control-release-facts-at-the-image",
         feature = "negative-control-take-unchecked-rows",
+        feature = "negative-control-journal-unchecked-facts",
         feature = "negative-control-take-a-command-by-its-place",
     )
 ))]
@@ -146,7 +147,7 @@ pub mod views;
 pub mod watch;
 pub mod worker;
 
-pub use apply::{AppliedOutcomeParts, Applier, ApplyError, ReadView};
+pub use apply::{AppliedOutcomeParts, Applier, ApplyError, FactsJournaled, ReadView};
 pub use authorizations::AuthorizationCacheStats;
 pub use compaction::{GcBudget, GcPlan, HoldGuard, RetentionHolds, plan_gc};
 pub use cut::{CutOverlay, RecoveryCut};

@@ -1001,7 +1001,7 @@ fn decode_pem(pem: &str) -> Vec<u8> {
 /// are refused before anything is written.
 #[test]
 fn the_journal_profile_is_written_into_every_voter_and_recorded() {
-    use coord_harness::domain::{JournalPlan, JournalProfile};
+    use coord_harness::domain::{ExecutionRecords, JournalPlan, JournalProfile};
     let journal_section = |config: &std::path::Path| {
         let text = std::fs::read_to_string(config).expect("config");
         let start = text.find("[journal]\n").expect("a journal section");
@@ -1047,6 +1047,7 @@ fn the_journal_profile_is_written_into_every_voter_and_recorded() {
             projection_durable_ms: Some(50),
             projection_commit_records: Some(16),
             projection_commit_ms: None,
+            execution_records: Some(ExecutionRecords::Facts),
         },
         ..Plan::loopback(dir.path().to_path_buf(), 3, 0)
     })
@@ -1063,7 +1064,7 @@ fn the_journal_profile_is_written_into_every_voter_and_recorded() {
             journal_section(&node.config),
             "[journal]\nroot = \"journal\"\nshards = 1\nprofile = \"journaled-replay-v1\"\n\
              projection_durable_commits = 32\nprojection_durable_ms = 50\n\
-             projection_commit_records = 16\n"
+             projection_commit_records = 16\nexecution_records = \"facts\"\n"
         );
     }
 

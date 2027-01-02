@@ -563,6 +563,11 @@ pub struct JournalConfig {
     /// next command's acceptance waits for its sync.
     #[serde(default = "append_hold_ms")]
     pub append_hold_ms: u64,
+    /// What the journal's record of an execution has: the rows that it wrote,
+    /// or what it decided (TIP-0003, phase F7). An older release than the one
+    /// that reads the second can't open a journal that has any.
+    #[serde(default)]
+    pub execution_records: ExecutionRecords,
     /// Bytes of zeroes the journal keeps written past the end of its data,
     /// inside what it preallocated: an append that lands on them changes
     /// no block's state, so its sync waits for no commit of the file
@@ -570,6 +575,20 @@ pub struct JournalConfig {
     /// never overwrites in place, where they only cost their writes.
     #[serde(default = "zero_ahead_bytes")]
     pub zero_ahead_bytes: u32,
+}
+
+/// What a journal has of an execution ([`JournalConfig::execution_records`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecutionRecords {
+    /// Every row that it wrote.
+    #[default]
+    Rows,
+    /// What it decided, where the rest is in its command: fewer bytes for a
+    /// write, without a copy of its value. A start makes the rows again, and
+    /// compaction waits for a local image of them, so this needs images
+    /// ([`Limits::checkpoint_after_records`]).
+    Facts,
 }
 
 impl JournalConfig {
@@ -996,6 +1015,9 @@ pub enum ConfigError {
     ZeroRttEnabled,
     /// The production graph would include test keys or bypasses.
     TestBypassEnabled,
+    /// Executions are journaled by their facts in a node that takes no local
+    /// images, which compaction would wait for.
+    FactsWithoutImages,
     /// A field that must be an identity is not 32 lowercase hex
     /// characters.
     NotAnIdentity(&'static str),
@@ -1173,6 +1195,11 @@ impl Config {
         }
         if self.allow_test_bypasses {
             return Err(ConfigError::TestBypassEnabled);
+        }
+        if self.journal.execution_records == ExecutionRecords::Facts
+            && self.checkpoint_cadence().0 == 0
+        {
+            return Err(ConfigError::FactsWithoutImages);
         }
         if let Some(sts) = &self.sts
             && identity_bytes(&sts.trust_rule).is_none()
@@ -1609,6 +1636,24 @@ allow_insecure_loopback = {allow}
         off.renewal = None;
         off.floor.images = "checkpoints".to_owned();
         assert_eq!(off.validate_as(Build::Test), Ok(()));
+    }
+
+    /// Facts in the journal need local images, which compaction waits for
+    /// (TIP-0003, phase F7). Rows are what a voter writes until it is told.
+    #[test]
+    fn facts_in_the_journal_need_images() {
+        use super::ExecutionRecords;
+        let mut config = with_renewal(true);
+        assert_eq!(config.journal.execution_records, ExecutionRecords::Rows);
+        config.journal.execution_records = ExecutionRecords::Facts;
+        assert_eq!(config.validate_as(Build::Test), Ok(()));
+        config.limits.checkpoint_after_records = Some(0);
+        assert_eq!(
+            config.validate_as(Build::Test),
+            Err(ConfigError::FactsWithoutImages)
+        );
+        config.journal.execution_records = ExecutionRecords::Rows;
+        assert_eq!(config.validate_as(Build::Test), Ok(()));
     }
 
     /// What a configuration leaves unset follows the journal profile

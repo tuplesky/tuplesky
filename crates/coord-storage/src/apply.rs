@@ -23,7 +23,7 @@ use coord_state::{
     rejection_plan, rejection_plan_at,
 };
 use coord_store_api::engine::EngineError;
-use coord_types::ids::{KvRevision, NamespaceId};
+use coord_types::ids::{ExecutionPosition, KvRevision, NamespaceId};
 use coord_types::logical_v1::{CanonicalOperation, LogicalRequest};
 use coord_types::{CommandId, RetryKey};
 
@@ -37,7 +37,8 @@ use coord_store_api::engine::{CollectionId, OrderedRead, RowPage, ScanRequest, S
 use self::flights::{Batches, Flights, lost};
 use crate::authorizations::{AuthorizationCache, AuthorizationCacheStats};
 use crate::cut::{CutOverlay, LayeredOverlay, RecoveryCut};
-use crate::facts::{Put, puts_of};
+use crate::facts::puts_of;
+use crate::facts::record::{self, Source};
 use crate::lowering::ExecutionFrontier;
 use crate::materialize::{
     ApplyOutcome, Pending, Submitted, land_prepared_sharing, prepare, submit_with_facts,
@@ -230,6 +231,24 @@ pub struct Applier<P: Persistence> {
     /// Whether the journal gets what a command decided in place of its rows
     /// ([`Applier::journal_facts`]).
     journal_facts: bool,
+    facts: FactsJournaled,
+}
+
+/// One command in so many that is journaled by its facts has its rows worked
+/// out again on the spot, as a start would. In a debug build each has, whatever
+/// the journal gets.
+const FACTS_CHECKED: u64 = if cfg!(debug_assertions) { 1 } else { 64 };
+
+/// The commands that an applier journaled by their facts
+/// ([`Applier::journal_facts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FactsJournaled {
+    /// Records with facts in place of rows.
+    pub records: u64,
+    /// Commands whose rows were worked out again and compared.
+    pub checked: u64,
+    /// The first that came out otherwise. Records have rows from there on.
+    pub mismatch_at: Option<ExecutionPosition>,
 }
 
 /// What a group handed off to a pipelined store's materializer (task-d52)
@@ -421,6 +440,7 @@ impl<P: Persistence> Applier<P> {
             lost: false,
             release_at_execution: false,
             journal_facts: false,
+            facts: FactsJournaled::default(),
         })
     }
 
@@ -1082,7 +1102,7 @@ impl<P: Persistence> Applier<P> {
     }
 
     /// Make `plan` durable as its own batch, or, within a group, submit it
-    /// and add it to the group. `puts` are its command's. `refused` is the
+    /// and add it to the group. `source` is its command's. `refused` is the
     /// command a refusal records as executed
     /// ([`crate::materialize::apply_refused_plan`]).
     ///
@@ -1096,7 +1116,7 @@ impl<P: Persistence> Applier<P> {
         barrier: BarrierId,
         namespace: NamespaceId,
         plan: &coord_state::ApplyPlan,
-        puts: &[Put<'_>],
+        source: &Source<'_>,
         binding: Option<&RetryBinding>,
         refused: Option<&CommandId>,
     ) -> Result<Landed, ApplyError> {
@@ -1112,25 +1132,43 @@ impl<P: Persistence> Applier<P> {
         if crate::journaled::record_refusal(&batch).is_some() {
             return Ok(Landed::TooLarge);
         }
-        let facts = match refused.or(binding.map(|b| &b.command_id)) {
-            Some(command) if self.journal_facts => {
-                crate::facts::record::of(*command, plan, puts, binding, &batch.updates)
+        let mut facts = match refused.or(binding.map(|b| &b.command_id)) {
+            Some(command) if self.facts_are_made() => {
+                record::of(*command, plan, &source.puts, binding, &batch.updates)
             }
             _ => None,
         };
+        // Of a command that wrote, the versions it replaced are needed too.
+        let known = plan.events.is_empty() || source.replaced.is_some();
+        if let Some(made) = &facts
+            && known
+            && self.facts_are_checked()
+        {
+            self.facts.checked += u64::from(self.journal_facts);
+            let (digest, rows) = (pending.result_digest, &batch.updates);
+            if !made.give_back(plan, digest, namespace, source, binding, rows) {
+                assert!(self.journal_facts, "the facts of {plan:?}");
+                // A start would stop here. What is wrong may be so for other
+                // commands as well, so none gets facts from here on.
+                self.facts.mismatch_at = Some(plan.position);
+                self.journal_facts = false;
+            }
+        }
+        if !self.journal_facts {
+            facts = None;
+        }
+        let by_facts = u64::from(facts.is_some());
         // Before the plan lands, so that whatever its outcome no context
         // read before a write of its rows is used after it.
         self.authorizations.get_mut().landing(&plan.mutations);
         if self.group.is_none() {
             let others = self.sharing.then_some(&mut self.foreign);
-            return Ok(Landed::Outcome(land_prepared_sharing(
-                &mut self.store,
-                batch,
-                kind,
-                facts,
-                &pending,
-                others,
-            )?));
+            let store = &mut self.store;
+            let outcome = land_prepared_sharing(store, batch, kind, facts, &pending, others)?;
+            if matches!(outcome, ApplyOutcome::Applied(_)) {
+                self.facts.records += by_facts;
+            }
+            return Ok(Landed::Outcome(outcome));
         }
         // A group's batches stay queued until it is lowered, so the queue
         // can fill -- in bytes as well as in batches -- before the group's
@@ -1151,6 +1189,7 @@ impl<P: Persistence> Applier<P> {
                     Arc::make_mut(&mut group.own).extend_owned(updates);
                     group.batches.submit(barrier);
                     group.last = Some(pending);
+                    self.facts.records += by_facts;
                     ApplyOutcome::Applied(Vec::new())
                 }
                 Submitted::Replan => ApplyOutcome::Replan,
@@ -1173,11 +1212,11 @@ impl<P: Persistence> Applier<P> {
         barrier: BarrierId,
         namespace: NamespaceId,
         planned: coord_state::ApplyPlan,
-        puts: &[Put<'_>],
+        source: &Source<'_>,
         binding: Option<&RetryBinding>,
     ) -> Result<(coord_state::ApplyPlan, ApplyOutcome), ApplyError> {
         if let Landed::Outcome(outcome) =
-            self.land(barrier, namespace, &planned, puts, binding, None)?
+            self.land(barrier, namespace, &planned, source, binding, None)?
         {
             return Ok((planned, outcome));
         }
@@ -1191,7 +1230,14 @@ impl<P: Persistence> Applier<P> {
             .map_err(ApplyError::Plan)?;
         // The barrier was never submitted, so the refusal may take it.
         let outcome = self
-            .land(barrier, namespace, &refusal, &[], binding, None)?
+            .land(
+                barrier,
+                namespace,
+                &refusal,
+                &Source::default(),
+                binding,
+                None,
+            )?
             .refusal_fits()?;
         Ok((refusal, outcome))
     }
@@ -1255,10 +1301,31 @@ impl<P: Persistence> Applier<P> {
     }
 
     /// Journal what each command decided in place of the rows it wrote, where
-    /// it can be (TIP-0003, phase F7). Off until told, and nothing but tests
-    /// tells it: this release reads such a record, and the next one writes it.
+    /// it can be (TIP-0003, phase F7). Off until told. One command in 64 has
+    /// its rows worked out again on the spot, and the first that come out
+    /// otherwise turn this off again.
+    ///
+    /// Compaction waits for an image of such records, so this is for a store
+    /// that takes images.
     pub const fn journal_facts(&mut self, on: bool) {
         self.journal_facts = on;
+    }
+
+    /// Whether a command's facts are made: to journal them, and in a debug build
+    /// to compare what they give back in any case.
+    const fn facts_are_made(&self) -> bool {
+        self.journal_facts || cfg!(debug_assertions)
+    }
+
+    /// Whether the next command that has facts is one of those that are worked
+    /// out again. The first is, so that a mistake shows at once.
+    const fn facts_are_checked(&self) -> bool {
+        self.facts.records.is_multiple_of(FACTS_CHECKED)
+    }
+
+    /// What was journaled by facts since this applier was made.
+    pub const fn facts_journaled(&self) -> FactsJournaled {
+        self.facts
     }
 
     /// The watch hub fed by this applier.
@@ -1510,8 +1577,13 @@ impl<P: Persistence> Applier<P> {
             // command changed -- a session row and a consumed receipt,
             // an authority epoch, a deleted key -- so the outcome is
             // recoverable exactly when the change is.
-            let (planned, landed) =
-                self.land_or_refuse(barrier, namespace, planned, &[], Some(binding))?;
+            let (planned, landed) = self.land_or_refuse(
+                barrier,
+                namespace,
+                planned,
+                &Source::default(),
+                Some(binding),
+            )?;
             match landed {
                 ApplyOutcome::Applied(_) => {
                     let response = postcard::to_allocvec(&planned.response)
@@ -1552,7 +1624,14 @@ impl<P: Persistence> Applier<P> {
             drop(gated);
             let barrier = self.alloc.allocate();
             match self
-                .land(barrier, UNUSED, &planned, &[], None, Some(&command))?
+                .land(
+                    barrier,
+                    UNUSED,
+                    &planned,
+                    &Source::default(),
+                    None,
+                    Some(&command),
+                )?
                 .refusal_fits()?
             {
                 ApplyOutcome::Applied(_) => {
@@ -1597,7 +1676,14 @@ impl<P: Persistence> Applier<P> {
             drop(gated);
             let barrier = self.alloc.allocate();
             match self
-                .land(barrier, namespace, &planned, &[], None, Some(&command))?
+                .land(
+                    barrier,
+                    namespace,
+                    &planned,
+                    &Source::default(),
+                    None,
+                    Some(&command),
+                )?
                 .refusal_fits()?
             {
                 ApplyOutcome::Applied(_) => {
@@ -1756,7 +1842,7 @@ impl<P: Persistence> Applier<P> {
                             barrier,
                             namespace,
                             &planned,
-                            &[],
+                            &Source::default(),
                             None,
                             Some(&binding.command_id),
                         )?
@@ -1822,17 +1908,18 @@ impl<P: Persistence> Applier<P> {
                 // An engine failure is this node's, not the request's.
                 Err(e) => return Err(ApplyError::View(e)),
             };
-            #[cfg(debug_assertions)]
-            crate::facts::checked::command(gated.view(), namespace, &request.operation, &planned);
+            let mut source = Source::default();
+            if self.facts_are_made() {
+                source.puts = puts_of(&request.operation);
+                if self.facts_are_checked() && record::taken(&planned, &source.puts).is_some() {
+                    let replaced = record::replaced(gated.view(), namespace, &planned)?;
+                    source.replaced = Some(replaced);
+                }
+            }
             drop(gated);
             let barrier = self.alloc.allocate();
-            let puts = if self.journal_facts {
-                puts_of(&request.operation)
-            } else {
-                Vec::new()
-            };
             let (planned, landed) =
-                self.land_or_refuse(barrier, namespace, planned, &puts, Some(binding))?;
+                self.land_or_refuse(barrier, namespace, planned, &source, Some(binding))?;
             match landed {
                 ApplyOutcome::Applied(_) => {
                     if let Some(revision) = planned.revision {

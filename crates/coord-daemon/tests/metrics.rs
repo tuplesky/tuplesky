@@ -526,6 +526,12 @@ fn a_rendered_snapshot_carries_no_secret_or_key_shaped_text() {
                 done: 4000,
                 held: Some(4050),
             },
+            facts: coord_daemon::metrics::Facts {
+                records: 6000,
+                checked: 94,
+                mismatch_at: Some(5900),
+                image_due: true,
+            },
             flushes: Flushes {
                 flushes: 900,
                 api_events: 4000,

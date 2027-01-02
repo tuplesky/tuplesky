@@ -20,7 +20,12 @@ at the end with its high-water mark.
 
 A side's NAME can carry settings after `@`, KEY=VALUE separated by `,`: an
 upper-case key is an environment variable of its servers, and any other a
-line for a voter's coordd.toml as section.key (runtime.worker_threads=0).
+line for a voter's coordd.toml as section.key (runtime.worker_threads=0,
+journal.execution_records=facts).
+
+With --starts N, voters 1 to N are killed (SIGKILL) one after another once the
+load is done, and started again. The reading has how long each start took, and
+the records it read from its local image on.
 
 What limits the servers is the caller's choice. --state on tmpfs with little
 CPU leaves the CPU; --state on a disk, or --disks with one that
@@ -117,11 +122,27 @@ def stop(processes, pids):
         p.wait()
 
 
-def alive(pid):
+def running(stat):
+    """Whether the process or thread of this stat file runs. One that is gone does
+    not, and neither does a zombie."""
     try:
-        return pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        return stat.read_text().rsplit(")", 1)[1].split()[0] not in "ZX"
     except OSError:
         return False
+
+
+def alive(pid):
+    return running(pathlib.Path(f"/proc/{pid}/stat"))
+
+
+def threads(pid):
+    """How many threads `pid` has left. A killed process is a zombie once its first
+    thread has ended, and its files stay locked until the others have too."""
+    try:
+        tasks = list(pathlib.Path(f"/proc/{pid}/task").iterdir())
+    except OSError:
+        return 0
+    return sum(running(task / "stat") for task in tasks)
 
 
 class NoReading(Exception):
@@ -156,6 +177,21 @@ class Link:
             subprocess.run(["sudo", "nft", "delete", "table", "inet", "lab"], capture_output=True)
 
 
+def toml(value):
+    """A setting's value as TOML has it: a word is a string."""
+    return value if re.fullmatch(r"-?[\d.]+|true|false|[\"'\[].*", value) else json.dumps(value)
+
+
+def start_report(said):
+    """What a voter's startup report says of its start: `records` from its local
+    image on, `facts` of them that had no rows, and the parts' times."""
+    line = lambda name: dict(re.findall(r"(\w+)=(\S+)", re.search(rf"^{name} .*$", said, re.M)[0]))
+    storage, replayed, boot = line("storage"), line("replayed"), line("boot")
+    parts = ("replay_ms", "recovery_replay_ms", "key_index_ms", "attach_ms", "total_ms")
+    return {"records": int(replayed["through"]) - int(storage["baseline"]), "facts": int(replayed.get("facts", 0)),
+            **{k: float(boot[k]) for k in parts}}
+
+
 class TupleSky:
     # Each server has one socket a plane, which it sends from too.
     link_rules = ("udp sport @servers udp dport @servers",)
@@ -165,7 +201,7 @@ class TupleSky:
         self.bins, self.settings = bins, settings
 
     def up(self, a, state):
-        self.state, self.harness = state, None
+        self.state, self.harness, self.again = state, None, []
         env = dict(os.environ, **{k: v for k, v in self.settings.items() if k.isupper()})
         env.setdefault("COORD_HARNESS_MAX_ADMITTED_PER_SECOND", "1000000")
         subprocess.run([self.bins / "coord-harness", "provision", "--dir", state, "--voters", str(a.voters),
@@ -175,7 +211,7 @@ class TupleSky:
         for key, value in self.settings.items():
             if not key.isupper():
                 section, name = key.split(".", 1)
-                extra.setdefault(section, []).append(f"{name} = {value}")
+                extra.setdefault(section, []).append(f"{name} = {toml(value)}")
         extra.setdefault("metrics", []).append("interval_seconds = 1")
         if a.workers:
             extra.setdefault("runtime", []).append(f"worker_threads = {a.workers}")
@@ -234,8 +270,26 @@ class TupleSky:
         done = report["achieved"]
         return done["completed"], done["wall_ns"], done["refused"] + done["unknown"] + done["abandoned"]
 
+    def start_again(self, a, pid, out):
+        """Kill the voter `pid` and start it as it was started."""
+        proc = pathlib.Path(f"/proc/{pid}")
+        split = lambda name: [os.fsdecode(x) for x in (proc / name).read_bytes().split(b"\0") if x]
+        argv, env = split("cmdline"), dict(x.split("=", 1) for x in split("environ"))
+        os.kill(pid, signal.SIGKILL)
+        while alive(pid) or threads(pid):
+            time.sleep(0.01)
+        began = time.monotonic()
+        with open(out, "w") as said:
+            self.again.append(subprocess.Popen(pinned(a.server_cpus, argv), env=env, stdout=said,
+                                               stderr=subprocess.STDOUT))
+        while "coordd phase=live" not in out.read_text():
+            if self.again[-1].poll() is not None or time.monotonic() > began + 120:
+                raise NoReading(f"a killed voter didn't come back: {out.read_text()[-2000:]}")
+            time.sleep(0.01)
+        return {"live_ms": round((time.monotonic() - began) * 1000), **start_report(out.read_text())}
+
     def down(self):
-        stop([self.harness] if self.harness else [], self.pids())
+        stop([*([self.harness] if self.harness else []), *self.again], [*self.pids(), *(p.pid for p in self.again)])
 
 
 class Etcd:
@@ -348,6 +402,9 @@ def one(a, round_, name, side, run_dir, state):
         for i in range(1, a.voters + 1) if a.disks else ():
             if not any((a.disks / str(i) / "store").iterdir()):
                 raise NoReading(f"server {i} kept nothing on its disk")
+        starts = []
+        for i, pid in enumerate(pids[: a.starts] if isinstance(side, TupleSky) else [], 1):
+            starts.append(side.start_again(a, pid, run_dir / f"start-{i}.log"))
     finally:
         # The last metrics line is printed after the load.
         time.sleep(1.2 if isinstance(side, TupleSky) else 0)
@@ -376,6 +433,7 @@ def one(a, round_, name, side, run_dir, state):
         "idle_rss_mib": round(statistics.mean(m["rss"] for m in idle), 1),
         "latency_ms": {kind: {q: path["service"][f"{q}_ns"] / 1e6 for q in ("p50", "p99", "p999")}
                        for kind, path in report["paths"].items()},
+        "starts": starts,
     }
     (run_dir / "reading.json").write_text(json.dumps(reading, indent=2))
     if not a.keep:
@@ -394,6 +452,24 @@ def paired(readings, name, reference, value):
     if name == reference:
         return ""
     return f"{statistics.mean(ratios):.2f}x ({min(ratios):.2f}–{max(ratios):.2f})" if ratios else NONE
+
+
+def starts_table(readings, order):
+    """How long a killed voter took to start, and the time a record it read."""
+    lines = ["| side | starts | records, median | of facts | start ms, median (range) | reading them, µs a record |",
+             "|" + " --- |" * 6]
+    for name in order:
+        starts = [s for r in readings if r["side"] == name for s in r.get("starts", ())]
+        if not starts:
+            continue
+        of = lambda k: [s[k] for s in starts]
+        records = sum(of("records"))
+        read = sum(of("recovery_replay_ms")) + sum(of("replay_ms"))
+        total = of("total_ms")
+        lines.append(f"| {name} | {len(starts)} | {statistics.median(of('records')):,.0f} | "
+                     f"{sum(of('facts')) / records if records else 0:.0%} | {statistics.median(total):,.0f} "
+                     f"({min(total):,.0f}–{max(total):,.0f}) | {read * 1000 / records if records else 0:.1f} |")
+    return "\n".join(lines)
 
 
 def table(readings, order, reference):
@@ -447,6 +523,7 @@ def main():
     p.add_argument("--client-cpus", default="")
     p.add_argument("--perf", default="", help="record the servers for 6 s with this call graph (fp, dwarf)")
     p.add_argument("--perf-hz", default="499")
+    p.add_argument("--starts", type=int, default=0, help="voters to kill and start again once the load is done")
     p.add_argument("--keep", action="store_true", help="keep the last run's state directory")
     a = p.parse_args()
     a.out = a.out.resolve()
@@ -476,7 +553,8 @@ def main():
             readings.append(r)
             log(f"round {round_ + 1} {name}: {r['ops_per_s']:,.0f} ops/s, server {r['server_us_per_op']:.0f} µs/op, "
                 f"client {r['client_us_per_op']:.0f}, rss {r['memory_mib']['rss']:.0f}, failed {r['not_completed']}")
-    text = "\n".join([table(readings, names, reference), *(f"\nNo reading: {b}" for b in broken)])
+    starts = ["", starts_table(readings, names)] if a.starts else []
+    text = "\n".join([table(readings, names, reference), *starts, *(f"\nNo reading: {b}" for b in broken)])
     (a.out / "readings.json").write_text(json.dumps({"args": {k: str(v) for k, v in vars(a).items()}, "readings": readings,
                                                      "broken": broken}, indent=2))
     (a.out / "table.md").write_text(text + "\n")

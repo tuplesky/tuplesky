@@ -21,10 +21,10 @@ use coord_consensus::frames::wire::LogEntry;
 use coord_journal_api::record::RecordDraft;
 use coord_journal_api::stream::ShardId;
 use coord_journal_api::{JournalRecordV1, RecordBody};
-use coord_storage::ViewBudget;
 use coord_storage::compaction::GcTurn;
 use coord_storage::journaled::{DurableCadence, JournaledError, JournaledStore};
 use coord_storage::protocol::read_protocol;
+use coord_storage::{ViewBudget, codecs};
 use coord_store_api::engine::{ErrorClass, OrderedRead};
 use coord_store_api::registry::Collection;
 use coord_store_testkit::journal::ModelJournal;
@@ -34,7 +34,7 @@ use coord_types::identity::Digest32;
 use coord_types::ids::*;
 use coord_types::logical_v1::*;
 
-use commands::{Command, Commands, DOMAIN, rev};
+use commands::{Command, Commands, DOMAIN, NS, rev};
 use state::{State, assert_same};
 use voter::{Voter, open};
 
@@ -45,9 +45,20 @@ struct Seen {
     images: usize,
     starts: usize,
     unmaterialized: usize,
+    /// Versions that a start read from the event log.
+    versions_read: u64,
     /// Turns at which the facts held compaction below the floor.
     held: usize,
     collected: u64,
+}
+
+impl Seen {
+    /// Both voters started, and this is the one that has facts.
+    fn start(&mut self, voter: &Voter) {
+        self.starts += 1;
+        let replayed = voter.store().replayed(DOMAIN).unwrap();
+        self.versions_read += replayed.versions_read;
+    }
 }
 
 /// Run both voters through what `seed` picks.
@@ -78,7 +89,7 @@ fn run(seed: u64, cadence: Option<DurableCadence>, seen: &mut Seen) {
         if crash {
             seen.unmaterialized += group.len();
             voters.iter_mut().for_each(|v| v.restart().unwrap());
-            seen.starts += 1;
+            seen.start(&voters[1]);
         }
         let publish = commands.below(8) == 0;
         for voter in &mut voters {
@@ -104,7 +115,7 @@ fn run(seed: u64, cadence: Option<DurableCadence>, seen: &mut Seen) {
                 assert_same(&State::of(voter.store()), &before[0], &context);
                 assert!(voter.reads() == reads, "{context}: a read");
             }
-            seen.starts += 1;
+            seen.start(&voters[1]);
         }
     }
     for voter in &mut voters {
@@ -135,6 +146,7 @@ fn run_all(cadence: Option<DurableCadence>) {
     assert!(seen.images > 100, "{seen:?}");
     assert!(seen.starts > 300, "{seen:?}");
     assert!(seen.unmaterialized > 400, "{seen:?}");
+    assert!(seen.versions_read > 100, "{seen:?}");
     assert!(seen.held > 200, "{seen:?}");
     assert!(seen.collected > 100, "{seen:?}");
 }
@@ -149,6 +161,32 @@ fn a_start_works_out_what_a_voter_had() {
 #[test]
 fn a_start_works_out_what_a_voter_had_under_the_replay_profile() {
     run_all(Some(cadence(7)));
+}
+
+/// A start has the version that a command replaced from the one that wrote it, be
+/// that in the same batch of the replay, in one before or in the stretch that
+/// the projection had. It reads the event log for what it can't keep.
+#[test]
+fn a_start_reads_no_version_that_it_made_and_kept() {
+    // A debug build keeps at most 14 keys.
+    let many = if cfg!(debug_assertions) { 200 - 40 } else { 0 };
+    for (keys, read) in [(3, 0), (40, many)] {
+        let mut commands = Commands::new(1);
+        let mut voter = Voter::new(true, Some(cadence(250)));
+        for n in 0..200 {
+            let put = a_put(&mut commands, &[n % keys]);
+            voter.run(&[put]);
+        }
+        voter.restart().unwrap();
+        let replayed = voter.store().replayed(DOMAIN).unwrap();
+        assert_eq!(replayed.facts, 200);
+        assert!(replayed.from.get() > 128, "both stretches: {replayed:?}");
+        assert!(
+            replayed.records() > 128,
+            "more than two batches: {replayed:?}"
+        );
+        assert_eq!(replayed.versions_read, read, "{replayed:?}");
+    }
 }
 
 fn put(key: &[u8], value: &[u8]) -> PutOp {
@@ -388,6 +426,48 @@ fn a_start_stops_at_facts_that_do_not_make_the_rows_written() {
     }
 }
 
+/// A voter works rows out of its facts again while it runs: each command's here,
+/// and one in 64 in a release. The first that come out otherwise end the facts,
+/// so that command has rows in the journal, and so do those after it.
+#[test]
+#[cfg(debug_assertions)]
+fn a_voter_ends_facts_that_do_not_give_the_rows_back() {
+    let mut commands = Commands::new(1);
+    let mut voter = Voter::new(true, None);
+    let first = a_put(&mut commands, b"a");
+    voter.run(&[first]);
+    // A version that has no event row, which no execution leaves.
+    let entry = coord_state::KvEntry {
+        value: b"by hand".to_vec(),
+        create_revision: rev(1),
+        mod_revision: rev(1),
+        version: 1,
+        lease: None,
+        lease_generation: None,
+    };
+    voter.protocol(vec![coord_core::StoreUpdate {
+        collection: Collection::KvCurrentV1.id(),
+        key: codecs::current_key(&NS, b"k"),
+        value: Some(codecs::encode_current(&entry).unwrap()),
+    }]);
+    for _ in 0..3 {
+        let next = a_put(&mut commands, b"k");
+        voter.run(&[next]);
+    }
+    let journaled = voter.domain().facts_journaled();
+    let at = journaled.mismatch_at.map(|at| at.get());
+    assert_eq!(
+        at,
+        Some(3),
+        "the check finds the version without an event row"
+    );
+    assert_eq!((journaled.records, journaled.checked), (1, 2));
+    let records = voter.records();
+    assert_eq!(records.iter().filter(|r| has_facts(r)).count(), 1);
+    let started = start_from(&records).unwrap_or_else(|e| panic!("{:?}", e.0));
+    assert_same(&State::of(&started), &State::of(voter.store()), "a start");
+}
+
 /// A start keeps the last row that it read of the log. A later ballot can have
 /// other commands at the places that were not decided, and a start finds them
 /// by their ids.
@@ -469,6 +549,40 @@ fn compaction_waits_for_the_pointer_and_not_for_the_image() {
     // What the next put replaced stays again.
     voter.run(&[a_put(&mut commands, b"k")]);
     assert_eq!(held(&voter), Some(rev(6)));
+}
+
+/// A start reads the facts of what wrote nothing too, for which compaction
+/// doesn't wait. So that it doesn't wait says nothing of what a start reads.
+#[test]
+fn facts_of_what_wrote_nothing_are_past_the_image_too() {
+    let mut commands = Commands::new(1);
+    let mut voter = Voter::new(true, None);
+    let waits = |voter: &Voter| {
+        let reader = voter.store().reader(DOMAIN).unwrap();
+        (reader.held_revision().is_some(), reader.facts_past_image())
+    };
+    assert_eq!(waits(&voter), (false, false));
+    voter.run(&[a_put(&mut commands, b"k")]);
+    assert_eq!(waits(&voter), (true, true));
+    let (_, before) = voter.take_image();
+    let none = CanonicalOperation::Range(RangeOp {
+        range: KeyRange::exact(b"none".to_vec()),
+        revision: None,
+        limit: 0,
+        keys_only: false,
+        count_only: false,
+    });
+    voter.run(&[commands.command(none)]);
+    assert!(has_facts(voter.records().last().unwrap()));
+    let store = voter.domain().store_mut().store_mut();
+    store.publish_checkpoint(DOMAIN, &before).unwrap();
+    assert_eq!(
+        waits(&voter),
+        (false, true),
+        "the image is of before the read"
+    );
+    voter.publish();
+    assert_eq!(waits(&voter), (false, false));
 }
 
 /// A voter that goes back to the release before the one that writes facts, or

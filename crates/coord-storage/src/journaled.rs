@@ -119,7 +119,7 @@ use coord_types::ids::{
 };
 
 use crate::cut::{CutOverlay, RecoveryCut};
-use crate::facts::record::{JournalFacts, Reader, executed_alone};
+use crate::facts::record::{JournalFacts, Reader, executed_alone, has_facts};
 use crate::history::{
     HistoryImageV1, HistoryJob, HistoryWritten, ImageSegments, Imaged, SegmentStore, Segments,
 };
@@ -1093,6 +1093,12 @@ pub struct Replayed {
     /// projection's stamp, `(C, M]`, into the recovery map took. It grows
     /// with the publication's cadence, not with history.
     pub recovery_replay: Duration,
+    /// Records from the image on whose rows were worked out of their facts
+    /// (TIP-0003, phase F7), in either replay.
+    pub facts: u64,
+    /// Versions those commands had replaced that were read from the event log.
+    /// The others were made by the same attach, which keeps the newest.
+    pub versions_read: u64,
     /// Rows in the recovery map once the attach is done.
     pub recovery_rows: usize,
     /// Each key's tails rows the attach rebuilt from `decided_v1`
@@ -1924,6 +1930,8 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 key_versions: 0,
                 recovery_from: baseline,
                 recovery_replay: Duration::ZERO,
+                facts: 0,
+                versions_read: 0,
                 recovery_rows: 0,
                 tails_rebuilt: None,
                 tails_rebuild: Duration::ZERO,
@@ -1947,12 +1955,15 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             &state.reader.snapshot()?,
             meta.stamp.journal_seq().get(),
         )?;
+        // One reader for both replays, since it keeps what it made.
+        let mut facts = Reader::default();
         let started = Instant::now();
         let chain = Self::replay_recovery(
             self.journal.as_ref().expect(HELD),
             &mut state,
             image,
             self.limits,
+            &mut facts,
         )?;
         state.replayed.recovery_replay = started.elapsed();
         // The key index of the retained event rows (task-d105), as they are
@@ -1973,7 +1984,10 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             chain,
             self.limits,
             self.profile,
+            &mut facts,
         )?;
+        state.replayed.versions_read = facts.versions_read;
+        drop(facts);
         state.replayed.through = state.frontiers.materialized();
         state.replayed.took = started.elapsed();
         let started = Instant::now();
@@ -2129,6 +2143,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         domain: &mut Domain<E>,
         image: RecoveryImage,
         limits: JournalLimits,
+        reader: &mut Reader,
     ) -> Result<Option<Replay>, JournaledError> {
         let target = domain.frontiers.materialized();
         let from = image.represented();
@@ -2151,7 +2166,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         let snapshot = domain.reader.snapshot()?;
         let mut at = from;
         let mut last = image.stamp.last_batch_digest();
-        let mut reader = Reader::default();
+        let mut facts = 0;
         while at < target {
             let page = journal.read_suffix(domain.origin.stream, at, limits.read)?;
             if page.records.is_empty() {
@@ -2169,8 +2184,9 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     break;
                 }
                 follow(&record, &mut chain)?;
-                lowered.lower(&base, &mut assigner, &record, None, &mut reader)?;
+                lowered.lower(&base, &mut assigner, &record, None, reader)?;
                 domain.gate.note_facts([&record]);
+                facts += u64::from(has_facts(&record));
                 at = record.seq();
                 last = record.digest();
             }
@@ -2189,6 +2205,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         {
             return Err(JournaledError::ProjectionInvalid(NOT_THE_JOURNALS_RECORD));
         }
+        domain.replayed.facts += facts;
         Ok(Some(chain))
     }
 
@@ -2203,6 +2220,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         read: Option<Replay>,
         limits: JournalLimits,
         profile: ProjectionProfile,
+        facts: &mut Reader,
     ) -> Result<(), JournaledError> {
         let target = domain.frontiers.durable();
         let after = match read {
@@ -2242,6 +2260,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     return Err(e.into());
                 }
                 first = false;
+                domain.replayed.facts += u64::from(has_facts(&record));
                 batch.push(Durable::new(None, record));
                 if batch.len() >= limits.max_replay_batch {
                     break;
@@ -2250,7 +2269,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             let last = batch.last().expect("nonempty page").record.digest();
             domain.pending = batch.into();
             domain.pending_meta = None;
-            let report = Self::materialize_domain(domain, profile)?;
+            let report = Self::materialize_domain(domain, profile, facts)?;
             if report.materialized == 0 {
                 return Err(domain.quarantine("replay made no progress"));
             }
@@ -2318,7 +2337,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     .map(|record| Durable::new(None, record))
                     .collect::<Vec<_>>()
                     .into();
-                Self::materialize_domain(state, self.profile)?;
+                Self::materialize_domain(state, self.profile, &mut Reader::default())?;
                 Ok(())
             }
             Err(failure) => {
@@ -2470,7 +2489,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                 state.head_digest = record.digest();
                 state.held_since.get_or_insert_with(Instant::now);
                 state.pending.push(Durable::new(None, record));
-                Self::materialize_domain(state, self.profile)?;
+                Self::materialize_domain(state, self.profile, &mut Reader::default())?;
                 state
                     .frontiers
                     .publish_checkpoint(pointer.represented)
@@ -3683,7 +3702,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             ) {
                 continue;
             }
-            match Self::materialize_domain(state, profile) {
+            match Self::materialize_domain(state, profile, &mut Reader::default()) {
                 Ok(one) => report.absorb(one),
                 Err(e) => {
                     // The domains that did materialize completed their
@@ -4176,7 +4195,11 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
                     // batch that failed is never resubmitted.
                     state.pending_meta = None;
                     state.status = DomainStatus::Ready;
-                    report.absorb(Self::materialize_domain(state, self.profile)?);
+                    report.absorb(Self::materialize_domain(
+                        state,
+                        self.profile,
+                        &mut Reader::default(),
+                    )?);
                 } else {
                     return Err(state.quarantine(
                         "projection stamp matches neither the pending materialization nor the prior state",
@@ -4323,10 +4346,12 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
         Ok(records)
     }
 
-    /// Apply one domain's durable records atomically, on this thread.
+    /// Apply one domain's durable records atomically, on this thread. `facts`
+    /// reads those of facts that came without their rows, as a start has them.
     fn materialize_domain(
         state: &mut Domain<E>,
         profile: ProjectionProfile,
+        facts: &mut Reader,
     ) -> Result<FlushReport, JournaledError> {
         let mut report = FlushReport::default();
         if state.pending.is_empty() {
@@ -4361,6 +4386,7 @@ impl<J: JournalEngine, E: LocalEngine> JournaledStore<J, E> {
             next,
             &state.gate,
             durable,
+            facts,
             &mut failure,
             &mut held,
         ) {
@@ -5114,6 +5140,7 @@ fn project<E: LocalEngine>(
     next: Option<LocalJournalSeq>,
     gate: &Frontier,
     durable: bool,
+    facts: &mut Reader,
     failure: &mut Option<&'static str>,
     held: &mut Option<IndexDelta>,
 ) -> Result<Option<Result<(), CommitFailure>>, JournaledError> {
@@ -5129,7 +5156,6 @@ fn project<E: LocalEngine>(
     // written, and would wait out this lowering for the gate's lock.
     let recovery = gate.recovery().clone();
     let mut lowered = Lowered::diverting(recovery.stamp());
-    let mut reader = Reader::default();
     let mut events_from = recovery.events().from();
     // Guards read the durable accepted state inside this very
     // transaction, never a cached copy.
@@ -5170,7 +5196,7 @@ fn project<E: LocalEngine>(
                 &mut assigner,
                 record,
                 item.rows.as_ref().map(|rows| rows.updates.as_slice()),
-                &mut reader,
+                facts,
             )?;
             // The journal sequence is derived from the store sequence
             // by the constructor, never chosen alongside it.
@@ -5425,6 +5451,7 @@ impl<E: LocalEngine> MaterializeJob<E> {
             next,
             &gate,
             durable,
+            &mut Reader::default(),
             &mut failure,
             &mut held,
         ) {

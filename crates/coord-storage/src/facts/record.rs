@@ -2,17 +2,19 @@
 //! plan, and read back into the rows that the plan made.
 //!
 //! [`RecordBody::ApplicationFacts`]: coord_journal_api::RecordBody::ApplicationFacts
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::Bound;
 
 use coord_consensus::frames::wire::LogEntry;
 use coord_consensus::rows::{PayloadRecordV1, decode_payload};
 use coord_core::effect::{ApplyBase, StoreUpdate};
-use coord_journal_api::RecordBody;
-use coord_state::{ApplyPlan, KvEntry, Response};
+use coord_journal_api::{JournalRecordV1, RecordBody};
+use coord_state::{ApplyPlan, KvEntry, Mutation, Response};
 use coord_store_api::engine::{Direction, EngineError, ErrorClass, OrderedRead, ScanRequest};
 use coord_store_api::registry::Collection;
-use coord_types::identity::{CommandId, Digest32};
+use coord_types::identity::{CommandId, Digest32, RetryKey};
 use coord_types::ids::{ExecutionPosition, KvRevision, NamespaceId};
 use coord_types::logical_v1::LogicalRequest;
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,19 @@ struct Recorded<F> {
     checksum: [u8; 8],
 }
 
+/// The facts of `plan`, if a record takes them: few writes and a short
+/// response.
+pub(crate) fn taken<'a>(plan: &'a ApplyPlan, puts: &[Put<'_>]) -> Option<Facts<&'a Response>> {
+    let facts = facts_of(plan, puts)?;
+    let short = match facts.answer {
+        Answer::Given(response) => {
+            postcard::experimental::serialized_size(response).ok()? <= MAX_RESPONSE
+        }
+        _ => true,
+    };
+    (facts.writes.len() <= MAX_WRITES && short).then_some(facts)
+}
+
 /// What a record is to say of `plan`, whose rows are `rows`, in place of them.
 /// `puts` are those of `command`, and `binding` is what its result is kept
 /// under. `None` if the record has to have the rows.
@@ -62,22 +77,80 @@ pub(crate) fn of(
     binding: Option<&RetryBinding>,
     rows: &[StoreUpdate],
 ) -> Option<JournalFacts> {
-    let facts = facts_of(plan, puts)?;
-    if facts.writes.len() > MAX_WRITES {
-        return None;
-    }
-    if let Answer::Given(response) = facts.answer
-        && postcard::experimental::serialized_size(response).ok()? > MAX_RESPONSE
-    {
-        return None;
-    }
     let recorded = Recorded {
         kept: binding.map(|binding| binding.retires),
-        facts,
+        facts: taken(plan, puts)?,
         checksum: checksum(rows),
     };
     let facts = postcard::to_allocvec(&recorded).ok()?;
     Some(JournalFacts { command, facts })
+}
+
+/// What a command's facts take from its request and its store.
+#[derive(Default)]
+pub(crate) struct Source<'a> {
+    pub(crate) puts: Vec<Put<'a>>,
+    /// The versions that its writes replace ([`replaced`]), if its rows are to
+    /// be worked out again on the spot.
+    pub(crate) replaced: Option<Replaced>,
+}
+
+impl JournalFacts {
+    /// Whether a start makes `rows` out of these facts, which are of `plan`:
+    /// it does what the start will, with the versions that the store had
+    /// before the command.
+    pub(crate) fn give_back(
+        &self,
+        plan: &ApplyPlan,
+        digest: Digest32,
+        namespace: NamespaceId,
+        source: &Source<'_>,
+        binding: Option<&RetryBinding>,
+        rows: &[StoreUpdate],
+    ) -> bool {
+        let of = Execution {
+            base: plan.base,
+            position: plan.position,
+            revision: plan.revision,
+            digest,
+            command: self.command,
+        };
+        let replaced = source.replaced.as_deref().unwrap_or_default();
+        let version = |key: &[u8], at| {
+            let found = replaced.iter().find(|(k, r, _)| k == key && *r == at);
+            Ok(found.map(|(_, _, entry)| entry.clone()))
+        };
+        let retry_key = binding.map(|binding| binding.retry_key);
+        if cfg!(feature = "negative-control-journal-unchecked-facts") {
+            return true;
+        }
+        let made = Recorded::decode(&self.facts)
+            .and_then(|recorded| recorded.rows(&of, namespace, &source.puts, retry_key, version));
+        made.is_ok_and(|(_, made)| made == rows)
+    }
+}
+
+/// Versions of keys, each with its revision.
+pub(crate) type Replaced = Vec<(Vec<u8>, KvRevision, KvEntry)>;
+
+/// The versions that `plan`'s writes replace, as a start will find them in
+/// `view`. One that isn't there is left out.
+pub(crate) fn replaced<V: OrderedRead>(
+    view: &V,
+    namespace: NamespaceId,
+    plan: &ApplyPlan,
+) -> Result<Replaced, EngineError> {
+    let mut versions = Vec::new();
+    for event in &plan.events {
+        let Some(prev) = &event.prev else {
+            continue;
+        };
+        let at = prev.mod_revision;
+        if let Some(entry) = written_at(view, namespace, &event.key, at)? {
+            versions.push((event.key.clone(), at, entry));
+        }
+    }
+    Ok(versions)
 }
 
 /// A checksum of `rows`, each with its lengths. It finds a mistake of this
@@ -96,11 +169,68 @@ fn checksum(rows: &[StoreUpdate]) -> [u8; 8] {
     sum.digest().to_be_bytes()
 }
 
+/// The newest versions of keys that a [`Reader`] made, as far as they fit. A
+/// version that a command replaced was mostly written shortly before, by one
+/// that the same start worked out. From the event log it costs a block of a
+/// segment's file, read and hashed.
+#[derive(Default)]
+struct Written {
+    new: HashMap<Vec<u8>, KvEntry>,
+    /// Those before, until `new` is full.
+    old: HashMap<Vec<u8>, KvEntry>,
+    /// The bytes of the keys and values of `new`.
+    bytes: usize,
+}
+
+impl Written {
+    /// Most keys of `new`, and of `old`: as many as a table of 65,536 places
+    /// has room for, which takes some 9 MB. A debug build has few, so that its
+    /// tests read versions from the store too.
+    const KEYS: usize = if cfg!(debug_assertions) { 7 } else { 57_344 };
+    /// Most bytes of their keys and values, but for the last one's.
+    const BYTES: usize = if cfg!(debug_assertions) {
+        1024
+    } else {
+        12 * 1024 * 1024
+    };
+
+    fn name(namespace: NamespaceId, key: &[u8]) -> Vec<u8> {
+        [&namespace.0, key].concat()
+    }
+
+    fn take(&mut self, namespace: NamespaceId, mutation: Mutation) {
+        let Mutation::Write { key, entry } = mutation else {
+            return;
+        };
+        let name = Self::name(namespace, &key);
+        let of_name = name.len();
+        self.bytes += entry.value.len();
+        match self.new.insert(name, entry) {
+            Some(replaced) => self.bytes -= replaced.value.len(),
+            None => self.bytes += of_name,
+        }
+        if self.new.len() >= Self::KEYS || self.bytes > Self::BYTES {
+            self.old = std::mem::take(&mut self.new);
+            self.bytes = 0;
+        }
+    }
+
+    /// The version of `key` written at `revision`, if it is here.
+    fn at(&self, namespace: NamespaceId, key: &[u8], revision: KvRevision) -> Option<&KvEntry> {
+        let name = Self::name(namespace, key);
+        let entry = self.new.get(&name).or_else(|| self.old.get(&name))?;
+        (entry.mod_revision == revision).then_some(entry)
+    }
+}
+
 /// Reads records of facts one after another, as a start does.
 #[derive(Default)]
 pub(crate) struct Reader {
     /// The commands that the last row of a log it read has from a position on.
     log: Option<(ExecutionPosition, Vec<LogEntry>)>,
+    written: Written,
+    /// How many versions it had to read from the event log.
+    pub(crate) versions_read: u64,
 }
 
 impl Reader {
@@ -156,11 +286,7 @@ impl Reader {
         view: &V,
         assigner: &Assigner<'_>,
     ) -> Result<Vec<StoreUpdate>, EngineError> {
-        let (recorded, rest): (Recorded<Facts<Response>>, _) =
-            postcard::take_from_bytes(facts).map_err(|_| corrupt("it does not decode"))?;
-        if !rest.is_empty() {
-            return Err(corrupt("bytes follow its facts"));
-        }
+        let recorded = Recorded::decode(facts)?;
         // The command, as far as the record asks for it. What was refused as
         // malformed is not to be decoded here either.
         let wrote = !recorded.facts.writes.is_empty();
@@ -184,38 +310,19 @@ impl Reader {
         let puts = request
             .as_ref()
             .map_or_else(Vec::new, |r| puts_of(&r.operation));
-        let plan = plan_of(
-            recorded.facts,
-            of.base,
-            of.position,
-            of.revision,
-            &puts,
-            |key, at| written_at(view, namespace, key, at),
-        )?;
-        let plan = plan.ok_or_else(|| {
-            corrupt("its command has no such write, or a version that it replaced is not there")
+        let retry_key = payload.map(|payload| payload.retry_key);
+        let written = &self.written;
+        let read = Cell::new(0);
+        let (plan, rows) = recorded.rows(of, namespace, &puts, retry_key, |key, at| {
+            if let Some(entry) = written.at(namespace, key, at) {
+                return Ok(Some(entry.clone()));
+            }
+            read.set(read.get() + 1);
+            written_at(view, namespace, key, at)
         })?;
-        let response = postcard::to_allocvec(&plan.response)
-            .map_err(|_| corrupt("its response does not encode"))?;
-        if result_digest(&response) != of.digest {
-            return Err(corrupt("its result is not the one that it names"));
-        }
-        let binding = match (recorded.kept, payload) {
-            (Some(retires), Some(payload)) => Some(RetryBinding {
-                retry_key: payload.retry_key,
-                command_id: of.command,
-                retires,
-            }),
-            _ => None,
-        };
-        let mut rows = rows_of(namespace, &plan, binding.as_ref())?;
-        if binding.is_none() {
-            rows.push(of.executed()?);
-        }
-        if checksum(&rows) != recorded.checksum
-            && !cfg!(feature = "negative-control-take-unchecked-rows")
-        {
-            return Err(corrupt("its rows are not those that the execution wrote"));
+        self.versions_read += read.get();
+        for mutation in plan.mutations {
+            self.written.take(namespace, mutation);
         }
         Ok(rows)
     }
@@ -260,6 +367,63 @@ impl Reader {
     }
 }
 
+impl Recorded<Facts<Response>> {
+    fn decode(facts: &[u8]) -> Result<Self, EngineError> {
+        let (recorded, rest) =
+            postcard::take_from_bytes(facts).map_err(|_| corrupt("it does not decode"))?;
+        if !rest.is_empty() {
+            return Err(corrupt("bytes follow its facts"));
+        }
+        Ok(recorded)
+    }
+
+    /// The plan of the execution `of`, and its rows: `puts` and `retry_key` are its
+    /// command's, and `replaced` has the version of a key at a revision.
+    fn rows(
+        self,
+        of: &Execution,
+        namespace: NamespaceId,
+        puts: &[Put<'_>],
+        retry_key: Option<RetryKey>,
+        replaced: impl Fn(&[u8], KvRevision) -> Result<Option<KvEntry>, EngineError>,
+    ) -> Result<(ApplyPlan, Vec<StoreUpdate>), EngineError> {
+        let plan = plan_of(
+            self.facts,
+            of.base,
+            of.position,
+            of.revision,
+            puts,
+            replaced,
+        )?;
+        let plan = plan.ok_or_else(|| {
+            corrupt("its command has no such write, or a version that it replaced is not there")
+        })?;
+        let response = postcard::to_allocvec(&plan.response)
+            .map_err(|_| corrupt("its response does not encode"))?;
+        if result_digest(&response) != of.digest {
+            return Err(corrupt("its result is not the one that it names"));
+        }
+        let binding = match (self.kept, retry_key) {
+            (Some(retires), Some(retry_key)) => Some(RetryBinding {
+                retry_key,
+                command_id: of.command,
+                retires,
+            }),
+            _ => None,
+        };
+        let mut rows = rows_of(namespace, &plan, binding.as_ref())?;
+        if binding.is_none() {
+            rows.push(of.executed()?);
+        }
+        if checksum(&rows) != self.checksum
+            && !cfg!(feature = "negative-control-take-unchecked-rows")
+        {
+            return Err(corrupt("its rows are not those that the execution wrote"));
+        }
+        Ok((plan, rows))
+    }
+}
+
 /// What the record of any execution says of it.
 struct Execution {
     base: ApplyBase,
@@ -274,6 +438,11 @@ impl Execution {
     fn executed(&self) -> Result<StoreUpdate, EngineError> {
         executed_update(&self.command, self.position, self.revision, self.digest)
     }
+}
+
+/// Whether `record` has facts in place of rows.
+pub(crate) fn has_facts(record: &JournalRecordV1) -> bool {
+    matches!(record.body(), RecordBody::ApplicationFacts { .. })
 }
 
 /// Of the rows of `body`, a record of facts, the one that says that its command
@@ -300,7 +469,7 @@ pub(crate) fn executed_alone(body: &RecordBody) -> Option<Result<Vec<StoreUpdate
 /// The version of `key` written at `revision`, from its event row. A revision
 /// is one command's, so it has few. Some may be gone: compaction keeps only
 /// each key's newest.
-pub(super) fn written_at<V: OrderedRead>(
+fn written_at<V: OrderedRead>(
     view: &V,
     namespace: NamespaceId,
     key: &[u8],
@@ -328,4 +497,56 @@ pub(super) fn written_at<V: OrderedRead>(
 
 fn corrupt(what: &str) -> EngineError {
     EngineError::new(ErrorClass::Corrupt, what)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a start keeps of the versions it made is a key's newest, or nothing, and
+    /// no more than it may hold, however often a key is written.
+    #[test]
+    fn a_start_keeps_the_newest_versions_that_fit() {
+        let at = |n| KvRevision::new(n).expect("bounded");
+        let here = NamespaceId([1; 16]);
+        let key = |n: u64| n.to_be_bytes().to_vec();
+        let write = |k: u64, n: u64, value: usize| Mutation::Write {
+            key: key(k),
+            entry: KvEntry {
+                value: vec![n as u8; value],
+                create_revision: at(1),
+                mod_revision: at(n),
+                version: 1,
+                lease: None,
+                lease_generation: None,
+            },
+        };
+        let keys = Written::KEYS as u64;
+        let mut written = Written::default();
+        // Two keys, over and over: neither ever goes.
+        for n in 1..=4 * keys {
+            written.take(here, write(n % 2, n, 16));
+        }
+        assert!(written.old.is_empty());
+        for n in [4 * keys, 4 * keys - 1] {
+            let found = written.at(here, &key(n % 2), at(n)).expect("the newest");
+            assert_eq!(found.value, [n as u8; 16]);
+            assert_eq!(written.at(here, &key(n % 2), at(n - 2)), None);
+            assert_eq!(written.at(NamespaceId([2; 16]), &key(n % 2), at(n)), None);
+        }
+        // More keys than fit, by their number and by their values: the last
+        // ones are there, and the first two are not.
+        let mut n = 4 * keys;
+        for (value, most) in [(0, keys), (Written::BYTES / 4, 4)] {
+            for _ in 0..4 * most {
+                n += 1;
+                written.take(here, write(n, n, value));
+                assert!(written.at(here, &key(n), at(n)).is_some());
+                assert!(written.new.len() < Written::KEYS);
+                assert!(written.bytes <= Written::BYTES);
+            }
+            assert!(written.old.len() as u64 <= most);
+        }
+        assert_eq!(written.at(here, &key(0), at(4 * keys)), None);
+    }
 }

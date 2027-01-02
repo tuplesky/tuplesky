@@ -1,6 +1,6 @@
 # TIP-0003, Phase F7: An Execution's Record Without Its Rows
 
-**Status:** Accepted by the owner on 2027-01-02, as [Section 10](#10-decisions-for-the-owner) recommends. Of its [four steps](#9-steps) two are built: the functions with their proof ([task-d209](archive/tuplesky-alpha-prs-plan.md#task-d209)), and the reader ([task-d210](archive/tuplesky-alpha-prs-plan.md#task-d210)). Nothing but tests writes such a record yet.  
+**Status:** Accepted by the owner on 2027-01-02, as [Section 10](#10-decisions-for-the-owner) recommends. Of its [four steps](#9-steps) three are built: the functions with their proof ([task-d209](archive/tuplesky-alpha-prs-plan.md#task-d209)), the reader ([task-d210](archive/tuplesky-alpha-prs-plan.md#task-d210)), and the writer ([task-d211](archive/tuplesky-alpha-prs-plan.md#task-d211)), which is off by default.  
 **Notes:** [what building it found](tip-0003-f7-notes.md)
 **Issue:** [#502](https://github.com/tuplesky/tuplesky/issues/502)  
 **Builds on:** [TIP-0003](tip-0003-perf2.md), and the design's [journal](design/tuplesky-design.md#s17-3), [start and replay](design/tuplesky-design.md#s17-16) and [state in the journal only](design/tuplesky-design.md#s17-17)
@@ -127,7 +127,7 @@ Two can follow later:
 
 - **Execution is as now.** It plans, makes the rows and hands them to the projection, in memory. Only what goes to the journal is smaller.
 - **Each write is matched with its put by comparing key and value.** So a record can't name the wrong one.
-- **One command in 64 is checked on the spot:** the voter works the rows out from the facts and compares. If they differ, it writes the rows as today and counts it (`facts_mismatch`). A mistake is then seen while the voter runs, not when it has to start.
+- **One command in 64 is checked on the spot:** the voter works the rows out from the facts and compares. If they differ, it writes rows, for this command and for every later one until it is started again. It says so once, and `facts.mismatch_at` in the metrics has the position. A mistake is then seen while the voter runs, not when it has to start. Records before it may have the same one, so the voter publishes an image at once and says when it is there (`facts.image_due`). Until then it should keep running. And it should be set to `rows` before its next start, which would write facts again.
 
 ### Starting again
 
@@ -210,7 +210,7 @@ From `C` to `J` can be 30 s of load or more: some 250,000 writes on one of the m
 - **Less to read:** about 0.8 KB a command in place of 2 KB.
 - **More to do:** look up the command, read one older event row for each write, and make the rows.
 
-I expect the two to be close, but have not measured it. The boot line has the time already (`recovery_replay_ms`). The limit is in the next section. If it is missed, images can be taken more often.
+Measured, a start from facts takes 0.96 to 1.18 times as long as one from rows on the milestone's load ([notes](tip-0003-f7-notes.md#the-gates-readings)). It has to hold on to the versions that it makes for that, and over many more keys than it can hold it takes longer. The boot line has the time (`recovery_replay_ms`). If a start takes too long, images can be taken more often.
 
 ## 8. Evidence
 

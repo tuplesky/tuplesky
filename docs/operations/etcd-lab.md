@@ -40,6 +40,15 @@ scripts/bench/lab.py --out /tmp/lab --server-cpus 0-2 --client-cpus 3 \
   --side etcd=/path/to/etcd --callers 120 --mix put=100 --rounds 3
 ```
 
+One build can be compared with itself under two settings, as
+`--side rows=/path/to/head --side "facts@journal.execution_records=facts=/path/to/head"`.
+
+**How long a start takes:** with `--starts N`, N voters are killed one after
+another once the load is done, and started again. A second table has the time of
+each side's starts. It depends on how many records there are since the voter's
+last local image, which is chance, so the table has that too, and the time a
+record.
+
 ## The profile-guided build
 
 `scripts/build/pgo.sh OUT_DIR` builds `coordd` with a profile of itself under

@@ -145,7 +145,7 @@ impl Format {
             // Reads ahead twice. Records of 2 may hold a group's application
             // outcomes (the batching-rule doc's 10.7, step 1a). Those of 3 may
             // have what execution decided in place of its rows (TIP-0003,
-            // phase F7), which the next release writes.
+            // phase F7), which a voter writes only if it is configured to.
             Format::JournalRecord => Window {
                 oldest: 1,
                 current: 1,

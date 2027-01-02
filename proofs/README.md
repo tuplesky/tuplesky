@@ -1437,9 +1437,9 @@ Not covered:
   `facts_of` refuse the plan.
 - **That the version read is the one replaced.** It is the event row of that key at that
   revision, and an entry never changes after it is written. Debug builds read it there for
-  every command and compare the two plans.
+  every command and compare the rows, and a voter that journals facts does so for one in 64.
 - **The bytes of a record**, which serde makes and reads, and the rows made from a plan
-  (`plan_to_batch`): the next steps' tests and the record's checksum.
+  (`plan_to_batch`): the same comparison, the record's checksum, and tests.
 
 ## What is proved of compaction beside them
 

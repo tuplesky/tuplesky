@@ -718,6 +718,9 @@ pub struct Cost {
     /// What the GC driver collected (task-d114).
     #[serde(default)]
     pub gc: Gc,
+    /// The executions journaled by their facts (TIP-0003, phase F7).
+    #[serde(default)]
+    pub facts: Facts,
     /// How many events the domain loop took between its flushes, by
     /// plane (task-d102): a batched round's frame is cut at a flush, so
     /// this is what a turn can hold.
@@ -1187,6 +1190,25 @@ pub struct Gc {
     /// replaced. The next image that is published moves it.
     #[serde(default)]
     pub held: Option<u64>,
+}
+
+/// The executions journaled by their facts since this boot (TIP-0003, phase
+/// F7), where `[journal] execution_records` asks for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Facts {
+    /// Records with facts in place of rows.
+    pub records: u64,
+    /// Commands whose rows were worked out again on the spot, one in 64.
+    pub checked: u64,
+    /// The position of the first that came out otherwise. Anything but none
+    /// is a defect: a start before the next local image may not be able to
+    /// read the journal. The node journals rows from there on, until it is
+    /// started again.
+    pub mismatch_at: Option<u64>,
+    /// Whether a start would still read records of facts from before that
+    /// one. The node publishes an image of them at once, and is to be kept
+    /// running until this is false.
+    pub image_due: bool,
 }
 
 /// Why the domain loop lowered what its events left queued (task-d73),

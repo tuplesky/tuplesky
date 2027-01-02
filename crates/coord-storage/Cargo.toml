@@ -41,6 +41,7 @@ negative-control-forget-an-images-segments = []
 negative-control-compact-past-facts = []
 negative-control-release-facts-at-the-image = []
 negative-control-take-unchecked-rows = []
+negative-control-journal-unchecked-facts = []
 negative-control-take-a-command-by-its-place = []
 
 [dev-dependencies]

@@ -172,7 +172,13 @@ impl<J: JournalEngine, E: LocalEngine> Voter<J, E> {
 
     /// End the boot.
     pub fn stop(&mut self) -> (J, E) {
-        let store = self.domain.take().unwrap().into_store().into_store();
+        let domain = self.domain.take().unwrap();
+        let journaled = domain.facts_journaled();
+        assert_eq!(journaled.mismatch_at, None);
+        if cfg!(debug_assertions) {
+            assert_eq!(journaled.checked, journaled.records, "each is checked");
+        }
+        let store = domain.into_store().into_store();
         let (journal, mut engines) = store.into_parts();
         (journal, engines.pop().unwrap().1)
     }

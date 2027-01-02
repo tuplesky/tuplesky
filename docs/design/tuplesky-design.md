@@ -2196,7 +2196,7 @@ Bound JournalRecordV1 by origin/incarnation, local sequence, format, batch diges
 
 Application redo includes state delta, execution/revision/events, exact result/dedup, lease/policy and guards. Replay does not call clocks, random generators, issuers or mutable external services. Atomic initialization/conflict publication follows Section 4.7.
 
-An application's record may have what its execution decided in place of that redo (`ApplicationFacts`, record format 3). Replay then makes the same rows from those facts, the command, which the log has, and the versions that it replaced, and compares a checksum of them with the record's. It evaluates nothing again. [TIP-0003's phase F7](../tip-0003-f7-design.md) has the design. Releases read such a record, and none writes one yet.
+An application's record may have what its execution decided in place of that redo (`ApplicationFacts`, record format 3). Replay then makes the same rows from those facts, the command, which the log has, and the versions that it replaced, and compares a checksum of them with the record's. It evaluates nothing again. [TIP-0003's phase F7](../tip-0003-f7-design.md) has the design. A voter writes such records with `execution_records = "facts"` in `[journal]`, which needs local images to be on. The default is `"rows"`.
 
 The per-domain owner validates against accepted durable head. Initially one uncompleted authoritative journal batch per stream avoids ambiguous reservations while many streams group together. Later same-stream pipelining must prove predecessor/reservation order. Keep payload/history in engine entries; indexed KV metadata stays small. Validate nested allocation, identity/digest/index/version during replay. Version persisted postcard independently from transport.
 
