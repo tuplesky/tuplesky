@@ -158,6 +158,9 @@ three that pass change nothing that can be seen: a restarted voter that takes st
 commands for journaled (they are), what would wait for a batch that is always there,
 and one of two ends that are equal after an install.
 
+How the leader sends got fourteen more, and the tests catch 13. With the other one a
+frame that was read from the store goes out though the voter has it by then.
+
 ## The node
 
 **What it takes from today's:** admission, execution, the applier, the releases,
