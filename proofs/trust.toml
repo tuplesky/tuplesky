@@ -1222,6 +1222,16 @@ why = "every `BTreeMap` keeps its own invariant, and the three functions that `f
 "hand_over" = "vstd::std_specs::btree::btree_map_inv(executions), forall|c: &CommandId, p: Option<ExecutionPosition>| #[trigger] row.requires((c, p)), forall|c: &CommandId, b: &[u8]| #[trigger] payload.requires((c, b)), forall|b: Broken| #[trigger] broken.requires((b,))"
 
 [[trust]]
+file = "crates/coord-storage/src/compaction/rule.rs"
+kind = "precondition"
+why = "a domain's `Frontier` has its `Hold` in a private field, which begins as `Hold::new` and which only these functions change; each of them keeps `inv`, as `new` establishes it"
+
+[trust.requires]
+"Hold::note" = "old(self).inv()"
+"Hold::published" = "old(self).inv()"
+"Hold::held" = "self.inv()"
+
+[[trust]]
 file = "crates/coord-storage/src/facts.rs"
 kind = "precondition"
 why = "the function that reads a replaced version can be asked of any key and revision"

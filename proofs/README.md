@@ -52,6 +52,7 @@ bounded checks beside them, with Kani, are in [kani.md](kani.md).
 | [`outcome/proof.rs`](../crates/coord-collector/src/outcome/proof.rs) | That all that settles a command at its collector says one outcome; [`trusted.rs`](../crates/coord-collector/src/outcome/trusted.rs) is what it assumes of the answer to a nothing. |
 | [`history/layer/proof.rs`](../crates/coord-storage/src/history/layer/proof.rs) | That executed history reads as one table while immutable segments of it are written and its rows leave memory; [`file.rs`](../crates/coord-storage/src/history/file.rs) is what it takes on trust of a segment, [`rows.rs`](../crates/coord-storage/src/history/rows.rs) of an ordered map. |
 | [`facts/proof.rs`](../crates/coord-storage/src/facts/proof.rs) | That a command's plan comes back whole from what execution decided; [`trusted.rs`](../crates/coord-storage/src/facts/trusted.rs) is what it assumes of bytes. |
+| [`compaction/rule/proof.rs`](../crates/coord-storage/src/compaction/rule/proof.rs) | That compaction keeps each version that a record of facts past the published image replaced. |
 | [`reads/rounds/proof.rs`](../crates/coord-daemon/src/reads/rounds/proof.rs), [`reads/wait/proof.rs`](../crates/coord-daemon/src/reads/wait/proof.rs) | That a read the leader answers was confirmed by a slow quorum after it arrived, and at what position it is answered. |
 
 ## What is proved of the identifiers
@@ -1439,6 +1440,25 @@ Not covered:
   every command and compare the two plans.
 - **The bytes of a record**, which serde makes and reads, and the rows made from a plan
   (`plan_to_batch`): the next steps' tests and the record's checksum.
+
+## What is proved of compaction beside them
+
+A start makes the plan of each record of facts past the published image again, so it needs the
+versions that they replaced. `coord-storage`'s `compaction/rule.rs` says how far compaction goes
+meanwhile.
+
+- **The versions stay** (`what_facts_replaced_stays`). While a record of facts waits for an image,
+  compaction deletes no version that its command replaced, whatever the replicated floor is.
+- **Each such record waits** until the pointer to an image that has it is published (`Hold::note`,
+  `Hold::published`): no other step ends the wait, a record noted twice included.
+- **Nothing else changes.** With no such record, the floor is the replicated one (`floor_in_use`).
+
+Not covered:
+
+- **When `note` and `published` are called**: a record before compaction can see its version, and
+  an image when its pointer is durable and not when it is written. Two negative controls and the
+  crash tests are for that.
+- **How soon the wait ends.** A span of up to 256 records ends as one, and the unit tests show it.
 
 ## What is proved of the whole system
 

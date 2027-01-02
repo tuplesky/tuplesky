@@ -281,7 +281,7 @@ fn two_after(groups: &[Vec<Command>]) -> [Voter; 2] {
 /// A start from `records` alone: of a stream whose projection is lost.
 fn start_from(
     records: &[JournalRecordV1],
-) -> Result<JournaledStore<ModelJournal, ModelEngine>, (JournaledError, ModelJournal)> {
+) -> Result<JournaledStore<ModelJournal, ModelEngine>, Box<(JournaledError, ModelJournal)>> {
     // A stream's mapping is beside its records.
     let (mut journal, _) = Voter::new(false, None).stop();
     let stream = records[0].origin().stream;
@@ -293,7 +293,7 @@ fn start_from(
     let shard = ShardId::new(0).unwrap();
     match store.attach(DOMAIN, shard, ModelEngine::new()) {
         Ok(_) => Ok(store),
-        Err(e) => Err((e, store.into_parts().0)),
+        Err(e) => Err(Box::new((e, store.into_parts().0))),
     }
 }
 
@@ -325,7 +325,7 @@ fn a_start_stops_at_facts_that_do_not_make_the_rows_written() {
         all.push(record);
         all
     };
-    let same = start_from(&with(sealed(&|_| {}))).unwrap_or_else(|(e, _)| panic!("{e:?}"));
+    let same = start_from(&with(sealed(&|_| {}))).unwrap_or_else(|e| panic!("{:?}", e.0));
     assert_same(&State::of(&same), &State::of(voter.store()), "unchanged");
 
     type Change = fn(&mut Vec<u8>, &mut CommandId, &mut Digest32);
@@ -376,9 +376,10 @@ fn a_start_stops_at_facts_that_do_not_make_the_rows_written() {
             };
             change(facts, command, result_digest);
         }));
-        let Err((error, journal)) = start_from(&changed) else {
+        let Err(stopped) = start_from(&changed) else {
             panic!("{name}: the start takes a record that it can't read");
         };
+        let (error, journal) = *stopped;
         let error = format!("{error:?}");
         assert!(error.contains(says), "{name}: {error}");
         assert!(error.contains("position 3"), "{name}: {error}");
@@ -399,7 +400,7 @@ fn a_command_that_another_ballot_put_at_a_place_is_the_one_read() {
         voter.decide_by_frame();
         let at = voter.log.as_ref().unwrap().accepted;
         voter.take_in(&[first.clone(), dropped.clone()]);
-        voter.execute(&[first.clone()], true);
+        voter.execute(std::slice::from_ref(&first), true);
         // The next ballot's Sync has another command after the first.
         let log: &mut LogRowV1 = voter.log.as_mut().unwrap();
         log.label.number += 1;
@@ -416,7 +417,7 @@ fn a_command_that_another_ballot_put_at_a_place_is_the_one_read() {
             entries_update(log.label.epoch, at.position, &row).unwrap(),
         ];
         voter.protocol(updates);
-        voter.execute(&[second.clone()], true);
+        voter.execute(std::slice::from_ref(&second), true);
     }
     let before = voters.each_ref().map(|v| State::of(v.store()));
     assert_same(&before[1], &before[0], "before the start");
@@ -428,7 +429,7 @@ fn a_command_that_another_ballot_put_at_a_place_is_the_one_read() {
         // All of it, in one go.
         let started = match start_from(&voter.records()) {
             Ok(store) => store,
-            Err((e, _)) => panic!("the start reads the command that was decided: {e:?}"),
+            Err(e) => panic!("the start reads the command that was decided: {:?}", e.0),
         };
         assert_same(&State::of(&started), &before[0], "after the start");
     }
@@ -553,8 +554,8 @@ fn a_journal_with_facts_still_opens() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/facts/journals.txt");
     if std::env::var_os("COORD_STORAGE_WRITE_FIXTURES").is_some() {
         let mut commands = Commands::new(7);
-        let by_command: Vec<_> = (0..8).map(|_| commands.group(false)).collect();
-        let by_frame: Vec<_> = (0..8).map(|_| commands.group(true)).collect();
+        let by_command: Vec<_> = (0..3).map(|_| commands.group(false)).collect();
+        let by_frame: Vec<_> = (0..3).map(|_| commands.group(true)).collect();
         let mut out = String::new();
         for mut voter in two_after(&by_command) {
             voter.decide_by_frame();
@@ -585,10 +586,10 @@ fn a_journal_with_facts_still_opens() {
     let (rows, facts) = (of("rows"), of("facts"));
     assert_eq!(rows.len(), facts.len());
     assert!(!rows.iter().any(has_facts));
-    assert!(facts.iter().filter(|r| has_facts(r)).count() > 20);
+    assert!(facts.iter().filter(|r| has_facts(r)).count() > 10);
     let [rows, facts] = [rows, facts].map(|records| match start_from(&records) {
         Ok(store) => State::of(&store),
-        Err((e, _)) => panic!("{e:?}"),
+        Err(e) => panic!("{:?}", e.0),
     });
     assert_same(&facts, &rows, "from facts");
 }

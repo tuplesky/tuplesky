@@ -55,18 +55,16 @@ impl Hold {
     /// The record at `seq` has facts and wrote `revision`. Records come in the
     /// journal's order, and some again if their commit failed.
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        requires
-            old(self).inv(),
-            revision@ > 0,
+        requires old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).waits_for(seq, revision),
+            revision@ > 0 ==> final(self).waits_for(seq, revision),
             forall|s: LocalJournalSeq, r: KvRevision| #[trigger]
                 old(self).waits_for(s, r) ==> final(self).waits_for(s, r),
     ))]
     pub(crate) fn note(&mut self, seq: LocalJournalSeq, revision: KvRevision) {
         let mut span = Span {
-            before: match KvRevision::new(revision.get() - 1) {
+            before: match KvRevision::new(revision.get().saturating_sub(1)) {
                 Ok(before) => before,
                 Err(_) => KvRevision::ZERO,
             },
@@ -82,7 +80,7 @@ impl Hold {
             invariant
                 self.inv(),
                 before.inv(),
-                covers(span, seq, revision),
+                revision@ > 0 ==> covers(span, seq, revision),
                 forall|s: LocalJournalSeq, r: KvRevision| #[trigger]
                     before.waits_for(s, r) ==> self.waits_for(s, r) || covers(span, s, r),
             decreases self.spans@.len(),

@@ -15,11 +15,14 @@ use coord_types::ids::KvRevision;
 
 use crate::commands::DOMAIN;
 
+/// An event row: its place, and its bytes.
+type Version = ((KvRevision, u32), Vec<u8>);
+
 #[derive(Debug, Default, PartialEq)]
 pub struct State {
     rows: Vec<(Collection, Vec<u8>, Vec<u8>)>,
     /// The versions of each key from the newest at the floor on.
-    events: BTreeMap<Vec<u8>, Vec<((KvRevision, u32), Vec<u8>)>>,
+    events: BTreeMap<Vec<u8>, Vec<Version>>,
 }
 
 impl State {
