@@ -160,6 +160,9 @@ measured = [
     { file = "crates/coord-storage/src/journaled/doubt/proof.rs" },
     { file = "crates/coord-storage/src/protocol/payloads.rs" },
     { file = "crates/coord-storage/src/protocol/payloads/proof.rs" },
+    { file = "crates/coord-storage/src/facts.rs", unproved = ["puts_of"] },
+    { file = "crates/coord-storage/src/facts/proof.rs" },
+    { file = "crates/coord-storage/src/facts/trusted.rs" },
     { file = "crates/coord-storage/src/history/layer.rs" },
     { file = "crates/coord-storage/src/history/layer/proof.rs" },
     { file = "crates/coord-storage/src/history/rows.rs" },
@@ -8565,6 +8568,96 @@ file = "history/layer.rs"
 old = "                Some((position, _)) if position < before => position,"
 new = "                Some((position, _)) if position <= before => position,"
 fails = ["history::layer::Layer::forget_rows"]
+
+[[mutant]]
+name = "facts-of-another-value"
+what = "a write is taken for a put to the same key with another value"
+crate = "coord-storage"
+file = "facts.rs"
+old = "        if same(puts[at].key, key) && same(puts[at].value, value) {"
+new = "        if same(puts[at].key, key) {"
+fails = ["facts::put_at"]
+
+[[mutant]]
+name = "facts-of-a-lease"
+what = "a write with a lease has facts, which say nothing of the lease"
+crate = "coord-storage"
+file = "facts.rs"
+old = "    entry.lease.is_none()\n        && entry.lease_generation"
+new = "    entry.lease_generation"
+fails = ["facts::plain"]
+
+[[mutant]]
+name = "facts-of-another-revision"
+what = "a write is taken for one at the plan's revision, whatever its own"
+crate = "coord-storage"
+file = "facts.rs"
+old = "        && entry.lease_generation.is_none()\n        && entry.mod_revision.get() == revision.get()"
+new = "        && entry.lease_generation.is_none()"
+fails = ["facts::plain"]
+
+[[mutant]]
+name = "facts-name-the-first-version"
+what = "the version that a write replaced is named by the revision that created the key"
+crate = "coord-storage"
+file = "facts.rs"
+old = "        Some(prev) => Some(prev.mod_revision),"
+new = "        Some(prev) => Some(prev.create_revision),"
+fails = ["facts::write_of"]
+
+[[mutant]]
+name = "facts-name-their-own-write"
+what = "a write may replace one of the same command, which has no row yet"
+crate = "coord-storage"
+file = "facts.rs"
+old = "        Some(prev) if prev.mod_revision.get() >= revision.get() => return None,\n"
+new = ""
+fails = ["facts::write_of"]
+
+[[mutant]]
+name = "facts-leave-a-change-out"
+what = "a plan that changes more than its events say has facts"
+crate = "coord-storage"
+file = "facts.rs"
+old = "    if plan.mutations.len() != plan.events.len() {\n        return None;\n    }\n    let mut writes"
+new = "    if plan.mutations.len() < plan.events.len() {\n        return None;\n    }\n    let mut writes"
+fails = ["facts::facts_of"]
+
+[[mutant]]
+name = "facts-of-an-answer-with-a-ttl"
+what = "an answer that gives a lease's time counts as the entry as written"
+crate = "coord-storage"
+file = "facts.rs"
+old = "                && current.ttl_seconds == 0\n"
+new = ""
+fails = ["facts::updated"]
+
+[[mutant]]
+name = "facts-of-an-older-answer"
+what = "an answer with another version of the entry counts as the entry as written"
+crate = "coord-storage"
+file = "facts.rs"
+old = "                && current.version == entry.version\n"
+new = ""
+fails = ["facts::updated"]
+
+[[mutant]]
+name = "plan-without-the-replaced-version"
+what = "a version that is not there is taken for none"
+crate = "coord-storage"
+file = "facts.rs"
+old = "                None => return Ok(None),\n            },"
+new = "                None => None,\n            },"
+fails = ["facts::plan_of"]
+
+[[mutant]]
+name = "plan-answers-before-its-write"
+what = "the answer has the key's creation revision for its own"
+crate = "coord-storage"
+file = "facts.rs"
+old = "            Response {\n                revision,"
+new = "            Response {\n                revision: write.create_revision,"
+fails = ["facts::plan_of"]
 
 [[mutant]]
 name = "premise-other-dependencies"
