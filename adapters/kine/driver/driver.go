@@ -71,7 +71,14 @@ type DSN struct {
 	STSCAFile string
 	// DeadlineMs is the per-request deadline.
 	DeadlineMs uint32
+	// MaxRequests is how many requests are in flight at a time (0: the
+	// client's default, 64).
+	MaxRequests int
 }
+
+// maxRequests is the most that max-requests may ask for: a client
+// instance's window, past which the domain refuses a request.
+const maxRequests = 1024
 
 func parseID(q url.Values, name string, required bool) ([16]byte, bool, error) {
 	var out [16]byte
@@ -93,7 +100,7 @@ func parseID(q url.Values, name string, required bool) ([16]byte, bool, error) {
 var knownParams = map[string]bool{
 	"cluster": true, "domain": true, "namespace": true, "client-instance": true,
 	"session": true, "assertion": true, "sts": true, "audience": true,
-	"sts-ca": true, "server-name": true, "deadline-ms": true,
+	"sts-ca": true, "server-name": true, "deadline-ms": true, "max-requests": true,
 }
 
 // ParseDSN parses `coord://frontend:port?cluster=..&domain=..&namespace=..
@@ -166,6 +173,13 @@ func ParseDSN(raw string) (DSN, error) {
 			return DSN{}, fmt.Errorf("%w: deadline-ms", ErrInvalidDSN)
 		}
 		d.DeadlineMs = uint32(n)
+	}
+	if v := q.Get("max-requests"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil || n == 0 || n > maxRequests {
+			return DSN{}, fmt.Errorf("%w: max-requests must be 1 to %d", ErrInvalidDSN, maxRequests)
+		}
+		d.MaxRequests = int(n)
 	}
 	return d, nil
 }
@@ -284,6 +298,7 @@ func Open(cfg *drivers.Config, observer func(backend.Event)) (*Opened, error) {
 		Domain:        dsn.Domain,
 		PinnedSession: dsn.Session,
 		FrameTimeout:  time.Duration(dsn.DeadlineMs) * time.Millisecond,
+		Limits:        client.PoolLimits{MaxStreams: dsn.MaxRequests},
 	})
 	b, err := backend.New(backend.Config{
 		Client:         native,

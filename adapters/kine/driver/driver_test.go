@@ -35,12 +35,12 @@ func TestParseDSN(t *testing.T) {
 	if d.Frontend != "frontend.local:4433" || d.ServerName != "frontend.local" || d.Domain[1] != 1 || d.Domain[15] != 0x0f || d.Namespace[0] != 3 {
 		t.Fatalf("%+v", d)
 	}
-	if d.Audience != "cluster-resource" || d.STSURL != "https://sts.local/v1/token" || d.DeadlineMs != 10_000 || d.Session != nil {
+	if d.Audience != "cluster-resource" || d.STSURL != "https://sts.local/v1/token" || d.DeadlineMs != 10_000 || d.MaxRequests != 0 || d.Session != nil {
 		t.Fatalf("%+v", d)
 	}
 	// Kine hands the driver the DSN without its scheme.
-	stripped, err := ParseDSN(strings.TrimPrefix(goodDSN, "coord://") + "&server-name=fe.internal&deadline-ms=500&session=" + strings.Repeat("05", 16))
-	if err != nil || stripped.ServerName != "fe.internal" || stripped.DeadlineMs != 500 || stripped.Session == nil || stripped.Session[0] != 5 {
+	stripped, err := ParseDSN(strings.TrimPrefix(goodDSN, "coord://") + "&server-name=fe.internal&deadline-ms=500&max-requests=256&session=" + strings.Repeat("05", 16))
+	if err != nil || stripped.ServerName != "fe.internal" || stripped.DeadlineMs != 500 || stripped.MaxRequests != 256 || stripped.Session == nil || stripped.Session[0] != 5 {
 		t.Fatalf("%v %+v", err, stripped)
 	}
 	// A random instance per process unless pinned.
@@ -54,6 +54,8 @@ func TestParseDSN(t *testing.T) {
 		goodDSN + "&insecure=true":                                                              ErrInsecureOption,
 		goodDSN + "&skip-verify=1":                                                              ErrInsecureOption,
 		goodDSN + "&unknown=1":                                                                  ErrInvalidDSN,
+		goodDSN + "&max-requests=0":                                                             ErrInvalidDSN,
+		goodDSN + "&max-requests=1025":                                                          ErrInvalidDSN,
 		strings.Replace(goodDSN, "https://", "http://", 1):                                      ErrInsecureOption,
 		strings.Replace(goodDSN, "&audience=cluster-resource", "", 1):                           ErrInvalidDSN,
 		strings.Replace(goodDSN, strings.Repeat("03", 16), "zz", 1):                             ErrInvalidDSN,

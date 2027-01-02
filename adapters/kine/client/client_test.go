@@ -730,3 +730,51 @@ func TestReleaseForgetsTheBindingWithoutReusingTheSequence(t *testing.T) {
 		t.Fatalf("bindings retained: %d", len(inst.bound))
 	}
 }
+
+// Waiting for a stream says nothing about the connection, however long and
+// however quiet it is: the frontend may hold them all. A caller that gives
+// up there leaves it to the others.
+func TestGivingUpOnAStreamLeavesTheConnection(t *testing.T) {
+	cert, pool := testCert(t)
+	var b serverBehavior
+	b.hang.Store(true)
+	addr, stop := runServer(t, cert, &b)
+	defer stop()
+	c := New(addr, Config{TLS: clientTLS(pool), Cluster: [16]byte{1}, Domain: [16]byte{2}, Limits: PoolLimits{MaxStreams: 200}, FrameTimeout: time.Minute})
+	inst := instance()
+	// quic-go lets the client have 100 streams open, and one is the control
+	// stream.
+	const streams = 99
+	held, release := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	for i := range streams {
+		inv, _ := inst.Allocate([]byte("h"), command(uint64(i+1)), 0)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = c.Do(held, inv.Frame)
+		}()
+	}
+	for until := time.Now().Add(10 * time.Second); b.requests.Load() < streams; time.Sleep(time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatalf("the server saw %d requests", b.requests.Load())
+		}
+	}
+	inv, _ := inst.Allocate([]byte("n"), command(streams+1), 0)
+	short, cancel := context.WithTimeout(context.Background(), silence+200*time.Millisecond)
+	defer cancel()
+	if out, err := c.Do(short, inv.Frame); err != nil || !out.Unknown {
+		t.Errorf("the one without a stream: %+v, %v", out, err)
+	}
+	if n := b.requests.Load(); n != streams {
+		t.Errorf("the server saw %d requests", n)
+	}
+	if c.Reconnects != 0 {
+		t.Errorf("%d connections dropped", c.Reconnects)
+	}
+	release()
+	wg.Wait()
+	if c.Reconnects != 0 {
+		t.Errorf("%d connections dropped once all gave up", c.Reconnects)
+	}
+}
