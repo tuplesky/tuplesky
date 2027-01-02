@@ -19,7 +19,9 @@ patience_millis = 1000       # 100 to 16,000
   this section, so take it out before you go back to one.
 - **Shorter times cost elections.** Each stall of the network, or of the leader's
   process, that lasts longer than `link_timeout_millis` then costs one, during
-  which the domain takes no writes.
+  which the domain takes no writes. In a test with losses in bursts, 1,500 and
+  300 ms cost an election that the defaults did not, and the domain was without a
+  leader for 21 s. So try shorter times on your own network first.
 - **`patience_millis`** keeps two voters from standing at once. The shorter it is
   against the round trip between voters, the more often they do. That is safe,
   and costs time only if neither wins.
