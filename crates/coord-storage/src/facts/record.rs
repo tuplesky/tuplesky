@@ -2,6 +2,7 @@
 //! plan, and read back into the rows that the plan made.
 //!
 //! [`RecordBody::ApplicationFacts`]: coord_journal_api::RecordBody::ApplicationFacts
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::Bound;
 
@@ -9,7 +10,7 @@ use coord_consensus::frames::wire::LogEntry;
 use coord_consensus::rows::{PayloadRecordV1, decode_payload};
 use coord_core::effect::{ApplyBase, StoreUpdate};
 use coord_journal_api::{JournalRecordV1, RecordBody};
-use coord_state::{ApplyPlan, KvEntry, Response};
+use coord_state::{ApplyPlan, KvEntry, Mutation, Response};
 use coord_store_api::engine::{Direction, EngineError, ErrorClass, OrderedRead, ScanRequest};
 use coord_store_api::registry::Collection;
 use coord_types::identity::{CommandId, Digest32, RetryKey};
@@ -124,7 +125,7 @@ impl JournalFacts {
         }
         let made = Recorded::decode(&self.facts)
             .and_then(|recorded| recorded.rows(&of, namespace, &source.puts, retry_key, version));
-        made.is_ok_and(|made| made == rows)
+        made.is_ok_and(|(_, made)| made == rows)
     }
 }
 
@@ -167,11 +168,63 @@ fn checksum(rows: &[StoreUpdate]) -> [u8; 8] {
     sum.digest().to_be_bytes()
 }
 
+/// The newest versions of keys that a [`Reader`] made, as far as they fit. A
+/// version that a command replaced was mostly written shortly before, by one
+/// that the same start worked out. From the event log it costs a block of a
+/// segment's file, read and hashed.
+#[derive(Default)]
+struct Written {
+    new: HashMap<Vec<u8>, KvEntry>,
+    /// Those before, until `new` is full.
+    old: HashMap<Vec<u8>, KvEntry>,
+    /// About what `new` takes.
+    bytes: usize,
+}
+
+impl Written {
+    /// Most bytes of `new`, and of `old`. A debug build has few, so that its tests
+    /// read versions from the store too.
+    const BYTES: usize = if cfg!(debug_assertions) {
+        1024
+    } else {
+        16 * 1024 * 1024
+    };
+    /// What one takes beside its key and its value.
+    const EACH: usize = 128;
+
+    fn name(namespace: NamespaceId, key: &[u8]) -> Vec<u8> {
+        [&namespace.0, key].concat()
+    }
+
+    fn take(&mut self, namespace: NamespaceId, mutation: Mutation) {
+        let Mutation::Write { key, entry } = mutation else {
+            return;
+        };
+        self.bytes += entry.value.len();
+        match self.new.insert(Self::name(namespace, &key), entry) {
+            Some(replaced) => self.bytes -= replaced.value.len(),
+            None => self.bytes += Self::EACH + key.len(),
+        }
+        if self.bytes > Self::BYTES {
+            self.old = std::mem::take(&mut self.new);
+            self.bytes = 0;
+        }
+    }
+
+    /// The version of `key` written at `revision`, if it is here.
+    fn at(&self, namespace: NamespaceId, key: &[u8], revision: KvRevision) -> Option<&KvEntry> {
+        let name = Self::name(namespace, key);
+        let entry = self.new.get(&name).or_else(|| self.old.get(&name))?;
+        (entry.mod_revision == revision).then_some(entry)
+    }
+}
+
 /// Reads records of facts one after another, as a start does.
 #[derive(Default)]
 pub(crate) struct Reader {
     /// The commands that the last row of a log it read has from a position on.
     log: Option<(ExecutionPosition, Vec<LogEntry>)>,
+    written: Written,
 }
 
 impl Reader {
@@ -252,9 +305,18 @@ impl Reader {
             .as_ref()
             .map_or_else(Vec::new, |r| puts_of(&r.operation));
         let retry_key = payload.map(|payload| payload.retry_key);
-        recorded.rows(of, namespace, &puts, retry_key, |key, at| {
-            written_at(view, namespace, key, at)
-        })
+        let written = &self.written;
+        let (plan, rows) =
+            recorded.rows(of, namespace, &puts, retry_key, |key, at| {
+                match written.at(namespace, key, at) {
+                    Some(entry) => Ok(Some(entry.clone())),
+                    None => written_at(view, namespace, key, at),
+                }
+            })?;
+        for mutation in plan.mutations {
+            self.written.take(namespace, mutation);
+        }
+        Ok(rows)
     }
 
     /// The payload of what executed, if the store has it: among the payloads
@@ -307,7 +369,7 @@ impl Recorded<Facts<Response>> {
         Ok(recorded)
     }
 
-    /// The rows of the execution `of`: `puts` and `retry_key` are its
+    /// The plan of the execution `of`, and its rows: `puts` and `retry_key` are its
     /// command's, and `replaced` has the version of a key at a revision.
     fn rows(
         self,
@@ -316,7 +378,7 @@ impl Recorded<Facts<Response>> {
         puts: &[Put<'_>],
         retry_key: Option<RetryKey>,
         replaced: impl Fn(&[u8], KvRevision) -> Result<Option<KvEntry>, EngineError>,
-    ) -> Result<Vec<StoreUpdate>, EngineError> {
+    ) -> Result<(ApplyPlan, Vec<StoreUpdate>), EngineError> {
         let plan = plan_of(
             self.facts,
             of.base,
@@ -350,7 +412,7 @@ impl Recorded<Facts<Response>> {
         {
             return Err(corrupt("its rows are not those that the execution wrote"));
         }
-        Ok(rows)
+        Ok((plan, rows))
     }
 }
 
@@ -427,4 +489,50 @@ fn written_at<V: OrderedRead>(
 
 fn corrupt(what: &str) -> EngineError {
     EngineError::new(ErrorClass::Corrupt, what)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a start keeps of the versions it made is a key's newest, or nothing, and
+    /// no more than it may hold, however often a key is written.
+    #[test]
+    fn a_start_keeps_the_newest_versions_that_fit() {
+        let at = |n| KvRevision::new(n).expect("bounded");
+        let here = NamespaceId([1; 16]);
+        let key = |n: u64| n.to_be_bytes().to_vec();
+        let write = |k: u64, n: u64| Mutation::Write {
+            key: key(k),
+            entry: KvEntry {
+                value: n.to_be_bytes().to_vec(),
+                create_revision: at(1),
+                mod_revision: at(n),
+                version: 1,
+                lease: None,
+                lease_generation: None,
+            },
+        };
+        let most = (Written::BYTES / Written::EACH) as u64;
+        let mut written = Written::default();
+        // Two keys, over and over: neither ever goes.
+        for n in 1..=10 * most {
+            written.take(here, write(n % 2, n));
+        }
+        assert!(written.old.is_empty());
+        for n in [10 * most, 10 * most - 1] {
+            let found = written.at(here, &key(n % 2), at(n)).expect("the newest");
+            assert_eq!(found.value, n.to_be_bytes());
+            assert_eq!(written.at(here, &key(n % 2), at(n - 2)), None);
+            assert_eq!(written.at(NamespaceId([2; 16]), &key(n % 2), at(n)), None);
+        }
+        // More keys than fit: the last ones are there, and the first two are not.
+        let from = 10 * most;
+        for n in from + 1..=from + 10 * most {
+            written.take(here, write(n, n));
+            assert!(written.new.len().max(written.old.len()) as u64 <= most);
+            assert!(written.at(here, &key(n), at(n)).is_some());
+        }
+        assert_eq!(written.at(here, &key(0), at(from)), None);
+    }
 }
